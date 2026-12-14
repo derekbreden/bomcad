@@ -8,7 +8,9 @@ import {
   Plus,
   Power,
   RefreshCw,
+  Scale,
   Search,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
@@ -16,12 +18,15 @@ import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
 import { DEMO_ACCOUNT_LINES } from "../../../data/demoWorkspace";
 import { formatMoney, parseDecimal } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
+import { ACCOUNT_ROLE_OPTIONS, SCHEDULE_F_TAX_LINES } from "./booksExportUtils";
+import { OpeningBalancesModal } from "./CompanyTaxInfoModal";
 
 export interface CoaRow {
   code: string;
   name: string;
   accountType: "asset" | "liability" | "equity" | "revenue" | "expense";
   role: string;
+  parentCode: string;
   active: boolean;
   isSystem: boolean;
   taxLineHint: string;
@@ -92,6 +97,7 @@ function extractLiveCoaRows(raw: unknown): CoaRow[] {
         name: String(a.name ?? `Account ${code}`),
         accountType: normalizeAccountType(String(a.account_type ?? ""), code),
         role: String(a.role ?? "other"),
+        parentCode: typeof a.parent_code === "string" ? a.parent_code : "",
         active: a.active !== false,
         isSystem: Boolean(a.is_system),
         taxLineHint: String(a.tax_line_hint ?? ""),
@@ -118,6 +124,7 @@ function buildDemoCoaRows(): CoaRow[] {
       name: line.name,
       accountType,
       role: defaultRoleForType(accountType, line.code),
+      parentCode: "",
       active: true,
       isSystem: ["1100", "1200", "2000", "2100", "3000"].includes(line.code),
       taxLineHint: "",
@@ -147,10 +154,15 @@ export function ChartOfAccountsPanel({
   const [newScheduleHint, setNewScheduleHint] = useState("");
   const [creating, setCreating] = useState(false);
 
-  // Inline rename state
+  // Inline edit state (name, tax line, role, parent_code)
   const [editingCode, setEditingCode] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
+  const [metaEditCode, setMetaEditCode] = useState<string | null>(null);
+  const [metaRole, setMetaRole] = useState("expense");
+  const [metaParentCode, setMetaParentCode] = useState("");
+  const [metaTaxLine, setMetaTaxLine] = useState("");
   const [mutatingCode, setMutatingCode] = useState<string | null>(null);
+  const [openingBalOpen, setOpeningBalOpen] = useState(false);
 
   const accountsQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
@@ -215,6 +227,7 @@ export function ChartOfAccountsPanel({
             name,
             accountType: newType,
             role,
+            parentCode: "",
             active: true,
             isSystem: false,
             taxLineHint: hint,
@@ -291,6 +304,78 @@ export function ChartOfAccountsPanel({
     }
   };
 
+  const handleUpdateTaxLine = async (acct: CoaRow, nextTaxLine: string) => {
+    const cleanHint = nextTaxLine.trim();
+    if (cleanHint === acct.taxLineHint) return;
+    if (!isLiveServerConnected) {
+      setPreviewRows((prev) =>
+        prev.map((r) => (r.code === acct.code ? { ...r, taxLineHint: cleanHint } : r)),
+      );
+      pushToast({
+        tone: "ok",
+        title: `Mapped ${acct.code} tax line`,
+        detail: cleanHint || "Cleared tax line mapping.",
+      });
+      return;
+    }
+
+    setMutatingCode(acct.code);
+    try {
+      await bomcadApi.updateBooksAccount(activeTenant, {
+        code: acct.code,
+        tax_line_hint: cleanHint || null,
+      });
+      await invalidateCoa();
+      pushToast({
+        tone: "ok",
+        title: `Updated tax line for ${acct.code}`,
+        detail: cleanHint || "Tax line cleared.",
+      });
+    } catch (err) {
+      reportApiError(`Update tax line for ${acct.code}`, err);
+    } finally {
+      setMutatingCode(null);
+    }
+  };
+
+  const handleSaveAccountMeta = async (acct: CoaRow) => {
+    const cleanParent = metaParentCode.trim();
+    const cleanHint = metaTaxLine.trim();
+    if (!isLiveServerConnected) {
+      setPreviewRows((prev) =>
+        prev.map((r) =>
+          r.code === acct.code
+            ? { ...r, role: metaRole, parentCode: cleanParent, taxLineHint: cleanHint }
+            : r,
+        ),
+      );
+      setMetaEditCode(null);
+      pushToast({ tone: "ok", title: `Updated settings for account ${acct.code}` });
+      return;
+    }
+
+    setMutatingCode(acct.code);
+    try {
+      await bomcadApi.updateBooksAccount(activeTenant, {
+        code: acct.code,
+        role: metaRole,
+        parent_code: cleanParent || null,
+        tax_line_hint: cleanHint || null,
+      });
+      await invalidateCoa();
+      setMetaEditCode(null);
+      pushToast({
+        tone: "ok",
+        title: `Updated account ${acct.code} (${acct.name})`,
+        detail: `Role: ${metaRole}${cleanParent ? ` · Parent: ${cleanParent}` : ""}${cleanHint ? ` · ${cleanHint}` : ""}`,
+      });
+    } catch (err) {
+      reportApiError(`Update account ${acct.code}`, err);
+    } finally {
+      setMutatingCode(null);
+    }
+  };
+
   const handleToggleActive = async (acct: CoaRow) => {
     const nextActive = !acct.active;
     if (!isLiveServerConnected) {
@@ -362,6 +447,15 @@ export function ChartOfAccountsPanel({
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <button
             type="button"
+            className="btn"
+            onClick={() => setOpeningBalOpen(true)}
+            data-testid="coa-opening-balances-btn"
+          >
+            <Scale size={13} />
+            <span>Enter Opening Balances</span>
+          </button>
+          <button
+            type="button"
             className="btn btn-primary"
             onClick={() => setAddOpen((v) => !v)}
             data-testid="coa-add-account-btn"
@@ -431,11 +525,19 @@ export function ChartOfAccountsPanel({
               </label>
               <input
                 id="coa-new-tax"
+                list="coa-schedule-f-lines"
                 className="input"
                 placeholder={isAgProfile ? "e.g. Schedule F Line 20" : "e.g. Schedule C Line 15"}
                 value={newScheduleHint}
                 onChange={(e) => setNewScheduleHint(e.target.value)}
               />
+              <datalist id="coa-schedule-f-lines">
+                {SCHEDULE_F_TAX_LINES.map((line) => (
+                  <option key={line.value} value={line.value}>
+                    {line.label}
+                  </option>
+                ))}
+              </datalist>
             </div>
           </div>
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
@@ -566,15 +668,24 @@ export function ChartOfAccountsPanel({
             ) : (
               filteredRows.map((acct) => {
                 const isEditing = editingCode === acct.code;
+                const isMetaEditing = metaEditCode === acct.code;
                 const isBusy = mutatingCode === acct.code;
+                const taxOptionsHasCurrent =
+                  !acct.taxLineHint ||
+                  SCHEDULE_F_TAX_LINES.some((opt) => opt.value === acct.taxLineHint);
                 return (
+                  <React.Fragment key={acct.code}>
                   <tr
-                    key={acct.code}
                     style={{ opacity: acct.active ? 1 : 0.6, cursor: "pointer" }}
                     onClick={() => inspectAccount(acct)}
                   >
                     <td className="mono" style={{ fontWeight: 650 }}>
-                      {acct.code}
+                      <div>{acct.code}</div>
+                      {acct.parentCode && (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          ↳ {acct.parentCode}
+                        </div>
+                      )}
                     </td>
                     <td onClick={(e) => isEditing && e.stopPropagation()}>
                       {isEditing ? (
@@ -623,8 +734,31 @@ export function ChartOfAccountsPanel({
                         {ACCOUNT_TYPE_LABELS[acct.accountType]}
                       </span>
                     </td>
-                    <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                      {acct.taxLineHint || "—"}
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <select
+                        aria-label={`Tax line for ${acct.code}`}
+                        data-testid={`coa-tax-line-select-${acct.code}`}
+                        className="select"
+                        style={{
+                          fontSize: "var(--text-xs)",
+                          padding: "3px 6px",
+                          minWidth: 175,
+                          maxWidth: 240,
+                        }}
+                        disabled={isBusy}
+                        value={acct.taxLineHint}
+                        onChange={(e) => void handleUpdateTaxLine(acct, e.target.value)}
+                      >
+                        <option value="">— Unassigned —</option>
+                        {!taxOptionsHasCurrent && (
+                          <option value={acct.taxLineHint}>{acct.taxLineHint}</option>
+                        )}
+                        {SCHEDULE_F_TAX_LINES.map((line) => (
+                          <option key={line.value} value={line.value}>
+                            {line.label}
+                          </option>
+                        ))}
+                      </select>
                     </td>
                     <td>
                       <span className={`badge ${acct.active ? "badge-green" : "badge-neutral"}`}>
@@ -654,6 +788,25 @@ export function ChartOfAccountsPanel({
                           className="btn btn-ghost"
                           disabled={isBusy}
                           onClick={() => {
+                            if (isMetaEditing) {
+                              setMetaEditCode(null);
+                            } else {
+                              setMetaEditCode(acct.code);
+                              setMetaRole(acct.role || "other");
+                              setMetaParentCode(acct.parentCode || "");
+                              setMetaTaxLine(acct.taxLineHint || "");
+                            }
+                          }}
+                          data-testid={`coa-edit-meta-btn-${acct.code}`}
+                          title="Edit role, parent account, and tax line"
+                        >
+                          <SlidersHorizontal size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={isBusy}
+                          onClick={() => {
                             setEditingCode(acct.code);
                             setEditingName(acct.name);
                           }}
@@ -675,12 +828,97 @@ export function ChartOfAccountsPanel({
                       </div>
                     </td>
                   </tr>
+                  {isMetaEditing && (
+                    <tr
+                      style={{ background: "var(--bg-panel)" }}
+                      data-testid={`coa-meta-row-${acct.code}`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <td colSpan={7} style={{ padding: "10px 14px" }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 10,
+                            flexWrap: "wrap",
+                            alignItems: "flex-end",
+                          }}
+                        >
+                          <div className="field" style={{ minWidth: 180 }}>
+                            <label htmlFor={`coa-role-${acct.code}`}>Account Role</label>
+                            <select
+                              id={`coa-role-${acct.code}`}
+                              className="select"
+                              value={metaRole}
+                              onChange={(e) => setMetaRole(e.target.value)}
+                            >
+                              {ACCOUNT_ROLE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="field" style={{ minWidth: 140 }}>
+                            <label htmlFor={`coa-parent-${acct.code}`}>Parent Code (Sub-account)</label>
+                            <input
+                              id={`coa-parent-${acct.code}`}
+                              className="input mono"
+                              placeholder="Optional, e.g. 5100"
+                              value={metaParentCode}
+                              onChange={(e) => setMetaParentCode(e.target.value)}
+                            />
+                          </div>
+                          <div className="field" style={{ flex: 1, minWidth: 200 }}>
+                            <label htmlFor={`coa-tax-custom-${acct.code}`}>
+                              Schedule F / Tax Line Hint
+                            </label>
+                            <input
+                              id={`coa-tax-custom-${acct.code}`}
+                              list="coa-schedule-f-lines"
+                              className="input"
+                              placeholder="e.g. Schedule F Line 19"
+                              value={metaTaxLine}
+                              onChange={(e) => setMetaTaxLine(e.target.value)}
+                            />
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => setMetaEditCode(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={isBusy}
+                              onClick={() => void handleSaveAccountMeta(acct)}
+                              data-testid={`coa-meta-save-${acct.code}`}
+                            >
+                              Save Details
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </React.Fragment>
                 );
               })
             )}
           </tbody>
         </table>
       </div>
+      <OpeningBalancesModal
+        open={openingBalOpen}
+        onClose={() => setOpeningBalOpen(false)}
+        accounts={allRows.map((a) => ({
+          code: a.code,
+          name: a.name,
+          accountType: a.accountType,
+        }))}
+      />
     </div>
   );
 }

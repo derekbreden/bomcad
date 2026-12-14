@@ -42,6 +42,7 @@ import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
+import { CompanyTaxInfoModal } from "./components/CompanyTaxInfoModal";
 import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
 import {
   DEMO_ACCOUNT_LINES,
@@ -123,6 +124,9 @@ interface DimensionPnlRow {
   grossMargin: number;
   opex: number;
   netIncome: number;
+  physicalQty?: number | null;
+  physicalUnit?: string | null;
+  avgPricePerUnit?: number | null;
 }
 
 interface TrialBalanceRow {
@@ -403,6 +407,11 @@ function extractLiveDimensionPnl(raw: Record<string, unknown> | undefined): Dime
   if (!Array.isArray(cols)) return null;
   return cols.map((col) => {
     const rec = col as Record<string, unknown>;
+    const hasQty = rec.physical_qty !== null && rec.physical_qty !== undefined && rec.physical_qty !== "";
+    const hasAvg =
+      rec.avg_price_per_unit !== null &&
+      rec.avg_price_per_unit !== undefined &&
+      rec.avg_price_per_unit !== "";
     return {
       dimension: String(rec.dimension_value ?? rec.dimension ?? "Unassigned"),
       revenue: parseDecimal(rec.total_revenue as string),
@@ -410,6 +419,9 @@ function extractLiveDimensionPnl(raw: Record<string, unknown> | undefined): Dime
       grossMargin: parseDecimal(rec.gross_margin as string),
       opex: parseDecimal((rec.total_operating_expenses ?? rec.total_opex) as string),
       netIncome: parseDecimal(rec.net_income as string),
+      physicalQty: hasQty ? parseDecimal(rec.physical_qty as string | number) : null,
+      physicalUnit: typeof rec.physical_unit === "string" ? rec.physical_unit : null,
+      avgPricePerUnit: hasAvg ? parseDecimal(rec.avg_price_per_unit as string | number) : null,
     };
   });
 }
@@ -572,9 +584,11 @@ export function ReportsCpaView() {
     hasHanaSandbox: liveHanaActive,
     isOfflineHanaTenant: isBkqTenant,
   });
+  const isAgFarm = profileConfig.profile === "ag_farm";
   const showHanaTab = profileConfig.showHanaTabs;
 
-  const [basis, setBasis] = useState<"accrual" | "cash">("accrual");
+  const [basis, setBasis] = useState<"accrual" | "cash">(() => (isAgFarm ? "cash" : "accrual"));
+  const [taxInfoOpen, setTaxInfoOpen] = useState(false);
   type ReportTabId =
     | "pnl"
     | "balance-sheet"
@@ -612,7 +626,12 @@ export function ReportsCpaView() {
   const [toDate, setToDate] = useState(todayIsoDate);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [downloadingBackup, setDownloadingBackup] = useState(false);
-  const [extendedZip, setExtendedZip] = useState(false);
+  const [extendedZip, setExtendedZip] = useState<boolean>(() => isAgFarm);
+
+  useEffect(() => {
+    setBasis(isAgFarm ? "cash" : "accrual");
+    setExtendedZip(isAgFarm);
+  }, [activeTenant, isAgFarm]);
 
   // Bookkeeper & Controller Close Drawers
   const [manualJeOpen, setManualJeOpen] = useState(false);
@@ -1980,6 +1999,15 @@ export function ReportsCpaView() {
                   <Building2 size={13} />
                   <span>Group Consolidation</span>
                 </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setTaxInfoOpen(true)}
+                  data-testid="reports-company-tax-info-btn"
+                >
+                  <Building2 size={13} />
+                  <span>{isAgFarm ? "Farm Tax Info (EIN)" : "Company Tax Info (EIN)"}</span>
+                </button>
               </div>
             </div>
           </div>
@@ -2336,68 +2364,99 @@ export function ReportsCpaView() {
           </div>
           {dimensionRows === null ? (
             renderLiveStateCardBody("Enterprise / Dimension P&L", dimensionPnlQuery)
-          ) : (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Enterprise / Profit Center</th>
-                    <th className="align-right">Revenue</th>
-                    <th className="align-right">COGS</th>
-                    <th className="align-right">Gross Margin</th>
-                    <th className="align-right">OpEx</th>
-                    <th className="align-right">Net Income</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {dimensionRows.length === 0 ? (
+          ) : (() => {
+            const hasPhysicalMetrics = dimensionRows.some(
+              (r) => r.physicalQty != null || r.avgPricePerUnit != null,
+            );
+            const colCount = hasPhysicalMetrics ? 8 : 6;
+            return (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
                     <tr>
-                      <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
-                        No dimension-tagged ledger activity for <span className="mono">{dimensionKey}</span> in {fromDate} → {toDate}.
-                      </td>
+                      <th>Enterprise / Profit Center</th>
+                      {hasPhysicalMetrics && <th className="align-right">Volume</th>}
+                      {hasPhysicalMetrics && <th className="align-right">Avg $/Unit</th>}
+                      <th className="align-right">Revenue</th>
+                      <th className="align-right">COGS</th>
+                      <th className="align-right">Gross Margin</th>
+                      <th className="align-right">OpEx</th>
+                      <th className="align-right">Net Income</th>
                     </tr>
-                  ) : (
-                    dimensionRows.map((row) => (
-                      <tr
-                        key={row.dimension}
-                        onClick={() =>
-                          inspect({
-                            id: `DIM-${row.dimension.slice(0, 12).toUpperCase().replace(/\W+/g, "-")}`,
-                            kind: "Dimension P&L",
-                            area: "books",
-                            title: row.dimension,
-                            status: { label: row.netIncome >= 0 ? "Profitable" : "Net Loss", tone: row.netIncome >= 0 ? "green" : "red" },
-                            deepLink: `bomcad://${activeTenant}/books/reports/dimension?dimension=${encodeURIComponent(dimensionKey)}`,
-                            sections: [
-                              {
-                                title: "Enterprise Performance",
-                                items: [
-                                  { label: "Revenue", value: formatMoney(row.revenue), mono: true },
-                                  { label: "COGS", value: formatMoney(row.cogs), mono: true },
-                                  { label: "Gross Margin", value: formatMoney(row.grossMargin), mono: true },
-                                  { label: "OpEx", value: formatMoney(row.opex), mono: true },
-                                  { label: "Net Income", value: formatMoney(row.netIncome), mono: true, tone: row.netIncome >= 0 ? "green" : "red" },
-                                ],
-                              },
-                            ],
-                          })
-                        }
-                      >
-                        <td style={{ fontWeight: 600 }}>{row.dimension}</td>
-                        <td className="align-right money">{formatMoney(row.revenue)}</td>
-                        <td className="align-right money">{formatMoney(row.cogs)}</td>
-                        <td className="align-right money">{formatMoney(row.grossMargin)}</td>
-                        <td className="align-right money">{formatMoney(row.opex)}</td>
-                        <td className={`align-right money ${row.netIncome >= 0 ? "money-pos" : "money-neg"}`} style={{ fontWeight: 700 }}>
-                          {formatMoney(row.netIncome)}
+                  </thead>
+                  <tbody>
+                    {dimensionRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={colCount} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
+                          No dimension-tagged ledger activity for <span className="mono">{dimensionKey}</span> in {fromDate} → {toDate}.
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
+                    ) : (
+                      dimensionRows.map((row) => {
+                        const unitSuffix = row.physicalUnit ? `/${row.physicalUnit}` : "";
+                        const qtyLabel =
+                          row.physicalQty != null
+                            ? `${row.physicalQty.toLocaleString("en-US", { maximumFractionDigits: 2 })}${row.physicalUnit ? ` ${row.physicalUnit}` : ""}`
+                            : "—";
+                        const avgLabel =
+                          row.avgPricePerUnit != null
+                            ? `${formatMoney(row.avgPricePerUnit)}${unitSuffix}`
+                            : "—";
+                        return (
+                          <tr
+                            key={row.dimension}
+                            onClick={() =>
+                              inspect({
+                                id: `DIM-${row.dimension.slice(0, 12).toUpperCase().replace(/\W+/g, "-")}`,
+                                kind: "Dimension P&L",
+                                area: "books",
+                                title: row.dimension,
+                                status: { label: row.netIncome >= 0 ? "Profitable" : "Net Loss", tone: row.netIncome >= 0 ? "green" : "red" },
+                                deepLink: `bomcad://${activeTenant}/books/reports/dimension?dimension=${encodeURIComponent(dimensionKey)}`,
+                                sections: [
+                                  {
+                                    title: "Enterprise Performance",
+                                    items: [
+                                      ...(row.physicalQty != null
+                                        ? [{ label: "Physical Volume", value: qtyLabel, mono: true }]
+                                        : []),
+                                      ...(row.avgPricePerUnit != null
+                                        ? [{ label: `Avg Price${unitSuffix}`, value: avgLabel, mono: true }]
+                                        : []),
+                                      { label: "Revenue", value: formatMoney(row.revenue), mono: true },
+                                      { label: "COGS", value: formatMoney(row.cogs), mono: true },
+                                      { label: "Gross Margin", value: formatMoney(row.grossMargin), mono: true },
+                                      { label: "OpEx", value: formatMoney(row.opex), mono: true },
+                                      { label: "Net Income", value: formatMoney(row.netIncome), mono: true, tone: row.netIncome >= 0 ? "green" : "red" },
+                                    ],
+                                  },
+                                ],
+                              })
+                            }
+                          >
+                            <td style={{ fontWeight: 600 }}>{row.dimension}</td>
+                            {hasPhysicalMetrics && (
+                              <td className="align-right mono num">{qtyLabel}</td>
+                            )}
+                            {hasPhysicalMetrics && (
+                              <td className="align-right money">{avgLabel}</td>
+                            )}
+                            <td className="align-right money">{formatMoney(row.revenue)}</td>
+                            <td className="align-right money">{formatMoney(row.cogs)}</td>
+                            <td className="align-right money">{formatMoney(row.grossMargin)}</td>
+                            <td className="align-right money">{formatMoney(row.opex)}</td>
+                            <td className={`align-right money ${row.netIncome >= 0 ? "money-pos" : "money-neg"}`} style={{ fontWeight: 700 }}>
+                              {formatMoney(row.netIncome)}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -4675,6 +4734,12 @@ export function ReportsCpaView() {
           })()}
         </div>
       </DrawerModal>
+
+      <CompanyTaxInfoModal
+        open={taxInfoOpen}
+        onClose={() => setTaxInfoOpen(false)}
+        isFarm={isAgFarm}
+      />
     </>
   );
 }

@@ -18,6 +18,7 @@ import {
   getUsStateInfo,
 } from "../../../lib/states";
 import { useAppState } from "../../../state/AppStateContext";
+import { ContactPickerField } from "./ContactsBookPanel";
 
 export interface InvoiceModalInvoiceSummary {
   id: string;
@@ -413,6 +414,18 @@ export function CreateInvoiceModal({
             />
           </div>
         </div>
+
+        <ContactPickerField
+          kind="customers"
+          label="Saved Customer (Optional)"
+          selectedId={customerId}
+          selectedName={customerName}
+          testId="invoice-customer-picker"
+          onSelect={(cust) => {
+            setCustomerId(cust.id);
+            setCustomerName(cust.name);
+          }}
+        />
 
         <div className="form-grid">
           <div className="field">
@@ -1303,15 +1316,17 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
           customer_name: customerName.trim() || customerId.trim(),
           amount: amtNum.toFixed(2),
           deposit_account: depositAccount,
-          liability_account: "2400",
-          memo: memo.trim(),
+          deferred_revenue_account: "2400",
+          description: memo.trim() || `Customer deposit ${depositId.trim()}`,
         });
       } else {
+        const recognitionId = `REC-${depositId.trim()}-${date.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`;
         const recognizePayload = {
+          recognition_id: recognitionId,
           deposit_id: depositId.trim(),
           date,
           amount: amtNum.toFixed(2),
-          invoice_id: invoiceId.trim() || undefined,
+          ...(invoiceId.trim() ? { apply_to_invoice_id: invoiceId.trim() } : {}),
           revenue_account: revenueAccount.trim() || "4000",
           memo: memo.trim(),
         };
@@ -1460,27 +1475,40 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
         </div>
 
         {mode === "record" ? (
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="dep-cust-id">Customer ID</label>
-              <input
-                id="dep-cust-id"
-                className="input mono"
-                value={customerId}
-                onChange={(e) => setCustomerId(e.target.value)}
-              />
+          <>
+            <ContactPickerField
+              kind="customers"
+              label="Saved Customer (Optional)"
+              selectedId={customerId}
+              selectedName={customerName}
+              testId="deposit-customer-picker"
+              onSelect={(cust) => {
+                setCustomerId(cust.id);
+                setCustomerName(cust.name);
+              }}
+            />
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="dep-cust-id">Customer ID</label>
+                <input
+                  id="dep-cust-id"
+                  className="input mono"
+                  value={customerId}
+                  onChange={(e) => setCustomerId(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="dep-cust-name">Customer Name</label>
+                <input
+                  id="dep-cust-name"
+                  className="input"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  required
+                />
+              </div>
             </div>
-            <div className="field">
-              <label htmlFor="dep-cust-name">Customer Name</label>
-              <input
-                id="dep-cust-name"
-                className="input"
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                required
-              />
-            </div>
-          </div>
+          </>
         ) : (
           <div className="field">
             <label htmlFor="dep-inv-id">Apply to Invoice ID (Optional)</label>
@@ -2033,7 +2061,13 @@ export function AgDomainQuickPanel() {
         queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ag-grain-tickets", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ag-grain-contracts", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ag-grain-bins", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ag-patronage", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ag-ccc-loans", activeTenant] }),
       ]);
       const labelByAction: Record<NonNullable<typeof activeAction>, string> = {
         scale_ticket: "Grain Scale Ticket",

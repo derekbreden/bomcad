@@ -1,19 +1,28 @@
-import { Fragment, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   BookOpen,
   ChevronDown,
   ChevronRight,
+  Download,
+  Printer,
   RefreshCw,
+  RotateCcw,
   Search,
   X,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
-import { formatMoney, parseDecimal } from "../../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
+import {
+  exportRowsToCsv,
+  getHumanEntryDescription,
+  printLedgerTable,
+  type JournalEntryWithHumanDesc,
+} from "./booksExportUtils";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./CheckbookActionModals";
 
 export interface GeneralLedgerPanelProps {
@@ -48,7 +57,15 @@ export function GeneralLedgerPanel({
   defaultFrom = "",
   defaultTo = "",
 }: GeneralLedgerPanelProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, inspect } = useAppState();
+  const {
+    activeTenant,
+    isLiveServerConnected,
+    liveAuthenticated,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
+  const queryClient = useQueryClient();
 
   const [fromDate, setFromDate] = useState(defaultFrom);
   const [toDate, setToDate] = useState(defaultTo);
@@ -56,6 +73,13 @@ export function GeneralLedgerPanel({
   const [includeReversed, setIncludeReversed] = useState(true);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [extraEntries, setExtraEntries] = useState<JournalEntryWithHumanDesc[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [reversingId, setReversingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setExtraEntries([]);
+  }, [activeTenant, selectedAccount, fromDate, toDate, search, includeReversed]);
 
   const accountsQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
@@ -118,9 +142,15 @@ export function GeneralLedgerPanel({
   const glModel = useMemo(() => {
     if (isLiveServerConnected) {
       const data = journalQuery.data;
+      const firstPage = (data?.entries ?? []) as JournalEntryWithHumanDesc[];
+      const seen = new Set(firstPage.map((e) => e.id));
+      const merged = [
+        ...firstPage,
+        ...extraEntries.filter((e) => !seen.has(e.id)),
+      ];
       return {
-        entries: data?.entries ?? [],
-        total: data?.total ?? 0,
+        entries: merged,
+        total: data?.total ?? merged.length,
         openingBalance: data?.opening_balance,
         closingBalance: data?.closing_balance,
       };
@@ -141,7 +171,7 @@ export function GeneralLedgerPanel({
         const hay = [
           e.id,
           e.reference,
-          e.description,
+          getHumanEntryDescription(e),
           ...e.lines.map((l) => `${l.account} ${l.account_name} ${l.memo}`),
         ]
           .join(" ")
@@ -151,7 +181,7 @@ export function GeneralLedgerPanel({
       return true;
     });
     return {
-      entries: filtered,
+      entries: filtered as JournalEntryWithHumanDesc[],
       total: filtered.length,
       openingBalance: selectedAccount ? "144322.40" : undefined,
       closingBalance: selectedAccount ? filtered[0]?.running_balance ?? "0.00" : undefined,
@@ -159,12 +189,129 @@ export function GeneralLedgerPanel({
   }, [
     isLiveServerConnected,
     journalQuery.data,
+    extraEntries,
     selectedAccount,
     search,
     includeReversed,
     fromDate,
     toDate,
   ]);
+
+  const handleLoadMore = async () => {
+    if (!liveAuthenticated || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await bomcadApi.getFinanceJournal(activeTenant, {
+        ...(selectedAccount ? { account: selectedAccount } : {}),
+        ...(fromDate ? { from: fromDate } : {}),
+        ...(toDate ? { to: toDate } : {}),
+        ...(search.trim() ? { q: search.trim() } : {}),
+        include_reversed: includeReversed,
+        order: "desc",
+        limit: 200,
+        offset: glModel.entries.length,
+      });
+      const nextRows = (res.entries ?? []) as JournalEntryWithHumanDesc[];
+      setExtraEntries((prev) => [...prev, ...nextRows]);
+    } catch (err) {
+      reportApiError("Load more General Ledger entries", err);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const handleReverseEntry = async (entry: JournalEntryWithHumanDesc) => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Reversed entry ${entry.id} (preview)`,
+        detail: "Sign in to your live workspace to post reversing entries.",
+      });
+      return;
+    }
+    setReversingId(entry.id);
+    try {
+      await bomcadApi.reverseJournal(activeTenant, entry.id, {
+        date: todayIsoDate(),
+        reason: "Reversed from General Ledger",
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "warn",
+        title: `Reversed Journal Entry ${entry.id}`,
+        detail: "Posted a balanced reversing entry while preserving full audit history.",
+      });
+    } catch (err) {
+      reportApiError(`Reverse journal ${entry.id}`, err);
+    } finally {
+      setReversingId(null);
+    }
+  };
+
+  const handleExportCsv = () => {
+    const headers = selectedAccount
+      ? ["Date", "Entry ID", "Reference", "Description", "Status", "Debits", "Credits", "Running Balance"]
+      : ["Date", "Entry ID", "Reference", "Description", "Status", "Debits", "Credits"];
+    const rows = glModel.entries.map((entry) => {
+      const status = entry.is_reversed
+        ? "Reversed"
+        : entry.reverses_entry_id
+          ? "Reversal"
+          : "Posted";
+      const base = [
+        entry.date,
+        entry.id,
+        entry.reference || "",
+        getHumanEntryDescription(entry),
+        status,
+        entry.total_debit,
+        entry.total_credit,
+      ];
+      if (selectedAccount) base.push(entry.running_balance ?? "");
+      return base;
+    });
+    exportRowsToCsv(
+      `general-ledger-${selectedAccount || "all"}-${todayIsoDate()}.csv`,
+      headers,
+      rows,
+    );
+    pushToast({
+      tone: "ok",
+      title: `Exported General Ledger CSV (${glModel.entries.length} entries)`,
+    });
+  };
+
+  const handlePrint = () => {
+    const headers = selectedAccount
+      ? ["Date", "Entry / Ref", "Description", "Debits", "Credits", "Running Bal"]
+      : ["Date", "Entry / Ref", "Description", "Debits", "Credits"];
+    const rows = glModel.entries.map((entry) => {
+      const base = [
+        entry.date,
+        entry.reference && entry.reference !== entry.id ? `${entry.id} (${entry.reference})` : entry.id,
+        getHumanEntryDescription(entry),
+        formatMoney(entry.total_debit),
+        formatMoney(entry.total_credit),
+      ];
+      if (selectedAccount) {
+        base.push(entry.running_balance !== undefined ? formatMoney(entry.running_balance) : "—");
+      }
+      return base;
+    });
+    printLedgerTable({
+      title: `General Ledger — ${selectedAccount || "All Accounts"}`,
+      subtitle: `${activeTenant} · ${glModel.entries.length} of ${glModel.total} entries`,
+      headers,
+      rows,
+      rightAlignCols: selectedAccount ? [3, 4, 5] : [3, 4],
+    });
+  };
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -175,13 +322,13 @@ export function GeneralLedgerPanel({
     });
   };
 
-  const inspectEntry = (entry: JournalEntryView) => {
+  const inspectEntry = (entry: JournalEntryWithHumanDesc) => {
     setSelectedId(entry.id);
     inspect({
       id: entry.id,
       kind: "General Ledger Entry",
       area: "books",
-      title: entry.description || entry.reference || entry.id,
+      title: getHumanEntryDescription(entry) || entry.reference || entry.id,
       subtitle: entry.reference || undefined,
       status: entry.is_reversed
         ? { label: "Reversed", tone: "orange" }
@@ -227,7 +374,7 @@ export function GeneralLedgerPanel({
   };
 
   const selectedAccountName = accountChoices.find((a) => a.code === selectedAccount)?.name;
-  const colSpan = selectedAccount ? 8 : 7;
+  const colSpan = selectedAccount ? 9 : 8;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }} data-testid="general-ledger-panel">
@@ -266,9 +413,31 @@ export function GeneralLedgerPanel({
                 : " — All Accounts"}
             </span>
           </h2>
-          <span className="badge badge-neutral mono">
-            Showing {glModel.entries.length} of {glModel.total}
-          </span>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <span className="badge badge-neutral mono">
+              Showing {glModel.entries.length} of {glModel.total}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleExportCsv}
+              disabled={glModel.entries.length === 0}
+              data-testid="gl-export-csv-btn"
+            >
+              <Download size={12} />
+              <span>Export CSV</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={handlePrint}
+              disabled={glModel.entries.length === 0}
+              data-testid="gl-print-btn"
+            >
+              <Printer size={12} />
+              <span>Print</span>
+            </button>
+          </div>
         </div>
 
         {/* Filter Bar */}
@@ -399,15 +568,16 @@ export function GeneralLedgerPanel({
             <thead>
               <tr>
                 <th style={{ width: 34 }} />
-                <th style={{ width: 102 }}>Date</th>
+                <th style={{ width: 108, whiteSpace: "nowrap" }}>Date</th>
                 <th style={{ width: 148 }}>Entry ID &amp; Ref</th>
                 <th>Description</th>
                 <th style={{ width: 92 }}>Status</th>
-                <th className="align-right" style={{ width: 118 }}>Debits</th>
-                <th className="align-right" style={{ width: 118 }}>Credits</th>
+                <th className="align-right" style={{ width: 114 }}>Debits</th>
+                <th className="align-right" style={{ width: 114 }}>Credits</th>
                 {selectedAccount && (
-                  <th className="align-right" style={{ width: 132 }}>Running Bal</th>
+                  <th className="align-right" style={{ width: 126 }}>Running Bal</th>
                 )}
+                <th className="align-right" style={{ width: 92 }}>Action</th>
               </tr>
             </thead>
             <tbody>
@@ -452,7 +622,7 @@ export function GeneralLedgerPanel({
                             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                           </button>
                         </td>
-                        <td className="mono">{entry.date}</td>
+                        <td className="mono" style={{ whiteSpace: "nowrap" }}>{entry.date}</td>
                         <td className="mono">
                           <div style={{ fontWeight: 650 }}>{entry.id}</div>
                           {entry.reference && entry.reference !== entry.id && (
@@ -462,7 +632,7 @@ export function GeneralLedgerPanel({
                           )}
                         </td>
                         <td>
-                          <div style={{ fontWeight: 550 }}>{entry.description || "Journal Entry"}</div>
+                          <div style={{ fontWeight: 550 }}>{getHumanEntryDescription(entry)}</div>
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                             {entry.lines.length} line{entry.lines.length === 1 ? "" : "s"}
                           </div>
@@ -485,6 +655,24 @@ export function GeneralLedgerPanel({
                               : "—"}
                           </td>
                         )}
+                        <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                          {!entry.is_reversed && !entry.reverses_entry_id ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                              disabled={reversingId === entry.id}
+                              onClick={() => void handleReverseEntry(entry)}
+                              data-testid={`gl-reverse-btn-${entry.id}`}
+                              title="Post reversing journal entry"
+                            >
+                              <RotateCcw size={11} />
+                              <span>{reversingId === entry.id ? "…" : "Reverse"}</span>
+                            </button>
+                          ) : (
+                            <span style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>—</span>
+                          )}
+                        </td>
                       </tr>
 
                       {isExpanded && (
@@ -535,6 +723,29 @@ export function GeneralLedgerPanel({
             </tbody>
           </table>
         </div>
+
+        {liveAuthenticated && glModel.entries.length < glModel.total && (
+          <div
+            className="card-body"
+            style={{
+              borderTop: "1px solid var(--border-hairline)",
+              display: "flex",
+              justifyContent: "center",
+            }}
+          >
+            <button
+              type="button"
+              className="btn"
+              disabled={loadingMore}
+              onClick={() => void handleLoadMore()}
+              data-testid="gl-load-more-btn"
+            >
+              {loadingMore
+                ? "Loading more…"
+                : `Load More (${glModel.total - glModel.entries.length} remaining)`}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

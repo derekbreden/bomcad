@@ -5,14 +5,20 @@ import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowLeftRight,
+  Ban,
   BookOpen,
   CheckCircle2,
+  ClipboardCheck,
+  Download,
   FilePenLine,
   Landmark,
   Lock,
   LogIn,
   Plus,
+  Printer,
   RefreshCw,
+  RotateCcw,
+  Scale,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -31,11 +37,19 @@ import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { ImportStatementOptionsRequest, JournalEntryView } from "../../types/domain";
 import {
+  exportRowsToCsv,
+  getHumanEntryDescription,
+  printLedgerTable,
+  type JournalEntryWithHumanDesc,
+} from "./components/booksExportUtils";
+import {
   CheckbookRecordDepositModal,
   CheckbookTransferModal,
   CheckbookWriteCheckModal,
   PREVIEW_CHECKBOOK_ENTRIES,
 } from "./components/CheckbookActionModals";
+import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
+import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
 
 interface MatchCandidateView {
   journal_entry_id: string;
@@ -290,7 +304,7 @@ export function BankingReconView() {
   } = useAppState();
   const queryClient = useQueryClient();
 
-  const [activeTab, setActiveTab] = useState<"register" | "feed">("register");
+  const [activeTab, setActiveTab] = useState<"register" | "paper" | "feed">("register");
   const [previewLines, setPreviewLines] = useState<BankFeedLine[]>(() =>
     DEMO_BANK_LINES.map((l) => ({ ...l, suggestedMatches: [] })),
   );
@@ -302,14 +316,28 @@ export function BankingReconView() {
   const [selectedRegisterId, setSelectedRegisterId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Checkbook Register filters & quick action drawers
+  // Checkbook Register filters, pagination, quick-entry & action drawers
   const [regSearch, setRegSearch] = useState("");
   const [regFrom, setRegFrom] = useState("");
   const [regTo, setRegTo] = useState("");
   const [regIncludeReversed, setRegIncludeReversed] = useState(false);
+  const [extraRegisterEntries, setExtraRegisterEntries] = useState<JournalEntryWithHumanDesc[]>([]);
+  const [loadingMoreReg, setLoadingMoreReg] = useState(false);
+  const [voidingEntryId, setVoidingEntryId] = useState<string | null>(null);
   const [writeCheckOpen, setWriteCheckOpen] = useState(false);
   const [recordDepositOpen, setRecordDepositOpen] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [openingBalOpen, setOpeningBalOpen] = useState(false);
+
+  // Inline Keyboard Quick-Entry Row state (Date -> Check# -> Payee -> Category -> Enterprise -> Amount -> Enter)
+  const [qeDate, setQeDate] = useState(todayIsoDate);
+  const [qeRef, setQeRef] = useState("");
+  const [qePayee, setQePayee] = useState("");
+  const [qeCategory, setQeCategory] = useState("6320");
+  const [qeEnterprise, setQeEnterprise] = useState("");
+  const [qePayment, setQePayment] = useState("");
+  const [qeDeposit, setQeDeposit] = useState("");
+  const [qePosting, setQePosting] = useState(false);
 
   // Live Match modal state
   const [matchModalLine, setMatchModalLine] = useState<BankFeedLine | null>(null);
@@ -385,6 +413,10 @@ export function BankingReconView() {
 
   const registerAccountCode = activeAccountCode === "ALL" ? "1100" : activeAccountCode;
 
+  useEffect(() => {
+    setExtraRegisterEntries([]);
+  }, [activeTenant, registerAccountCode, regFrom, regTo, regSearch, regIncludeReversed]);
+
   const registerQuery = useQuery({
     queryKey: [
       "finance-journal",
@@ -408,6 +440,29 @@ export function BankingReconView() {
     enabled: liveAuthenticated && activeTab === "register",
     retry: false,
   });
+
+  const checksLookupQuery = useQuery({
+    queryKey: ["books-checks", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.checks.list", {}),
+    enabled: liveAuthenticated && activeTab === "register",
+    retry: false,
+  });
+
+  const checkIdByJournalId = useMemo(() => {
+    const raw = checksLookupQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).checks)
+        ? ((raw as Record<string, unknown>).checks as unknown[])
+        : [];
+    const map = new Map<string, string>();
+    for (const item of list as Array<Record<string, unknown>>) {
+      const jeId = typeof item?.journal_entry_id === "string" ? item.journal_entry_id : "";
+      const chkId = typeof item?.check_id === "string" ? item.check_id : "";
+      if (jeId && chkId) map.set(jeId, chkId);
+    }
+    return map;
+  }, [checksLookupQuery.data]);
 
   useQueryErrorToast(
     "Checkbook register query",
@@ -552,7 +607,12 @@ export function BankingReconView() {
   const registerModel = useMemo(() => {
     if (liveAuthenticated) {
       const data = registerQuery.data;
-      const entries = data?.entries ?? [];
+      const firstPage = (data?.entries ?? []) as JournalEntryWithHumanDesc[];
+      const seen = new Set(firstPage.map((e) => e.id));
+      const entries = [
+        ...firstPage,
+        ...extraRegisterEntries.filter((e) => !seen.has(e.id)),
+      ];
       const total = data?.total ?? entries.length;
       const opening = data?.opening_balance ?? "0.00";
       const closing =
@@ -572,7 +632,7 @@ export function BankingReconView() {
         const hay = [
           e.id,
           e.reference,
-          e.description,
+          getHumanEntryDescription(e),
           ...e.lines.map((l) => `${l.account} ${l.account_name} ${l.memo}`),
         ]
           .join(" ")
@@ -590,7 +650,7 @@ export function BankingReconView() {
         ).toFixed(2)
       : newestBal;
     return {
-      entries: filtered,
+      entries: filtered as JournalEntryWithHumanDesc[],
       total: filtered.length,
       opening: openingCalc,
       closing: filtered[0]?.running_balance ?? newestBal,
@@ -598,6 +658,7 @@ export function BankingReconView() {
   }, [
     liveAuthenticated,
     registerQuery.data,
+    extraRegisterEntries,
     registerAccountMeta,
     previewRegisterByAcct,
     registerAccountCode,
@@ -627,7 +688,7 @@ export function BankingReconView() {
     });
   };
 
-  const inspectRegisterEntry = (entry: JournalEntryView) => {
+  const inspectRegisterEntry = (entry: JournalEntryWithHumanDesc) => {
     setSelectedRegisterId(entry.id);
     const delta = parseDecimal(entry.account_delta ?? "0");
     const status = entry.is_reversed
@@ -639,7 +700,7 @@ export function BankingReconView() {
       id: entry.id,
       kind: "Checkbook Register Entry",
       area: "books",
-      title: entry.description || entry.reference || entry.id,
+      title: getHumanEntryDescription(entry) || entry.reference || entry.id,
       subtitle: entry.reference || undefined,
       status,
       deepLink: `bomcad://${activeTenant}/books/banking/register/${entry.id}`,
@@ -688,14 +749,262 @@ export function BankingReconView() {
 
   const invalidateBankingQueries = async () => {
     await queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-undeposited", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-payee-rules", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-statement-suggest", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-reconcile-status", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["paper-reconcile-status", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] });
+  };
+
+  const handleLoadMoreRegister = async () => {
+    if (!liveAuthenticated || loadingMoreReg) return;
+    setLoadingMoreReg(true);
+    try {
+      const res = await bomcadApi.getFinanceJournal(activeTenant, {
+        account: registerAccountCode,
+        ...(regFrom ? { from: regFrom } : {}),
+        ...(regTo ? { to: regTo } : {}),
+        ...(regSearch.trim() ? { q: regSearch.trim() } : {}),
+        include_reversed: regIncludeReversed,
+        order: "desc",
+        limit: 200,
+        offset: registerModel.entries.length,
+      });
+      setExtraRegisterEntries((prev) => [
+        ...prev,
+        ...((res.entries ?? []) as JournalEntryWithHumanDesc[]),
+      ]);
+    } catch (err) {
+      reportApiError("Load more checkbook entries", err);
+    } finally {
+      setLoadingMoreReg(false);
+    }
+  };
+
+  const handleVoidOrReverseEntry = async (entry: JournalEntryWithHumanDesc) => {
+    const matchedCheckId = checkIdByJournalId.get(entry.id);
+    if (!isLiveServerConnected) {
+      setPreviewRegisterByAcct((prev) => {
+        const list = prev[registerAccountCode] ?? [];
+        return {
+          ...prev,
+          [registerAccountCode]: list.map((row) =>
+            row.id === entry.id ? { ...row, is_reversed: true } : row,
+          ),
+        };
+      });
+      pushToast({
+        tone: "warn",
+        title: matchedCheckId ? `Voided ${entry.reference || entry.id}` : `Reversed ${entry.id}`,
+        detail: "Preview mode — sign in to post reversing entries to your ledger.",
+      });
+      return;
+    }
+
+    setVoidingEntryId(entry.id);
+    try {
+      if (matchedCheckId) {
+        await bomcadApi.booksOp(activeTenant, "books.checks.void", {
+          check_id: matchedCheckId,
+          void_date: todayIsoDate(),
+          reason: "Voided from Checkbook Register",
+        });
+        await invalidateBankingQueries();
+        pushToast({
+          tone: "warn",
+          title: `Voided Check (${entry.reference || matchedCheckId})`,
+          detail: "Check marked void and reversing journal posted cleanly.",
+        });
+      } else {
+        await bomcadApi.reverseJournal(activeTenant, entry.id, {
+          date: todayIsoDate(),
+          reason: "Reversed from Checkbook Register",
+        });
+        await invalidateBankingQueries();
+        pushToast({
+          tone: "warn",
+          title: `Reversed Entry ${entry.id}`,
+          detail: "Posted balanced reversing entry while preserving audit history.",
+        });
+      }
+    } catch (err) {
+      reportApiError(matchedCheckId ? `Void check ${matchedCheckId}` : `Reverse entry ${entry.id}`, err);
+    } finally {
+      setVoidingEntryId(null);
+    }
+  };
+
+  const handleExportRegisterCsv = () => {
+    const headers = [
+      "Date",
+      "Ref / Check #",
+      "Payee / Description",
+      "Category / Offset",
+      "Payment (-)",
+      "Deposit (+)",
+      "Balance",
+    ];
+    const rows = registerModel.entries.map((entry) => {
+      const delta = parseDecimal(entry.account_delta ?? "0");
+      const offsetLines = entry.lines.filter(
+        (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
+      );
+      const offsetLabel =
+        offsetLines.length === 1
+          ? `${offsetLines[0].account} ${offsetLines[0].account_name}`
+          : offsetLines.length > 1
+            ? `Split (${offsetLines.map((l) => l.account).join(", ")})`
+            : "";
+      return [
+        entry.date,
+        entry.reference || entry.id,
+        getHumanEntryDescription(entry),
+        offsetLabel,
+        delta < 0 ? Math.abs(delta).toFixed(2) : "",
+        delta > 0 ? delta.toFixed(2) : "",
+        entry.running_balance ?? "",
+      ];
+    });
+    exportRowsToCsv(
+      `checkbook-${registerAccountCode}-${todayIsoDate()}.csv`,
+      headers,
+      rows,
+    );
+    pushToast({
+      tone: "ok",
+      title: `Exported Checkbook CSV (${registerModel.entries.length} entries)`,
+    });
+  };
+
+  const handlePrintRegister = () => {
+    const headers = ["Date", "Ref / Check #", "Payee / Description", "Category", "Payment (-)", "Deposit (+)", "Balance"];
+    const rows = registerModel.entries.map((entry) => {
+      const delta = parseDecimal(entry.account_delta ?? "0");
+      const offsetLines = entry.lines.filter(
+        (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
+      );
+      const offsetLabel =
+        offsetLines.length === 1
+          ? `${offsetLines[0].account} ${offsetLines[0].account_name}`
+          : offsetLines.length > 1
+            ? `Split (${offsetLines.length})`
+            : "—";
+      return [
+        entry.date,
+        entry.reference || entry.id,
+        getHumanEntryDescription(entry),
+        offsetLabel,
+        delta < 0 ? formatMoney(Math.abs(delta)) : "—",
+        delta > 0 ? formatMoney(delta) : "—",
+        entry.running_balance !== undefined ? formatMoney(entry.running_balance) : "—",
+      ];
+    });
+    printLedgerTable({
+      title: `Checkbook Register — ${registerAccountCode} ${registerAccountMeta?.name ?? ""}`,
+      subtitle: `${activeTenant} · Current Balance ${formatMoney(registerModel.closing)}`,
+      headers,
+      rows,
+      rightAlignCols: [4, 5, 6],
+    });
+  };
+
+  const handleQuickEntrySubmit = async () => {
+    const payAmt = Math.max(0, parseDecimal(qePayment));
+    const depAmt = Math.max(0, parseDecimal(qeDeposit));
+    if (payAmt <= 0 && depAmt <= 0) {
+      pushToast({ tone: "warn", title: "Enter a payment or deposit amount" });
+      return;
+    }
+    const payee = qePayee.trim();
+    if (!payee) {
+      pushToast({ tone: "warn", title: "Enter a payee or description" });
+      return;
+    }
+    const cat = qeCategory.trim() || (depAmt > 0 ? "4000" : "6320");
+    const isDeposit = depAmt > 0 && payAmt <= 0;
+    const amt = isDeposit ? depAmt : payAmt;
+    const dims = qeEnterprise.trim() ? { enterprise: qeEnterprise.trim() } : undefined;
+
+    if (!isLiveServerConnected) {
+      const catName = allCoaAccounts.find((a) => a.code === cat)?.name ?? `Account ${cat}`;
+      const bankName = registerAccountMeta?.name ?? `Account ${registerAccountCode}`;
+      handlePreviewRegisterPosted(registerAccountCode, {
+        id: `JE-QE-${Date.now().toString().slice(-5)}`,
+        date: qeDate,
+        description: payee,
+        reference: qeRef.trim() || (isDeposit ? "DEPOSIT" : "CHK"),
+        is_reversed: false,
+        total_debit: amt.toFixed(2),
+        total_credit: amt.toFixed(2),
+        account_delta: (isDeposit ? amt : -amt).toFixed(2),
+        running_balance: "0.00",
+        lines: isDeposit
+          ? [
+              { account: registerAccountCode, account_name: bankName, debit: amt.toFixed(2), credit: "0.00", memo: payee },
+              { account: cat, account_name: catName, debit: "0.00", credit: amt.toFixed(2), memo: payee },
+            ]
+          : [
+              { account: cat, account_name: catName, debit: amt.toFixed(2), credit: "0.00", memo: payee },
+              { account: registerAccountCode, account_name: bankName, debit: "0.00", credit: amt.toFixed(2), memo: payee },
+            ],
+      });
+      setQeRef("");
+      setQePayee("");
+      setQePayment("");
+      setQeDeposit("");
+      pushToast({ tone: "ok", title: `Quick-entered ${payee} (${formatMoney(amt)})` });
+      return;
+    }
+
+    setQePosting(true);
+    try {
+      if (isDeposit) {
+        await bomcadApi.booksOp(activeTenant, "books.journal.post", {
+          entry_id: `QE-DEP-${qeDate.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
+          date: qeDate,
+          reference: qeRef.trim() || "DEPOSIT",
+          memo: payee,
+          lines: [
+            { account: registerAccountCode, debit: amt.toFixed(2), memo: payee },
+            { account: cat, credit: amt.toFixed(2), memo: payee, ...(dims ? { dimensions: dims } : {}) },
+          ],
+        });
+      } else {
+        await bomcadApi.booksOp(activeTenant, "books.checks.write", {
+          check_number: qeRef.trim() || undefined,
+          bank_account_code: registerAccountCode,
+          date: qeDate,
+          payee_name: payee,
+          memo: payee,
+          lines: [
+            {
+              account_code: cat,
+              amount: amt.toFixed(2),
+              memo: payee,
+              ...(dims ? { dimensions: dims } : {}),
+            },
+          ],
+        });
+      }
+      await invalidateBankingQueries();
+      setQeRef("");
+      setQePayee("");
+      setQePayment("");
+      setQeDeposit("");
+      pushToast({
+        tone: "ok",
+        title: `Posted ${isDeposit ? "Deposit" : "Check"}: ${payee} (${formatMoney(amt)})`,
+      });
+    } catch (err) {
+      reportApiError("Quick-entry checkbook posting", err);
+    } finally {
+      setQePosting(false);
+    }
   };
 
   const openCreateAndMatchDrawer = (line: BankFeedLine) => {
@@ -1282,7 +1591,7 @@ export function BankingReconView() {
         </div>
       </div>
 
-      {/* Top-Level Subtabs: Checkbook Register (Default Screen 1) | Bank Feed & Recon */}
+      {/* Top-Level Subtabs: Checkbook Register | Paper Reconcile | Bank Feed & Recon */}
       <div className="subtabs" role="tablist" aria-label="Checkbook and Bank sections">
         <button
           type="button"
@@ -1294,6 +1603,17 @@ export function BankingReconView() {
         >
           <BookOpen size={13} />
           <span>Checkbook Register</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "paper"}
+          className={`subtab${activeTab === "paper" ? " active" : ""}`}
+          onClick={() => setActiveTab("paper")}
+          data-testid="tab-paper-reconcile"
+        >
+          <ClipboardCheck size={13} />
+          <span>Paper Statement Reconcile</span>
         </button>
         <button
           type="button"
@@ -1430,6 +1750,35 @@ export function BankingReconView() {
                   <ArrowLeftRight size={13} />
                   <span>+ Transfer</span>
                 </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setOpeningBalOpen(true)}
+                  data-testid="checkbook-opening-balances-btn"
+                >
+                  <Scale size={13} />
+                  <span>Opening Balances</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={handleExportRegisterCsv}
+                  disabled={registerModel.entries.length === 0}
+                  data-testid="checkbook-export-csv-btn"
+                >
+                  <Download size={13} />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={handlePrintRegister}
+                  disabled={registerModel.entries.length === 0}
+                  data-testid="checkbook-print-btn"
+                >
+                  <Printer size={13} />
+                  <span>Print</span>
+                </button>
               </div>
             </div>
 
@@ -1521,33 +1870,151 @@ export function BankingReconView() {
             </div>
 
             {/* Chronological Checkbook Register Table */}
+            <datalist id="checkbook-qe-coa">
+              {allCoaAccounts
+                .filter((a) => a.code !== registerAccountCode)
+                .map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.code} — {a.name}
+                  </option>
+                ))}
+            </datalist>
             <div className="table-wrap" data-testid="checkbook-register-table">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th style={{ width: 102 }}>Date</th>
-                    <th style={{ width: 120 }}>Ref / Check #</th>
+                    <th style={{ width: 112, whiteSpace: "nowrap" }}>Date</th>
+                    <th style={{ width: 112 }}>Ref / Check #</th>
                     <th>Payee / Description</th>
                     <th>Category / Offset</th>
-                    <th className="align-right" style={{ width: 118 }}>Payment (-)</th>
-                    <th className="align-right" style={{ width: 118 }}>Deposit (+)</th>
-                    <th className="align-right" style={{ width: 130 }}>Balance</th>
+                    <th className="align-right" style={{ width: 112 }}>Payment (-)</th>
+                    <th className="align-right" style={{ width: 112 }}>Deposit (+)</th>
+                    <th className="align-right" style={{ width: 120 }}>Balance</th>
+                    <th className="align-right" style={{ width: 92 }}>Action</th>
                   </tr>
                 </thead>
                 <tbody>
+                  {/* Inline Keyboard Quick-Entry Row */}
+                  <tr
+                    style={{ background: "var(--bg-panel)" }}
+                    data-testid="checkbook-quick-entry-row"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleQuickEntrySubmit();
+                      }
+                    }}
+                  >
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      <input
+                        type="date"
+                        className="input mono"
+                        style={{ width: 120, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                        value={qeDate}
+                        onChange={(e) => setQeDate(e.target.value)}
+                        aria-label="Quick entry date"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        className="input mono"
+                        style={{ width: "100%", minWidth: 76, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                        placeholder="Chk # / Ref"
+                        value={qeRef}
+                        onChange={(e) => setQeRef(e.target.value)}
+                        aria-label="Quick entry check number"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        className="input"
+                        style={{ width: "100%", minWidth: 140, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                        placeholder="Quick Entry: Payee / Description…"
+                        value={qePayee}
+                        onChange={(e) => setQePayee(e.target.value)}
+                        aria-label="Quick entry payee"
+                        data-testid="quick-entry-payee"
+                      />
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <input
+                          list="checkbook-qe-coa"
+                          className="input mono"
+                          style={{ width: 82, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                          placeholder="Acct"
+                          value={qeCategory}
+                          onChange={(e) => setQeCategory(e.target.value)}
+                          aria-label="Quick entry category"
+                          data-testid="quick-entry-category"
+                        />
+                        <input
+                          className="input"
+                          style={{ width: 88, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                          placeholder="Enterprise"
+                          value={qeEnterprise}
+                          onChange={(e) => setQeEnterprise(e.target.value)}
+                          aria-label="Quick entry enterprise"
+                        />
+                      </div>
+                    </td>
+                    <td className="align-right">
+                      <input
+                        className="input mono num"
+                        style={{ width: 92, padding: "4px 6px", fontSize: "var(--text-xs)", textAlign: "right" }}
+                        placeholder="0.00"
+                        value={qePayment}
+                        onChange={(e) => {
+                          setQePayment(e.target.value);
+                          if (e.target.value) setQeDeposit("");
+                        }}
+                        aria-label="Quick entry payment"
+                        data-testid="quick-entry-payment"
+                      />
+                    </td>
+                    <td className="align-right">
+                      <input
+                        className="input mono num"
+                        style={{ width: 92, padding: "4px 6px", fontSize: "var(--text-xs)", textAlign: "right" }}
+                        placeholder="0.00"
+                        value={qeDeposit}
+                        onChange={(e) => {
+                          setQeDeposit(e.target.value);
+                          if (e.target.value) setQePayment("");
+                        }}
+                        aria-label="Quick entry deposit"
+                        data-testid="quick-entry-deposit"
+                      />
+                    </td>
+                    <td className="align-right" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      Enter ↵
+                    </td>
+                    <td className="align-right">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                        disabled={qePosting}
+                        onClick={() => void handleQuickEntrySubmit()}
+                        data-testid="quick-entry-submit-btn"
+                      >
+                        {qePosting ? "…" : "Post"}
+                      </button>
+                    </td>
+                  </tr>
                   {liveAuthenticated && registerQuery.isLoading && registerModel.entries.length === 0 ? (
                     <tr>
-                      <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
+                      <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
                         Loading checkbook register for {registerAccountCode}…
                       </td>
                     </tr>
                   ) : registerModel.entries.length === 0 ? (
                     <tr>
-                      <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                      <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
                         No transactions found in {registerAccountCode}
                         {regSearch || regFrom || regTo
                           ? " matching your current filters."
-                          : ". Write a check, record a deposit, or upload a bank statement to get started."}
+                          : ". Use the quick-entry row above, write a check, record a deposit, or upload a bank statement to get started."}
                       </td>
                     </tr>
                   ) : (
@@ -1567,6 +2034,8 @@ export function BankingReconView() {
                           ? offsetLines.map((l) => l.account).slice(0, 4).join(", ")
                           : null;
                       const isSelected = selectedRegisterId === entry.id;
+                      const isCheckEntry = checkIdByJournalId.has(entry.id);
+                      const humanDesc = getHumanEntryDescription(entry);
 
                       return (
                         <tr
@@ -1578,7 +2047,9 @@ export function BankingReconView() {
                           }}
                           onClick={() => inspectRegisterEntry(entry)}
                         >
-                          <td className="mono">{entry.date}</td>
+                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                            {entry.date}
+                          </td>
                           <td className="mono">
                             <div>{entry.reference || entry.id}</div>
                             {entry.is_reversed && (
@@ -1593,7 +2064,7 @@ export function BankingReconView() {
                             )}
                           </td>
                           <td>
-                            <div style={{ fontWeight: 550 }}>{entry.description || "Journal Entry"}</div>
+                            <div style={{ fontWeight: 550 }}>{humanDesc}</div>
                             {entry.reference && entry.reference !== entry.id && (
                               <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                                 {entry.id}
@@ -1619,6 +2090,30 @@ export function BankingReconView() {
                               ? formatMoney(entry.running_balance)
                               : "—"}
                           </td>
+                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                            {!entry.is_reversed && !entry.reverses_entry_id ? (
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                                disabled={voidingEntryId === entry.id}
+                                onClick={() => void handleVoidOrReverseEntry(entry)}
+                                data-testid={`checkbook-void-btn-${entry.id}`}
+                                title={isCheckEntry ? "Void check" : "Reverse entry"}
+                              >
+                                {isCheckEntry ? <Ban size={11} /> : <RotateCcw size={11} />}
+                                <span>
+                                  {voidingEntryId === entry.id
+                                    ? "…"
+                                    : isCheckEntry
+                                      ? "Void"
+                                      : "Reverse"}
+                                </span>
+                              </button>
+                            ) : (
+                              <span style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>—</span>
+                            )}
+                          </td>
                         </tr>
                       );
                     })
@@ -1626,8 +2121,41 @@ export function BankingReconView() {
                 </tbody>
               </table>
             </div>
+
+            {liveAuthenticated && registerModel.entries.length < registerModel.total && (
+              <div
+                className="card-body"
+                style={{
+                  borderTop: "1px solid var(--border-hairline)",
+                  display: "flex",
+                  justifyContent: "center",
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={loadingMoreReg}
+                  onClick={() => void handleLoadMoreRegister()}
+                  data-testid="checkbook-load-more-btn"
+                >
+                  {loadingMoreReg
+                    ? "Loading more…"
+                    : `Load More (${registerModel.total - registerModel.entries.length} remaining)`}
+                </button>
+              </div>
+            )}
           </div>
         </div>
+      )}
+
+      {/* ===================================================================
+       * SCREEN 2: PAPER STATEMENT RECONCILE (Zero CSV/OFX upload required!)
+       * =================================================================== */}
+      {activeTab === "paper" && (
+        <PaperReconcilePanel
+          accountCode={registerAccountCode}
+          accountName={registerAccountMeta?.name ?? `Account ${registerAccountCode}`}
+        />
       )}
 
       {/* ===================================================================
@@ -1789,6 +2317,11 @@ export function BankingReconView() {
         bankAccounts={reconcilableAccounts}
         allAccounts={allCoaAccounts}
         onPreviewPosted={handlePreviewRegisterPosted}
+      />
+      <OpeningBalancesModal
+        open={openingBalOpen}
+        onClose={() => setOpeningBalOpen(false)}
+        accounts={allCoaAccounts}
       />
 
       {/* Live Match Modal -> books.statements.match { line_id, journal_entry_id } */}

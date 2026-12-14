@@ -225,33 +225,35 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
         )}
       </div>
 
-      {/* Level 2: Area Switcher (Engineering | Operations | Books, calm Books-first on live Farm/Service) */}
-      <div className="sidebar-level1">
-        <div
-          className="area-switcher"
-          role="tablist"
-          aria-label="Bomcad Areas"
-          style={{ gridTemplateColumns: `repeat(${visibleAreaMeta.length}, 1fr)` }}
-        >
-          {visibleAreaMeta.map((item) => {
-            const active = item.id === area;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                title={`${item.label} (${item.shortcut})`}
-                className={`area-btn${active ? " active" : ""}`}
-                onClick={() => setArea(item.id)}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+      {/* Level 2: Area Switcher (omitted on calm Books-first workspaces when only 1 area is visible) */}
+      {!(isCalmBooksFirstLive && visibleAreaMeta.length <= 1) && (
+        <div className="sidebar-level1">
+          <div
+            className="area-switcher"
+            role="tablist"
+            aria-label="Bomcad Areas"
+            style={{ gridTemplateColumns: `repeat(${visibleAreaMeta.length}, 1fr)` }}
+          >
+            {visibleAreaMeta.map((item) => {
+              const active = item.id === area;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  title={`${item.label} (${item.shortcut})`}
+                  className={`area-btn${active ? " active" : ""}`}
+                  onClick={() => setArea(item.id)}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Level 3: Profile-Aware Area Destinations */}
       <nav className="sidebar-level3" aria-label={`${currentAreaMeta.label} destinations`}>

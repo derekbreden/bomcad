@@ -312,8 +312,16 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
       const cfg = getProfileConfig(profile, { isLive: true, hasHanaSandbox: false });
       let targetDest: DestinationId = cfg.defaultRoute;
-      if (quickJump === "import_books") targetDest = "ops.integrations";
-      else if (quickJump === "upload_cad") targetDest = "eng.parts";
+      if (quickJump === "import_books") {
+        try {
+          sessionStorage.setItem("bomcad.books.openQuickBooksImport", "1");
+        } catch {
+          // Ignore restricted storage contexts.
+        }
+        targetDest = "books.overview";
+      } else if (quickJump === "upload_cad") {
+        targetDest = "eng.parts";
+      }
 
       setActiveTenant(created.slug);
       navigate(targetDest);

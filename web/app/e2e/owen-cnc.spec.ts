@@ -25,7 +25,7 @@ test.describe("Owen CNC — G-Code, Subtractive ECO, 6-dp Remnants, MES Setup/Ru
     // 2. Engineering -> Changes & ECO (subtractive blast radius)
     await engNav.getByRole("button", { name: /Changes & ECO/i }).click();
     await expect(
-      page.getByRole("heading", { name: /Changes & Subtractive ECO Blast-Radius/i }),
+      page.getByRole("heading", { name: /Engineering Changes, CCB & ECO Governance/i }),
     ).toBeVisible();
     await expect(page.getByText("Added: 0.0 mm³")).toBeVisible();
     await expect(page.getByText("Removed: 184.2 mm³")).toBeVisible();

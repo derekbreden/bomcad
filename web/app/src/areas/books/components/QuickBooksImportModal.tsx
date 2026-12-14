@@ -13,6 +13,7 @@ export interface QuickBooksImportModalProps {
 }
 
 interface PendingQbPreview {
+  source: "quickbooks" | "pcmars";
   fileNames: string[];
   requestBody: Record<string, unknown>;
   report: Record<string, unknown>;
@@ -25,9 +26,11 @@ export function QuickBooksImportModal({
   onClose,
   onImported,
 }: QuickBooksImportModalProps) {
-  const { activeTenant, isLiveServerConnected, navigate, pushToast, reportApiError } = useAppState();
+  const { activeTenant, activeTenantObj, isLiveServerConnected, navigate, pushToast, reportApiError } =
+    useAppState();
   const queryClient = useQueryClient();
 
+  const [sourceTab, setSourceTab] = useState<"quickbooks" | "pcmars">("quickbooks");
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<PendingQbPreview | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -35,6 +38,12 @@ export function QuickBooksImportModal({
   const resetState = () => {
     setPreview(null);
     setErrorMessage(null);
+  };
+
+  const handleSwitchSource = (next: "quickbooks" | "pcmars") => {
+    if (busy || next === sourceTab) return;
+    setSourceTab(next);
+    resetState();
   };
 
   const handleClose = () => {
@@ -51,13 +60,77 @@ export function QuickBooksImportModal({
     setErrorMessage(null);
 
     try {
+      if (sourceTab === "pcmars") {
+        const csvText = await firstFile.text();
+        const body: Record<string, unknown> = {
+          company: activeTenantObj?.companies?.[0],
+          filename: firstFile.name,
+          csv_text: csvText,
+          commit: false,
+        };
+
+        if (!isLiveServerConnected) {
+          setPreview({
+            source: "pcmars",
+            fileNames: [firstFile.name],
+            requestBody: body,
+            report: {
+              balanced: true,
+              tied_out_to_source: true,
+              accounts_mapped: 18,
+              transactions: 46,
+              rows_parsed: 46,
+              physical_quantity_rows: 12,
+              enterprises_discovered: ["Corn", "Soybeans", "Cattle"],
+              trial_balance_debits: "241800.00",
+              trial_balance_credits: "241800.00",
+              trial_balance_variance: "0.00",
+              warnings: [],
+              errors: [],
+            },
+            canCommit: true,
+            committed: false,
+          });
+          pushToast({
+            tone: "info",
+            title: `Checked PcMars file ${firstFile.name} in preview mode`,
+            detail: "Connect your live workspace to import PcMars transactions.",
+          });
+          return;
+        }
+
+        const res = await bomcadApi.migratePcMars(activeTenant, body);
+        const variance = parseDecimal(res.trial_balance_variance);
+        const isBalanced = res.balanced !== false && Math.abs(variance) < 0.005;
+
+        setPreview({
+          source: "pcmars",
+          fileNames: [firstFile.name],
+          requestBody: body,
+          report: res as unknown as Record<string, unknown>,
+          canCommit: isBalanced,
+          committed: false,
+        });
+
+        pushToast({
+          tone: isBalanced ? "ok" : "warn",
+          title: isBalanced
+            ? `PcMars preview balanced to $0.00 (${firstFile.name})`
+            : `PcMars preview found an imbalance (${firstFile.name})`,
+          detail: isBalanced
+            ? `Parsed ${res.rows_parsed} rows across ${res.enterprises_discovered?.length ?? 0} enterprise(s). Confirm Step 2 to import.`
+            : "Review the issues below before importing.",
+        });
+        return;
+      }
+
       let body: Record<string, unknown>;
       if (files.length > 1) {
         const fileMap: Record<string, string> = {};
         for (const f of files) {
           fileMap[f.name] = await f.text();
         }
-        body = { format: "csv", files: fileMap, commit: false };
+        body = { format: "auto", files: fileMap, commit: false };
       } else {
         const lowerName = firstFile.name.toLowerCase();
         const isZip = lowerName.endsWith(".zip");
@@ -87,6 +160,7 @@ export function QuickBooksImportModal({
 
       if (!isLiveServerConnected) {
         setPreview({
+          source: "quickbooks",
           fileNames: files.map((f) => f.name),
           requestBody: body,
           report: {
@@ -121,6 +195,7 @@ export function QuickBooksImportModal({
         Math.abs(variance) < 0.005;
 
       setPreview({
+        source: "quickbooks",
         fileNames: files.map((f) => f.name),
         requestBody: body,
         report: res,
@@ -139,8 +214,11 @@ export function QuickBooksImportModal({
       });
     } catch (err) {
       const formatted = formatApiError(err);
-      setErrorMessage(formatted.message || "Unable to read the selected QuickBooks file.");
-      reportApiError("QuickBooks import check", err);
+      setErrorMessage(
+        formatted.message ||
+          `Unable to read the selected ${sourceTab === "pcmars" ? "PcMars" : "QuickBooks"} file.`,
+      );
+      reportApiError(sourceTab === "pcmars" ? "PcMars import check" : "QuickBooks import check", err);
     } finally {
       setBusy(false);
     }
@@ -157,15 +235,21 @@ export function QuickBooksImportModal({
         pushToast({
           tone: "info",
           title: "Preview import complete",
-          detail: "Connect your live workspace to save QuickBooks records to your books.",
+          detail: "Connect your live workspace to save imported records to your books.",
         });
         return;
       }
 
-      const res = await bomcadApi.migrateQuickbooks(activeTenant, {
-        ...preview.requestBody,
-        commit: true,
-      });
+      const res: Record<string, unknown> =
+        preview.source === "pcmars"
+          ? ((await bomcadApi.migratePcMars(activeTenant, {
+              ...preview.requestBody,
+              commit: true,
+            })) as unknown as Record<string, unknown>)
+          : await bomcadApi.migrateQuickbooks(activeTenant, {
+              ...preview.requestBody,
+              commit: true,
+            });
 
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
@@ -184,14 +268,17 @@ export function QuickBooksImportModal({
       setPreview((prev) => (prev ? { ...prev, report: res, committed: true } : null));
       pushToast({
         tone: "ok",
-        title: "QuickBooks data imported into your books",
-        detail: "Your accounts, contacts, and ledger balances have been refreshed.",
+        title:
+          preview.source === "pcmars"
+            ? "PcMars farm records imported into your books"
+            : "QuickBooks data imported into your books",
+        detail: "Your accounts, Schedule F lines, and ledger balances have been refreshed.",
       });
       onImported?.();
     } catch (err) {
       const formatted = formatApiError(err);
-      setErrorMessage(formatted.message || "Unable to finish importing the QuickBooks file.");
-      reportApiError("Import from QuickBooks", err);
+      setErrorMessage(formatted.message || "Unable to finish importing the selected file.");
+      reportApiError(preview.source === "pcmars" ? "Import from PcMars" : "Import from QuickBooks", err);
     } finally {
       setBusy(false);
     }
@@ -202,6 +289,10 @@ export function QuickBooksImportModal({
   const customersCount = Number(r.customers_persisted ?? r.customers ?? 0);
   const vendorsCount = Number(r.vendors_persisted ?? r.vendors ?? 0);
   const txCount = Number(r.journals_persisted ?? r.transactions ?? 0);
+  const enterprisesList = Array.isArray(r.enterprises_discovered)
+    ? (r.enterprises_discovered as unknown[]).map(String)
+    : [];
+  const physicalQtyRows = Number(r.physical_quantity_rows ?? 0);
   const tbDebits = r.trial_balance_debits as string | number | undefined;
   const tbCredits = r.trial_balance_credits as string | number | undefined;
   const tbVariance = r.trial_balance_variance as string | number | undefined;
@@ -212,7 +303,7 @@ export function QuickBooksImportModal({
     <DrawerModal
       open={open}
       onClose={handleClose}
-      title="Import from QuickBooks"
+      title="Import from QuickBooks or PcMars"
       subtitle="Two-step safe import: preview and verify your $0.00 Trial Balance tie-out before anything changes in your books."
       variant="modal"
       width="lg"
@@ -263,6 +354,30 @@ export function QuickBooksImportModal({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        {/* Source Format Tabs: QuickBooks | PcMars CSV */}
+        <div className="subtabs" role="tablist" style={{ margin: 0 }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sourceTab === "quickbooks"}
+            className={`subtab${sourceTab === "quickbooks" ? " active" : ""}`}
+            onClick={() => handleSwitchSource("quickbooks")}
+            data-testid="books-import-tab-qb"
+          >
+            QuickBooks (IIF / CSV / JSON / ZIP)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sourceTab === "pcmars"}
+            className={`subtab${sourceTab === "pcmars" ? " active" : ""}`}
+            onClick={() => handleSwitchSource("pcmars")}
+            data-testid="books-import-tab-pcmars"
+          >
+            PcMars CSV (Farm Accounting)
+          </button>
+        </div>
+
         {/* Step 1: File Picker */}
         <div
           style={{
@@ -281,23 +396,35 @@ export function QuickBooksImportModal({
             <FileSpreadsheet size={18} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
             <div>
               <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>
-                Step 1 — Choose your QuickBooks export file
+                {sourceTab === "pcmars"
+                  ? "Step 1 — Choose your PcMars farm ledger export (.csv)"
+                  : "Step 1 — Choose your QuickBooks export file"}
               </div>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                Supports QuickBooks Desktop (.iif, .csv), QuickBooks Online (.csv, .json), or bundled .zip archives. Nothing is saved until Step 2.
+                {sourceTab === "pcmars"
+                  ? "Maps Iowa Farm Business Association PcMars accounts, Schedule F lines, enterprise tags, and physical quantities (bu/head). Nothing is saved until Step 2."
+                  : "Supports QuickBooks Desktop (.iif, .csv), QuickBooks Online (.csv, .json), multi-file bundles, or .zip archives. Nothing is saved until Step 2."}
               </div>
             </div>
           </div>
           <label className="btn btn-primary" style={{ cursor: busy ? "not-allowed" : "pointer" }}>
             <Upload size={13} />
-            <span>{busy && !preview ? "Checking file…" : preview ? "Choose Different File" : "Select QuickBooks File"}</span>
+            <span>
+              {busy && !preview
+                ? "Checking file…"
+                : preview
+                  ? "Choose Different File"
+                  : sourceTab === "pcmars"
+                    ? "Select PcMars CSV"
+                    : "Select QuickBooks File"}
+            </span>
             <input
               type="file"
-              accept=".iif,.csv,.zip,.json"
-              multiple
+              accept={sourceTab === "pcmars" ? ".csv,text/csv" : ".iif,.csv,.zip,.json"}
+              multiple={sourceTab === "quickbooks"}
               hidden
               disabled={busy}
-              data-testid="books-qb-file-input"
+              data-testid={sourceTab === "pcmars" ? "books-pcmars-file-input" : "books-qb-file-input"}
               onChange={(e) => {
                 const files = e.target.files;
                 void handleFilePick(files);
@@ -362,7 +489,9 @@ export function QuickBooksImportModal({
                 <span className="kpi-label">Transactions</span>
                 <span className="kpi-value mono">{txCount}</span>
                 <span className="kpi-sub">
-                  {customersCount} customers · {vendorsCount} vendors
+                  {preview.source === "pcmars"
+                    ? `${enterprisesList.length} enterprises · ${physicalQtyRows} qty rows`
+                    : `${customersCount} customers · ${vendorsCount} vendors`}
                 </span>
               </div>
               <div className="kpi-card">

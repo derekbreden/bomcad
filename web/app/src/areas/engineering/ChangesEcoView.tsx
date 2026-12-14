@@ -4,13 +4,18 @@ import {
   AlertTriangle,
   Box,
   CheckCircle2,
+  Clock,
   Database,
+  FolderKanban,
   GitCompare,
   Layers,
   Play,
   Plus,
+  Settings2,
   ShieldAlert,
   Trash2,
+  Users,
+  Wrench,
 } from "lucide-react";
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -21,15 +26,24 @@ import {
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
 import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxData";
-import { formatMoney, parseDecimal } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type {
+  BomRecord,
   EcoBomChangeDto,
   EcoRecordDto,
+  EcoRoutingChangeDto,
+  EcoWorkflowDto,
   ImplementEcoResponse,
   ItemRecord,
   TenantFileMeta,
+  TenantMemberDto,
+  WorkOrderRecord,
 } from "../../types/domain";
+import { EcoDetailDrawer } from "./EcoDetailDrawer";
+import { EcoEtoProjectsTab } from "./EcoEtoProjectsTab";
+import { EcoWorkflowBuilderModal } from "./EcoWorkflowBuilderModal";
+import { TeamMembersModal } from "./TeamMembersModal";
 
 type BomRedlineAction = "add" | "remove" | "change_qty" | "replace_part";
 
@@ -218,34 +232,87 @@ interface LiveQmelRow {
   createdDate: string;
 }
 
-function buildWatertightBoxScene(
-  name: string,
-  dimsMm: [number, number, number],
-  digest: string,
-): Record<string, unknown> {
-  const [lx, ly, lz] = dimsMm;
-  const positions: Array<[number, number, number]> = [
-    [0, 0, 0],
-    [lx, 0, 0],
-    [lx, ly, 0],
-    [0, ly, 0],
-    [0, 0, lz],
-    [lx, 0, lz],
-    [lx, ly, lz],
-    [0, ly, lz],
-  ];
-  const indices = [
-    0, 2, 1, 0, 3, 2,
-    4, 5, 6, 4, 6, 7,
-    0, 1, 5, 0, 5, 4,
-    2, 3, 7, 2, 7, 6,
-    0, 4, 7, 0, 7, 3,
-    1, 2, 6, 1, 6, 5,
-  ];
+interface RoutingRedlineDraft {
+  action: "add" | "update" | "remove";
+  seq: string;
+  op_name: string;
+  work_center: string;
+  setup_min: string;
+  run_min_per_unit: string;
+  instructions: string;
+}
+
+function emptyRoutingRedlineDraft(nextSeq = 10): RoutingRedlineDraft {
   return {
-    digest,
-    solids: [{ name, positions, indices }],
+    action: "update",
+    seq: String(nextSeq),
+    op_name: "",
+    work_center: "",
+    setup_min: "15",
+    run_min_per_unit: "5",
+    instructions: "",
   };
+}
+
+function dtoToRoutingRedlineDraft(rc: EcoRoutingChangeDto): RoutingRedlineDraft {
+  const act = String(rc.action ?? "update").toLowerCase();
+  const normalized: RoutingRedlineDraft["action"] =
+    act === "add" ? "add" : act === "remove" ? "remove" : "update";
+  return {
+    action: normalized,
+    seq: String(rc.seq ?? 10),
+    op_name: String(rc.op_name ?? ""),
+    work_center: String(rc.work_center ?? ""),
+    setup_min: rc.setup_min !== undefined && rc.setup_min !== null ? String(rc.setup_min) : "",
+    run_min_per_unit:
+      rc.run_min_per_unit !== undefined && rc.run_min_per_unit !== null
+        ? String(rc.run_min_per_unit)
+        : "",
+    instructions: String(rc.instructions ?? rc.note ?? ""),
+  };
+}
+
+function draftsToEcoRoutingChanges(drafts: RoutingRedlineDraft[]): EcoRoutingChangeDto[] {
+  const out: EcoRoutingChangeDto[] = [];
+  for (const d of drafts) {
+    const seq = Math.max(1, Math.round(Number(d.seq) || 0));
+    if (!seq) continue;
+    if (d.action !== "remove" && !d.op_name.trim() && !d.work_center.trim() && !d.instructions.trim()) {
+      continue;
+    }
+    out.push({
+      action: d.action,
+      seq,
+      ...(d.op_name.trim() ? { op_name: d.op_name.trim() } : {}),
+      ...(d.work_center.trim() ? { work_center: d.work_center.trim() } : {}),
+      ...(d.setup_min.trim() ? { setup_min: d.setup_min.trim() } : {}),
+      ...(d.run_min_per_unit.trim() ? { run_min_per_unit: d.run_min_per_unit.trim() } : {}),
+      ...(d.instructions.trim() ? { instructions: d.instructions.trim() } : {}),
+    });
+  }
+  return out;
+}
+
+function formatRoutingChangeBadge(rc: EcoRoutingChangeDto): { label: string; badgeClass: string } {
+  const act = String(rc.action ?? "update").toLowerCase();
+  const base = `Op ${rc.seq}${rc.op_name ? ` ${rc.op_name}` : ""}${rc.work_center ? ` @ ${rc.work_center}` : ""}`;
+  if (act === "remove") return { label: `Remove ${base}`, badgeClass: "badge-red" };
+  if (act === "add") return { label: `+ Add ${base}`, badgeClass: "badge-green" };
+  return { label: `Update ${base}`, badgeClass: "badge-blue" };
+}
+
+function normalizeLaneKey(raw?: string | null): "standard_ccb" | "special_order_fast_track" | "quality_capa_fix" {
+  const k = (raw ?? "").trim().toLowerCase();
+  if (k.includes("fast")) return "special_order_fast_track";
+  if (k.includes("capa") || k.includes("quality")) return "quality_capa_fix";
+  return "standard_ccb";
+}
+
+function formatLaneLabel(raw?: string | null): string {
+  const key = normalizeLaneKey(raw);
+  if (key === "special_order_fast_track") return "Special-Order Fast-Track";
+  if (key === "quality_capa_fix") return "Quality / CAPA";
+  return "Standard CCB";
 }
 
 function humanizeEnumFallback(raw: string): string {
@@ -286,9 +353,22 @@ function formatDisposition(raw?: string): string {
 function formatEcoStatus(raw?: string): string {
   const key = (raw ?? "draft").trim().toLowerCase();
   if (key === "draft") return "Draft";
+  if (key === "in_review") return "In Review";
+  if (key === "changes_requested") return "Changes Requested";
   if (key === "approved") return "Approved";
   if (key === "implemented") return "Implemented";
+  if (key === "rejected") return "Rejected";
   return humanizeEnumFallback(key);
+}
+
+function ecoStatusBadgeClass(raw?: string): string {
+  const key = (raw ?? "draft").trim().toLowerCase();
+  if (key === "implemented") return "badge-green";
+  if (key === "approved") return "badge-teal";
+  if (key === "in_review") return "badge-blue";
+  if (key === "changes_requested") return "badge-orange";
+  if (key === "rejected") return "badge-red";
+  return "badge-amber";
 }
 
 function defaultLiveEcoId(): string {
@@ -537,7 +617,7 @@ export function ChangesEcoView() {
   const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
   const showHanaEcm = isLiveServerConnected ? hanaMeta.active : isOfflineBkq;
 
-  const [subtab, setSubtab] = useState<"cnc-eco" | "hana-ecm">(
+  const [subtab, setSubtab] = useState<"cnc-eco" | "eto" | "hana-ecm">(
     showHanaEcm ? "hana-ecm" : "cnc-eco",
   );
   const [compareViewMode, setCompareViewMode] = useState<"3d" | "schematic">("3d");
@@ -545,32 +625,52 @@ export function ChangesEcoView() {
   const [hanaWipePct, setHanaWipePct] = useState(50);
   const [running, setRunning] = useState(false);
 
+  // Engineering Review Queue filter state & modals
+  const [laneFilter, setLaneFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [assigneeFilter, setAssigneeFilter] = useState<string>("all");
+  const [overdueOnlyFilter, setOverdueOnlyFilter] = useState(false);
+  const [workflowModalOpen, setWorkflowModalOpen] = useState(false);
+  const [teamModalOpen, setTeamModalOpen] = useState(false);
+  const [detailEcoId, setDetailEcoId] = useState<string | null>(null);
+
   // Live Compare-ECO parameters (never leak demo ECO-2026-09 / PRT-SHF-405 on live tenants)
   const [ecoId, setEcoId] = useState(() => (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09"));
   const [partId, setPartId] = useState(() => (isLiveServerConnected ? (ctxSelectedPartId || "") : "PRT-SHF-405"));
   const [fromRev, setFromRev] = useState(() => (isLiveServerConnected ? "A" : "D"));
   const [toRev, setToRev] = useState(() => (isLiveServerConnected ? "B" : "E"));
   const [processKind, setProcessKind] = useState<"subtractive_cnc" | "additive_fff">("subtractive_cnc");
-  const [deltaMode, setDeltaMode] = useState<"subtractive_relief" | "additive_boss">("subtractive_relief");
+  const [bomOnlyEco, setBomOnlyEco] = useState(false);
   const [affectedOpSeq, setAffectedOpSeq] = useState("20");
   const [reprogramFee, setReprogramFee] = useState("250.00");
   const [markupPct, setMarkupPct] = useState("15");
   const [beforeFileId, setBeforeFileId] = useState("");
   const [afterFileId, setAfterFileId] = useState("");
   const [compareResult, setCompareResult] = useState<LiveCompareEcoResult | null>(null);
+  const [compareBomOnlyNote, setCompareBomOnlyNote] = useState(false);
 
   // Persisted ECO lifecycle state
   const [createOpen, setCreateOpen] = useState(false);
   const [newEcoTitle, setNewEcoTitle] = useState("");
   const [newEcoReason, setNewEcoReason] = useState("Customer engineering revision");
+  const [newEcoLane, setNewEcoLane] = useState("standard_ccb");
+  const [newEcoWorkflowId, setNewEcoWorkflowId] = useState("");
+  const [newEcoPriority, setNewEcoPriority] = useState("normal");
+  const [newEcoAssignee, setNewEcoAssignee] = useState("");
+  const [newEcoDueDate, setNewEcoDueDate] = useState("");
+  const [newEcoEffectiveDate, setNewEcoEffectiveDate] = useState("");
   const [newEcoBomChanges, setNewEcoBomChanges] = useState<BomRedlineDraft[]>([]);
+  const [newEcoRoutingChanges, setNewEcoRoutingChanges] = useState<RoutingRedlineDraft[]>([]);
   const [savingEco, setSavingEco] = useState(false);
   const [busyEcoId, setBusyEcoId] = useState<string | null>(null);
   const [implementingEco, setImplementingEco] = useState<EcoRecordDto | null>(null);
   const [implBomChanges, setImplBomChanges] = useState<BomRedlineDraft[]>([]);
+  const [implRoutingChanges, setImplRoutingChanges] = useState<RoutingRedlineDraft[]>([]);
   const [implPlaceMesHold, setImplPlaceMesHold] = useState(true);
   const [implBumpItemRev, setImplBumpItemRev] = useState(true);
   const [implementResult, setImplementResult] = useState<ImplementEcoResponse | null>(null);
+  const [pushWoIdsSelected, setPushWoIdsSelected] = useState<string[]>([]);
+  const [pushingPostImplWos, setPushingPostImplWos] = useState(false);
 
   // Multi-ECO HANA selector
   const [selectedHanaIdx, setSelectedHanaIdx] = useState(0);
@@ -578,7 +678,9 @@ export function ChangesEcoView() {
   useEffect(() => {
     setSubtab(showHanaEcm ? "hana-ecm" : "cnc-eco");
     setCompareResult(null);
+    setCompareBomOnlyNote(false);
     setImplementResult(null);
+    setDetailEcoId(null);
     setSelectedHanaIdx(0);
     setBeforeFileId("");
     setAfterFileId("");
@@ -602,6 +704,21 @@ export function ChangesEcoView() {
     retry: false,
   });
 
+  const bomsQuery = useQuery({
+    queryKey: ["master", activeTenant, "boms"],
+    queryFn: () => bomcadApi.listMaster<BomRecord>(activeTenant, "boms", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const workOrdersQuery = useQuery({
+    queryKey: ["master", activeTenant, "work-orders"],
+    queryFn: () =>
+      bomcadApi.listMaster<WorkOrderRecord>(activeTenant, "work-orders", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
   const filesQuery = useQuery({
     queryKey: ["tenant-files", activeTenant],
     queryFn: () => bomcadApi.listTenantFiles(activeTenant),
@@ -612,6 +729,20 @@ export function ChangesEcoView() {
   const ecosQuery = useQuery({
     queryKey: ["ecm-ecos", activeTenant],
     queryFn: () => bomcadApi.listEcos(activeTenant, { company: activeCompany }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const workflowsQuery = useQuery({
+    queryKey: ["ecm-workflows", activeTenant],
+    queryFn: () => bomcadApi.listEcoWorkflows(activeTenant, { company: activeCompany }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const membersQuery = useQuery({
+    queryKey: ["tenant-members", activeTenant],
+    queryFn: () => bomcadApi.listTenantMembers(activeTenant),
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -632,6 +763,16 @@ export function ChangesEcoView() {
     () => (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
     [itemsQuery.data],
   );
+  const liveBoms = useMemo<BomRecord[]>(
+    () => (bomsQuery.data?.items ?? []).filter((b) => !b.archived).map((b) => b.data),
+    [bomsQuery.data],
+  );
+  const liveWorkOrders = useMemo<WorkOrderRecord[]>(
+    () => (workOrdersQuery.data?.items ?? []).filter((w) => !w.archived).map((w) => w.data),
+    [workOrdersQuery.data],
+  );
+  const liveWorkflows: EcoWorkflowDto[] = workflowsQuery.data?.workflows ?? [];
+  const liveMembers: TenantMemberDto[] = membersQuery.data?.members ?? [];
   const liveCadFiles = useMemo<TenantFileMeta[]>(
     () =>
       (filesQuery.data?.files ?? []).filter(
@@ -644,6 +785,68 @@ export function ChangesEcoView() {
     [ecosQuery.data, isLiveServerConnected],
   );
 
+  const todayStr = todayIsoDate();
+
+  const isEcoOverdue = (eco: EcoRecordDto): boolean => {
+    const st = String(eco.status ?? "draft").toLowerCase();
+    if (st === "implemented" || st === "rejected") return false;
+    return Boolean(eco.due_date && eco.due_date < todayStr);
+  };
+
+  const overdueEcoCount = useMemo(
+    () => persistedEcos.filter((eco) => isEcoOverdue(eco)).length,
+    [persistedEcos, todayStr],
+  );
+
+  const assigneeOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of liveMembers) {
+      if (m.display_name) set.add(m.display_name);
+      else if (m.email) set.add(m.email);
+    }
+    for (const eco of persistedEcos) {
+      if (eco.assignee && eco.assignee.trim()) set.add(eco.assignee.trim());
+    }
+    return Array.from(set).sort();
+  }, [liveMembers, persistedEcos]);
+
+  const filteredEcos = useMemo(() => {
+    return persistedEcos.filter((eco) => {
+      if (laneFilter !== "all" && normalizeLaneKey(eco.lane) !== laneFilter) return false;
+      const st = String(eco.status ?? "draft").toLowerCase();
+      if (statusFilter !== "all" && st !== statusFilter) return false;
+      if (assigneeFilter === "__unassigned__") {
+        if (eco.assignee && eco.assignee.trim().length > 0) return false;
+      } else if (assigneeFilter !== "all" && (eco.assignee ?? "").trim() !== assigneeFilter) {
+        return false;
+      }
+      if (overdueOnlyFilter && !isEcoOverdue(eco)) return false;
+      return true;
+    });
+  }, [assigneeFilter, laneFilter, overdueOnlyFilter, persistedEcos, statusFilter, todayStr]);
+
+  // Current BOM lines for the selected part (shown inside Create ECO & Implement ECO!)
+  const currentPartBomLines = useMemo(() => {
+    const target = (implementingEco?.part_id || partId || "").trim();
+    if (!target) return [];
+    return liveBoms
+      .filter((b) => b.parent_item_id === target)
+      .flatMap((b) => b.lines ?? []);
+  }, [implementingEco?.part_id, liveBoms, partId]);
+
+  const postImplOpenWos = useMemo(() => {
+    if (!implementResult) return [];
+    const targetPart = implementResult.eco.part_id;
+    return liveWorkOrders.filter((wo) => {
+      const st = String(wo.status ?? "planned").toLowerCase();
+      if (st === "completed" || st === "closed" || st === "cancelled") return false;
+      return (
+        wo.item_id === targetPart ||
+        (wo.components ?? []).some((c) => c.part_id === targetPart)
+      );
+    });
+  }, [implementResult, liveWorkOrders]);
+
   useEffect(() => {
     if (!liveAuthenticated || liveItems.length === 0) return;
     if (!partId || !liveItems.some((it) => it.id === partId)) {
@@ -654,7 +857,7 @@ export function ChangesEcoView() {
     }
   }, [ctxSelectedPartId, liveAuthenticated, liveItems, partId]);
 
-  // Auto-select uploaded CAD file for 3D revision inspection when present in tenant vault
+  // Auto-select two distinct real CAD files when >= 2 CAD models exist (never fabricate fake box!)
   useEffect(() => {
     if (!liveAuthenticated || liveCadFiles.length === 0) return;
     if (!beforeFileId) {
@@ -666,7 +869,13 @@ export function ChangesEcoView() {
         setCompareViewMode("3d");
       }
     }
-  }, [beforeFileId, ctxSelectedCadFileId, liveAuthenticated, liveCadFiles]);
+    if (!afterFileId && liveCadFiles.length >= 2) {
+      const second = liveCadFiles.find((f) => f.file_id !== (beforeFileId || liveCadFiles[0].file_id));
+      if (second) {
+        setAfterFileId(second.file_id);
+      }
+    }
+  }, [afterFileId, beforeFileId, ctxSelectedCadFileId, liveAuthenticated, liveCadFiles]);
 
   const offlineBlastRadius = {
     ecoId: "ECO-2026-09",
@@ -743,14 +952,10 @@ export function ChangesEcoView() {
       });
       return;
     }
-    setRunning(true);
     const activePartName =
       partId.trim() || (isLiveServerConnected ? liveItems[0]?.id || "PART-001" : "PRT-SHF-405");
     const activeEco =
       ecoId.trim() || (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09");
-    const beforeDims: [number, number, number] = [100, 60, 25];
-    const afterDims: [number, number, number] =
-      deltaMode === "additive_boss" ? [100, 60, 29.5] : [100, 58, 25];
 
     if (!isLiveServerConnected) {
       pushToast({
@@ -800,10 +1005,77 @@ export function ChangesEcoView() {
           },
         ],
       });
-      setRunning(false);
       return;
     }
 
+    // Explicit BOM / Routing-Only ECO mode: honest N/A geometry delta without any fake boxes!
+    if (bomOnlyEco) {
+      setRunning(true);
+      try {
+        const affectedWos = liveWorkOrders
+          .filter((wo) => {
+            const st = String(wo.status ?? "planned").toLowerCase();
+            if (st === "completed" || st === "closed" || st === "cancelled") return false;
+            return (
+              wo.item_id === activePartName ||
+              (wo.components ?? []).some((c) => c.part_id === activePartName)
+            );
+          })
+          .map((wo) => ({
+            workOrderId: wo.id,
+            plant: wo.plant_id || "—",
+            status: String(wo.status ?? "open"),
+            disposition: "hold_for_review",
+            scrapWriteoff: formatMoney("0"),
+            reworkCost: formatMoney("0"),
+            rationale: "BOM / Routing-Only ECO — review open work order components & routing ops.",
+          }));
+        setCompareBomOnlyNote(true);
+        setCompareResult({
+          ecoId: activeEco,
+          partId: activePartName,
+          fromRev: fromRev.trim() || "A",
+          toRev: toRev.trim() || "B",
+          processKind,
+          currency: "USD",
+          addedMm3: 0,
+          removedMm3: 0,
+          movedMm: 0,
+          compareSummaryWords: "Geometry Delta: N/A (BOM/Routing change only)",
+          compareMs: 0,
+          scrapWriteoff: formatMoney("0"),
+          reworkCost: formatMoney("0"),
+          poExposure: formatMoney("0"),
+          totalTransitionCost: formatMoney("0"),
+          totalFinancialExposure: formatMoney("0"),
+          affectedWorkOrders: affectedWos,
+          affectedPoCount: 0,
+          affectedStockCount: 0,
+        });
+        pushToast({
+          tone: "ok",
+          title: `BOM / Routing impact evaluated (${activeEco})`,
+          detail: `Geometry Delta: N/A (BOM/Routing change only) · ${affectedWos.length} open work order(s) referencing ${activePartName}.`,
+        });
+      } finally {
+        setRunning(false);
+      }
+      return;
+    }
+
+    // Require two real CAD files when CAD vault has files (NEVER fabricate fake boxes!)
+    if (liveCadFiles.length > 0 && (!beforeFileId || !afterFileId)) {
+      pushToast({
+        tone: "warn",
+        title: "Two 3D CAD files required for 3D Compare",
+        detail:
+          "Select both a Baseline and Proposed 3D CAD file, or enable 'BOM / Routing-Only ECO (No 3D Compare)'.",
+      });
+      return;
+    }
+
+    setRunning(true);
+    setCompareBomOnlyNote(false);
     const basePayload: Record<string, unknown> = {
       company: activeCompany,
       eco_id: activeEco,
@@ -816,12 +1088,6 @@ export function ChangesEcoView() {
       ...(markupPct.trim() ? { change_order_markup_pct: markupPct.trim() } : {}),
       ...(beforeFileId ? { before_file_id: beforeFileId } : {}),
       ...(afterFileId ? { after_file_id: afterFileId } : {}),
-      ...(!beforeFileId
-        ? { before_scene: buildWatertightBoxScene(activePartName, beforeDims, `${activePartName}-${fromRev}`) }
-        : {}),
-      ...(!afterFileId
-        ? { after_scene: buildWatertightBoxScene(activePartName, afterDims, `${activePartName}-${toRev}`) }
-        : {}),
     };
 
     try {
@@ -829,7 +1095,6 @@ export function ChangesEcoView() {
       try {
         res = await bomcadApi.cadCompareEco(activeTenant, basePayload);
       } catch (err) {
-        // Fallback compat if backend ManufacturingProcessKind expects `"additive_print"` for `"additive_fff"`
         if (
           processKind === "additive_fff" &&
           err instanceof BomcadApiError &&
@@ -888,7 +1153,16 @@ export function ChangesEcoView() {
         ],
       });
     } catch (err) {
-      reportApiError("ECO blast-radius analysis", err);
+      if (err instanceof BomcadApiError && err.status === 422 && (!beforeFileId || !afterFileId)) {
+        pushToast({
+          tone: "warn",
+          title: "Two 3D CAD files required for 3D Compare",
+          detail:
+            "Upload and select both Baseline and Proposed CAD models, or enable 'BOM / Routing-Only ECO (No 3D Compare)'.",
+        });
+      } else {
+        reportApiError("ECO blast-radius analysis", err);
+      }
     } finally {
       setRunning(false);
     }
@@ -910,6 +1184,7 @@ export function ChangesEcoView() {
       pushToast({ tone: "error", title: bomErr });
       return;
     }
+    const routingChanges = draftsToEcoRoutingChanges(newEcoRoutingChanges);
     setSavingEco(true);
     try {
       const created = await bomcadApi.createEco(activeTenant, {
@@ -921,20 +1196,29 @@ export function ChangesEcoView() {
         title,
         reason: newEcoReason.trim() || undefined,
         process_kind: processKind,
-        before_file_id: beforeFileId || undefined,
-        after_file_id: afterFileId || undefined,
+        before_file_id: !bomOnlyEco && beforeFileId ? beforeFileId : undefined,
+        after_file_id: !bomOnlyEco && afterFileId ? afterFileId : undefined,
         affected_op_seq: Number(affectedOpSeq) || undefined,
+        lane: newEcoLane || undefined,
+        workflow_id: newEcoWorkflowId || undefined,
+        priority: newEcoPriority || undefined,
+        assignee: newEcoAssignee.trim() || undefined,
+        due_date: newEcoDueDate.trim() || undefined,
+        effective_date: newEcoEffectiveDate.trim() || undefined,
         ...(bomChanges.length > 0 ? { bom_changes: bomChanges } : {}),
+        ...(routingChanges.length > 0 ? { routing_changes: routingChanges } : {}),
       });
       await queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] });
       pushToast({
         tone: "ok",
         title: `Created ECO ${created.eco.eco_id}`,
-        detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${formatEcoStatus(created.eco.status)})${bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s)` : ""}.`,
+        detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${formatEcoStatus(created.eco.status)})${bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s)` : ""}${routingChanges.length > 0 ? ` · ${routingChanges.length} routing change(s)` : ""}.`,
       });
       setCreateOpen(false);
       setNewEcoTitle("");
       setNewEcoBomChanges([]);
+      setNewEcoRoutingChanges([]);
+      setDetailEcoId(created.eco.eco_id);
     } catch (err) {
       reportApiError("Create ECO", err);
     } finally {
@@ -945,11 +1229,26 @@ export function ChangesEcoView() {
   const handleApproveEco = async (id: string) => {
     setBusyEcoId(id);
     try {
-      await bomcadApi.approveEco(activeTenant, id, { note: "Approved in Engineering Changes & ECO" });
-      await queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] });
+      await bomcadApi.approveEco(activeTenant, id, {
+        company: activeCompany,
+        note: "Approved in Engineering Changes & ECO",
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ecm-eco-detail", activeTenant, id] }),
+      ]);
       pushToast({ tone: "ok", title: `Approved ECO ${id}` });
     } catch (err) {
-      reportApiError(`Approve ECO ${id}`, err);
+      if (err instanceof BomcadApiError && err.status === 403) {
+        setDetailEcoId(id);
+        pushToast({
+          tone: "warn",
+          title: "Independent reviewer required",
+          detail: "Opened review drawer — assign another reviewer or apply Single-Owner Admin Override.",
+        });
+      } else {
+        reportApiError(`Approve ECO ${id}`, err);
+      }
     } finally {
       setBusyEcoId(null);
     }
@@ -958,6 +1257,7 @@ export function ChangesEcoView() {
   const openImplementModal = (eco: EcoRecordDto) => {
     setImplementingEco(eco);
     setImplBomChanges((eco.bom_changes ?? []).map(dtoToBomRedlineDraft));
+    setImplRoutingChanges((eco.routing_changes ?? []).map(dtoToRoutingRedlineDraft));
     setImplPlaceMesHold(true);
     setImplBumpItemRev(true);
   };
@@ -969,6 +1269,7 @@ export function ChangesEcoView() {
       pushToast({ tone: "error", title: bomErr });
       return;
     }
+    const routingChanges = draftsToEcoRoutingChanges(implRoutingChanges);
     const id = implementingEco.eco_id;
     setBusyEcoId(id);
     try {
@@ -977,11 +1278,27 @@ export function ChangesEcoView() {
         place_mes_hold: implPlaceMesHold,
         bump_item_rev: implBumpItemRev,
         ...(bomChanges.length > 0 ? { bom_changes: bomChanges } : {}),
+        ...(routingChanges.length > 0 ? { routing_changes: routingChanges } : {}),
       });
       setImplementResult(res);
+      setPushWoIdsSelected(
+        liveWorkOrders
+          .filter((wo) => {
+            const st = String(wo.status ?? "planned").toLowerCase();
+            return (
+              st !== "completed" &&
+              st !== "closed" &&
+              st !== "cancelled" &&
+              (wo.item_id === res.eco.part_id ||
+                (wo.components ?? []).some((c) => c.part_id === res.eco.part_id))
+            );
+          })
+          .map((w) => w.id),
+      );
       setImplementingEco(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ecm-eco-detail", activeTenant, id] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
@@ -991,7 +1308,9 @@ export function ChangesEcoView() {
         title: `Implemented ECO ${id}`,
         detail: `${res.held_work_orders.length} WO held · ${res.stale_nc_programs.length} stale NC flagged${
           bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s) applied` : ""
-        }${res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""}.`,
+        }${routingChanges.length > 0 ? ` · ${routingChanges.length} routing change(s)` : ""}${
+          res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""
+        }.`,
       });
     } catch (err) {
       reportApiError(`Implement ECO ${id}`, err);
@@ -999,6 +1318,196 @@ export function ChangesEcoView() {
       setBusyEcoId(null);
     }
   };
+
+  const handlePushPostImplWorkOrders = async () => {
+    if (!implementResult || pushWoIdsSelected.length === 0) return;
+    setPushingPostImplWos(true);
+    try {
+      const res = await bomcadApi.pushEcoToWorkOrders(activeTenant, implementResult.eco.eco_id, {
+        company: activeCompany,
+        work_order_ids: pushWoIdsSelected,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] });
+      pushToast({
+        tone: "ok",
+        title: `Pushed BOM redlines to ${res.updated_count} open work order(s)`,
+        detail:
+          res.updated_work_order_ids.length > 0
+            ? `Updated: ${res.updated_work_order_ids.join(", ")}`
+            : undefined,
+      });
+    } catch (err) {
+      reportApiError("Push BOM redlines to open work orders", err);
+    } finally {
+      setPushingPostImplWos(false);
+    }
+  };
+
+  const renderRoutingRedlineEditor = (
+    drafts: RoutingRedlineDraft[],
+    setDrafts: React.Dispatch<React.SetStateAction<RoutingRedlineDraft[]>>,
+    testPrefix: string,
+  ) => (
+    <div
+      data-testid={`${testPrefix}-routing-redlines`}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        paddingTop: 8,
+        borderTop: "1px solid var(--border-hairline)",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <div>
+          <strong style={{ fontSize: "var(--text-sm)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <Wrench size={13} />
+            <span>Routing Operation Changes ({drafts.length})</span>
+          </strong>
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+            Add, update, or remove machining/assembly operations, work centers, and setup/run times.
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn"
+          data-testid={`${testPrefix}-add-routing-change-btn`}
+          onClick={() => setDrafts((prev) => [...prev, emptyRoutingRedlineDraft((prev.length + 1) * 10)])}
+        >
+          <Plus size={12} />
+          <span>Add Routing Change</span>
+        </button>
+      </div>
+      {drafts.length === 0 ? (
+        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+          No routing changes attached yet.
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {drafts.map((row, idx) => (
+            <div
+              key={idx}
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-sm)",
+                padding: 8,
+                background: "var(--bg-panel)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "grid", gridTemplateColumns: "110px 72px 1fr auto", gap: 8, alignItems: "end" }}>
+                <div className="field">
+                  <label>Action</label>
+                  <select
+                    className="select"
+                    value={row.action}
+                    onChange={(e) =>
+                      setDrafts((prev) =>
+                        prev.map((d, i) =>
+                          i === idx ? { ...d, action: e.target.value as RoutingRedlineDraft["action"] } : d,
+                        ),
+                      )
+                    }
+                  >
+                    <option value="add">Add Op</option>
+                    <option value="update">Update Op</option>
+                    <option value="remove">Remove Op</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Op Seq</label>
+                  <input
+                    type="number"
+                    className="input mono num"
+                    value={row.seq}
+                    onChange={(e) =>
+                      setDrafts((prev) => prev.map((d, i) => (i === idx ? { ...d, seq: e.target.value } : d)))
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Operation Name</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. Finish Mill Boss"
+                    value={row.op_name}
+                    disabled={row.action === "remove"}
+                    onChange={(e) =>
+                      setDrafts((prev) => prev.map((d, i) => (i === idx ? { ...d, op_name: e.target.value } : d)))
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-icon btn-ghost"
+                  onClick={() => setDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                  aria-label={`Remove routing change ${idx + 1}`}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+              {row.action !== "remove" && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 90px 90px 1.2fr", gap: 8 }}>
+                  <div className="field">
+                    <label>Work Center</label>
+                    <input
+                      className="input mono"
+                      placeholder="WC-VF4"
+                      value={row.work_center}
+                      onChange={(e) =>
+                        setDrafts((prev) =>
+                          prev.map((d, i) => (i === idx ? { ...d, work_center: e.target.value } : d)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Setup (m)</label>
+                    <input
+                      className="input mono num"
+                      value={row.setup_min}
+                      onChange={(e) =>
+                        setDrafts((prev) =>
+                          prev.map((d, i) => (i === idx ? { ...d, setup_min: e.target.value } : d)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Run (m/ea)</label>
+                    <input
+                      className="input mono num"
+                      value={row.run_min_per_unit}
+                      onChange={(e) =>
+                        setDrafts((prev) =>
+                          prev.map((d, i) => (i === idx ? { ...d, run_min_per_unit: e.target.value } : d)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Instructions</label>
+                    <input
+                      className="input"
+                      placeholder="Fixture / tooling note"
+                      value={row.instructions}
+                      onChange={(e) =>
+                        setDrafts((prev) =>
+                          prev.map((d, i) => (i === idx ? { ...d, instructions: e.target.value } : d)),
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 
   const renderBomRedlineEditor = (
     drafts: BomRedlineDraft[],
@@ -1304,28 +1813,48 @@ export function ChangesEcoView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Changes & Subtractive ECO Blast-Radius</h1>
+          <h1 className="view-title">Engineering Changes, CCB &amp; ECO Governance</h1>
           <p className="view-subtitle">
-            Compare CAD revisions with visual wipe (added blue, removed orange), calculate live WIP rework vs scrap, and execute persisted ECO holds.
+            Triage engineering change orders across CCB, Fast-Track, and Quality CAPA lanes, compare 3D revisions, and push BOM/routing redlines to shop work orders.
           </p>
         </div>
-        <div className="view-actions">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "cnc-eco" ? (
             <>
               {isLiveServerConnected && (
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="new-eco-btn"
-                  onClick={() => setCreateOpen(true)}
-                >
-                  <Plus size={13} />
-                  <span>Create ECO</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="eco-workflow-builder-btn"
+                    onClick={() => setWorkflowModalOpen(true)}
+                  >
+                    <Settings2 size={13} />
+                    <span>ECO Process &amp; CCB Rules</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="team-members-btn"
+                    onClick={() => setTeamModalOpen(true)}
+                  >
+                    <Users size={13} />
+                    <span>Team &amp; CCB Roles</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="new-eco-btn"
+                    onClick={() => setCreateOpen(true)}
+                  >
+                    <Plus size={13} />
+                    <span>+ New ECO</span>
+                  </button>
+                </>
               )}
               <button
                 type="button"
-                className="btn btn-primary"
+                className={isLiveServerConnected ? "btn" : "btn btn-primary"}
                 onClick={() => void handleComputeEco()}
                 disabled={running}
               >
@@ -1333,24 +1862,21 @@ export function ChangesEcoView() {
                 <span>{running ? "Computing…" : "Compute ECO Blast-Radius"}</span>
               </button>
             </>
-          ) : (
-            activeEcm &&
-            activeEcm.affectedOrders.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="inspect-ecm-5000000412-btn"
-                onClick={() => inspectHanaEcmOrder(activeEcm, activeEcm.affectedOrders[0])}
-              >
-                <Play size={13} />
-                <span>Inspect ECM {activeEcm.aennr} Cutover</span>
-              </button>
-            )
-          )}
+          ) : subtab === "hana-ecm" && activeEcm && activeEcm.affectedOrders.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="inspect-ecm-5000000412-btn"
+              onClick={() => inspectHanaEcmOrder(activeEcm, activeEcm.affectedOrders[0])}
+            >
+              <Play size={13} />
+              <span>Inspect ECM {activeEcm.aennr} Cutover</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
-      {showHanaEcm && (
+      {(isLiveServerConnected || showHanaEcm) && (
         <div className="subtabs" role="tablist" aria-label="Changes and ECO views">
           <button
             type="button"
@@ -1358,43 +1884,549 @@ export function ChangesEcoView() {
             aria-selected={subtab === "cnc-eco"}
             className={`subtab${subtab === "cnc-eco" ? " active" : ""}`}
             onClick={() => setSubtab("cnc-eco")}
+            data-testid="eco-tab-queue"
           >
             <GitCompare size={13} />
             <span>
               {isLiveServerConnected
-                ? "CAD Compare & Persisted ECOs"
+                ? `Engineering Review Queue & ECOs (${persistedEcos.length})`
                 : "Subtractive ECO (ECO-2026-09)"}
             </span>
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subtab === "hana-ecm"}
-            className={`subtab${subtab === "hana-ecm" ? " active" : ""}`}
-            onClick={() => setSubtab("hana-ecm")}
-            data-testid="hana-ecm-tab"
-          >
-            <Database size={13} />
-            <span>
-              {isOfflineBkq
-                ? "SAP HANA ECM & WIP Cutover (5000000412)"
-                : `SAP HANA ECM & WIP Cutover${activeEcm ? ` (${activeEcm.aennr})` : ""}`}
-            </span>
-          </button>
+          {isLiveServerConnected && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subtab === "eto"}
+              className={`subtab${subtab === "eto" ? " active" : ""}`}
+              onClick={() => setSubtab("eto")}
+              data-testid="eco-tab-eto"
+            >
+              <FolderKanban size={13} />
+              <span>ETO Projects</span>
+            </button>
+          )}
+          {showHanaEcm && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subtab === "hana-ecm"}
+              className={`subtab${subtab === "hana-ecm" ? " active" : ""}`}
+              onClick={() => setSubtab("hana-ecm")}
+              data-testid="hana-ecm-tab"
+            >
+              <Database size={13} />
+              <span>
+                {isOfflineBkq
+                  ? "SAP HANA ECM & WIP Cutover (5000000412)"
+                  : `SAP HANA ECM & WIP Cutover${activeEcm ? ` (${activeEcm.aennr})` : ""}`}
+              </span>
+            </button>
+          )}
         </div>
+      )}
+
+      {subtab === "eto" && isLiveServerConnected && (
+        <EcoEtoProjectsTab liveItems={liveItems} />
       )}
 
       {subtab === "cnc-eco" && (
         <>
-          {/* Live Compare-ECO Controls */}
+          {/* Screen 1 Hero: JIRA-Style Engineering Review Queue (Live Mode) */}
+          {isLiveServerConnected && (
+            <div className="card" data-testid="eco-review-queue">
+              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <h2 className="card-title">
+                    <Layers size={14} />
+                    <span>Engineering Review Queue</span>
+                  </h2>
+                  <span className="badge badge-teal mono">
+                    {ecosQuery.isLoading ? "Loading…" : `${filteredEcos.length} / ${persistedEcos.length} ECOs`}
+                  </span>
+                  {overdueEcoCount > 0 && (
+                    <button
+                      type="button"
+                      className={`badge ${overdueOnlyFilter ? "badge-red" : "badge-orange"}`}
+                      style={{ cursor: "pointer", border: "none" }}
+                      onClick={() => setOverdueOnlyFilter((v) => !v)}
+                      data-testid="eco-filter-overdue"
+                    >
+                      <Clock size={11} />
+                      <span>{overdueEcoCount} Overdue SLA</span>
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <select
+                    className="select"
+                    style={{ width: 170, fontSize: "var(--text-xs)" }}
+                    value={assigneeFilter}
+                    onChange={(e) => setAssigneeFilter(e.target.value)}
+                    aria-label="Filter ECOs by assignee"
+                    data-testid="eco-filter-assignee"
+                  >
+                    <option value="all">All Assignees</option>
+                    <option value="__unassigned__">Unassigned</option>
+                    {assigneeOptions.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Filter Pills: Lane & Status */}
+              <div
+                className="card-body"
+                style={{
+                  borderBottom: "1px solid var(--border-hairline)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  paddingTop: 10,
+                  paddingBottom: 10,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", minWidth: 46 }}>
+                    LANE
+                  </span>
+                  {(
+                    [
+                      { id: "all", label: "All Lanes" },
+                      { id: "standard_ccb", label: "Standard CCB" },
+                      { id: "special_order_fast_track", label: "Special-Order Fast-Track" },
+                      { id: "quality_capa_fix", label: "Quality / CAPA" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`btn ${laneFilter === opt.id ? "btn-primary" : ""}`}
+                      style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                      onClick={() => setLaneFilter(opt.id)}
+                      data-testid={`eco-filter-lane-${opt.id}`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", minWidth: 46 }}>
+                    STATUS
+                  </span>
+                  {(
+                    [
+                      { id: "all", label: "All" },
+                      { id: "draft", label: "Draft" },
+                      { id: "in_review", label: "In Review" },
+                      { id: "changes_requested", label: "Changes Requested" },
+                      { id: "approved", label: "Approved" },
+                      { id: "implemented", label: "Implemented" },
+                      { id: "rejected", label: "Rejected" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`btn ${statusFilter === opt.id ? "btn-primary" : ""}`}
+                      style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                      onClick={() => setStatusFilter(opt.id)}
+                      data-testid={`eco-filter-status-${opt.id}`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div data-testid="persisted-ecos-card">
+                {filteredEcos.length === 0 ? (
+                  <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                    {persistedEcos.length === 0
+                      ? "No Engineering Change Orders in this workspace yet. Click + New ECO to create a change order with CCB sign-offs, BOM/routing redlines, and shop-floor release controls."
+                      : "No Engineering Change Orders match the active queue filters."}
+                  </div>
+                ) : (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>ECO ID &amp; Lane</th>
+                          <th>Part &amp; Rev</th>
+                          <th>Title &amp; Redlines</th>
+                          <th>Assignee / Due</th>
+                          <th>Status</th>
+                          <th className="align-right">Lifecycle Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredEcos.map((eco) => {
+                          const statusLower = String(eco.status ?? "draft").toLowerCase();
+                          const isBusy = busyEcoId === eco.eco_id;
+                          const overdue = isEcoOverdue(eco);
+                          return (
+                            <tr
+                              key={eco.eco_id}
+                              data-testid={`eco-row-${eco.eco_id}`}
+                              style={{ cursor: "pointer" }}
+                              onClick={() => {
+                                setDetailEcoId(eco.eco_id);
+                                inspect({
+                                  id: eco.eco_id,
+                                  kind: "Engineering Change Order",
+                                  area: "engineering",
+                                  title: eco.title,
+                                  status: {
+                                    label: formatEcoStatus(eco.status),
+                                    tone:
+                                      statusLower === "implemented"
+                                        ? "green"
+                                        : statusLower === "approved"
+                                          ? "teal"
+                                          : statusLower === "rejected"
+                                            ? "red"
+                                            : statusLower === "changes_requested"
+                                              ? "orange"
+                                              : statusLower === "in_review"
+                                                ? "blue"
+                                                : "amber",
+                                  },
+                                  deepLink: `bomcad://${activeTenant}/engineering/eco/${eco.eco_id}`,
+                                  sections: [
+                                    {
+                                      title: "Change Record",
+                                      items: [
+                                        { label: "Part ID", value: eco.part_id, mono: true },
+                                        { label: "Revision", value: `${eco.from_rev} → ${eco.to_rev}`, mono: true },
+                                        { label: "Lane", value: formatLaneLabel(eco.lane) },
+                                        { label: "Process", value: formatProcessKind(eco.process_kind) },
+                                        ...(eco.assignee ? [{ label: "Assignee", value: eco.assignee }] : []),
+                                        ...(eco.due_date ? [{ label: "Due Date (SLA)", value: eco.due_date, mono: true }] : []),
+                                        ...(eco.effective_date ? [{ label: "Effective Date (DATUV)", value: eco.effective_date, mono: true }] : []),
+                                        ...(eco.external_issue_key ? [{ label: "JIRA Key", value: eco.external_issue_key, mono: true }] : []),
+                                        ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
+                                      ],
+                                    },
+                                    ...(eco.bom_changes && eco.bom_changes.length > 0
+                                      ? [
+                                          {
+                                            title: `BOM Redlines (${eco.bom_changes.length})`,
+                                            items: eco.bom_changes.map((ch, idx) => {
+                                              const badge = formatBomChangeBadge(ch);
+                                              return {
+                                                label: `Redline #${idx + 1}`,
+                                                value: `${badge.label}${ch.note ? ` · ${ch.note}` : ""}`,
+                                                mono: true,
+                                              };
+                                            }),
+                                          },
+                                        ]
+                                      : []),
+                                    ...(eco.routing_changes && eco.routing_changes.length > 0
+                                      ? [
+                                          {
+                                            title: `Routing Changes (${eco.routing_changes.length})`,
+                                            items: eco.routing_changes.map((rc, idx) => {
+                                              const badge = formatRoutingChangeBadge(rc);
+                                              return {
+                                                label: `Op #${idx + 1}`,
+                                                value: badge.label,
+                                                mono: true,
+                                              };
+                                            }),
+                                          },
+                                        ]
+                                      : []),
+                                  ],
+                                });
+                              }}
+                            >
+                              <td>
+                                <div className="mono" style={{ fontWeight: 700 }}>{eco.eco_id}</div>
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3 }}>
+                                  <span className="badge badge-neutral" style={{ fontSize: 10 }}>
+                                    {formatLaneLabel(eco.lane)}
+                                  </span>
+                                  {eco.external_issue_key && (
+                                    <span className="badge badge-teal mono" style={{ fontSize: 10 }}>
+                                      {eco.external_issue_key}
+                                    </span>
+                                  )}
+                                  {(eco.source_ncr_id || eco.source_capa_id) && (
+                                    <span className="badge badge-orange mono" style={{ fontSize: 10 }}>
+                                      {eco.source_capa_id || eco.source_ncr_id}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="mono">
+                                <div>
+                                  {eco.part_id} · Rev {eco.from_rev} → {eco.to_rev}
+                                </div>
+                                {eco.effective_date && (
+                                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                    DATUV {eco.effective_date}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <div style={{ fontWeight: 600 }}>{eco.title}</div>
+                                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                                  {formatProcessKind(eco.process_kind)}
+                                  {eco.affected_op_seq ? ` · Op ${eco.affected_op_seq}` : ""}
+                                </div>
+                                {((eco.bom_changes && eco.bom_changes.length > 0) ||
+                                  (eco.routing_changes && eco.routing_changes.length > 0)) && (
+                                  <div
+                                    style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}
+                                    data-testid={`eco-bom-badges-${eco.eco_id}`}
+                                  >
+                                    {(eco.bom_changes ?? []).map((ch, idx) => {
+                                      const badge = formatBomChangeBadge(ch);
+                                      return (
+                                        <span key={`${eco.eco_id}-bc-${idx}`} className={`badge ${badge.badgeClass} mono`}>
+                                          {badge.label}
+                                        </span>
+                                      );
+                                    })}
+                                    {(eco.routing_changes ?? []).map((rc, idx) => {
+                                      const badge = formatRoutingChangeBadge(rc);
+                                      return (
+                                        <span key={`${eco.eco_id}-rc-${idx}`} className={`badge ${badge.badgeClass} mono`}>
+                                          {badge.label}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <div style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
+                                  {eco.assignee || "Unassigned"}
+                                </div>
+                                {eco.due_date && (
+                                  <div style={{ marginTop: 2 }}>
+                                    {overdue ? (
+                                      <span
+                                        className="badge badge-red mono"
+                                        data-testid={`eco-overdue-badge-${eco.eco_id}`}
+                                      >
+                                        Overdue {eco.due_date}
+                                      </span>
+                                    ) : (
+                                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                        Due {eco.due_date}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <span className={`badge ${ecoStatusBadgeClass(eco.status)}`}>
+                                  {formatEcoStatus(eco.status)}
+                                </span>
+                              </td>
+                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                                <div style={{ display: "inline-flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                    data-testid={`eco-open-detail-btn-${eco.eco_id}`}
+                                    onClick={() => setDetailEcoId(eco.eco_id)}
+                                  >
+                                    Review
+                                  </button>
+                                  {(statusLower === "draft" || statusLower === "in_review") && (
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                      data-testid={`eco-approve-btn-${eco.eco_id}`}
+                                      disabled={isBusy}
+                                      onClick={() => void handleApproveEco(eco.eco_id)}
+                                    >
+                                      <CheckCircle2 size={12} />
+                                      <span>Approve</span>
+                                    </button>
+                                  )}
+                                  {statusLower !== "implemented" && statusLower !== "rejected" && (() => {
+                                    const canImplement = statusLower === "approved";
+                                    return (
+                                      <button
+                                        type="button"
+                                        className={`btn ${canImplement ? "btn-primary" : ""}`}
+                                        style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                        data-testid={`eco-implement-btn-${eco.eco_id}`}
+                                        disabled={isBusy || !canImplement}
+                                        title={
+                                          canImplement
+                                            ? "Implement approved ECO and apply BOM/routing redlines"
+                                            : "Approve ECO first"
+                                        }
+                                        onClick={() => openImplementModal(eco)}
+                                      >
+                                        <Play size={12} />
+                                        <span>
+                                          {isBusy
+                                            ? "Running…"
+                                            : canImplement
+                                              ? "Implement ECO"
+                                              : "Approve first"}
+                                        </span>
+                                      </button>
+                                    );
+                                  })()}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ECO Implementation Result Banner + 1-Click Push BOM Redlines to Open Work Orders */}
+          {isLiveServerConnected && implementResult && (
+            <div className="card" data-testid="eco-implement-result-card">
+              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                <h2 className="card-title">
+                  <ShieldAlert size={14} style={{ color: "var(--status-orange)" }} />
+                  <span>ECO Implemented · {implementResult.eco.eco_id}</span>
+                </h2>
+                {implementResult.updated_item_rev && (
+                  <span className="badge badge-green mono">
+                    Item Rev Bumped → {implementResult.updated_item_rev}
+                  </span>
+                )}
+              </div>
+              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
+                      HELD WORK ORDERS ({implementResult.held_work_orders.length})
+                    </div>
+                    <div className="mono" style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>
+                      {implementResult.held_work_orders.length > 0
+                        ? implementResult.held_work_orders.join(", ")
+                        : "None placed on hold"}
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
+                      STALE NC PROGRAMS FLAGGED ({implementResult.stale_nc_programs.length})
+                    </div>
+                    <div className="mono" style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>
+                      {implementResult.stale_nc_programs.length > 0
+                        ? implementResult.stale_nc_programs.join(", ")
+                        : "None flagged"}
+                    </div>
+                  </div>
+                </div>
+
+                {postImplOpenWos.length > 0 && (
+                  <div
+                    style={{
+                      borderTop: "1px solid var(--border-hairline)",
+                      paddingTop: 10,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                    data-testid="eco-post-impl-push-wos"
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                      <strong style={{ fontSize: "var(--text-sm)" }}>
+                        Push BOM Redlines to Open Work Orders ({postImplOpenWos.length})
+                      </strong>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={pushingPostImplWos || pushWoIdsSelected.length === 0}
+                        onClick={() => void handlePushPostImplWorkOrders()}
+                        data-testid="eco-post-impl-push-wos-btn"
+                      >
+                        <Play size={12} />
+                        <span>
+                          {pushingPostImplWos
+                            ? "Pushing…"
+                            : `Push BOM Redlines to ${pushWoIdsSelected.length} Work Order(s)`}
+                        </span>
+                      </button>
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                      {postImplOpenWos.map((wo) => (
+                        <label
+                          key={wo.id}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "4px 8px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            fontSize: "var(--text-xs)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={pushWoIdsSelected.includes(wo.id)}
+                            onChange={(e) =>
+                              setPushWoIdsSelected((prev) =>
+                                e.target.checked
+                                  ? [...prev, wo.id]
+                                  : prev.filter((id) => id !== wo.id),
+                              )
+                            }
+                          />
+                          <span className="mono" style={{ fontWeight: 650 }}>{wo.id}</span>
+                          <span>({wo.status || "open"})</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Live Compare-ECO Controls (Honest: Requires Two Real CAD Files OR Explicit BOM/Routing-Only Toggle!) */}
           {isLiveServerConnected && (
             <div className="card" data-testid="live-compare-eco-controls">
-              <div className="card-header">
+              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                 <h2 className="card-title">
                   <GitCompare size={14} />
-                  <span>3D Revision Compare & Impact Inputs</span>
+                  <span>3D Revision Compare &amp; Blast-Radius Inputs</span>
                 </h2>
-                <span className="badge badge-teal">{formatProcessKind(processKind)}</span>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: "var(--text-xs)",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={bomOnlyEco}
+                      onChange={(e) => setBomOnlyEco(e.target.checked)}
+                      data-testid="eco-bom-only-toggle"
+                    />
+                    <span>BOM / Routing-Only ECO (No 3D Compare)</span>
+                  </label>
+                  <span className="badge badge-teal">{formatProcessKind(processKind)}</span>
+                </div>
               </div>
               <div
                 className="card-body"
@@ -1458,20 +2490,6 @@ export function ChangesEcoView() {
                   </select>
                 </label>
                 <label className="form-field">
-                  <span>Geometry Change</span>
-                  <select
-                    className="select"
-                    value={deltaMode}
-                    onChange={(e) =>
-                      setDeltaMode(e.target.value as "subtractive_relief" | "additive_boss")
-                    }
-                    aria-label="Geometry change type"
-                  >
-                    <option value="subtractive_relief">Material Removed (Relief / Cut)</option>
-                    <option value="additive_boss">Material Added (Boss / Wall)</option>
-                  </select>
-                </label>
-                <label className="form-field">
                   <span>Affected Op Seq</span>
                   <input
                     type="number"
@@ -1499,10 +2517,10 @@ export function ChangesEcoView() {
                     aria-label="Markup percent"
                   />
                 </label>
-                {liveCadFiles.length > 0 && (
+                {!bomOnlyEco && (
                   <>
                     <label className="form-field">
-                      <span>Baseline 3D Model</span>
+                      <span>Baseline 3D CAD File</span>
                       <select
                         className="select mono"
                         value={beforeFileId}
@@ -1513,8 +2531,11 @@ export function ChangesEcoView() {
                             setCompareViewMode("3d");
                           }
                         }}
+                        aria-label="Baseline 3D CAD file"
                       >
-                        <option value="">Parametric Part Geometry</option>
+                        <option value="">
+                          {liveCadFiles.length === 0 ? "Upload Baseline CAD file…" : "Select Baseline CAD file…"}
+                        </option>
                         {liveCadFiles.map((f) => (
                           <option key={f.file_id} value={f.file_id}>
                             {f.filename}
@@ -1523,7 +2544,7 @@ export function ChangesEcoView() {
                       </select>
                     </label>
                     <label className="form-field">
-                      <span>Proposed 3D Model</span>
+                      <span>Proposed 3D CAD File</span>
                       <select
                         className="select mono"
                         value={afterFileId}
@@ -1531,8 +2552,11 @@ export function ChangesEcoView() {
                           setAfterFileId(e.target.value);
                           if (e.target.value) setCompareViewMode("3d");
                         }}
+                        aria-label="Proposed 3D CAD file"
                       >
-                        <option value="">Parametric Revised Geometry</option>
+                        <option value="">
+                          {liveCadFiles.length === 0 ? "Upload Proposed CAD file…" : "Select Proposed CAD file…"}
+                        </option>
                         {liveCadFiles.map((f) => (
                           <option key={f.file_id} value={f.file_id}>
                             {f.filename}
@@ -1553,7 +2577,7 @@ export function ChangesEcoView() {
             </div>
           )}
 
-          {/* Visual 3D Revision Inspection OR Schematic Wipe Stage */}
+          {/* Visual 3D Revision Inspection OR Honest N/A State (ZERO silent fake box diff!) */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
@@ -1563,9 +2587,17 @@ export function ChangesEcoView() {
                 </span>
               </h2>
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                <span className="badge badge-blue">Added: {displayedAddedMm3.toFixed(1)} mm³</span>
-                <span className="badge badge-orange">Removed: {displayedRemovedMm3.toFixed(1)} mm³</span>
-                {hasReal3dCompareFiles && (
+                {bomOnlyEco || compareBomOnlyNote ? (
+                  <span className="badge badge-neutral" data-testid="eco-geometry-delta-na">
+                    Geometry Delta: N/A (BOM/Routing change only)
+                  </span>
+                ) : (
+                  <>
+                    <span className="badge badge-blue">Added: {displayedAddedMm3.toFixed(1)} mm³</span>
+                    <span className="badge badge-orange">Removed: {displayedRemovedMm3.toFixed(1)} mm³</span>
+                  </>
+                )}
+                {!bomOnlyEco && hasReal3dCompareFiles && (
                   <div className="segmented" role="group" aria-label="Revision compare display mode">
                     <button
                       type="button"
@@ -1587,7 +2619,19 @@ export function ChangesEcoView() {
               </div>
             </div>
             <div className="card-body">
-              {hasReal3dCompareFiles && compareViewMode === "3d" ? (
+              {bomOnlyEco ? (
+                <div className="banner banner-info" data-testid="eco-bom-only-banner">
+                  <span>
+                    <strong>Geometry Delta: N/A (BOM/Routing change only).</strong> 3D model comparison is skipped — BOM redlines, routing operations, and open work order impacts are tracked directly on the ECO.
+                  </span>
+                </div>
+              ) : isLiveServerConnected && !hasReal3dCompareFiles ? (
+                <div className="banner banner-info" data-testid="eco-require-two-cad-banner">
+                  <span>
+                    Upload and select two real 3D CAD files (<strong>Baseline</strong> + <strong>Proposed</strong>) in Parts &amp; 3D to run volumetric revision compare, or enable <strong>BOM / Routing-Only ECO (No 3D Compare)</strong> above.
+                  </span>
+                </div>
+              ) : hasReal3dCompareFiles && compareViewMode === "3d" ? (
                 beforeCadFile && afterCadFile && beforeCadFile.file_id !== afterCadFile.file_id ? (
                   <div className="grid-2" data-testid="eco-3d-side-by-side">
                     <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
@@ -1771,219 +2815,8 @@ export function ChangesEcoView() {
           ) : (
             <div className="banner banner-info">
               <span>
-                Click <strong>Compute ECO Blast-Radius</strong> above to compare revisions and evaluate open work orders, stock, and purchase order exposure.
+                Click <strong>Compute ECO Blast-Radius</strong> above to compare two 3D revisions (or run a BOM/Routing-only evaluation) across open work orders and stock.
               </span>
-            </div>
-          )}
-
-          {/* ECO Implementation Result Banner (Live) */}
-          {isLiveServerConnected && implementResult && (
-            <div className="card" data-testid="eco-implement-result-card">
-              <div className="card-header">
-                <h2 className="card-title">
-                  <ShieldAlert size={14} style={{ color: "var(--status-orange)" }} />
-                  <span>ECO Implemented · {implementResult.eco.eco_id}</span>
-                </h2>
-                {implementResult.updated_item_rev && (
-                  <span className="badge badge-green mono">
-                    Item Rev Bumped → {implementResult.updated_item_rev}
-                  </span>
-                )}
-              </div>
-              <div className="card-body" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
-                <div>
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
-                    HELD WORK ORDERS ({implementResult.held_work_orders.length})
-                  </div>
-                  <div className="mono" style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>
-                    {implementResult.held_work_orders.length > 0
-                      ? implementResult.held_work_orders.join(", ")
-                      : "None placed on hold"}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
-                    STALE NC PROGRAMS FLAGGED ({implementResult.stale_nc_programs.length})
-                  </div>
-                  <div className="mono" style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>
-                    {implementResult.stale_nc_programs.length > 0
-                      ? implementResult.stale_nc_programs.join(", ")
-                      : "None flagged"}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Persisted ECO Lifecycle Register (Live Mode) */}
-          {isLiveServerConnected && (
-            <div className="card" data-testid="persisted-ecos-card">
-              <div className="card-header">
-                <h2 className="card-title">
-                  <Layers size={14} />
-                  <span>Engineering Change Orders</span>
-                </h2>
-                <span className="badge badge-teal mono">
-                  {ecosQuery.isLoading ? "Loading…" : `${persistedEcos.length} ECOs`}
-                </span>
-              </div>
-              {persistedEcos.length === 0 ? (
-                <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  No persisted ECO records in <strong className="mono">{activeTenant}</strong> yet. Click <strong>Create ECO</strong> to stage, approve, and implement a revision cutover with automatic MES stop-work holds.
-                </div>
-              ) : (
-                <div className="table-wrap">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>ECO ID</th>
-                        <th>Part & Revision</th>
-                        <th>Title & Process</th>
-                        <th>Status</th>
-                        <th className="align-right">Lifecycle Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {persistedEcos.map((eco) => {
-                        const statusLower = String(eco.status ?? "draft").toLowerCase();
-                        const isBusy = busyEcoId === eco.eco_id;
-                        return (
-                          <tr
-                            key={eco.eco_id}
-                            data-testid={`eco-row-${eco.eco_id}`}
-                            onClick={() =>
-                              inspect({
-                                id: eco.eco_id,
-                                kind: "Persisted ECO",
-                                area: "engineering",
-                                title: eco.title,
-                                status: {
-                                  label: formatEcoStatus(eco.status),
-                                  tone:
-                                    statusLower === "implemented"
-                                      ? "green"
-                                      : statusLower === "approved"
-                                        ? "teal"
-                                        : "amber",
-                                },
-                                deepLink: `bomcad://${activeTenant}/engineering/eco/${eco.eco_id}`,
-                                sections: [
-                                  {
-                                    title: "Change Record",
-                                    items: [
-                                      { label: "Part ID", value: eco.part_id, mono: true },
-                                      { label: "Revision", value: `${eco.from_rev} → ${eco.to_rev}`, mono: true },
-                                      { label: "Process", value: formatProcessKind(eco.process_kind) },
-                                      ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
-                                    ],
-                                  },
-                                  ...(eco.bom_changes && eco.bom_changes.length > 0
-                                    ? [
-                                        {
-                                          title: `BOM Redlines (${eco.bom_changes.length})`,
-                                          items: eco.bom_changes.map((ch, idx) => {
-                                            const badge = formatBomChangeBadge(ch);
-                                            return {
-                                              label: `Redline #${idx + 1}`,
-                                              value: `${badge.label}${ch.note ? ` · ${ch.note}` : ""}`,
-                                              mono: true,
-                                            };
-                                          }),
-                                        },
-                                      ]
-                                    : []),
-                                ],
-                              })
-                            }
-                          >
-                            <td className="mono" style={{ fontWeight: 700 }}>{eco.eco_id}</td>
-                            <td className="mono">
-                              {eco.part_id} · Rev {eco.from_rev} → {eco.to_rev}
-                            </td>
-                            <td>
-                              <div style={{ fontWeight: 600 }}>{eco.title}</div>
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                                {formatProcessKind(eco.process_kind)}
-                                {eco.affected_op_seq ? ` · Op ${eco.affected_op_seq}` : ""}
-                              </div>
-                              {eco.bom_changes && eco.bom_changes.length > 0 && (
-                                <div
-                                  style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}
-                                  data-testid={`eco-bom-badges-${eco.eco_id}`}
-                                >
-                                  {eco.bom_changes.map((ch, idx) => {
-                                    const badge = formatBomChangeBadge(ch);
-                                    return (
-                                      <span key={`${eco.eco_id}-bc-${idx}`} className={`badge ${badge.badgeClass} mono`}>
-                                        {badge.label}
-                                      </span>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </td>
-                            <td>
-                              <span
-                                className={`badge ${
-                                  statusLower === "implemented"
-                                    ? "badge-green"
-                                    : statusLower === "approved"
-                                      ? "badge-teal"
-                                      : "badge-amber"
-                                }`}
-                              >
-                                {formatEcoStatus(eco.status)}
-                              </span>
-                            </td>
-                            <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                              <div style={{ display: "inline-flex", gap: 6 }}>
-                                {statusLower === "draft" && (
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    data-testid={`eco-approve-btn-${eco.eco_id}`}
-                                    disabled={isBusy}
-                                    onClick={() => void handleApproveEco(eco.eco_id)}
-                                  >
-                                    <CheckCircle2 size={12} />
-                                    <span>Approve</span>
-                                  </button>
-                                )}
-                                {statusLower !== "implemented" && (() => {
-                                  const canImplement = statusLower === "approved";
-                                  return (
-                                    <button
-                                      type="button"
-                                      className={`btn ${canImplement ? "btn-primary" : ""}`}
-                                      data-testid={`eco-implement-btn-${eco.eco_id}`}
-                                      disabled={isBusy || !canImplement}
-                                      title={
-                                        canImplement
-                                          ? "Implement approved ECO and apply BOM redlines"
-                                          : "Approve ECO first"
-                                      }
-                                      onClick={() => openImplementModal(eco)}
-                                    >
-                                      <Play size={12} />
-                                      <span>
-                                        {isBusy
-                                          ? "Running…"
-                                          : canImplement
-                                            ? "Implement ECO"
-                                            : "Approve ECO first"}
-                                      </span>
-                                    </button>
-                                  );
-                                })()}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
             </div>
           )}
         </>
@@ -2357,31 +3190,136 @@ export function ChangesEcoView() {
               onChange={(e) => setNewEcoReason(e.target.value)}
             />
           </label>
-          <label className="form-field">
-            <span>Manufacturing Process</span>
-            <select
-              className="select"
-              value={processKind}
-              onChange={(e) =>
-                setProcessKind(e.target.value as "subtractive_cnc" | "additive_fff")
-              }
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <label className="form-field">
+              <span>Review Lane</span>
+              <select
+                className="select"
+                value={newEcoLane}
+                onChange={(e) => setNewEcoLane(e.target.value)}
+              >
+                <option value="standard_ccb">Standard CCB</option>
+                <option value="special_order_fast_track">Special-Order Fast-Track</option>
+                <option value="quality_capa_fix">Quality / CAPA</option>
+              </select>
+            </label>
+            <label className="form-field">
+              <span>CCB Workflow</span>
+              <select
+                className="select"
+                value={newEcoWorkflowId}
+                onChange={(e) => setNewEcoWorkflowId(e.target.value)}
+              >
+                <option value="">Default for Lane</option>
+                {liveWorkflows.map((wf) => (
+                  <option key={wf.workflow_id} value={wf.workflow_id}>
+                    {wf.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+            <label className="form-field">
+              <span>Priority</span>
+              <select
+                className="select"
+                value={newEcoPriority}
+                onChange={(e) => setNewEcoPriority(e.target.value)}
+              >
+                <option value="low">Low</option>
+                <option value="normal">Normal</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
+              </select>
+            </label>
+            <label className="form-field">
+              <span>Due Date (SLA)</span>
+              <input
+                type="date"
+                className="input mono"
+                value={newEcoDueDate}
+                onChange={(e) => setNewEcoDueDate(e.target.value)}
+              />
+            </label>
+            <label className="form-field">
+              <span>Effective Date (DATUV)</span>
+              <input
+                type="date"
+                className="input mono"
+                value={newEcoEffectiveDate}
+                onChange={(e) => setNewEcoEffectiveDate(e.target.value)}
+                data-testid="eco-create-effective-date"
+              />
+            </label>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <label className="form-field">
+              <span>Assignee</span>
+              <input
+                className="input"
+                list="eco-member-options"
+                placeholder="Assign owner or engineer"
+                value={newEcoAssignee}
+                onChange={(e) => setNewEcoAssignee(e.target.value)}
+              />
+            </label>
+            <label className="form-field">
+              <span>Manufacturing Process</span>
+              <select
+                className="select"
+                value={processKind}
+                onChange={(e) =>
+                  setProcessKind(e.target.value as "subtractive_cnc" | "additive_fff")
+                }
+              >
+                <option value="subtractive_cnc">CNC Machining</option>
+                <option value="additive_fff">3D Printing</option>
+              </select>
+            </label>
+          </div>
+          <datalist id="eco-member-options">
+            {liveMembers.map((m) => (
+              <option key={m.user_id} value={m.display_name || m.email}>
+                {m.email}
+              </option>
+            ))}
+          </datalist>
+          {currentPartBomLines.length > 0 && (
+            <div
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-sm)",
+                padding: 8,
+                background: "var(--bg-panel)",
+              }}
+              data-testid="eco-create-current-bom"
             >
-              <option value="subtractive_cnc">CNC Machining</option>
-              <option value="additive_fff">3D Printing</option>
-            </select>
-          </label>
+              <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", marginBottom: 4 }}>
+                CURRENT BOM LINES FOR {partId} ({currentPartBomLines.length})
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                {currentPartBomLines.map((ln, idx) => (
+                  <span key={`${ln.component_item_id}-${idx}`} className="badge badge-neutral mono">
+                    {ln.component_item_id} × {ln.qty_per} {ln.unit}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
           {renderBomRedlineEditor(newEcoBomChanges, setNewEcoBomChanges, "eco-create")}
+          {renderRoutingRedlineEditor(newEcoRoutingChanges, setNewEcoRoutingChanges, "eco-create")}
         </div>
       </DrawerModal>
 
-      {/* Implement Approved ECO Modal (review / edit BOM redlines before execution) */}
+      {/* Implement Approved ECO Modal (review / edit BOM & routing redlines before execution) */}
       <DrawerModal
         open={Boolean(implementingEco)}
         onClose={() => setImplementingEco(null)}
         title={implementingEco ? `Implement Approved ECO · ${implementingEco.eco_id}` : "Implement ECO"}
         subtitle={
           implementingEco
-            ? `${implementingEco.part_id} Rev ${implementingEco.from_rev} → ${implementingEco.to_rev} · Review BOM redlines & release controls.`
+            ? `${implementingEco.part_id} Rev ${implementingEco.from_rev} → ${implementingEco.to_rev} · Review BOM & routing redlines before release.`
             : undefined
         }
         variant="modal"
@@ -2425,10 +3363,57 @@ export function ChangesEcoView() {
                 <span>Bump item revision to Rev {implementingEco.to_rev}</span>
               </label>
             </div>
+            {currentPartBomLines.length > 0 && (
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-sm)",
+                  padding: 8,
+                  background: "var(--bg-panel)",
+                }}
+              >
+                <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", marginBottom: 4 }}>
+                  CURRENT BOM LINES FOR {implementingEco.part_id} ({currentPartBomLines.length})
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                  {currentPartBomLines.map((ln, idx) => (
+                    <span key={`${ln.component_item_id}-${idx}`} className="badge badge-neutral mono">
+                      {ln.component_item_id} × {ln.qty_per} {ln.unit}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             {renderBomRedlineEditor(implBomChanges, setImplBomChanges, "eco-implement")}
+            {renderRoutingRedlineEditor(implRoutingChanges, setImplRoutingChanges, "eco-implement")}
           </div>
         )}
       </DrawerModal>
+
+      {/* Rich ECO Detail Drawer (CCB Sign-Offs, Checklist, Comments, Where-Used, Push to WOs, JIRA) */}
+      <EcoDetailDrawer
+        ecoId={detailEcoId}
+        onClose={() => setDetailEcoId(null)}
+        onOpenImplement={(eco) => {
+          setDetailEcoId(null);
+          openImplementModal(eco);
+        }}
+        workflows={liveWorkflows}
+        members={liveMembers}
+        liveItems={liveItems}
+      />
+
+      {/* Configurable ECO Process & CCB Rules Builder Modal */}
+      <EcoWorkflowBuilderModal
+        open={workflowModalOpen}
+        onClose={() => setWorkflowModalOpen(false)}
+      />
+
+      {/* Team & CCB Approval Roles Modal */}
+      <TeamMembersModal
+        open={teamModalOpen}
+        onClose={() => setTeamModalOpen(false)}
+      />
     </>
   );
 }

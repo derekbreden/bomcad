@@ -1,10 +1,11 @@
 /**
- * Honest ⌘K Command Palette
- * Searches ONLY real implemented destinations, live tenant records (when connected),
- * and workspace actions. Zero broken or ghost SAP T-codes, zero demo fallbacks when live.
+ * ⌘K Command Palette
+ * Searches real implemented destinations, verified SAP T-code shortcuts, live tenant records
+ * (Items, Customers, Quotes, Sales Orders, Work Orders, Purchase Orders, ECOs, Invoices, Proposals),
+ * and workspace actions. Zero ghost links, zero demo fallbacks when live.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, Plus, Search, SlidersHorizontal, SunMoon, Terminal } from "lucide-react";
 import { bomcadApi } from "../api/client";
@@ -20,13 +21,304 @@ interface CommandEntry {
   label: string;
   detail: string;
   keywords: string;
+  tcode?: string;
+  tcodeAliases?: string[];
+  showWhenEmpty?: boolean;
   run: () => void;
 }
+
+interface TcodeShortcutDef {
+  id: string;
+  code: string;
+  aliases?: string[];
+  group: string;
+  label: string;
+  detail: string;
+  destination: DestinationId;
+  sessionHints?: Record<string, string>;
+  extraKeywords?: string;
+}
+
+const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
+  // Sales
+  {
+    id: "tcode-va01",
+    code: "VA01",
+    aliases: ["VA02", "V.02"],
+    group: "SALES",
+    label: "Sales Orders & Readiness Checks",
+    detail: "Create, edit, and clear incomplete sales orders (VA01 / VA02 / V.02)",
+    destination: "ops.sales",
+    sessionHints: { "bomcad.sales.tab": "orders" },
+    extraKeywords: "sales order incomplete va01 va02 v.02 v02 backlog ship",
+  },
+  {
+    id: "tcode-vkm3",
+    code: "VKM3",
+    group: "APPROVALS",
+    label: "Credit Release & Approvals",
+    detail: "Review and release held sales orders and staged approval proposals",
+    destination: "ops.review",
+    extraKeywords: "vkm3 credit hold release approval review block",
+  },
+  {
+    id: "tcode-cu50",
+    code: "CU50",
+    group: "SALES",
+    label: "3D Variant Configurator",
+    detail: "Configure custom product variants with live constraint checks and 3D preview",
+    destination: "ops.sales",
+    sessionHints: { "bomcad.sales.tab": "configurator" },
+    extraKeywords: "cu50 variant configurator cpq 3d options",
+  },
+  {
+    id: "tcode-co09",
+    code: "CO09",
+    group: "SALES",
+    label: "Multi-Plant Availability (ATP)",
+    detail: "Check available-to-promise stock across plants and stage rescue transfers",
+    destination: "ops.sales",
+    sessionHints: { "bomcad.sales.tab": "atp" },
+    extraKeywords: "co09 atp ctp multi-plant promise rescue transfer sto",
+  },
+  {
+    id: "tcode-xd03",
+    code: "XD03",
+    group: "SALES",
+    label: "Customer 360 Account View",
+    detail: "Inspect customer credit exposure, contacts, quotes, orders, and open AR",
+    destination: "ops.sales",
+    sessionHints: { "bomcad.sales.tab": "customer360" },
+    extraKeywords: "xd03 customer 360 profile contacts credit limit exposure",
+  },
+  {
+    id: "tcode-vk11",
+    code: "VK11",
+    group: "SALES",
+    label: "Sales Price Lists & Margin Floors",
+    detail: "Manage tiered volume price lists, discounts, and margin checks",
+    destination: "ops.sales",
+    sessionHints: { "bomcad.sales.tab": "price-lists" },
+    extraKeywords: "vk11 price list volume tier discount margin lookup",
+  },
+  {
+    id: "tcode-fbl5n",
+    code: "FBL5N",
+    group: "BOOKS",
+    label: "Open Customer Receivables (Open AR)",
+    detail: "View open customer invoices, balances due, and incoming payments",
+    destination: "books.money-in",
+    extraKeywords: "fbl5n open ar accounts receivable invoices customer balances",
+  },
+  // MRP / Ops / Purchasing / Engineering
+  {
+    id: "tcode-mm02",
+    code: "MM02",
+    aliases: ["MM03"],
+    group: "MASTER DATA",
+    label: "Material Master Catalog",
+    detail: "View and maintain part definitions, costs, units, and plant MRP settings",
+    destination: "ops.master",
+    sessionHints: { "bomcad.master.kind": "items" },
+    extraKeywords: "mm02 mm03 material master items parts catalog sku",
+  },
+  {
+    id: "tcode-md04",
+    code: "MD04",
+    aliases: ["MD01N"],
+    group: "PLANNING",
+    label: "MRP Supply & Demand (MD04 / MD01N)",
+    detail: "Inspect pegged stock/requirements lists and trigger live MRP runs",
+    destination: "ops.planning",
+    sessionHints: { "bomcad.planning.tab": "md04" },
+    extraKeywords: "md04 md01n mrp planning stock requirements shortage",
+  },
+  {
+    id: "tcode-md07",
+    code: "MD07",
+    group: "PLANNING",
+    label: "MRP Controller Exceptions",
+    detail: "Triage expedite, defer, and cancel rescheduling alerts by planner",
+    destination: "ops.planning",
+    sessionHints: { "bomcad.planning.tab": "md07" },
+    extraKeywords: "md07 mrp exceptions expedite defer alerts controller",
+  },
+  {
+    id: "tcode-cm25",
+    code: "CM25",
+    group: "PLANNING",
+    label: "Capacity Dispatch Gantt",
+    detail: "Schedule operations across work centers and review equipment outages",
+    destination: "ops.planning",
+    sessionHints: { "bomcad.planning.tab": "cm25" },
+    extraKeywords: "cm25 capacity dispatch gantt finite aps work center",
+  },
+  {
+    id: "tcode-ms01",
+    code: "MS01",
+    group: "PLANNING",
+    label: "What-If Planning Simulation",
+    detail: "Run non-destructive supply/demand simulations before committing orders",
+    destination: "ops.planning",
+    sessionHints: { "bomcad.planning.tab": "what-if" },
+    extraKeywords: "ms01 what-if simulation scenario planning ltp",
+  },
+  {
+    id: "tcode-co01",
+    code: "CO01",
+    aliases: ["CO02", "COHV"],
+    group: "OPERATIONS",
+    label: "Work Orders & Shop Floor",
+    detail: "Create, release, kit, clock, and monitor production work orders (CO01 / CO02 / COHV)",
+    destination: "ops.mes",
+    extraKeywords: "co01 co02 cohv work orders production shop floor release mes",
+  },
+  {
+    id: "tcode-me21n",
+    code: "ME21N",
+    aliases: ["ME51N"],
+    group: "PURCHASING",
+    label: "Purchasing & Purchase Orders",
+    detail: "Create, issue, expedite, and receive supplier purchase orders and requisitions",
+    destination: "ops.inventory",
+    sessionHints: { "bomcad.inventory.tab": "purchasing" },
+    extraKeywords: "me21n me51n purchase order po requisition procurement vendor expedite",
+  },
+  {
+    id: "tcode-migo",
+    code: "MIGO",
+    group: "INVENTORY",
+    label: "Stock Movements & Goods Receipts",
+    detail: "Post goods receipts, issues, transfers, and review stock movement history",
+    destination: "ops.inventory",
+    sessionHints: { "bomcad.inventory.tab": "stock" },
+    extraKeywords: "migo goods receipt stock movement inventory transfer ledger",
+  },
+  {
+    id: "tcode-cs02",
+    code: "CS02",
+    aliases: ["CS03"],
+    group: "MASTER DATA",
+    label: "Bill of Materials (BOM) Editor",
+    detail: "Edit parent/component BOM structures, quantities, and scrap factors",
+    destination: "ops.master",
+    sessionHints: { "bomcad.master.kind": "boms" },
+    extraKeywords: "cs02 cs03 bom bill of materials components editor",
+  },
+  {
+    id: "tcode-cs15",
+    code: "CS15",
+    group: "ENGINEERING",
+    label: "Multi-Level Where-Used Analysis",
+    detail: "Trace every parent assembly and open order affected by a component",
+    destination: "eng.materials",
+    sessionHints: { "bomcad.materials.tab": "where-used" },
+    extraKeywords: "cs15 where-used reverse bom impact assembly",
+  },
+  {
+    id: "tcode-cc01",
+    code: "CC01",
+    group: "ENGINEERING",
+    label: "Engineering Change Orders (ECO)",
+    detail: "Draft, route for CCB sign-off, and implement controlled engineering changes",
+    destination: "eng.eco",
+    extraKeywords: "cc01 eco ecm engineering change order revision ccb workflow",
+  },
+  {
+    id: "tcode-va21",
+    code: "VA21",
+    group: "SALES",
+    label: "Sales Quotations & Proposals",
+    detail: "Create and convert customer quotes directly into sales orders (VA21)",
+    destination: "ops.sales",
+    sessionHints: { "bomcad.sales.tab": "quotes" },
+    extraKeywords: "va21 quote quotation proposal sales estimate",
+  },
+  {
+    id: "tcode-ca02",
+    code: "CA02",
+    group: "MASTER DATA",
+    label: "Work-Center Routings Editor",
+    detail: "Maintain operation sequences, setup/run minutes, and work centers (CA02)",
+    destination: "ops.master",
+    sessionHints: { "bomcad.master.kind": "routings" },
+    extraKeywords: "ca02 routing operations setup run work center",
+  },
+  {
+    id: "tcode-mmbe",
+    code: "MMBE",
+    group: "INVENTORY",
+    label: "Parts & Stock on Shelf Overview",
+    detail: "Inspect on-hand stock by warehouse, lot, and reorder level (MMBE)",
+    destination: "ops.inventory",
+    sessionHints: { "bomcad.inventory.tab": "stock" },
+    extraKeywords: "mmbe stock overview shelf inventory warehouse on hand",
+  },
+  {
+    id: "tcode-qa32",
+    code: "QA32",
+    aliases: ["QM01"],
+    group: "QUALITY",
+    label: "Quality Inspections, NCRs & CAPA",
+    detail: "Inspect lots, log NCR dispositions, CAPAs, and generate cert packets (QA32 / QM01)",
+    destination: "ops.quality",
+    extraKeywords: "qa32 qm01 quality inspection ncr capa mtr cert packet",
+  },
+  {
+    id: "tcode-cj20n",
+    code: "CJ20N",
+    group: "ENGINEERING",
+    label: "ETO Projects & WBS Milestones",
+    detail: "Manage Engineer-to-Order projects, WBS trees, and milestone phases (CJ20N)",
+    destination: "eng.eco",
+    extraKeywords: "cj20n eto project wbs milestone engineering",
+  },
+  {
+    id: "tcode-fbl1n",
+    code: "FBL1N",
+    group: "BOOKS",
+    label: "Vendor Bills & Open AP Payables",
+    detail: "Review unpaid vendor bills, 1099 payees, and outgoing payments (FBL1N)",
+    destination: "books.money-out",
+    extraKeywords: "fbl1n ap vendor bills payables money out 1099",
+  },
+  {
+    id: "tcode-fs00",
+    code: "FS00",
+    group: "BOOKS",
+    label: "Chart of Accounts & General Ledger",
+    detail: "Browse accounts, live balances, Schedule F lines, and account registers (FS00)",
+    destination: "books.reports",
+    sessionHints: { "bomcad.books.reportsTab": "coa" },
+    extraKeywords: "fs00 coa chart of accounts general ledger schedule f",
+  },
+  {
+    id: "tcode-fb50",
+    code: "FB50",
+    aliases: ["OB52"],
+    group: "BOOKS",
+    label: "Financial Reports, Journals & Close",
+    detail: "Post manual journal entries, review P&L/Balance Sheet, and close periods (FB50 / OB52)",
+    destination: "books.reports",
+    extraKeywords: "fb50 ob52 journal entry period close financial statements trial balance",
+  },
+];
 
 function asStr(val: unknown, fallback = ""): string {
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean") return String(val);
   return fallback;
+}
+
+function writeSessionHints(hints?: Record<string, string>): void {
+  if (!hints) return;
+  try {
+    for (const [k, v] of Object.entries(hints)) {
+      sessionStorage.setItem(k, v);
+    }
+  } catch {
+    // Ignore restricted storage contexts.
+  }
 }
 
 export function CommandPalette() {
@@ -55,11 +347,60 @@ export function CommandPalette() {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const liveSearchEnabled = commandPaletteOpen && liveAuthenticated;
+  const liveSearchEnabled =
+    commandPaletteOpen && isLiveServerConnected && liveAuthenticated && Boolean(activeTenant);
 
   const liveItemsQuery = useQuery({
     queryKey: ["cmd-items", activeTenant],
     queryFn: () => bomcadApi.listMaster(activeTenant, "items", { limit: 50 }),
+    enabled: liveSearchEnabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const liveCustomersQuery = useQuery({
+    queryKey: ["cmd-customers", activeTenant],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "customers", { limit: 50 }),
+    enabled: liveSearchEnabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const liveQuotesQuery = useQuery({
+    queryKey: ["cmd-quotes", activeTenant],
+    queryFn: () => bomcadApi.listSalesQuotes(activeTenant),
+    enabled: liveSearchEnabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const liveSalesOrdersQuery = useQuery({
+    queryKey: ["cmd-sales-orders", activeTenant],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "sales-orders", { limit: 50 }),
+    enabled: liveSearchEnabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const liveWorkOrdersQuery = useQuery({
+    queryKey: ["cmd-work-orders", activeTenant],
+    queryFn: () => bomcadApi.listWorkOrders(activeTenant),
+    enabled: liveSearchEnabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const livePurchaseOrdersQuery = useQuery({
+    queryKey: ["cmd-purchase-orders", activeTenant],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "purchase-orders", { limit: 50 }),
+    enabled: liveSearchEnabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const liveEcosQuery = useQuery({
+    queryKey: ["cmd-ecos", activeTenant],
+    queryFn: () => bomcadApi.listEcos(activeTenant),
     enabled: liveSearchEnabled,
     staleTime: 15_000,
     retry: false,
@@ -83,30 +424,73 @@ export function CommandPalette() {
 
   const isLoadingLiveRecords =
     liveSearchEnabled &&
-    (liveItemsQuery.isFetching || liveInvoicesQuery.isFetching || liveProposalsQuery.isFetching);
+    (liveItemsQuery.isFetching ||
+      liveCustomersQuery.isFetching ||
+      liveQuotesQuery.isFetching ||
+      liveSalesOrdersQuery.isFetching ||
+      liveWorkOrdersQuery.isFetching ||
+      livePurchaseOrdersQuery.isFetching ||
+      liveEcosQuery.isFetching ||
+      liveInvoicesQuery.isFetching ||
+      liveProposalsQuery.isFetching);
+
+  const isOfflineHana = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
+  const profileConfig = useMemo(
+    () =>
+      getProfileConfig(activeTenantProfile, {
+        isLive: isLiveServerConnected,
+        hasHanaSandbox: hanaMeta.active,
+        isOfflineHanaTenant: isOfflineHana,
+        showAllWorkspaces,
+      }),
+    [activeTenantProfile, hanaMeta.active, isLiveServerConnected, isOfflineHana, showAllWorkspaces],
+  );
+  const baseProfileConfig = useMemo(
+    () =>
+      getProfileConfig(activeTenantProfile, {
+        isLive: isLiveServerConnected,
+        hasHanaSandbox: hanaMeta.active,
+        isOfflineHanaTenant: isOfflineHana,
+        showAllWorkspaces: false,
+      }),
+    [activeTenantProfile, hanaMeta.active, isLiveServerConnected, isOfflineHana],
+  );
+
+  // Selecting a route currently collapsed under `hiddenByDefaultRoutes` automatically switches cleanly.
+  const navigateClean = useCallback(
+    (dest: DestinationId, sessionHints?: Record<string, string>) => {
+      writeSessionHints(sessionHints);
+      if (
+        isLiveServerConnected &&
+        !showAllWorkspaces &&
+        profileConfig.hiddenByDefaultRoutes.includes(dest)
+      ) {
+        setShowAllWorkspaces(true);
+      }
+      navigate(dest);
+      setCommandPaletteOpen(false);
+    },
+    [
+      isLiveServerConnected,
+      navigate,
+      profileConfig.hiddenByDefaultRoutes,
+      setCommandPaletteOpen,
+      setShowAllWorkspaces,
+      showAllWorkspaces,
+    ],
+  );
 
   const entries = useMemo<CommandEntry[]>(() => {
-    const isOfflineHana = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
-    const profileConfig = getProfileConfig(activeTenantProfile, {
-      isLive: isLiveServerConnected,
-      hasHanaSandbox: hanaMeta.active,
-      isOfflineHanaTenant: isOfflineHana,
-      showAllWorkspaces,
-    });
-    const baseProfileConfig = getProfileConfig(activeTenantProfile, {
-      isLive: isLiveServerConnected,
-      hasHanaSandbox: hanaMeta.active,
-      isOfflineHanaTenant: isOfflineHana,
-      showAllWorkspaces: false,
-    });
-
     const allowedRouteSet = new Set<DestinationId>(profileConfig.recommendedRoutes);
-    const visibleDestinations = DESTINATIONS.filter((d) => allowedRouteSet.has(d.id));
 
-    // Order destinations matching the profile's default area first.
+    // Order recommended destinations for the profile's default area first, then other recommended,
+    // then collapsed routes (searchable on query and auto-revealed cleanly on selection).
+    const recommendedDestinations = DESTINATIONS.filter((d) => allowedRouteSet.has(d.id));
+    const collapsedDestinations = DESTINATIONS.filter((d) => !allowedRouteSet.has(d.id));
     const orderedDestinations = [
-      ...visibleDestinations.filter((d) => d.area === profileConfig.defaultArea),
-      ...visibleDestinations.filter((d) => d.area !== profileConfig.defaultArea),
+      ...recommendedDestinations.filter((d) => d.area === profileConfig.defaultArea),
+      ...recommendedDestinations.filter((d) => d.area !== profileConfig.defaultArea),
+      ...collapsedDestinations,
     ];
 
     const destEntries: CommandEntry[] = orderedDestinations.map((d) => {
@@ -116,20 +500,40 @@ export function CommandPalette() {
         activeTenantProfile,
         isLiveServerConnected,
       );
+      const isVisible = allowedRouteSet.has(d.id);
       return {
         id: `dest-${d.id}`,
         group: d.area.toUpperCase(),
         label: displayLabel,
         detail: d.description,
         keywords: `${d.area} ${d.label} ${displayLabel} ${d.route} ${d.description}`.toLowerCase(),
-        run: () => {
-          navigate(d.id);
-          setCommandPaletteOpen(false);
-        },
+        showWhenEmpty: isVisible,
+        run: () => navigateClean(d.id),
+      };
+    });
+
+    const tcodeEntries: CommandEntry[] = SAP_TCODE_SHORTCUTS.map((sc) => {
+      const allCodes = [sc.code, ...(sc.aliases ?? [])];
+      return {
+        id: sc.id,
+        group: sc.group,
+        label: sc.label,
+        detail: sc.detail,
+        tcode: sc.aliases && sc.aliases.length > 0 ? allCodes.join(" · ") : sc.code,
+        tcodeAliases: allCodes.map((c) => c.toLowerCase()),
+        keywords: `${allCodes.join(" ")} ${sc.label} ${sc.detail} ${sc.extraKeywords ?? ""}`.toLowerCase(),
+        showWhenEmpty: false,
+        run: () => navigateClean(sc.destination, sc.sessionHints),
       };
     });
 
     let itemEntries: CommandEntry[] = [];
+    let customerEntries: CommandEntry[] = [];
+    let quoteEntries: CommandEntry[] = [];
+    let salesOrderEntries: CommandEntry[] = [];
+    let workOrderEntries: CommandEntry[] = [];
+    let purchaseOrderEntries: CommandEntry[] = [];
+    let ecoEntries: CommandEntry[] = [];
     let invoiceEntries: CommandEntry[] = [];
     let proposalEntries: CommandEntry[] = [];
 
@@ -156,8 +560,8 @@ export function CommandPalette() {
           label: `${sku} · ${name}`,
           detail: `${kind} · ${baseUnit} · Cost ${stdCost} · Sell ${sellPrice}`,
           keywords: `${id} ${sku} ${name} ${kind} ${baseUnit} item part master`.toLowerCase(),
+          showWhenEmpty: true,
           run: () => {
-            navigate(itemDest);
             inspect({
               id,
               kind: "Master Item",
@@ -180,7 +584,317 @@ export function CommandPalette() {
                 },
               ],
             });
-            setCommandPaletteOpen(false);
+            navigateClean(itemDest, { "bomcad.master.kind": "items" });
+          },
+        };
+      });
+
+      const rawCustomers = Array.isArray(liveCustomersQuery.data?.items)
+        ? liveCustomersQuery.data.items
+        : [];
+      customerEntries = rawCustomers.map((entry) => {
+        const data = (entry.data ?? {}) as Record<string, unknown>;
+        const id = asStr(entry.id || data.id, "CUST");
+        const code = asStr(data.code, id);
+        const name = asStr(data.name, code);
+        const email = asStr(data.email, "");
+        const creditLimit = asStr(data.credit_limit, "—");
+        const creditHold = Boolean(data.credit_hold);
+        return {
+          id: `live-cust-${id}`,
+          group: "CUSTOMERS",
+          label: `${name}${code && code !== name ? ` (${code})` : ""}`,
+          detail: `${email ? `${email} · ` : ""}Credit Limit ${creditLimit}${creditHold ? " · Credit Hold" : ""}`,
+          keywords: `${id} ${code} ${name} ${email} customer account xd03`.toLowerCase(),
+          showWhenEmpty: false,
+          run: () => {
+            inspect({
+              id,
+              kind: "Customer",
+              area: "operations",
+              title: name,
+              subtitle: code,
+              status: { label: creditHold ? "Credit Hold" : "Active", tone: creditHold ? "red" : "green" },
+              version: entry.version,
+              deepLink: `bomcad://${activeTenant}/operations/sales/customers/${id}`,
+              sections: [
+                {
+                  title: "Customer Summary",
+                  items: [
+                    { label: "Customer ID", value: id, mono: true },
+                    { label: "Code", value: code, mono: true },
+                    { label: "Email", value: email || "—" },
+                    { label: "Credit Limit", value: creditLimit, mono: true },
+                  ],
+                },
+              ],
+            });
+            navigateClean("ops.sales", {
+              "bomcad.sales.tab": "customer360",
+              "bomcad.sales.focusCustomerId": id,
+            });
+          },
+        };
+      });
+
+      const rawQuotes = Array.isArray(liveQuotesQuery.data?.quotes)
+        ? liveQuotesQuery.data.quotes
+        : [];
+      quoteEntries = rawQuotes.map((q, idx) => {
+        const id = asStr(q.id, `QT-${idx + 1}`);
+        const title = asStr(q.title, id);
+        const customerId = asStr(q.customer_id, "");
+        const status = asStr(q.status, "draft");
+        const quoteDate = asStr(q.quote_date, "—");
+        return {
+          id: `live-quote-${id}`,
+          group: "QUOTES",
+          label: `${id} · ${title}`,
+          detail: `${customerId ? `${customerId} · ` : ""}${status} · ${quoteDate}`,
+          keywords: `${id} ${title} ${customerId} ${status} quote estimate cpq`.toLowerCase(),
+          showWhenEmpty: false,
+          run: () => {
+            inspect({
+              id,
+              kind: "Sales Quote",
+              area: "operations",
+              title,
+              subtitle: customerId || undefined,
+              status: {
+                label: status,
+                tone:
+                  status.toLowerCase() === "approved" || status.toLowerCase() === "converted"
+                    ? "green"
+                    : status.toLowerCase() === "declined"
+                      ? "red"
+                      : "teal",
+              },
+              deepLink: `bomcad://${activeTenant}/operations/sales/quotes/${id}`,
+              sections: [
+                {
+                  title: "Quote Details",
+                  items: [
+                    { label: "Quote ID", value: id, mono: true },
+                    { label: "Customer", value: customerId || "—", mono: true },
+                    { label: "Date", value: quoteDate, mono: true },
+                    { label: "Status", value: status },
+                  ],
+                },
+              ],
+            });
+            navigateClean("ops.sales", {
+              "bomcad.sales.tab": "quotes",
+              "bomcad.sales.focusQuoteId": id,
+            });
+          },
+        };
+      });
+
+      const rawSalesOrders = Array.isArray(liveSalesOrdersQuery.data?.items)
+        ? liveSalesOrdersQuery.data.items
+        : [];
+      salesOrderEntries = rawSalesOrders.map((entry) => {
+        const data = (entry.data ?? {}) as Record<string, unknown>;
+        const id = asStr(entry.id || data.id, "SO");
+        const customerId = asStr(data.customer_id, "Customer");
+        const customerPo = asStr(data.customer_po, "");
+        const status = asStr(data.status, "confirmed");
+        const plantId = asStr(data.plant_id, "—");
+        const requestedDate = asStr(data.requested_date ?? data.order_date, "—");
+        return {
+          id: `live-so-${id}`,
+          group: "SALES ORDERS",
+          label: `${id} · ${customerId}${customerPo ? ` (PO ${customerPo})` : ""}`,
+          detail: `${status} · Plant ${plantId} · Req ${requestedDate}`,
+          keywords: `${id} ${customerId} ${customerPo} ${status} ${plantId} sales order so va01 va02`.toLowerCase(),
+          showWhenEmpty: false,
+          run: () => {
+            inspect({
+              id,
+              kind: "Sales Order",
+              area: "operations",
+              title: `${id} — ${customerId}`,
+              subtitle: customerPo ? `Customer PO ${customerPo}` : undefined,
+              status: {
+                label: status,
+                tone:
+                  status.toLowerCase() === "shipped" || status.toLowerCase() === "closed"
+                    ? "green"
+                    : status.toLowerCase() === "cancelled"
+                      ? "red"
+                      : "blue",
+              },
+              version: entry.version,
+              deepLink: `bomcad://${activeTenant}/operations/sales/orders/${id}`,
+              sections: [
+                {
+                  title: "Sales Order",
+                  items: [
+                    { label: "Order ID", value: id, mono: true },
+                    { label: "Customer", value: customerId, mono: true },
+                    { label: "Plant", value: plantId, mono: true },
+                    { label: "Requested Date", value: requestedDate, mono: true },
+                  ],
+                },
+              ],
+            });
+            navigateClean("ops.sales", {
+              "bomcad.sales.tab": "orders",
+              "bomcad.sales.focusOrderId": id,
+            });
+          },
+        };
+      });
+
+      const rawWorkOrders = Array.isArray(liveWorkOrdersQuery.data?.work_orders)
+        ? liveWorkOrdersQuery.data.work_orders
+        : [];
+      workOrderEntries = rawWorkOrders.map((wo, idx) => {
+        const id = asStr(wo.id ?? wo.work_order_id, `WO-${idx + 1}`);
+        const itemId = asStr(wo.item_id ?? wo.part_id, "Part");
+        const status = asStr(wo.status, "planned");
+        const qtyOrdered = asStr(wo.qty_ordered ?? wo.planned_qty, "—");
+        const dueDate = asStr(wo.due_date ?? wo.planned_due, "—");
+        const plantId = asStr(wo.plant_id ?? wo.plant, "—");
+        return {
+          id: `live-wo-${id}`,
+          group: "WORK ORDERS",
+          label: `${id} · ${itemId}`,
+          detail: `${status} · Qty ${qtyOrdered} · Due ${dueDate} · Plant ${plantId}`,
+          keywords: `${id} ${itemId} ${status} ${plantId} work order wo co01 co02 shop floor`.toLowerCase(),
+          showWhenEmpty: false,
+          run: () => {
+            inspect({
+              id,
+              kind: "Work Order",
+              area: "operations",
+              title: `${id} — ${itemId}`,
+              status: {
+                label: status,
+                tone:
+                  status.toLowerCase() === "completed" || status.toLowerCase() === "closed"
+                    ? "green"
+                    : status.toLowerCase() === "on_hold" || status.toLowerCase() === "cancelled"
+                      ? "red"
+                      : "blue",
+              },
+              deepLink: `bomcad://${activeTenant}/operations/mes/work-orders/${id}`,
+              sections: [
+                {
+                  title: "Work Order",
+                  items: [
+                    { label: "Work Order", value: id, mono: true },
+                    { label: "Part", value: itemId, mono: true },
+                    { label: "Quantity", value: qtyOrdered, mono: true },
+                    { label: "Due Date", value: dueDate, mono: true },
+                  ],
+                },
+              ],
+            });
+            navigateClean("ops.mes", { "bomcad.mes.focusWorkOrderId": id });
+          },
+        };
+      });
+
+      const rawPurchaseOrders = Array.isArray(livePurchaseOrdersQuery.data?.items)
+        ? livePurchaseOrdersQuery.data.items
+        : [];
+      purchaseOrderEntries = rawPurchaseOrders.map((entry) => {
+        const data = (entry.data ?? {}) as Record<string, unknown>;
+        const id = asStr(entry.id || data.id, "PO");
+        const vendorId = asStr(data.vendor_id, "Vendor");
+        const status = asStr(data.status, "draft");
+        const expectedDate = asStr(data.vendor_confirmed_date ?? data.expected_date ?? data.order_date, "—");
+        const plantId = asStr(data.plant_id, "—");
+        return {
+          id: `live-po-${id}`,
+          group: "PURCHASE ORDERS",
+          label: `${id} · ${vendorId}`,
+          detail: `${status} · Plant ${plantId} · Expected ${expectedDate}`,
+          keywords: `${id} ${vendorId} ${status} ${plantId} purchase order po me21n vendor`.toLowerCase(),
+          showWhenEmpty: false,
+          run: () => {
+            inspect({
+              id,
+              kind: "Purchase Order",
+              area: "operations",
+              title: `${id} — ${vendorId}`,
+              status: {
+                label: status,
+                tone:
+                  status.toLowerCase() === "received" || status.toLowerCase() === "closed"
+                    ? "green"
+                    : status.toLowerCase() === "cancelled"
+                      ? "red"
+                      : "teal",
+              },
+              version: entry.version,
+              deepLink: `bomcad://${activeTenant}/operations/inventory/purchase-orders/${id}`,
+              sections: [
+                {
+                  title: "Purchase Order",
+                  items: [
+                    { label: "PO Number", value: id, mono: true },
+                    { label: "Vendor", value: vendorId, mono: true },
+                    { label: "Plant", value: plantId, mono: true },
+                    { label: "Expected Date", value: expectedDate, mono: true },
+                  ],
+                },
+              ],
+            });
+            navigateClean("ops.inventory", {
+              "bomcad.inventory.tab": "purchasing",
+              "bomcad.inventory.focusPoId": id,
+            });
+          },
+        };
+      });
+
+      const rawEcos = Array.isArray(liveEcosQuery.data?.ecos) ? liveEcosQuery.data.ecos : [];
+      ecoEntries = rawEcos.map((eco) => {
+        const id = asStr(eco.eco_id, "ECO");
+        const title = asStr(eco.title, id);
+        const partId = asStr(eco.part_id, "");
+        const fromRev = asStr(eco.from_rev, "");
+        const toRev = asStr(eco.to_rev, "");
+        const status = asStr(eco.status, "draft");
+        return {
+          id: `live-eco-${id}`,
+          group: "ENGINEERING · ECO",
+          label: `${id} · ${title}`,
+          detail: `${partId} · Rev ${fromRev} → ${toRev} · ${status}`,
+          keywords: `${id} ${title} ${partId} ${fromRev} ${toRev} ${status} eco ecm cc01 change order`.toLowerCase(),
+          showWhenEmpty: false,
+          run: () => {
+            inspect({
+              id,
+              kind: "Engineering Change Order",
+              area: "engineering",
+              title,
+              subtitle: `${partId} (${fromRev} → ${toRev})`,
+              status: {
+                label: status,
+                tone:
+                  status.toLowerCase() === "implemented" || status.toLowerCase() === "approved"
+                    ? "green"
+                    : status.toLowerCase() === "rejected"
+                      ? "red"
+                      : "orange",
+              },
+              deepLink: `bomcad://${activeTenant}/engineering/eco/${id}`,
+              sections: [
+                {
+                  title: "Change Summary",
+                  items: [
+                    { label: "ECO Number", value: id, mono: true },
+                    { label: "Part", value: partId, mono: true },
+                    { label: "Revision", value: `${fromRev} → ${toRev}`, mono: true },
+                    { label: "Status", value: status },
+                  ],
+                },
+              ],
+            });
+            navigateClean("eng.eco", { "bomcad.eco.focusEcoId": id });
           },
         };
       });
@@ -203,9 +917,9 @@ export function CommandPalette() {
           group: "BOOKS · INVOICES",
           label: `${id} · ${customer}`,
           detail: `$${total} · ${status}`,
-          keywords: `${id} ${customer} ${status} ${total} invoice ar`.toLowerCase(),
+          keywords: `${id} ${customer} ${status} ${total} invoice ar fbl5n`.toLowerCase(),
+          showWhenEmpty: true,
           run: () => {
-            navigate("books.money-in");
             inspect({
               id,
               kind: "Customer Invoice",
@@ -232,7 +946,7 @@ export function CommandPalette() {
                 },
               ],
             });
-            setCommandPaletteOpen(false);
+            navigateClean("books.money-in");
           },
         };
       });
@@ -251,9 +965,9 @@ export function CommandPalette() {
           group: "PENDING REVIEW",
           label: `${id} · ${title}`,
           detail: `${status} · ${kind} · by ${proposedBy}`,
-          keywords: `${id} ${title} ${kind} ${status} ${proposedBy} proposal review`.toLowerCase(),
+          keywords: `${id} ${title} ${kind} ${status} ${proposedBy} proposal review approval`.toLowerCase(),
+          showWhenEmpty: true,
           run: () => {
-            navigate("ops.review");
             inspect({
               id,
               kind: "Proposal",
@@ -280,7 +994,7 @@ export function CommandPalette() {
                 },
               ],
             });
-            setCommandPaletteOpen(false);
+            navigateClean("ops.review");
           },
         };
       });
@@ -292,8 +1006,8 @@ export function CommandPalette() {
         label: `${p.id} · ${p.name}`,
         detail: `${p.material} · Rev ${p.revision} · Stock ${p.stockOnHand}`,
         keywords: `${p.id} ${p.name} ${p.material} ${p.heatLot}`.toLowerCase(),
+        showWhenEmpty: true,
         run: () => {
-          navigate("eng.parts");
           inspect({
             id: p.id,
             kind: "CAD Part",
@@ -315,7 +1029,7 @@ export function CommandPalette() {
               },
             ],
           });
-          setCommandPaletteOpen(false);
+          navigateClean("eng.parts");
         },
       }));
 
@@ -325,8 +1039,8 @@ export function CommandPalette() {
         label: `${inv.id} · ${inv.customer}`,
         detail: `$${inv.total} · ${inv.status}`,
         keywords: `${inv.id} ${inv.customer} ${inv.status} invoice`.toLowerCase(),
+        showWhenEmpty: true,
         run: () => {
-          navigate("books.money-in");
           inspect({
             id: inv.id,
             kind: inv.status === "Credit Memo" ? "Credit Memo" : "Customer Invoice",
@@ -348,7 +1062,7 @@ export function CommandPalette() {
               },
             ],
           });
-          setCommandPaletteOpen(false);
+          navigateClean("books.money-in");
         },
       }));
 
@@ -358,10 +1072,8 @@ export function CommandPalette() {
         label: `${prop.id} · ${prop.title}`,
         detail: `${prop.status} · ${prop.impactValue}`,
         keywords: `${prop.id} ${prop.title} ${prop.kind} proposal review`.toLowerCase(),
-        run: () => {
-          navigate("ops.review");
-          setCommandPaletteOpen(false);
-        },
+        showWhenEmpty: true,
+        run: () => navigateClean("ops.review"),
       }));
     }
 
@@ -372,6 +1084,7 @@ export function CommandPalette() {
         label: "Create New Company",
         detail: "Start a new company workspace with industry starter accounts",
         keywords: "create company tenant new workspace schedule f farm cnc smb",
+        showWhenEmpty: true,
         run: () => {
           setCommandPaletteOpen(false);
           setCreateTenantOpen(true);
@@ -383,6 +1096,7 @@ export function CommandPalette() {
         label: "Connect AI Agent (MCP)",
         detail: "Create a draft-only agent token and copy MCP commands for Claude Code, Codex, Antigravity, or OpenCode",
         keywords: "connect ai agent mcp claude codex antigravity opencode token approvals",
+        showWhenEmpty: true,
         run: () => {
           setCommandPaletteOpen(false);
           setAgentConnectOpen(true);
@@ -393,11 +1107,12 @@ export function CommandPalette() {
             {
               id: "act-toggle-workspaces",
               group: "ACTIONS",
-              label: showAllWorkspaces ? "Hide Extra Modules" : "More Modules",
+              label: showAllWorkspaces ? "Hide Extra Modules" : "Show All Modules",
               detail: showAllWorkspaces
                 ? `Return to modules tailored for ${profileConfig.shortLabel}`
                 : "Reveal CAD, CNC, MRP planning, shop floor, and quality modules",
               keywords: "more modules show all workspaces hide extra advanced manufacturing cad cnc",
+              showWhenEmpty: true,
               run: () => {
                 setShowAllWorkspaces(!showAllWorkspaces);
                 setCommandPaletteOpen(false);
@@ -409,8 +1124,9 @@ export function CommandPalette() {
         id: "act-theme",
         group: "ACTIONS",
         label: `Switch to ${theme === "light" ? "Dark" : "Light"} Theme`,
-        detail: "Toggle Bomcad Studio Light / Dark appearance",
+        detail: "Toggle Light / Dark appearance",
         keywords: "theme dark light mode appearance",
+        showWhenEmpty: true,
         run: () => {
           setTheme(theme === "light" ? "dark" : "light");
           setCommandPaletteOpen(false);
@@ -422,6 +1138,7 @@ export function CommandPalette() {
         label: `Switch to ${density === "comfortable" ? "Dense" : "Comfortable"} Density`,
         detail: "Adjust table row cadence and spacing",
         keywords: "density dense comfortable compact",
+        showWhenEmpty: true,
         run: () => {
           setDensity(density === "comfortable" ? "dense" : "comfortable");
           setCommandPaletteOpen(false);
@@ -433,6 +1150,7 @@ export function CommandPalette() {
         label: "Toggle Right-Side Properties Inspector (⌥⌘I)",
         detail: "Show or hide structured metadata panel",
         keywords: "inspector properties details panel",
+        showWhenEmpty: true,
         run: () => {
           setInspectorOpen((v) => !v);
           setCommandPaletteOpen(false);
@@ -440,18 +1158,42 @@ export function CommandPalette() {
       },
     ];
 
-    return [...destEntries, ...actions, ...itemEntries, ...invoiceEntries, ...proposalEntries];
+    return [
+      ...destEntries,
+      ...tcodeEntries,
+      ...actions,
+      ...salesOrderEntries,
+      ...customerEntries,
+      ...quoteEntries,
+      ...workOrderEntries,
+      ...purchaseOrderEntries,
+      ...ecoEntries,
+      ...itemEntries,
+      ...invoiceEntries,
+      ...proposalEntries,
+    ];
   }, [
     activeTenant,
     activeTenantProfile,
+    baseProfileConfig.hiddenByDefaultRoutes.length,
     density,
     hanaMeta.active,
     inspect,
     isLiveServerConnected,
+    liveCustomersQuery.data,
+    liveEcosQuery.data,
     liveInvoicesQuery.data,
     liveItemsQuery.data,
     liveProposalsQuery.data,
-    navigate,
+    livePurchaseOrdersQuery.data,
+    liveQuotesQuery.data,
+    liveSalesOrdersQuery.data,
+    liveWorkOrdersQuery.data,
+    navigateClean,
+    profileConfig.defaultArea,
+    profileConfig.primaryDestinationsByArea.engineering,
+    profileConfig.recommendedRoutes,
+    profileConfig.shortLabel,
     setAgentConnectOpen,
     setCommandPaletteOpen,
     setCreateTenantOpen,
@@ -465,8 +1207,28 @@ export function CommandPalette() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return entries.slice(0, 14);
-    return entries.filter((e) => e.keywords.includes(q)).slice(0, 18);
+    if (!q) {
+      return entries.filter((e) => e.showWhenEmpty !== false).slice(0, 14);
+    }
+    const terms = q.split(/\s+/).filter(Boolean);
+    const scored: Array<{ entry: CommandEntry; score: number }> = [];
+    for (const entry of entries) {
+      if (!terms.every((t) => entry.keywords.includes(t))) continue;
+      let score = 0;
+      if (entry.tcodeAliases?.some((code) => code === q)) {
+        score += 100;
+      } else if (entry.tcodeAliases?.some((code) => code.startsWith(q))) {
+        score += 75;
+      }
+      const lowerLabel = entry.label.toLowerCase();
+      if (lowerLabel === q) score += 80;
+      else if (lowerLabel.startsWith(q)) score += 50;
+      else if (lowerLabel.includes(q)) score += 25;
+      if (entry.id.startsWith("live-")) score += 15;
+      scored.push({ entry, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 18).map((s) => s.entry);
   }, [entries, query]);
 
   useEffect(() => {
@@ -523,8 +1285,8 @@ export function CommandPalette() {
             }}
             placeholder={
               isLiveServerConnected
-                ? `Search ${activeTenant} views, items, invoices, proposals, or actions…`
-                : "Search real views, parts, invoices, proposals, or UI actions…"
+                ? `Search ${activeTenant} views, shortcuts (VA01, MD04, CC01), orders, customers, POs, or ECOs…`
+                : "Search views, shortcuts (VA01, MD04, CC01), parts, invoices, or actions…"
             }
             style={{
               border: "none",
@@ -557,7 +1319,17 @@ export function CommandPalette() {
                 onClick={item.run}
               >
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{item.label}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {item.tcode && (
+                      <span
+                        className="badge badge-blue mono"
+                        style={{ fontSize: "10px", padding: "1px 5px", flexShrink: 0 }}
+                      >
+                        {item.tcode}
+                      </span>
+                    )}
+                    <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{item.label}</span>
+                  </div>
                   <div
                     style={{
                       fontSize: "var(--text-xs)",

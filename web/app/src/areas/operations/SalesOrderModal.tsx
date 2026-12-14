@@ -1,16 +1,18 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Copy, Plus, Save, ShoppingCart, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Box, CheckCircle2, Copy, Plus, Save, ShoppingCart, Tag, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import type {
   CustomerRecord,
   ItemRecord,
+  PlantMrpSettings,
   PlantRecord,
   PostalAddress,
   SalesOrderLineRecord,
   SalesOrderRecord,
   SalesOrderStatus,
+  SalesPriceLookupResponse,
 } from "../../types/domain";
 
 export interface SalesOrderPartners {
@@ -18,9 +20,20 @@ export interface SalesOrderPartners {
   ship_to_name?: string;
   bill_to_name?: string;
   payer_name?: string;
+  ship_to_customer_id?: string;
+  bill_to_customer_id?: string;
+  payer_customer_id?: string;
 }
 
-export interface ExtendedSalesOrderRecord extends SalesOrderRecord {
+export interface ExtendedSalesOrderLineRecord extends SalesOrderLineRecord {
+  configuration_json?: Record<string, unknown> | null;
+  configured_sku?: string | null;
+  configured_file_id?: string | null;
+  is_configured_mto?: boolean;
+}
+
+export interface ExtendedSalesOrderRecord extends Omit<SalesOrderRecord, "lines"> {
+  lines: ExtendedSalesOrderLineRecord[];
   partners?: SalesOrderPartners | null;
 }
 
@@ -28,6 +41,15 @@ export interface ExtendedCustomerRecord extends CustomerRecord {
   credit_hold?: boolean;
   delivery_block?: string | null;
   billing_block?: string | null;
+}
+
+export interface ExtendedPlantMrpSettings extends PlantMrpSettings {
+  material_status?: string | null;
+}
+
+export interface ExtendedItemRecord extends Omit<ItemRecord, "plant_mrp"> {
+  material_status?: string | null;
+  plant_mrp?: Record<string, ExtendedPlantMrpSettings>;
 }
 
 export interface SalesOrderPrefill {
@@ -41,6 +63,10 @@ export interface SalesOrderPrefill {
     qty_ordered: string;
     unit?: string;
     unit_price: string;
+    configuration_json?: Record<string, unknown> | null;
+    configured_sku?: string | null;
+    configured_file_id?: string | null;
+    is_configured_mto?: boolean;
   }>;
 }
 
@@ -70,6 +96,10 @@ interface DraftLine {
   unit: string;
   unit_price: string;
   customMode: boolean;
+  configuration_json?: Record<string, unknown> | null;
+  configured_sku?: string | null;
+  configured_file_id?: string | null;
+  is_configured_mto?: boolean;
 }
 
 interface DraftAddress {
@@ -128,6 +158,55 @@ export function normalizeOrderUnit(raw?: string | null): string {
     return cleaned;
   }
   return "ea";
+}
+
+export function isBlockingMaterialStatus(raw?: string | null): boolean {
+  const norm = (raw ?? "").trim().toLowerCase();
+  if (!norm) return false;
+  if (
+    [
+      "01",
+      "02",
+      "04",
+      "blocked",
+      "hold",
+      "blocked_for_sales",
+      "blocked_all",
+      "discontinued",
+      "obsolete",
+      "prototype",
+      "z1",
+      "z2",
+      "z4",
+    ].includes(norm)
+  ) {
+    return true;
+  }
+  return (
+    norm.includes("block") ||
+    norm.includes("hold") ||
+    norm.includes("obsolete") ||
+    norm.includes("discont")
+  );
+}
+
+export function resolveItemMmstaStatus(
+  item: ExtendedItemRecord | null | undefined,
+  plantId: string,
+): { code: string | null; blocked: boolean; discontinuedDate?: string } {
+  if (!item) return { code: null, blocked: false };
+  const plantCfg = item.plant_mrp?.[plantId];
+  const plantMmsta = plantCfg?.material_status?.trim() || null;
+  const globalMmsta = item.material_status?.trim() || null;
+  const code = plantMmsta || globalMmsta;
+  const today = todayIsoDate();
+  const discDate = plantCfg?.discontinuation_date;
+  const isDiscontinued = Boolean(discDate && discDate <= today);
+  return {
+    code,
+    blocked: isBlockingMaterialStatus(code) || isDiscontinued,
+    discontinuedDate: isDiscontinued ? discDate : undefined,
+  };
 }
 
 function toDraftAddress(addr?: PostalAddress | null): DraftAddress {
@@ -209,6 +288,9 @@ export function SalesOrderModal({
   const [shipToName, setShipToName] = useState("");
   const [billToName, setBillToName] = useState("");
   const [payerName, setPayerName] = useState("");
+  const [shipToCustomerId, setShipToCustomerId] = useState("");
+  const [billToCustomerId, setBillToCustomerId] = useState("");
+  const [payerCustomerId, setPayerCustomerId] = useState("");
 
   const [billTo, setBillTo] = useState<DraftAddress>(() => toDraftAddress(null));
   const [shipTo, setShipTo] = useState<DraftAddress>(() => toDraftAddress(null));
@@ -217,24 +299,91 @@ export function SalesOrderModal({
   const [billingBlock, setBillingBlock] = useState("");
 
   const [lines, setLines] = useState<DraftLine[]>([makeBlankLine(10)]);
+  const [linePriceLookups, setLinePriceLookups] = useState<Record<string, SalesPriceLookupResponse>>({});
   const [saving, setSaving] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const initSessionRef = useRef<string | null>(null);
+  const lookupSeqRef = useRef<Record<string, number>>({});
+
+  const findCustomer = useCallback(
+    (cid: string) =>
+      customers.find(
+        (c) => c.id === cid || c.data.id === cid || c.data.code === cid,
+      )?.data ?? null,
+    [customers],
+  );
 
   const selectedCustomerObj = useMemo(
-    () =>
-      customers.find(
-        (c) =>
-          c.id === customerId ||
-          c.data.id === customerId ||
-          c.data.code === customerId,
-      )?.data ?? null,
-    [customers, customerId],
+    () => findCustomer(customerId),
+    [findCustomer, customerId],
+  );
+
+  const selectedPayerObj = useMemo(
+    () => (payerCustomerId ? findCustomer(payerCustomerId) : selectedCustomerObj),
+    [findCustomer, payerCustomerId, selectedCustomerObj],
+  );
+
+  const itemByKey = useMemo(() => {
+    const map = new Map<string, ExtendedItemRecord>();
+    for (const it of items) {
+      const ext = it.data as ExtendedItemRecord;
+      map.set(it.id, ext);
+      if (ext.id) map.set(ext.id, ext);
+      if (ext.sku) map.set(ext.sku, ext);
+    }
+    return map;
+  }, [items]);
+
+  const lookupLinePrice = useCallback(
+    async (
+      lineKey: string,
+      partCode: string,
+      qtyStr: string,
+      custId: string,
+      proposedPriceStr?: string,
+      autoApplyNetPrice = false,
+    ) => {
+      const cleanPart = partCode.trim();
+      const qtyNum = parseDecimal(qtyStr);
+      if (!isLiveServerConnected || !cleanPart || qtyNum <= 0) return;
+
+      const seq = (lookupSeqRef.current[lineKey] ?? 0) + 1;
+      lookupSeqRef.current[lineKey] = seq;
+
+      try {
+        const res = await bomcadApi.lookupSalesPrice(tenant, {
+          company,
+          customer_id: custId.trim() || undefined,
+          part_id: cleanPart,
+          qty: qtyNum,
+          proposed_unit_price:
+            proposedPriceStr !== undefined && !autoApplyNetPrice && proposedPriceStr.trim() !== ""
+              ? parseDecimal(proposedPriceStr).toFixed(2)
+              : undefined,
+        });
+        if (lookupSeqRef.current[lineKey] !== seq) return;
+        setLinePriceLookups((prev) => ({ ...prev, [lineKey]: res }));
+        if (autoApplyNetPrice && parseDecimal(res.net_unit_price) > 0) {
+          setLines((prev) =>
+            prev.map((row) =>
+              row.key === lineKey
+                ? { ...row, unit_price: parseDecimal(res.net_unit_price).toFixed(2) }
+                : row,
+            ),
+          );
+        }
+      } catch {
+        // Part may be custom/uncataloged — ignore price lookup failure gracefully.
+      }
+    },
+    [company, isLiveServerConnected, tenant],
   );
 
   const applyCustomerDefaults = (cust: ExtendedCustomerRecord) => {
     setCustomerId(cust.id);
-    setPaymentTermsDays(String(cust.payment_terms_days && cust.payment_terms_days > 0 ? cust.payment_terms_days : 30));
+    setPaymentTermsDays(
+      String(cust.payment_terms_days && cust.payment_terms_days > 0 ? cust.payment_terms_days : 30),
+    );
     const billing = cust.billing_address ?? cust.shipping_address ?? null;
     const shipping = cust.shipping_address ?? cust.billing_address ?? null;
     setBillTo(toDraftAddress(billing));
@@ -243,6 +392,9 @@ export function SalesOrderModal({
     setShipToName(cust.name);
     setBillToName(cust.name);
     setPayerName(cust.name);
+    setShipToCustomerId(cust.id);
+    setBillToCustomerId(cust.id);
+    setPayerCustomerId(cust.id);
   };
 
   useEffect(() => {
@@ -253,13 +405,14 @@ export function SalesOrderModal({
     const sessionKey = editingOrder
       ? `edit:${editingOrder.id}:${editingOrder.version}`
       : prefill
-        ? `prefill:${prefill.lines.map((l) => l.item_id).join(",")}`
+        ? `prefill:${prefill.customerId ?? ""}:${prefill.lines.map((l) => l.item_id).join(",")}`
         : "create";
     if (initSessionRef.current === sessionKey) {
       return;
     }
     initSessionRef.current = sessionKey;
     setValidationError(null);
+    setLinePriceLookups({});
 
     if (editingOrder) {
       const ord = editingOrder.data;
@@ -278,11 +431,14 @@ export function SalesOrderModal({
       setShipToName(ord.partners?.ship_to_name ?? fallbackName);
       setBillToName(ord.partners?.bill_to_name ?? fallbackName);
       setPayerName(ord.partners?.payer_name ?? fallbackName);
+      setShipToCustomerId(ord.partners?.ship_to_customer_id ?? ord.customer_id);
+      setBillToCustomerId(ord.partners?.bill_to_customer_id ?? ord.customer_id);
+      setPayerCustomerId(ord.partners?.payer_customer_id ?? ord.customer_id);
       setBillTo(toDraftAddress(ord.bill_to ?? matchedCust?.billing_address));
       setShipTo(toDraftAddress(ord.ship_to ?? matchedCust?.shipping_address));
       setDeliveryBlock(ord.delivery_block ?? "");
       setBillingBlock(ord.billing_block ?? "");
-      setLines(
+      const hydrated =
         (ord.lines ?? []).length > 0
           ? ord.lines.map((l, idx) => {
               const catalogMatch = items.some((it) => it.id === l.item_id || it.data.sku === l.item_id);
@@ -296,14 +452,25 @@ export function SalesOrderModal({
                 unit: normalizeOrderUnit(l.unit),
                 unit_price: String(l.unit_price ?? "0.00"),
                 customMode: !catalogMatch,
+                configuration_json: l.configuration_json ?? null,
+                configured_sku: l.configured_sku ?? null,
+                configured_file_id: l.configured_file_id ?? null,
+                is_configured_mto: Boolean(l.is_configured_mto),
               };
             })
-          : [makeBlankLine(10)],
-      );
+          : [makeBlankLine(10)];
+      setLines(hydrated);
+      if (isLiveServerConnected) {
+        for (const row of hydrated) {
+          if (row.item_id && !row.is_configured_mto) {
+            void lookupLinePrice(row.key, row.item_id, row.qty_ordered, ord.customer_id, row.unit_price, false);
+          }
+        }
+      }
       return;
     }
 
-    // Creating a new Sales Order (optionally with prefill from 3D Configurator)
+    // Creating a new Sales Order (optionally with prefill from 3D Configurator or Customer 360)
     const today = todayIsoDate();
     const year = today.slice(0, 4);
     const nextNum = 1001 + existingOrderCount;
@@ -332,6 +499,9 @@ export function SalesOrderModal({
       setShipToName("");
       setBillToName("");
       setPayerName("");
+      setShipToCustomerId("");
+      setBillToCustomerId("");
+      setPayerCustomerId("");
     }
 
     if (prefill && prefill.lines.length > 0) {
@@ -345,13 +515,19 @@ export function SalesOrderModal({
           qty_shipped: "0",
           unit: normalizeOrderUnit(l.unit),
           unit_price: l.unit_price,
-          customMode: !items.some((it) => it.id === l.item_id || it.data.sku === l.item_id),
+          customMode:
+            Boolean(l.is_configured_mto) ||
+            !items.some((it) => it.id === l.item_id || it.data.sku === l.item_id),
+          configuration_json: l.configuration_json ?? null,
+          configured_sku: l.configured_sku ?? null,
+          configured_file_id: l.configured_file_id ?? null,
+          is_configured_mto: Boolean(l.is_configured_mto),
         })),
       );
     } else {
       setLines([makeBlankLine(10)]);
     }
-  }, [open, editingOrder, prefill, customers, items, defaultPlantId, existingOrderCount]);
+  }, [open, editingOrder, prefill, customers, items, defaultPlantId, existingOrderCount, isLiveServerConnected, lookupLinePrice]);
 
   const grandTotal = useMemo(
     () =>
@@ -362,7 +538,29 @@ export function SalesOrderModal({
     [lines],
   );
 
+  // Detect any line with a blocking MARC.MMSTA status at selected plant
+  const blockedMaterialLines = useMemo(() => {
+    const flagged: Array<{ lineNo: number; itemId: string; code: string }> = [];
+    for (const l of lines) {
+      if (!l.item_id.trim() || l.is_configured_mto) continue;
+      const itemObj = itemByKey.get(l.item_id.trim());
+      const st = resolveItemMmstaStatus(itemObj, plantId);
+      if (st.blocked) {
+        flagged.push({
+          lineNo: l.line_no,
+          itemId: l.item_id.trim(),
+          code: st.code || (st.discontinuedDate ? `Discontinued ${st.discontinuedDate}` : "Blocked"),
+        });
+      }
+    }
+    return flagged;
+  }, [lines, itemByKey, plantId]);
+
   const handleSelectCatalogItem = (lineKey: string, selectedVal: string) => {
+    const targetLine = lines.find((l) => l.key === lineKey);
+    const qtyForLookup = targetLine?.qty_ordered ?? "1";
+    let nextPartId = selectedVal;
+
     setLines((prev) =>
       prev.map((l) => {
         if (l.key !== lineKey) return l;
@@ -373,10 +571,11 @@ export function SalesOrderModal({
         if (!found) {
           return { ...l, item_id: selectedVal };
         }
+        nextPartId = found.data.id || found.id;
         return {
           ...l,
           customMode: false,
-          item_id: found.data.id || found.id,
+          item_id: nextPartId,
           description: found.data.name || found.data.description || found.data.sku || found.id,
           unit: normalizeOrderUnit(found.data.base_unit),
           unit_price:
@@ -386,10 +585,26 @@ export function SalesOrderModal({
         };
       }),
     );
+
+    if (selectedVal && selectedVal !== "__custom__" && isLiveServerConnected) {
+      void lookupLinePrice(lineKey, nextPartId, qtyForLookup, customerId, undefined, true);
+    }
   };
 
   const handleUpdateLine = (lineKey: string, patch: Partial<DraftLine>) => {
+    const current = lines.find((l) => l.key === lineKey);
     setLines((prev) => prev.map((l) => (l.key === lineKey ? { ...l, ...patch } : l)));
+
+    if (!current || !isLiveServerConnected || current.is_configured_mto) return;
+    const nextItemId = (patch.item_id ?? current.item_id).trim();
+    const nextQty = patch.qty_ordered ?? current.qty_ordered;
+    const nextPrice = patch.unit_price ?? current.unit_price;
+
+    if (patch.qty_ordered !== undefined && nextItemId) {
+      void lookupLinePrice(lineKey, nextItemId, nextQty, customerId, nextPrice, !isEdit);
+    } else if (patch.unit_price !== undefined && nextItemId) {
+      void lookupLinePrice(lineKey, nextItemId, nextQty, customerId, nextPrice, false);
+    }
   };
 
   const handleAddLine = () => {
@@ -400,6 +615,24 @@ export function SalesOrderModal({
 
   const handleRemoveLine = (lineKey: string) => {
     setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== lineKey) : prev));
+  };
+
+  const handleCustomerChanged = (val: string) => {
+    if (val === "__custom__") {
+      setCustomerId("");
+      return;
+    }
+    const found = customers.find((c) => c.id === val)?.data;
+    if (found) {
+      applyCustomerDefaults(found);
+      if (isLiveServerConnected) {
+        for (const l of lines) {
+          if (l.item_id.trim() && !l.is_configured_mto) {
+            void lookupLinePrice(l.key, l.item_id, l.qty_ordered, found.id, l.unit_price, !isEdit);
+          }
+        }
+      }
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -419,7 +652,7 @@ export function SalesOrderModal({
       return;
     }
 
-    const validLines: SalesOrderLineRecord[] = [];
+    const validLines: ExtendedSalesOrderLineRecord[] = [];
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       const qtyNum = parseDecimal(l.qty_ordered);
@@ -447,16 +680,29 @@ export function SalesOrderModal({
         unit: normalizeOrderUnit(l.unit),
         unit_price: priceNum.toFixed(2),
         requested_date: requestedDate || undefined,
+        ...(l.configuration_json ? { configuration_json: l.configuration_json } : {}),
+        ...(l.configured_sku ? { configured_sku: l.configured_sku } : {}),
+        ...(l.configured_file_id ? { configured_file_id: l.configured_file_id } : {}),
+        ...(l.is_configured_mto ? { is_configured_mto: true } : {}),
       });
     }
 
     const partners: SalesOrderPartners | undefined =
-      soldToName.trim() || shipToName.trim() || billToName.trim() || payerName.trim()
+      soldToName.trim() ||
+      shipToName.trim() ||
+      billToName.trim() ||
+      payerName.trim() ||
+      shipToCustomerId.trim() ||
+      billToCustomerId.trim() ||
+      payerCustomerId.trim()
         ? {
             sold_to: soldToName.trim() || undefined,
             ship_to_name: shipToName.trim() || undefined,
             bill_to_name: billToName.trim() || undefined,
             payer_name: payerName.trim() || undefined,
+            ship_to_customer_id: shipToCustomerId.trim() || undefined,
+            bill_to_customer_id: billToCustomerId.trim() || undefined,
+            payer_customer_id: payerCustomerId.trim() || undefined,
           }
         : undefined;
 
@@ -527,8 +773,8 @@ export function SalesOrderModal({
       title={isEdit ? `Edit Sales Order ${editingOrder?.id}` : "New Sales Order"}
       subtitle={
         isEdit
-          ? "Update line items, requested ship date, partner addresses, or holds."
-          : "Enter customer, line items, delivery details, and any initial holds."
+          ? "Update line items, tiered pricing, requested ship date, 4-party partners, or holds."
+          : "Select customer, line items with automatic price-list lookup, 4-party partners, and delivery details."
       }
       footer={
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 12 }}>
@@ -590,27 +836,20 @@ export function SalesOrderModal({
           </div>
 
           <div className="field">
-            <label htmlFor="so-modal-customer">Customer</label>
+            <label htmlFor="so-modal-customer">Customer (Sold-To)</label>
             {customers.length > 0 ? (
               <select
                 id="so-modal-customer"
                 data-testid="so-modal-customer-select"
                 className="select"
                 value={selectedCustomerObj ? selectedCustomerObj.id : "__custom__"}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === "__custom__") {
-                    setCustomerId("");
-                    return;
-                  }
-                  const found = customers.find((c) => c.id === val)?.data;
-                  if (found) applyCustomerDefaults(found);
-                }}
+                onChange={(e) => handleCustomerChanged(e.target.value)}
               >
                 <option value="">Select a customer…</option>
                 {customers.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.data.name} ({c.data.code || c.id})
+                    {c.data.customer_tier ? ` · ${c.data.customer_tier}` : ""}
                   </option>
                 ))}
                 {!selectedCustomerObj && customerId && (
@@ -728,36 +967,60 @@ export function SalesOrderModal({
           </div>
         </div>
 
-        {/* Account-level credit/block heads up when selecting a held customer */}
-        {selectedCustomerObj &&
+        {/* Account-level credit/block heads up when selecting a held Sold-To or Payer customer */}
+        {((selectedCustomerObj &&
           (selectedCustomerObj.credit_hold ||
             selectedCustomerObj.delivery_block ||
-            selectedCustomerObj.billing_block) && (
-            <div className="blocker-banner blocker-banner--warning">
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
-                <AlertTriangle size={15} style={{ color: "var(--status-orange)", marginTop: 2, flexShrink: 0 }} />
-                <div>
-                  <div className="blocker-banner-title">
-                    Customer account notice for {selectedCustomerObj.name}
-                  </div>
-                  <div className="blocker-banner-detail">
-                    {[
-                      selectedCustomerObj.credit_hold ? "Account is currently on credit hold" : "",
-                      selectedCustomerObj.delivery_block
-                        ? `Account delivery block: ${selectedCustomerObj.delivery_block}`
-                        : "",
-                      selectedCustomerObj.billing_block
-                        ? `Account billing block: ${selectedCustomerObj.billing_block}`
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}{" "}
-                    — You can still save this order and clear holds before shipping.
-                  </div>
+            selectedCustomerObj.billing_block)) ||
+          (selectedPayerObj &&
+            selectedPayerObj.id !== selectedCustomerObj?.id &&
+            (selectedPayerObj.credit_hold || selectedPayerObj.billing_block))) && (
+          <div className="blocker-banner blocker-banner--warning">
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+              <AlertTriangle size={15} style={{ color: "var(--status-orange)", marginTop: 2, flexShrink: 0 }} />
+              <div>
+                <div className="blocker-banner-title">
+                  Account hold notice ({selectedPayerObj?.name ?? selectedCustomerObj?.name})
+                </div>
+                <div className="blocker-banner-detail">
+                  {[
+                    selectedPayerObj?.credit_hold ? `Payer ${selectedPayerObj.name} is on credit hold` : "",
+                    selectedCustomerObj?.delivery_block
+                      ? `Delivery block: ${selectedCustomerObj.delivery_block}`
+                      : "",
+                    selectedPayerObj?.billing_block
+                      ? `Billing block: ${selectedPayerObj.billing_block}`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}{" "}
+                  — You can still save this order and request approval before shipping.
                 </div>
               </div>
             </div>
-          )}
+          </div>
+        )}
+
+        {/* MARC.MMSTA Material Status warning banner */}
+        {blockedMaterialLines.length > 0 && (
+          <div className="blocker-banner blocker-banner--error" data-testid="so-modal-mmsta-warning">
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+              <AlertTriangle size={15} style={{ color: "var(--status-red)", marginTop: 2, flexShrink: 0 }} />
+              <div>
+                <div className="blocker-banner-title">
+                  Plant Material Status (MARC.MMSTA) blocks sales release on {blockedMaterialLines.length} line
+                  {blockedMaterialLines.length === 1 ? "" : "s"}
+                </div>
+                <div className="blocker-banner-detail">
+                  {blockedMaterialLines
+                    .map((b) => `Line ${b.lineNo} (${b.itemId}: status ${b.code})`)
+                    .join(" · ")}{" "}
+                  — Engineering clearance is required before shipment.
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Dynamic Multi-Line Items Editor */}
         <div className="card">
@@ -780,19 +1043,30 @@ export function SalesOrderModal({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th style={{ width: 54 }}>Line</th>
-                  <th style={{ minWidth: 175 }}>Part / Catalog Item</th>
-                  <th style={{ minWidth: 190 }}>Description</th>
-                  <th className="align-right" style={{ width: 82 }}>Qty</th>
-                  <th style={{ width: 78 }}>Unit</th>
-                  <th className="align-right" style={{ width: 110 }}>Unit Price</th>
-                  <th className="align-right" style={{ width: 110 }}>Extended</th>
-                  <th style={{ width: 42 }} aria-label="Remove line" />
+                  <th style={{ width: 52 }}>Line</th>
+                  <th style={{ minWidth: 190 }}>Part / Catalog Item</th>
+                  <th style={{ minWidth: 180 }}>Description</th>
+                  <th className="align-right" style={{ width: 78 }}>Qty</th>
+                  <th style={{ width: 76 }}>Unit</th>
+                  <th className="align-right" style={{ width: 140 }}>Unit Price</th>
+                  <th className="align-right" style={{ width: 105 }}>Extended</th>
+                  <th style={{ width: 40 }} aria-label="Remove line" />
                 </tr>
               </thead>
               <tbody>
                 {lines.map((line, idx) => {
                   const ext = Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_price));
+                  const itemObj = line.item_id.trim() ? itemByKey.get(line.item_id.trim()) : undefined;
+                  const mmsta = resolveItemMmstaStatus(itemObj, plantId);
+                  const lookup = linePriceLookups[line.key];
+                  const enteredPriceNum = parseDecimal(line.unit_price);
+                  const floorNum = lookup ? parseDecimal(lookup.floor_unit_price) : 0;
+                  const breachesFloor =
+                    Boolean(lookup) &&
+                    (lookup.below_margin_floor ||
+                      lookup.requires_pricing_approval ||
+                      (floorNum > 0 && enteredPriceNum > 0 && enteredPriceNum < floorNum));
+
                   return (
                     <tr key={line.key} style={{ cursor: "default" }}>
                       <td className="mono" style={{ color: "var(--text-muted)" }}>
@@ -825,7 +1099,7 @@ export function SalesOrderModal({
                               onChange={(e) => handleUpdateLine(line.key, { item_id: e.target.value })}
                               placeholder="Part / SKU"
                             />
-                            {items.length > 0 && (
+                            {items.length > 0 && !line.is_configured_mto && (
                               <button
                                 type="button"
                                 className="btn btn-ghost"
@@ -838,6 +1112,27 @@ export function SalesOrderModal({
                             )}
                           </div>
                         )}
+
+                        {/* Inline MARC.MMSTA Status & 3D Configured MTO Badges */}
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                          {line.is_configured_mto && (
+                            <span className="badge badge-blue" data-testid={`so-line-mto-badge-${idx}`}>
+                              <Box size={10} />
+                              <span>3D Configured MTO</span>
+                            </span>
+                          )}
+                          {!line.is_configured_mto && mmsta.blocked && (
+                            <span className="badge badge-red mono" data-testid={`so-line-mmsta-badge-${idx}`}>
+                              MMSTA {mmsta.code || "DISC"} · Blocked (SO)
+                            </span>
+                          )}
+                          {!line.is_configured_mto && !mmsta.blocked && mmsta.code && (
+                            <span className="badge badge-green mono" data-testid={`so-line-mmsta-badge-${idx}`}>
+                              <CheckCircle2 size={10} />
+                              <span>MMSTA {mmsta.code}</span>
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <input
@@ -886,6 +1181,54 @@ export function SalesOrderModal({
                           value={line.unit_price}
                           onChange={(e) => handleUpdateLine(line.key, { unit_price: e.target.value })}
                         />
+                        {lookup && (
+                          <div style={{ marginTop: 4, textAlign: "right" }}>
+                            {breachesFloor ? (
+                              <div
+                                data-testid={`so-line-margin-alert-${idx}`}
+                                style={{
+                                  display: "inline-flex",
+                                  flexDirection: "column",
+                                  alignItems: "flex-end",
+                                  gap: 2,
+                                }}
+                              >
+                                <span className="badge badge-red mono">
+                                  Below floor ({formatMoney(lookup.floor_unit_price, lookup.currency)})
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  style={{ fontSize: "11px", padding: "1px 4px" }}
+                                  onClick={() =>
+                                    handleUpdateLine(line.key, {
+                                      unit_price: parseDecimal(lookup.net_unit_price).toFixed(2),
+                                    })
+                                  }
+                                >
+                                  Use {formatMoney(lookup.net_unit_price, lookup.currency)}
+                                </button>
+                              </div>
+                            ) : (
+                              <span
+                                className="mono"
+                                data-testid={`so-line-price-hint-${idx}`}
+                                style={{ fontSize: "11px", color: "var(--text-muted)" }}
+                                title={
+                                  lookup.applied_rules.length > 0
+                                    ? `Applied: ${lookup.applied_rules.join(", ")}`
+                                    : "Price list lookup"
+                                }
+                              >
+                                <Tag size={10} style={{ verticalAlign: "-1px", marginRight: 2 }} />
+                                {parseDecimal(lookup.applied_discount_pct) > 0
+                                  ? `${lookup.applied_discount_pct}% off · `
+                                  : ""}
+                                {parseDecimal(lookup.margin_pct).toFixed(0)}% GM
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="align-right money" style={{ fontWeight: 650 }}>
                         {formatMoney(ext, currency)}
@@ -921,7 +1264,135 @@ export function SalesOrderModal({
           </div>
         </div>
 
-        {/* 4-Party Partners & Addresses */}
+        {/* 4-Party Partner Account Pickers (Sold-To / Ship-To / Bill-To / Payer) */}
+        <div className="card">
+          <div className="card-header">
+            <span className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+              4-Party Partners (Sold-To / Ship-To / Bill-To / Payer)
+            </span>
+            <span className="badge badge-neutral">Linked to Customer Master</span>
+          </div>
+          <div className="card-body form-grid">
+            <div className="field">
+              <label htmlFor="so-partner-sold">Sold-To Partner Name</label>
+              <input
+                id="so-partner-sold"
+                className="input"
+                value={soldToName}
+                onChange={(e) => setSoldToName(e.target.value)}
+                placeholder="Ordering customer"
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="so-partner-ship-select">Ship-To Account (WE)</label>
+              {customers.length > 0 ? (
+                <select
+                  id="so-partner-ship-select"
+                  data-testid="so-partner-ship-select"
+                  className="select"
+                  value={shipToCustomerId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setShipToCustomerId(val);
+                    const c = findCustomer(val);
+                    if (c) {
+                      setShipToName(c.name);
+                      setShipTo(toDraftAddress(c.shipping_address ?? c.billing_address));
+                    }
+                  }}
+                >
+                  <option value="">Same as Sold-To</option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.data.name} ({c.data.code || c.id})
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <input
+                id="so-partner-ship"
+                className="input"
+                style={{ marginTop: customers.length > 0 ? 4 : 0 }}
+                value={shipToName}
+                onChange={(e) => setShipToName(e.target.value)}
+                placeholder="Receiving facility or dock name"
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="so-partner-bill-select">Bill-To Account (RE)</label>
+              {customers.length > 0 ? (
+                <select
+                  id="so-partner-bill-select"
+                  data-testid="so-partner-bill-select"
+                  className="select"
+                  value={billToCustomerId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setBillToCustomerId(val);
+                    const c = findCustomer(val);
+                    if (c) {
+                      setBillToName(c.name);
+                      setBillTo(toDraftAddress(c.billing_address ?? c.shipping_address));
+                    }
+                  }}
+                >
+                  <option value="">Same as Sold-To</option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.data.name} ({c.data.code || c.id})
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <input
+                id="so-partner-bill"
+                className="input"
+                style={{ marginTop: customers.length > 0 ? 4 : 0 }}
+                value={billToName}
+                onChange={(e) => setBillToName(e.target.value)}
+                placeholder="Invoice recipient"
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="so-partner-payer-select">Payer Account (RG — Credit Exposure)</label>
+              {customers.length > 0 ? (
+                <select
+                  id="so-partner-payer-select"
+                  data-testid="so-partner-payer-select"
+                  className="select"
+                  value={payerCustomerId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPayerCustomerId(val);
+                    const c = findCustomer(val);
+                    if (c) setPayerName(c.name);
+                  }}
+                >
+                  <option value="">Same as Sold-To</option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.data.name} ({c.data.code || c.id})
+                      {c.data.credit_hold ? " [HOLD]" : ""}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <input
+                id="so-partner-payer"
+                className="input"
+                style={{ marginTop: customers.length > 0 ? 4 : 0 }}
+                value={payerName}
+                onChange={(e) => setPayerName(e.target.value)}
+                placeholder="Paying entity"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Addresses */}
         <div className="grid-2">
           <div className="card">
             <div className="card-header">
@@ -1033,49 +1504,8 @@ export function SalesOrderModal({
           </div>
         </div>
 
-        {/* 4-Party Partner Names + Optional Holds */}
+        {/* Optional Holds */}
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="so-partner-sold">Sold-To Partner</label>
-            <input
-              id="so-partner-sold"
-              className="input"
-              value={soldToName}
-              onChange={(e) => setSoldToName(e.target.value)}
-              placeholder="Ordering customer"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="so-partner-ship">Ship-To Partner</label>
-            <input
-              id="so-partner-ship"
-              className="input"
-              value={shipToName}
-              onChange={(e) => setShipToName(e.target.value)}
-              placeholder="Receiving facility or job site"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="so-partner-bill">Bill-To Partner</label>
-            <input
-              id="so-partner-bill"
-              className="input"
-              value={billToName}
-              onChange={(e) => setBillToName(e.target.value)}
-              placeholder="Invoice recipient"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="so-partner-payer">Payer</label>
-            <input
-              id="so-partner-payer"
-              className="input"
-              value={payerName}
-              onChange={(e) => setPayerName(e.target.value)}
-              placeholder="Paying entity"
-            />
-          </div>
-
           <div className="field">
             <label htmlFor="so-delivery-block">Initial Delivery Block (Optional)</label>
             <input

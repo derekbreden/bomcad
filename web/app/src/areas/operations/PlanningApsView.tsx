@@ -15,12 +15,14 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Sparkles,
   Split,
   Unlock,
   Wrench,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
+import { MrpShortageAnalyzerModal } from "./MrpShortageAnalyzerModal";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
@@ -113,7 +115,11 @@ interface Cm25Bar {
   outageId?: string;
   active?: boolean;
   priority?: string;
+  priorityRank?: number;
   isRush?: boolean;
+  onTime?: boolean;
+  delayDays?: number;
+  ctpDate?: string;
 }
 
 interface Cm25WorkCenterRow {
@@ -755,7 +761,19 @@ function extractLiveCm25Board(
     const dueDate = String(op.due_date ?? op.end_date ?? op.scheduled_end ?? "");
     const durationMin = Number(op.duration_minutes ?? op.total_minutes ?? op.load_minutes ?? op.active_minutes ?? 0);
     const priority = typeof op.priority === "string" ? op.priority : undefined;
-    const isRush = Boolean(op.is_rush) || (priority?.toLowerCase() === "rush");
+    const rawRank =
+      op.priority_rank !== undefined && op.priority_rank !== null && Number.isFinite(Number(op.priority_rank))
+        ? Number(op.priority_rank)
+        : undefined;
+    const isRush = Boolean(op.is_rush) || rawRank === 0 || priority?.toLowerCase() === "rush";
+    const priorityRank =
+      rawRank !== undefined ? rawRank : isRush ? 0 : priority?.toLowerCase() === "high" ? 1 : 2;
+    const onTime = typeof op.on_time === "boolean" ? op.on_time : undefined;
+    const delayDays =
+      op.delay_days !== undefined && op.delay_days !== null && Number.isFinite(Number(op.delay_days))
+        ? Number(op.delay_days)
+        : undefined;
+    const ctpDate = typeof op.ctp_date === "string" && op.ctp_date.trim() ? op.ctp_date.trim() : undefined;
     const barIndex = wc.bars.filter((b) => b.kind === "job").length;
     const startPct = Math.min(72, 4 + barIndex * 22);
     const widthPct = Math.max(14, Math.min(34, durationMin > 0 ? Math.round(durationMin / 20) : 20));
@@ -765,14 +783,20 @@ function extractLiveCm25Board(
       startPct,
       widthPct,
       kind: "job",
-      detail: `${startDate || "TBD"} → ${dueDate || "TBD"}${durationMin > 0 ? ` · ${durationMin} min` : ""}${isRush ? " · RUSH" : ""}`,
+      detail: `${startDate || "TBD"} → ${dueDate || "TBD"}${durationMin > 0 ? ` · ${durationMin} min` : ""}${
+        priorityRank === 0 ? " · RUSH" : priorityRank === 1 ? " · HIGH" : ""
+      }`,
       workOrderId: woId,
       plannedOrderId: ploId,
       opSeq,
       startDate,
       dueDate,
       priority,
+      priorityRank,
       isRush,
+      onTime,
+      delayDays,
+      ctpDate,
     });
     if (wc.utilizationPct === 0) {
       wc.utilizationPct = Math.min(100, Math.round(35 + wc.bars.length * 18));
@@ -876,6 +900,29 @@ function extractLiveCm25Board(
     wc.isBottleneck = true;
   });
 
+  // Normalize horizontal bar positions across real start/finish dates on each work center when valid dates exist
+  for (const wc of byWc.values()) {
+    const dated = wc.bars
+      .map((b) => ({
+        bar: b,
+        s: b.startDate && /^\d{4}-\d{2}-\d{2}$/.test(b.startDate) ? Date.parse(`${b.startDate}T00:00:00Z`) : NaN,
+        e: b.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(b.dueDate) ? Date.parse(`${b.dueDate}T00:00:00Z`) : NaN,
+      }))
+      .filter((x) => Number.isFinite(x.s) && Number.isFinite(x.e));
+    if (dated.length > 0) {
+      const minMs = Math.min(...dated.map((d) => d.s));
+      const maxMs = Math.max(...dated.map((d) => Math.max(d.e, d.s + 86_400_000)));
+      const spanMs = Math.max(86_400_000, maxMs - minMs);
+      for (const item of dated) {
+        const left = ((item.s - minMs) / spanMs) * 86;
+        const durMs = Math.max(86_400_000, item.e - item.s + 86_400_000);
+        const width = Math.max(10, Math.min(96 - left, (durMs / spanMs) * 86));
+        item.bar.startPct = Math.round(left * 10) / 10;
+        item.bar.widthPct = Math.round(width * 10) / 10;
+      }
+    }
+  }
+
   return Array.from(byWc.values());
 }
 
@@ -906,6 +953,7 @@ export function PlanningApsView() {
     hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
+    navigate,
     inspect,
     pushToast,
     reportApiError,
@@ -977,6 +1025,9 @@ export function PlanningApsView() {
   const [splitSecondDueDate, setSplitSecondDueDate] = useState("");
   const [submittingSplit, setSubmittingSplit] = useState(false);
 
+  // Shortage Analyzer modal state (`POST /analyzers/shortage`)
+  const [shortageAnalyzerOpen, setShortageAnalyzerOpen] = useState(false);
+
   // Forked What-If simulator parameters
   const [demandDeltaPct, setDemandDeltaPct] = useState(25);
   const [extraOutageHrs, setExtraOutageHrs] = useState(6);
@@ -987,10 +1038,23 @@ export function PlanningApsView() {
   const [simRunning, setSimRunning] = useState(false);
 
   useEffect(() => {
+    let hintedSubtab: "cm25" | "md04" | "md07" | "whatif" | "hana-mrp" | null = null;
+    try {
+      const rawTab = sessionStorage.getItem("bomcad.planning.tab");
+      if (rawTab) {
+        sessionStorage.removeItem("bomcad.planning.tab");
+        if (rawTab === "md04") hintedSubtab = "md04";
+        else if (rawTab === "md07") hintedSubtab = "md07";
+        else if (rawTab === "cm25") hintedSubtab = "cm25";
+        else if (rawTab === "what-if" || rawTab === "whatif") hintedSubtab = "whatif";
+      }
+    } catch {
+      // Ignore storage access issues.
+    }
     const wantHana =
       (!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
       (isLiveServerConnected && hanaMeta.active);
-    setSubtab(wantHana ? "hana-mrp" : "cm25");
+    setSubtab(hintedSubtab ?? (wantHana ? "hana-mrp" : "cm25"));
     setPlantFilter("");
     setControllerFilter("");
     setPartFilter("");
@@ -2289,6 +2353,15 @@ export function PlanningApsView() {
                 </button>
               </>
             )}
+            <button
+              type="button"
+              className="btn"
+              data-testid="planning-shortage-analyzer-btn"
+              onClick={() => setShortageAnalyzerOpen(true)}
+            >
+              <Sparkles size={13} />
+              <span>Run Shortage Analyzer</span>
+            </button>
             {subtab === "cm25" && (
               <button
                 type="button"
@@ -2406,8 +2479,9 @@ export function PlanningApsView() {
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <span className="rush-pill">
                 <Flame size={10} />
-                <span>RUSH Expedite</span>
+                <span>RUSH (P0)</span>
               </span>
+              <span className="badge badge-amber">HIGH (P1)</span>
               <span className="badge badge-teal">Scheduled Job</span>
               <span className="badge badge-red">Persistent PM Breakdown / Outage</span>
             </div>
@@ -2419,25 +2493,49 @@ export function PlanningApsView() {
               </div>
             ) : (
               ganttRows.map((wc) => {
+                const rankOf = (b: Cm25Bar) =>
+                  b.priorityRank !== undefined
+                    ? b.priorityRank
+                    : b.isRush || b.priority?.toLowerCase() === "rush"
+                      ? 0
+                      : b.priority?.toLowerCase() === "high"
+                        ? 1
+                        : 2;
                 const jobBars = wc.bars
                   .filter((b) => b.kind === "job")
-                  .sort((a, b) => Number(Boolean(b.isRush || b.priority?.toLowerCase() === "rush")) - Number(Boolean(a.isRush || a.priority?.toLowerCase() === "rush")));
+                  .sort((a, b) => {
+                    const prDiff = rankOf(a) - rankOf(b);
+                    if (prDiff !== 0) return prDiff;
+                    const startDiff = (a.startDate || "9999-12-31").localeCompare(b.startDate || "9999-12-31");
+                    if (startDiff !== 0) return startDiff;
+                    const dueDiff = (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31");
+                    if (dueDiff !== 0) return dueDiff;
+                    return (a.opSeq ?? 0) - (b.opSeq ?? 0);
+                  });
                 const outageBars = wc.bars.filter((b) => b.kind === "pm-outage");
                 const renderSwimlaneBar = (bar: Cm25Bar) => {
                   const isOutage = bar.kind === "pm-outage";
-                  const isRush = !isOutage && Boolean(bar.isRush || bar.priority?.toLowerCase() === "rush");
-                  const barLeft = Math.max(0, Math.min(92, bar.startPct));
+                  const rank = rankOf(bar);
+                  const isRush = !isOutage && rank === 0;
+                  const isHigh = !isOutage && rank === 1;
+                  const barLeft = Math.max(0, Math.min(90, bar.startPct));
                   const barWidth = Math.max(8, Math.min(100 - barLeft, bar.widthPct));
                   const onInspectBar = () => {
                     setSelectedId(bar.id);
                     inspect({
                       id: bar.id,
-                      kind: isOutage ? "Maintenance Breakdown" : isRush ? "Rush Scheduled Operation" : "Scheduled Operation",
+                      kind: isOutage
+                        ? "Maintenance Breakdown"
+                        : isRush
+                          ? "Rush Scheduled Operation"
+                          : isHigh
+                            ? "High-Priority Operation"
+                            : "Scheduled Operation",
                       area: "operations",
                       title: bar.label,
                       status: {
-                        label: isOutage ? "Machine Down" : isRush ? "RUSH" : "Scheduled",
-                        tone: isOutage || isRush ? "red" : "teal",
+                        label: isOutage ? "Machine Down" : isRush ? "RUSH (Rank 0)" : isHigh ? "HIGH (Rank 1)" : "Scheduled",
+                        tone: isOutage || isRush ? "red" : isHigh ? "amber" : "teal",
                       },
                       deepLink: `bomcad://${activeTenant}/operations/planning/cm25/${bar.id}`,
                       sections: [
@@ -2447,7 +2545,22 @@ export function PlanningApsView() {
                             { label: "Work Center", value: wc.workCenterId, mono: true },
                             { label: "Plant", value: wc.plant, mono: true },
                             { label: "Utilization", value: `${wc.utilizationPct}%`, mono: true },
-                            ...(isRush ? [{ label: "Priority", value: "RUSH — Top of Queue", tone: "red" as const }] : []),
+                            ...(!isOutage
+                              ? [
+                                  {
+                                    label: "Priority Rank",
+                                    value:
+                                      rank === 0 ? "0 · RUSH (Top of Queue)" : rank === 1 ? "1 · HIGH" : `${rank} · Normal`,
+                                    tone: (rank === 0 ? "red" : rank === 1 ? "amber" : undefined) as "red" | "amber" | undefined,
+                                  },
+                                ]
+                              : []),
+                            ...(bar.startDate ? [{ label: "Start Date", value: bar.startDate, mono: true }] : []),
+                            ...(bar.dueDate ? [{ label: "Finish Date", value: bar.dueDate, mono: true }] : []),
+                            ...(bar.ctpDate ? [{ label: "CTP Date", value: bar.ctpDate, mono: true }] : []),
+                            ...(bar.delayDays !== undefined && bar.delayDays > 0
+                              ? [{ label: "Delay", value: `+${bar.delayDays} day(s)`, mono: true, tone: "red" as const }]
+                              : []),
                             { label: "Detail", value: bar.detail },
                           ],
                         },
@@ -2457,6 +2570,8 @@ export function PlanningApsView() {
                   return (
                     <div
                       key={bar.id}
+                      data-testid={`cm25-bar-${bar.id}`}
+                      data-priority-rank={isOutage ? undefined : String(rank)}
                       onClick={onInspectBar}
                       title={bar.detail}
                       style={{
@@ -2470,7 +2585,9 @@ export function PlanningApsView() {
                             ? "1.5px solid var(--selection-amber)"
                             : isOutage || isRush
                               ? "1px solid var(--status-red)"
-                              : "1px solid var(--border-hairline)",
+                              : isHigh
+                                ? "1px solid var(--status-amber, var(--status-orange))"
+                                : "1px solid var(--border-hairline)",
                         background: isOutage ? "var(--bg-elevated)" : "var(--bg-card)",
                         cursor: "pointer",
                       }}
@@ -2484,7 +2601,7 @@ export function PlanningApsView() {
                           flexWrap: "wrap",
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1, flexWrap: "wrap" }}>
                           {isRush && (
                             <span
                               className="rush-pill"
@@ -2493,6 +2610,15 @@ export function PlanningApsView() {
                             >
                               <Flame size={10} />
                               <span>RUSH</span>
+                            </span>
+                          )}
+                          {isHigh && (
+                            <span
+                              className="badge badge-amber"
+                              data-testid={`cm25-high-pill-${bar.id}`}
+                              style={{ flexShrink: 0, fontSize: 10 }}
+                            >
+                              HIGH
                             </span>
                           )}
                           <span
@@ -2514,6 +2640,24 @@ export function PlanningApsView() {
                           >
                             {bar.label}
                           </span>
+                          {(bar.startDate || bar.dueDate) && (
+                            <span
+                              className="mono"
+                              data-testid={`cm25-bar-dates-${bar.id}`}
+                              style={{
+                                fontSize: "var(--text-xs)",
+                                color: "var(--text-secondary)",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {bar.startDate || "TBD"} → {bar.dueDate || "TBD"}
+                            </span>
+                          )}
+                          {!isOutage && bar.delayDays !== undefined && bar.delayDays > 0 && (
+                            <span className="badge badge-red mono" style={{ fontSize: 10 }}>
+                              +{bar.delayDays}d Late
+                            </span>
+                          )}
                         </div>
                         <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
                           {isLiveServerConnected && isOutage && bar.outageId && (
@@ -2566,7 +2710,11 @@ export function PlanningApsView() {
                             top: 1,
                             bottom: 1,
                             padding: 0,
-                            ...(isRush ? { background: "var(--status-red)" } : {}),
+                            ...(isRush
+                              ? { background: "var(--status-red)" }
+                              : isHigh
+                                ? { background: "var(--status-orange)" }
+                                : {}),
                           }}
                         />
                       </div>
@@ -3583,6 +3731,29 @@ export function PlanningApsView() {
           )}
         </div>
       )}
+
+      {/* Shortage & Expedite Analyzer Modal (`POST /analyzers/shortage`) */}
+      <MrpShortageAnalyzerModal
+        open={shortageAnalyzerOpen}
+        onClose={() => setShortageAnalyzerOpen(false)}
+        activeTenant={activeTenant}
+        activeCompany={activeCompany}
+        defaultPlant={plantFilter}
+        defaultPlanningDate={planningDate}
+        availablePlants={availablePlants}
+        livePartIds={livePartIds}
+        isLiveServerConnected={isLiveServerConnected}
+        onAfterRun={async () => {
+          await Promise.all([
+            invalidatePlanningQueries(),
+            queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
+            queryClient.invalidateQueries({ queryKey: ["proposals-badge", activeTenant] }),
+          ]);
+        }}
+        navigate={navigate}
+        pushToast={pushToast}
+        reportApiError={reportApiError}
+      />
 
       {/* Multi-Level Pegging Drawer (`GET /mrp/pegging/{doc_id}`) */}
       <DrawerModal

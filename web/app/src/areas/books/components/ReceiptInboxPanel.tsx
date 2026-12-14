@@ -1,9 +1,19 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Camera, CheckCircle2, FileText, Plus, Trash2 } from "lucide-react";
+import {
+  Camera,
+  CheckCircle2,
+  FileText,
+  FileUp,
+  Plus,
+  RotateCw,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi } from "../../../api/client";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { captureReceiptNative, hasNativeReceiptCamera } from "../../../lib/nativeBridge";
 import { useAppState } from "../../../state/AppStateContext";
 
@@ -51,6 +61,24 @@ interface ReceiptSplitDraft {
 export interface ReceiptInboxPanelProps {
   stagedPreviewReceipts: StagedPreviewReceipt[];
   coaAccounts?: Array<{ code: string; name: string }>;
+  onUploadFiles?: (files: FileList | File[]) => Promise<void> | void;
+}
+
+function base64ToBlobUrl(base64: string, mimeType: string): string {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType || "application/octet-stream" });
+  return URL.createObjectURL(blob);
+}
+
+function hasOcrExtraction(rec: LiveReceiptRecord): boolean {
+  return Boolean(
+    (rec.extracted.total && parseDecimal(rec.extracted.total) > 0) ||
+      (rec.extracted.vendor && rec.extracted.vendor.trim().length > 0),
+  );
 }
 
 function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
@@ -104,10 +132,18 @@ function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
 export function ReceiptInboxPanel({
   stagedPreviewReceipts,
   coaAccounts = [],
+  onUploadFiles,
 }: ReceiptInboxPanelProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    activeTenantProfile,
+    isLiveServerConnected,
+    liveAuthenticated,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
+  const isAgFarm = activeTenantProfile === "ag_farm";
 
   const receiptsQuery = useQuery({
     queryKey: ["books-receipts", activeTenant],
@@ -122,6 +158,8 @@ export function ReceiptInboxPanel({
   );
 
   const [capturingNative, setCapturingNative] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [uploadingBatch, setUploadingBatch] = useState(false);
   const [reviewReceipt, setReviewReceipt] = useState<LiveReceiptRecord | null>(null);
   const [approveVendor, setApproveVendor] = useState("");
   const [approveDate, setApproveDate] = useState(todayIsoDate);
@@ -131,7 +169,101 @@ export function ReceiptInboxPanel({
   const [splits, setSplits] = useState<ReceiptSplitDraft[]>([]);
   const [approving, setApproving] = useState(false);
 
+  // Side-by-side attachment preview state (loaded via `books.attachments.read`)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewMime, setPreviewMime] = useState<string>("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewZoom, setPreviewZoom] = useState(1);
+  const [previewRotateDeg, setPreviewRotateDeg] = useState(0);
+
   const nativeCameraAvailable = hasNativeReceiptCamera();
+
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+    setPreviewUrl(null);
+    setPreviewError(null);
+    setPreviewZoom(1);
+    setPreviewRotateDeg(0);
+
+    if (!reviewReceipt || !reviewReceipt.attachment_id || !liveAuthenticated) {
+      setPreviewLoading(false);
+      return;
+    }
+
+    setPreviewLoading(true);
+    setPreviewMime(reviewReceipt.mime_type);
+    void bomcadApi
+      .booksOp<{ meta?: { mime_type?: string }; content_base64?: string }>(
+        activeTenant,
+        "books.attachments.read",
+        { attachment_id: reviewReceipt.attachment_id },
+      )
+      .then((res) => {
+        if (!active) return;
+        const b64 = typeof res.content_base64 === "string" ? res.content_base64 : "";
+        const mime = res.meta?.mime_type || reviewReceipt.mime_type || "application/octet-stream";
+        if (!b64) {
+          setPreviewError("Receipt file bytes unavailable for preview.");
+          return;
+        }
+        createdUrl = base64ToBlobUrl(b64, mime);
+        setPreviewMime(mime);
+        setPreviewUrl(createdUrl);
+      })
+      .catch(() => {
+        if (active) setPreviewError("Could not load receipt file preview.");
+      })
+      .finally(() => {
+        if (active) setPreviewLoading(false);
+      });
+
+    return () => {
+      active = false;
+      if (createdUrl && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [reviewReceipt, activeTenant, liveAuthenticated]);
+
+  const handleBatchUpload = async (fileList: FileList | File[] | null) => {
+    if (!fileList || fileList.length === 0) return;
+    if (onUploadFiles) {
+      setUploadingBatch(true);
+      try {
+        await onUploadFiles(fileList);
+      } finally {
+        setUploadingBatch(false);
+      }
+      return;
+    }
+    const files = Array.from(fileList);
+    setUploadingBatch(true);
+    try {
+      for (const file of files) {
+        const contentBase64 = await fileToBase64(file);
+        if (isLiveServerConnected) {
+          await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
+            filename: file.name,
+            mime_type: file.type || "application/pdf",
+            content_base64: contentBase64,
+          });
+        }
+      }
+      if (isLiveServerConnected) {
+        await queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] });
+      }
+      pushToast({
+        tone: "ok",
+        title: `Added ${files.length} receipt${files.length === 1 ? "" : "s"} to Shoebox Inbox`,
+      });
+    } catch (err) {
+      reportApiError("Upload receipt batch", err);
+    } finally {
+      setUploadingBatch(false);
+    }
+  };
 
   const openApproveDrawer = (rec: LiveReceiptRecord) => {
     setReviewReceipt(rec);
@@ -260,17 +392,38 @@ export function ReceiptInboxPanel({
         </div>
       )}
 
-      {(liveAuthenticated || nativeCameraAvailable) && (
+      {(liveAuthenticated || nativeCameraAvailable || stagedPreviewReceipts.length > 0 || !isLiveServerConnected) && (
         <div className="card" data-testid="receipt-inbox-panel">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">
               <FileText size={14} />
               <span>
-                Persisted Receipt Review Inbox ({liveReceipts.length} stored · {pendingCount} needs
-                review)
+                Shoebox Receipt Inbox ({liveReceipts.length} stored · {pendingCount} needs review)
               </span>
             </h2>
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              <label
+                className="btn"
+                style={{ cursor: uploadingBatch ? "not-allowed" : "pointer" }}
+                data-testid="receipt-inbox-batch-upload"
+              >
+                <FileUp size={13} />
+                <span>{uploadingBatch ? "Uploading…" : "Add Receipts (Multi-File)"}</span>
+                <input
+                  type="file"
+                  accept="application/pdf,image/*"
+                  multiple
+                  hidden
+                  disabled={uploadingBatch}
+                  onChange={(e) => {
+                    const files = e.target.files;
+                    if (files && files.length > 0) {
+                      void handleBatchUpload(files);
+                    }
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
               {nativeCameraAvailable && (
                 <button
                   type="button"
@@ -286,6 +439,49 @@ export function ReceiptInboxPanel({
                 </button>
               )}
             </div>
+          </div>
+
+          {/* Drag-and-Drop Batch Shoebox Drop Zone */}
+          <div
+            data-testid="receipt-dropzone"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDraggingFiles(true);
+            }}
+            onDragLeave={() => setDraggingFiles(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDraggingFiles(false);
+              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                void handleBatchUpload(e.dataTransfer.files);
+              }
+            }}
+            style={{
+              margin: "10px 14px",
+              padding: "12px 14px",
+              borderRadius: "var(--radius-sm)",
+              border: `1.5px dashed ${draggingFiles ? "var(--accent)" : "var(--border-strong)"}`,
+              background: draggingFiles ? "var(--accent-subtle)" : "var(--bg-panel)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 8,
+              transition: "background 120ms ease, border-color 120ms ease",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <FileUp size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
+                  Drop a batch of receipt photos or PDFs here
+                </div>
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                  Saves originals locally with SHA-256 duplicate protection and opens side-by-side preview for fast coding.
+                </div>
+              </div>
+            </div>
+            <span className="badge badge-neutral">PDF · JPG · PNG · Batch Ready</span>
           </div>
           <div className="table-wrap">
             <table className="data-table">
@@ -325,9 +521,9 @@ export function ReceiptInboxPanel({
                         </div>
                       </td>
                       <td>
-                        <div>{rec.extracted.vendor || "Unparsed vendor"}</div>
+                        <div>{rec.extracted.vendor || "Ready for coding"}</div>
                         <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {rec.extracted.date || "Date not detected"}
+                          {rec.extracted.date || (hasOcrExtraction(rec) ? "Date not detected" : "Manual entry ready (local OCR optional)")}
                         </div>
                       </td>
                       <td className="mono">{rec.extracted.suggested_category || "6320"}</td>
@@ -378,7 +574,7 @@ export function ReceiptInboxPanel({
             ? `${reviewReceipt.receipt_id} · ${reviewReceipt.filename} (SHA-256 ${reviewReceipt.sha256.slice(0, 12)})`
             : undefined
         }
-        width="lg"
+        width="xl"
         testId="approve-receipt-drawer"
         footer={
           <>
@@ -392,206 +588,326 @@ export function ReceiptInboxPanel({
               disabled={approving}
               data-testid="confirm-approve-receipt-btn"
             >
-              {approving ? "Posting…" : "Approve & Post to GL"}
+              {approving ? "Posting…" : "Approve & Post to Books"}
             </button>
           </>
         }
       >
         {reviewReceipt && (
-          <form
-            id="approve-receipt-form"
-            onSubmit={(e) => void handleConfirmApprove(e)}
-            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(260px, 1fr) minmax(320px, 1.25fr)",
+              gap: 14,
+              alignItems: "start",
+            }}
           >
-            <datalist id="receipt-coa-options">
-              {coaAccounts.map((a) => (
-                <option key={a.code} value={a.code}>
-                  {a.code} — {a.name}
-                </option>
-              ))}
-            </datalist>
-
-            {reviewReceipt.extracted.suggested_category_reason && (
-              <div className="banner banner-info">
-                OCR Suggestion ({reviewReceipt.extracted.confidence ?? "local"}):{" "}
-                <strong>{reviewReceipt.extracted.suggested_category}</strong> —{" "}
-                {reviewReceipt.extracted.suggested_category_reason}
+            {/* Left Pane: Side-by-Side Receipt Image / PDF Preview */}
+            <div className="card" style={{ margin: 0 }} data-testid="receipt-preview-pane">
+              <div className="card-header" style={{ padding: "8px 10px" }}>
+                <span className="card-title" style={{ fontSize: "var(--text-xs)" }}>
+                  Original Receipt
+                </span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon"
+                    title="Zoom out"
+                    onClick={() => setPreviewZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))}
+                    data-testid="receipt-zoom-out-btn"
+                  >
+                    <ZoomOut size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon"
+                    title="Zoom in"
+                    onClick={() => setPreviewZoom((z) => Math.min(3, Math.round((z + 0.25) * 100) / 100))}
+                    data-testid="receipt-zoom-in-btn"
+                  >
+                    <ZoomIn size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon"
+                    title="Rotate 90°"
+                    onClick={() => setPreviewRotateDeg((deg) => (deg + 90) % 360)}
+                    data-testid="receipt-rotate-btn"
+                  >
+                    <RotateCw size={13} />
+                  </button>
+                </div>
               </div>
-            )}
-
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="rcp-vendor">Vendor Name</label>
-                <input
-                  id="rcp-vendor"
-                  className="input"
-                  value={approveVendor}
-                  onChange={(e) => setApproveVendor(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="rcp-date">Receipt Date</label>
-                <input
-                  id="rcp-date"
-                  type="date"
-                  className="input mono"
-                  value={approveDate}
-                  onChange={(e) => setApproveDate(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="rcp-paid-from">Paid From GL Account</label>
-                <select
-                  id="rcp-paid-from"
-                  className="select mono"
-                  value={paidFromAccount}
-                  onChange={(e) => setPaidFromAccount(e.target.value)}
-                >
-                  <option value="2050">2050 — Business Credit Card</option>
-                  <option value="1100">1100 — Operating Checking</option>
-                  <option value="2100">2100 — Accounts Payable</option>
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="rcp-attach-only">Attach-Only Journal ID (Optional)</label>
-                <input
-                  id="rcp-attach-only"
-                  className="input mono"
-                  placeholder="Avoids duplicate expense if already posted"
-                  value={attachOnlyJournalId}
-                  onChange={(e) => setAttachOnlyJournalId(e.target.value)}
-                />
+              <div
+                style={{
+                  minHeight: 340,
+                  maxHeight: 520,
+                  overflow: "auto",
+                  background: "var(--bg-panel)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: 10,
+                }}
+              >
+                {previewLoading ? (
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    Loading receipt image…
+                  </span>
+                ) : previewError ? (
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {previewError}
+                  </span>
+                ) : previewUrl ? (
+                  previewMime.includes("pdf") ? (
+                    <iframe
+                      src={previewUrl}
+                      title={reviewReceipt.filename}
+                      style={{
+                        width: "100%",
+                        height: 460,
+                        border: "none",
+                        borderRadius: "var(--radius-sm)",
+                        transform: `scale(${previewZoom})`,
+                        transformOrigin: "top left",
+                      }}
+                    />
+                  ) : (
+                    <img
+                      src={previewUrl}
+                      alt={reviewReceipt.filename}
+                      style={{
+                        maxWidth: "100%",
+                        maxHeight: 480,
+                        objectFit: "contain",
+                        transform: `scale(${previewZoom}) rotate(${previewRotateDeg}deg)`,
+                        transition: "transform 120ms ease",
+                      }}
+                    />
+                  )
+                ) : (
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    Preview ready once attachment is stored on server.
+                  </span>
+                )}
               </div>
             </div>
 
-            {reviewReceipt.extracted.candidate_statement_line_ids &&
-              reviewReceipt.extracted.candidate_statement_line_ids.length > 0 && (
-                <div className="field">
-                  <label htmlFor="rcp-stmt-line">Link Matched Bank Statement Line</label>
-                  <select
-                    id="rcp-stmt-line"
-                    className="select mono"
-                    value={linkStatementLineId}
-                    onChange={(e) => setLinkStatementLineId(e.target.value)}
-                  >
-                    <option value="">Do not link statement line</option>
-                    {reviewReceipt.extracted.candidate_statement_line_ids.map((sid) => (
-                      <option key={sid} value={sid}>
-                        {sid}
-                      </option>
-                    ))}
-                  </select>
+            {/* Right Pane: Coding & Approval Form */}
+            <form
+              id="approve-receipt-form"
+              onSubmit={(e) => void handleConfirmApprove(e)}
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              <datalist id="receipt-coa-options">
+                {coaAccounts.map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.code} — {a.name}
+                  </option>
+                ))}
+              </datalist>
+
+              {hasOcrExtraction(reviewReceipt) ? (
+                <div className="banner banner-info" data-testid="receipt-ocr-status">
+                  <div>
+                    <strong>Text Extracted ({reviewReceipt.extracted.confidence ?? "local"})</strong>
+                    {reviewReceipt.extracted.suggested_category_reason && (
+                      <span>
+                        {" "}
+                        — Suggested account{" "}
+                        <strong>{reviewReceipt.extracted.suggested_category}</strong> (
+                        {reviewReceipt.extracted.suggested_category_reason})
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="banner banner-info" data-testid="receipt-ocr-status">
+                  <span className="badge badge-neutral" style={{ marginRight: 6 }}>
+                    Manual entry ready (local OCR optional)
+                  </span>
+                  <span style={{ fontSize: "var(--text-xs)" }}>
+                    Read the receipt image on the left and enter vendor, date, and split amounts below.
+                  </span>
                 </div>
               )}
 
-            {!attachOnlyJournalId.trim() && (
-              <div className="card" style={{ margin: 0 }}>
-                <div className="card-header">
-                  <span className="card-title">Expense Distribution Lines</span>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      setSplits((prev) => [
-                        ...prev,
-                        {
-                          id: `rcp-split-${Date.now()}`,
-                          category_account: "6320",
-                          amount: "0.00",
-                          job_or_wbs: "",
-                          memo: "",
-                        },
-                      ])
-                    }
-                  >
-                    <Plus size={12} />
-                    <span>Add Split</span>
-                  </button>
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="rcp-vendor">Vendor Name</label>
+                  <input
+                    id="rcp-vendor"
+                    className="input"
+                    value={approveVendor}
+                    onChange={(e) => setApproveVendor(e.target.value)}
+                    required
+                  />
                 </div>
-                <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {splits.map((s, idx) => (
-                    <div
-                      key={s.id}
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
-                        gap: 6,
-                        alignItems: "end",
-                      }}
-                    >
-                      <div className="field">
-                        <label htmlFor={`rcp-acct-${idx}`}>GL Account</label>
-                        <input
-                          id={`rcp-acct-${idx}`}
-                          list="receipt-coa-options"
-                          className="input mono"
-                          value={s.category_account}
-                          onChange={(e) =>
-                            setSplits((prev) =>
-                              prev.map((r) =>
-                                r.id === s.id ? { ...r, category_account: e.target.value } : r,
-                              ),
-                            )
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label htmlFor={`rcp-amt-${idx}`}>Amount ($)</label>
-                        <input
-                          id={`rcp-amt-${idx}`}
-                          className="input mono num"
-                          value={s.amount}
-                          onChange={(e) =>
-                            setSplits((prev) =>
-                              prev.map((r) => (r.id === s.id ? { ...r, amount: e.target.value } : r)),
-                            )
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label htmlFor={`rcp-job-${idx}`}>Job / WBS</label>
-                        <input
-                          id={`rcp-job-${idx}`}
-                          className="input mono"
-                          placeholder="Optional"
-                          value={s.job_or_wbs}
-                          onChange={(e) =>
-                            setSplits((prev) =>
-                              prev.map((r) => (r.id === s.id ? { ...r, job_or_wbs: e.target.value } : r)),
-                            )
-                          }
-                        />
-                      </div>
-                      <div className="field">
-                        <label htmlFor={`rcp-memo-${idx}`}>Memo</label>
-                        <input
-                          id={`rcp-memo-${idx}`}
-                          className="input"
-                          value={s.memo}
-                          onChange={(e) =>
-                            setSplits((prev) =>
-                              prev.map((r) => (r.id === s.id ? { ...r, memo: e.target.value } : r)),
-                            )
-                          }
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-icon btn-ghost"
-                        aria-label="Remove split line"
-                        disabled={splits.length <= 1}
-                        onClick={() => setSplits((prev) => prev.filter((r) => r.id !== s.id))}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  ))}
+                <div className="field">
+                  <label htmlFor="rcp-date">Receipt Date</label>
+                  <input
+                    id="rcp-date"
+                    type="date"
+                    className="input mono"
+                    value={approveDate}
+                    onChange={(e) => setApproveDate(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="rcp-paid-from">Paid From Account</label>
+                  <select
+                    id="rcp-paid-from"
+                    className="select mono"
+                    value={paidFromAccount}
+                    onChange={(e) => setPaidFromAccount(e.target.value)}
+                  >
+                    <option value="2050">2050 — Business Credit Card</option>
+                    <option value="1100">1100 — Operating Checking</option>
+                    <option value="2100">2100 — Accounts Payable</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="rcp-attach-only">Attach-Only Journal ID (Optional)</label>
+                  <input
+                    id="rcp-attach-only"
+                    className="input mono"
+                    placeholder="Avoids duplicate expense if already posted"
+                    value={attachOnlyJournalId}
+                    onChange={(e) => setAttachOnlyJournalId(e.target.value)}
+                  />
                 </div>
               </div>
-            )}
-          </form>
+
+              {reviewReceipt.extracted.candidate_statement_line_ids &&
+                reviewReceipt.extracted.candidate_statement_line_ids.length > 0 && (
+                  <div className="field">
+                    <label htmlFor="rcp-stmt-line">Link Matched Bank Statement Line</label>
+                    <select
+                      id="rcp-stmt-line"
+                      className="select mono"
+                      value={linkStatementLineId}
+                      onChange={(e) => setLinkStatementLineId(e.target.value)}
+                    >
+                      <option value="">Do not link statement line</option>
+                      {reviewReceipt.extracted.candidate_statement_line_ids.map((sid) => (
+                        <option key={sid} value={sid}>
+                          {sid}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+              {!attachOnlyJournalId.trim() && (
+                <div className="card" style={{ margin: 0 }}>
+                  <div className="card-header">
+                    <span className="card-title">Expense Distribution Lines</span>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        setSplits((prev) => [
+                          ...prev,
+                          {
+                            id: `rcp-split-${Date.now()}`,
+                            category_account: "6320",
+                            amount: "0.00",
+                            job_or_wbs: "",
+                            memo: "",
+                          },
+                        ])
+                      }
+                    >
+                      <Plus size={12} />
+                      <span>Add Split</span>
+                    </button>
+                  </div>
+                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {splits.map((s, idx) => (
+                      <div
+                        key={s.id}
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
+                          gap: 6,
+                          alignItems: "end",
+                        }}
+                      >
+                        <div className="field">
+                          <label htmlFor={`rcp-acct-${idx}`}>Category Account</label>
+                          <input
+                            id={`rcp-acct-${idx}`}
+                            list="receipt-coa-options"
+                            className="input mono"
+                            value={s.category_account}
+                            onChange={(e) =>
+                              setSplits((prev) =>
+                                prev.map((r) =>
+                                  r.id === s.id ? { ...r, category_account: e.target.value } : r,
+                                ),
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`rcp-amt-${idx}`}>Amount ($)</label>
+                          <input
+                            id={`rcp-amt-${idx}`}
+                            className="input mono num"
+                            value={s.amount}
+                            onChange={(e) =>
+                              setSplits((prev) =>
+                                prev.map((r) => (r.id === s.id ? { ...r, amount: e.target.value } : r)),
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`rcp-job-${idx}`}>
+                            {isAgFarm ? "Enterprise / Field" : "Job / WBS"}
+                          </label>
+                          <input
+                            id={`rcp-job-${idx}`}
+                            className="input mono"
+                            placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
+                            value={s.job_or_wbs}
+                            onChange={(e) =>
+                              setSplits((prev) =>
+                                prev.map((r) => (r.id === s.id ? { ...r, job_or_wbs: e.target.value } : r)),
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`rcp-memo-${idx}`}>Memo</label>
+                          <input
+                            id={`rcp-memo-${idx}`}
+                            className="input"
+                            value={s.memo}
+                            onChange={(e) =>
+                              setSplits((prev) =>
+                                prev.map((r) => (r.id === s.id ? { ...r, memo: e.target.value } : r)),
+                              )
+                            }
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-ghost"
+                          aria-label="Remove split line"
+                          disabled={splits.length <= 1}
+                          onClick={() => setSplits((prev) => prev.filter((r) => r.id !== s.id))}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </form>
+          </div>
         )}
       </DrawerModal>
     </>

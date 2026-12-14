@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Fragment, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Calculator,
+  ChevronDown,
+  ChevronRight,
   FileSpreadsheet,
   Fuel,
   Landmark,
@@ -39,6 +41,43 @@ import {
   RegisterLoanModal,
   RunDepreciationModal,
 } from "./components/AssetLoanFuelModals";
+import { defaultTaxYear, TaxYearSelect } from "./components/CompanyTaxInfoModal";
+
+interface AssetDisposalSummary {
+  disposal_id: string;
+  disposal_date: string;
+  culled_head_count?: number;
+  sale_proceeds: string;
+  total_gain_loss: string;
+  is_long_term_1231?: boolean;
+}
+
+interface RichFixedAsset extends DemoFixedAsset {
+  headCount?: number | null;
+  remainingHeadCount?: number | null;
+  livestockClass?: string;
+  cullHistory: AssetDisposalSummary[];
+}
+
+interface LoanHistoryDraw {
+  draw_id: string;
+  loan_id: string;
+  date: string;
+  amount: string;
+  resulting_principal_balance: string;
+  memo: string;
+}
+
+interface LoanHistoryPayment {
+  payment_id: string;
+  loan_id: string;
+  date: string;
+  total_payment: string;
+  principal_amount: string;
+  interest_amount: string;
+  remaining_principal_balance: string;
+  memo: string;
+}
 
 function formatNexusThreshold(info: UsStateTaxInfo): string {
   if (info.economicThresholdSales === null) {
@@ -135,24 +174,56 @@ function defaultPayPeriodStart(endIso: string): string {
   return `${y}-${mo}-${d}`;
 }
 
-function extractLiveAssets(raw: unknown): DemoFixedAsset[] | null {
+function extractDisposalSummary(raw: unknown): AssetDisposalSummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  const d = raw as Record<string, unknown>;
+  return {
+    disposal_id: String(d.disposal_id ?? "DISP"),
+    disposal_date: String(d.disposal_date ?? ""),
+    culled_head_count:
+      typeof d.culled_head_count === "number" ? d.culled_head_count : undefined,
+    sale_proceeds: String(d.sale_proceeds ?? d.net_proceeds ?? "0.00"),
+    total_gain_loss: String(d.total_gain_loss ?? "0.00"),
+    is_long_term_1231: Boolean(d.is_long_term_1231),
+  };
+}
+
+function extractLiveAssets(raw: unknown): RichFixedAsset[] | null {
   const list = Array.isArray(raw)
     ? raw
     : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).assets)
       ? ((raw as Record<string, unknown>).assets as unknown[])
       : null;
   if (!list) return null;
-  return (list as Array<Record<string, unknown>>).map((a, idx) => ({
-    id: String(a.asset_id ?? a.id ?? `FA-${idx + 1}`),
-    name: String(a.name ?? "Fixed Asset"),
-    inServiceDate: String(a.in_service_date ?? ""),
-    macrsClass: String(a.method ?? a.category ?? "MACRS"),
-    costBasis: String(a.cost_basis ?? "0.00"),
-    sec179Taken: String(a.section_179_election ?? "0.00"),
-    accumDepr: String(a.accumulated_depreciation ?? "0.00"),
-    netBookValue: String(a.net_book_value ?? a.cost_basis ?? "0.00"),
-    status: String(a.status ?? "Active") as DemoFixedAsset["status"],
-  }));
+  return (list as Array<Record<string, unknown>>).map((a, idx) => {
+    const partialList = Array.isArray(a.partial_disposals)
+      ? (a.partial_disposals as unknown[])
+          .map(extractDisposalSummary)
+          .filter((x): x is AssetDisposalSummary => x !== null)
+      : [];
+    const fullDisposal = extractDisposalSummary(a.disposal);
+    const cullHistory = fullDisposal ? [...partialList, fullDisposal] : partialList;
+    return {
+      id: String(a.asset_id ?? a.id ?? `FA-${idx + 1}`),
+      name: String(a.name ?? "Fixed Asset"),
+      inServiceDate: String(a.in_service_date ?? ""),
+      macrsClass: String(a.method ?? a.category ?? "MACRS"),
+      costBasis: String(a.cost_basis ?? "0.00"),
+      sec179Taken: String(a.section_179_election ?? "0.00"),
+      accumDepr: String(a.accumulated_depreciation ?? "0.00"),
+      netBookValue: String(a.net_book_value ?? a.cost_basis ?? "0.00"),
+      status: String(a.status ?? "Active") as DemoFixedAsset["status"],
+      headCount: typeof a.head_count === "number" ? a.head_count : null,
+      remainingHeadCount:
+        typeof a.remaining_head_count === "number"
+          ? a.remaining_head_count
+          : typeof a.head_count === "number"
+            ? a.head_count
+            : null,
+      livestockClass: typeof a.livestock_class === "string" ? a.livestock_class : undefined,
+      cullHistory,
+    };
+  });
 }
 
 function extractLiveLoans(raw: unknown): DemoLoan[] | null {
@@ -193,6 +264,7 @@ export function AssetsLoansTaxView() {
     activeTenant,
     tenants,
     hanaMeta,
+    showAllWorkspaces,
     isLiveServerConnected,
     liveAuthenticated,
     authUser,
@@ -206,6 +278,7 @@ export function AssetsLoansTaxView() {
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
   const activeProfile = normalizeBusinessProfile(activeTenantObj?.business_profile);
   const isAgFarm = activeProfile === "ag_farm";
+  const showSalesTaxNexus = !(isAgFarm && !showAllWorkspaces);
   const profileCfg = useMemo(
     () =>
       getProfileConfig(activeProfile, {
@@ -214,7 +287,10 @@ export function AssetsLoansTaxView() {
       }),
     [activeProfile, isLiveServerConnected, hanaMeta.active],
   );
-  const currentTaxYear = new Date().getFullYear();
+  const [fuelTaxYear, setFuelTaxYear] = useState<number>(() => defaultTaxYear());
+  const [payrollTaxYear, setPayrollTaxYear] = useState<number>(() => defaultTaxYear());
+  const [expandedAssetIds, setExpandedAssetIds] = useState<Set<string>>(() => new Set());
+  const [expandedLoanId, setExpandedLoanId] = useState<string | null>(null);
 
   // Phase 2 transactional drawer state
   const [registerAssetOpen, setRegisterAssetOpen] = useState(false);
@@ -266,27 +342,30 @@ export function AssetsLoansTaxView() {
   });
 
   const fuelSummaryQuery = useQuery({
-    queryKey: ["books-fuel-summary", activeTenant, currentTaxYear],
+    queryKey: ["books-fuel-summary", activeTenant, fuelTaxYear],
     queryFn: () =>
       bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.fuel.summary", {
-        year: currentTaxYear,
+        year: fuelTaxYear,
       }),
     enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
     retry: false,
   });
 
   const fuelListQuery = useQuery({
-    queryKey: ["books-fuel-list", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.fuel.list", {}),
+    queryKey: ["books-fuel-list", activeTenant, fuelTaxYear],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.fuel.list", {
+        year: fuelTaxYear,
+      }),
     enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
     retry: false,
   });
 
   const payrollSummaryQuery = useQuery({
-    queryKey: ["payroll-filing-summary", activeTenant, currentTaxYear],
+    queryKey: ["payroll-filing-summary", activeTenant, payrollTaxYear],
     queryFn: () =>
       bomcadApi.getPayrollFilingSummary(activeTenant, {
-        year: currentTaxYear,
+        year: payrollTaxYear,
         company: activeTenantObj?.companies?.[0],
       }),
     enabled: liveAuthenticated,
@@ -294,15 +373,55 @@ export function AssetsLoansTaxView() {
   });
 
   const nexusSummaryQuery = useQuery({
-    queryKey: ["nexus-summary", activeTenant, currentTaxYear],
+    queryKey: ["nexus-summary", activeTenant, payrollTaxYear],
     queryFn: () =>
       bomcadApi.getNexusSummary(activeTenant, {
-        year: currentTaxYear,
+        year: payrollTaxYear,
         company: activeTenantObj?.companies?.[0],
       }),
-    enabled: liveAuthenticated,
+    enabled: liveAuthenticated && showSalesTaxNexus,
     retry: false,
   });
+
+  const loanPaymentsHistoryQuery = useQuery({
+    queryKey: ["books-loan-payments", activeTenant, expandedLoanId],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.loans.payments", {
+        loan_id: expandedLoanId,
+      }),
+    enabled: liveAuthenticated && Boolean(expandedLoanId),
+    retry: false,
+  });
+
+  const loanDrawsHistoryQuery = useQuery({
+    queryKey: ["books-loan-draws", activeTenant, expandedLoanId],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.loans.draws", {
+        loan_id: expandedLoanId,
+      }),
+    enabled: liveAuthenticated && Boolean(expandedLoanId),
+    retry: false,
+  });
+
+  const expandedLoanPayments = useMemo<LoanHistoryPayment[]>(() => {
+    const raw = loanPaymentsHistoryQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).payments)
+        ? ((raw as Record<string, unknown>).payments as unknown[])
+        : [];
+    return list as LoanHistoryPayment[];
+  }, [loanPaymentsHistoryQuery.data]);
+
+  const expandedLoanDraws = useMemo<LoanHistoryDraw[]>(() => {
+    const raw = loanDrawsHistoryQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).draws)
+        ? ((raw as Record<string, unknown>).draws as unknown[])
+        : [];
+    return list as LoanHistoryDraw[];
+  }, [loanDrawsHistoryQuery.data]);
 
   useQueryErrorToast("Fixed assets query", assetsQuery.error, liveAuthenticated);
   useQueryErrorToast("Loans & LOC query", loansQuery.error, liveAuthenticated);
@@ -322,11 +441,11 @@ export function AssetsLoansTaxView() {
     [nexusSummaryQuery.data],
   );
 
-  const assets = useMemo<DemoFixedAsset[]>(() => {
+  const assets = useMemo<RichFixedAsset[]>(() => {
     if (isLiveServerConnected) {
       return extractLiveAssets(assetsQuery.data) ?? [];
     }
-    return DEMO_FIXED_ASSETS;
+    return DEMO_FIXED_ASSETS.map((a) => ({ ...a, headCount: null, remainingHeadCount: null, cullHistory: [] }));
   }, [assetsQuery.data, isLiveServerConnected]);
 
   const loans = useMemo<DemoLoan[]>(() => {
@@ -452,9 +571,15 @@ export function AssetsLoansTaxView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Fixed Assets, Loans, Payroll & 50-State Tax</h1>
+          <h1 className="view-title">
+            {showSalesTaxNexus
+              ? "Fixed Assets, Loans, Payroll & 50-State Tax"
+              : "Fixed Assets, Breeding Herd, Loans, Fuel Credit & Form 943"}
+          </h1>
           <p className="view-subtitle">
-            MACRS / Sec 179 / Form 4797 assets, Term Loans & LOC (2310 / 2500), Employer Payroll Tax (2230), and 50-state tax nexus.
+            {showSalesTaxNexus
+              ? "MACRS / Sec 179 / Form 4797 assets, Term Loans & LOC (2310 / 2500), Employer Payroll Tax (2230), and 50-state tax nexus."
+              : "Machinery & breeding livestock (MACRS / Sec 179 / Form 4797), Farm Loans & Operating LOC, IRS Form 4136 off-road fuel tax credits, and Form 943 agricultural payroll."}
           </p>
         </div>
       </div>
@@ -558,13 +683,17 @@ export function AssetsLoansTaxView() {
                   </td>
                 </tr>
               ) : (
-                assets.map((fa) => (
+                assets.map((fa) => {
+                  const hasHerd = fa.headCount != null && fa.headCount > 0;
+                  const hasCulls = fa.cullHistory.length > 0;
+                  const isExpanded = expandedAssetIds.has(fa.id);
+                  return (
+                  <Fragment key={fa.id}>
                   <tr
-                    key={fa.id}
                     onClick={() =>
                       inspect({
                         id: fa.id,
-                        kind: "Fixed Asset (MACRS)",
+                        kind: hasHerd ? "Breeding Livestock Herd" : "Fixed Asset (MACRS)",
                         area: "books",
                         title: fa.name,
                         status: { label: fa.status, tone: "green" },
@@ -575,6 +704,15 @@ export function AssetsLoansTaxView() {
                             items: [
                               { label: "In Service", value: fa.inServiceDate, mono: true },
                               { label: "MACRS Class", value: fa.macrsClass },
+                              ...(hasHerd
+                                ? [
+                                    {
+                                      label: "Herd Head Count",
+                                      value: `${fa.remainingHeadCount ?? fa.headCount} / ${fa.headCount} head`,
+                                      mono: true,
+                                    },
+                                  ]
+                                : []),
                               { label: "Cost Basis", value: formatMoney(fa.costBasis), mono: true },
                               { label: "Sec. 179 Taken", value: formatMoney(fa.sec179Taken), mono: true },
                               { label: "Accum Depr (1590)", value: formatMoney(fa.accumDepr), mono: true },
@@ -586,8 +724,37 @@ export function AssetsLoansTaxView() {
                     }
                   >
                     <td className="mono" style={{ fontWeight: 700 }}>{fa.id}</td>
-                    <td>{fa.name}</td>
-                    <td className="mono">{fa.inServiceDate}</td>
+                    <td>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>{fa.name}</span>
+                        {hasHerd && (
+                          <span className="badge badge-teal mono" data-testid={`asset-head-count-${fa.id}`}>
+                            {fa.remainingHeadCount ?? fa.headCount} / {fa.headCount} head
+                          </span>
+                        )}
+                        {hasCulls && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedAssetIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(fa.id)) next.delete(fa.id);
+                                else next.add(fa.id);
+                                return next;
+                              });
+                            }}
+                            data-testid={`asset-cull-history-btn-${fa.id}`}
+                          >
+                            {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                            <span>{fa.cullHistory.length} cull/disposal</span>
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                    <td className="mono" style={{ whiteSpace: "nowrap" }}>{fa.inServiceDate}</td>
                     <td><span className="badge badge-neutral">{fa.macrsClass}</span></td>
                     <td className="align-right money">{formatMoney(fa.costBasis)}</td>
                     <td className="align-right money money-neg">-{formatMoney(fa.accumDepr)}</td>
@@ -606,7 +773,48 @@ export function AssetsLoansTaxView() {
                       )}
                     </td>
                   </tr>
-                ))
+                  {hasCulls && isExpanded && (
+                    <tr style={{ background: "var(--bg-panel)" }} data-testid={`asset-cull-history-${fa.id}`}>
+                      <td colSpan={8} style={{ padding: "8px 16px" }}>
+                        <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, marginBottom: 6 }}>
+                          Form 4797 Cull &amp; Disposal History ({fa.cullHistory.length})
+                        </div>
+                        <table className="data-table" style={{ margin: 0 }}>
+                          <thead>
+                            <tr>
+                              <th>Disposal ID</th>
+                              <th style={{ whiteSpace: "nowrap" }}>Date</th>
+                              <th>Head Culled</th>
+                              <th>Holding</th>
+                              <th className="align-right">Proceeds</th>
+                              <th className="align-right">Gain / Loss</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {fa.cullHistory.map((d) => (
+                              <tr key={d.disposal_id}>
+                                <td className="mono">{d.disposal_id}</td>
+                                <td className="mono" style={{ whiteSpace: "nowrap" }}>{d.disposal_date}</td>
+                                <td className="mono">{d.culled_head_count != null ? `${d.culled_head_count} head` : "Full asset"}</td>
+                                <td>
+                                  <span className="badge badge-neutral">
+                                    {d.is_long_term_1231 ? "§1231 Long-Term" : "Ordinary / Short-Term"}
+                                  </span>
+                                </td>
+                                <td className="align-right money">{formatMoney(d.sale_proceeds)}</td>
+                                <td className={`align-right money ${parseDecimal(d.total_gain_loss) >= 0 ? "money-pos" : "money-neg"}`}>
+                                  {formatMoney(d.total_gain_loss)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -654,9 +862,11 @@ export function AssetsLoansTaxView() {
                   </td>
                 </tr>
               ) : (
-                loans.map((l) => (
+                loans.map((l) => {
+                  const isHistoryOpen = expandedLoanId === l.id;
+                  return (
+                  <Fragment key={l.id}>
                   <tr
-                    key={l.id}
                     onClick={() =>
                       inspect({
                         id: l.id,
@@ -687,16 +897,109 @@ export function AssetsLoansTaxView() {
                     <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(l.principalRemaining)}</td>
                     <td className="align-right money">{formatMoney(l.monthlyPayment)}</td>
                     <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() => setLoanActivityTarget(l)}
-                      >
-                        Pay / Draw / Schedule
-                      </button>
+                      <div style={{ display: "inline-flex", gap: 4, flexWrap: "nowrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() => setExpandedLoanId(isHistoryOpen ? null : l.id)}
+                          data-testid={`loan-history-btn-${l.id}`}
+                        >
+                          {isHistoryOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          <span>History</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() => setLoanActivityTarget(l)}
+                        >
+                          Pay / Draw / Schedule
+                        </button>
+                      </div>
                     </td>
                   </tr>
-                ))
+                  {isHistoryOpen && (
+                    <tr style={{ background: "var(--bg-panel)" }} data-testid={`loan-history-panel-${l.id}`}>
+                      <td colSpan={8} style={{ padding: "10px 14px" }}>
+                        <div className="grid-2" style={{ gap: 12 }}>
+                          <div>
+                            <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, marginBottom: 6 }}>
+                              Loan Payments ({expandedLoanPayments.length})
+                            </div>
+                            {loanPaymentsHistoryQuery.isLoading ? (
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                Loading payment history…
+                              </div>
+                            ) : expandedLoanPayments.length === 0 ? (
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                No loan payments recorded yet.
+                              </div>
+                            ) : (
+                              <table className="data-table" style={{ margin: 0 }}>
+                                <thead>
+                                  <tr>
+                                    <th style={{ whiteSpace: "nowrap" }}>Date</th>
+                                    <th className="align-right">Principal</th>
+                                    <th className="align-right">Interest</th>
+                                    <th className="align-right">Total</th>
+                                    <th className="align-right">Balance</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {expandedLoanPayments.map((pmt) => (
+                                    <tr key={pmt.payment_id}>
+                                      <td className="mono" style={{ whiteSpace: "nowrap" }}>{pmt.date}</td>
+                                      <td className="align-right money">{formatMoney(pmt.principal_amount)}</td>
+                                      <td className="align-right money">{formatMoney(pmt.interest_amount)}</td>
+                                      <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(pmt.total_payment)}</td>
+                                      <td className="align-right money">{formatMoney(pmt.remaining_principal_balance)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            )}
+                          </div>
+                          <div>
+                            <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, marginBottom: 6 }}>
+                              Operating LOC Draws ({expandedLoanDraws.length})
+                            </div>
+                            {loanDrawsHistoryQuery.isLoading ? (
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                Loading LOC draw history…
+                              </div>
+                            ) : expandedLoanDraws.length === 0 ? (
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                No credit line draws recorded yet.
+                              </div>
+                            ) : (
+                              <table className="data-table" style={{ margin: 0 }}>
+                                <thead>
+                                  <tr>
+                                    <th style={{ whiteSpace: "nowrap" }}>Date</th>
+                                    <th>Memo</th>
+                                    <th className="align-right">Draw</th>
+                                    <th className="align-right">Balance</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {expandedLoanDraws.map((drw) => (
+                                    <tr key={drw.draw_id}>
+                                      <td className="mono" style={{ whiteSpace: "nowrap" }}>{drw.date}</td>
+                                      <td>{drw.memo || drw.draw_id}</td>
+                                      <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(drw.amount)}</td>
+                                      <td className="align-right money">{formatMoney(drw.resulting_principal_balance)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -706,20 +1009,28 @@ export function AssetsLoansTaxView() {
       {/* Form 4136 Off-Road Fuel Tax Credit (ag_farm & local_service) */}
       {profileCfg.showFuelTaxCredit && (
         <div className="card" data-testid="form-4136-fuel-card">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">
               <Fuel size={14} />
-              <span>IRS Form 4136 Off-Road Fuel Tax Credit ({currentTaxYear})</span>
+              <span>IRS Form 4136 Off-Road Fuel Tax Credit ({fuelTaxYear})</span>
             </h2>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setRecordFuelOpen(true)}
-              data-testid="record-fuel-btn"
-            >
-              <Plus size={12} />
-              <span>Log Fuel Purchase</span>
-            </button>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <TaxYearSelect
+                value={fuelTaxYear}
+                onChange={setFuelTaxYear}
+                ariaLabel="Form 4136 Fuel Tax Credit Year"
+                testId="tax-year-4136-select"
+              />
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setRecordFuelOpen(true)}
+                data-testid="record-fuel-btn"
+              >
+                <Plus size={12} />
+                <span>Log Fuel Purchase</span>
+              </button>
+            </div>
           </div>
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className="banner banner-info" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
@@ -775,7 +1086,7 @@ export function AssetsLoansTaxView() {
         </div>
       )}
 
-      <div className="grid-2">
+      <div className={showSalesTaxNexus ? "grid-2" : undefined}>
         {/* Payroll 2230 Import (C2: PayrollRegisterImportV2Request) */}
         <form className="card" onSubmit={handlePostPayroll}>
           <div className="card-header">
@@ -913,8 +1224,9 @@ export function AssetsLoansTaxView() {
           </div>
         </form>
 
-        {/* 50-State + DC Sales Tax & Nexus Quoter */}
-        <div className="card">
+        {/* 50-State + DC Sales Tax & Nexus Quoter (hidden on ag_farm unless Show All Workspaces) */}
+        {showSalesTaxNexus && (
+        <div className="card" data-testid="sales-tax-nexus-card">
           <div className="card-header">
             <h2 className="card-title">
               <Calculator size={14} />
@@ -1037,20 +1349,29 @@ export function AssetsLoansTaxView() {
             )}
           </div>
         </div>
+        )}
       </div>
 
       {/* Live Form 941 / 943 Payroll Annual Filing Summary */}
       {liveAuthenticated && payrollSummaryQuery.data && (
         <div className="card" data-testid="payroll-filing-summary-card">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">
               <FileSpreadsheet size={14} />
-              <span>IRS Form 941 / Form 943 Payroll Filing Summary ({currentTaxYear})</span>
+              <span>IRS Form 941 / Form 943 Payroll Filing Summary ({payrollTaxYear})</span>
             </h2>
-            <span className="badge badge-teal mono">
-              941: {Number((payrollSummaryQuery.data.totals as Record<string, unknown> | undefined)?.form_941_batch_count ?? payrollSummaryQuery.data.form_941_batch_count ?? 0)} ·
-              943: {Number((payrollSummaryQuery.data.totals as Record<string, unknown> | undefined)?.form_943_batch_count ?? payrollSummaryQuery.data.form_943_batch_count ?? 0)}
-            </span>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <TaxYearSelect
+                value={payrollTaxYear}
+                onChange={setPayrollTaxYear}
+                ariaLabel="Form 943 Payroll Filing Tax Year"
+                testId="tax-year-943-select"
+              />
+              <span className="badge badge-teal mono">
+                941: {Number((payrollSummaryQuery.data.totals as Record<string, unknown> | undefined)?.form_941_batch_count ?? payrollSummaryQuery.data.form_941_batch_count ?? 0)} ·
+                943: {Number((payrollSummaryQuery.data.totals as Record<string, unknown> | undefined)?.form_943_batch_count ?? payrollSummaryQuery.data.form_943_batch_count ?? 0)}
+              </span>
+            </div>
           </div>
           <div className="card-body">
             {(() => {

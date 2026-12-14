@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { ArrowUpRight, Layers, ShoppingCart, Sparkles } from "lucide-react";
+import { ArrowUpRight, GitBranch, Layers, Pencil, ShoppingCart, Sparkles } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
@@ -9,7 +9,13 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
-import type { BomRecord, ItemRecord, PurchaseOrderRecord, VendorRecord } from "../../types/domain";
+import type {
+  BomRecord,
+  ItemRecord,
+  ItemWhereUsedParentEntry,
+  PurchaseOrderRecord,
+  VendorRecord,
+} from "../../types/domain";
 
 interface BomExplosionLine {
   id: string;
@@ -102,12 +108,17 @@ export function MaterialsBomView() {
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [poVendorId, setPoVendorId] = useState("");
   const [poExpectedDate, setPoExpectedDate] = useState(() => addDaysIso(14));
+  const [poSaveAsDraft, setPoSaveAsDraft] = useState(false);
   const [creatingPo, setCreatingPo] = useState(false);
   const [runningAnalyzer, setRunningAnalyzer] = useState(false);
   const [analyzerResult, setAnalyzerResult] = useState<{
     shortagesAnalyzed: number;
     stagedCount: number;
   } | null>(null);
+
+  // Where Used (CS15) reverse-BOM impact drawer
+  const [whereUsedOpen, setWhereUsedOpen] = useState(false);
+  const [whereUsedPartId, setWhereUsedPartId] = useState("");
 
   const bomsQuery = useQuery({
     queryKey: ["master", activeTenant, "boms"],
@@ -157,6 +168,14 @@ export function MaterialsBomView() {
     retry: false,
   });
 
+  const whereUsedQuery = useQuery({
+    queryKey: ["item-where-used", activeTenant, whereUsedPartId.trim(), activeCompany],
+    queryFn: () =>
+      bomcadApi.getItemWhereUsed(activeTenant, whereUsedPartId.trim(), activeCompany),
+    enabled: liveAuthenticated && whereUsedOpen && whereUsedPartId.trim().length > 0,
+    retry: false,
+  });
+
   const liveBoms = useMemo<BomRecord[]>(
     () => (bomsQuery.data?.items ?? []).filter((b) => !b.archived).map((b) => b.data),
     [bomsQuery.data],
@@ -172,6 +191,18 @@ export function MaterialsBomView() {
 
   useEffect(() => {
     setAnalyzerResult(null);
+  }, [activeTenant]);
+
+  useEffect(() => {
+    try {
+      const tabHint = sessionStorage.getItem("bomcad.materials.tab");
+      if (tabHint === "where-used") {
+        sessionStorage.removeItem("bomcad.materials.tab");
+        setWhereUsedOpen(true);
+      }
+    } catch {
+      // Ignore storage access restrictions.
+    }
   }, [activeTenant]);
 
   useEffect(() => {
@@ -590,8 +621,12 @@ export function MaterialsBomView() {
     }
 
     const vendorId = poVendorId.trim() || liveVendors[0]?.id || "VEND-SHORTAGE";
+    const selectedVendor = liveVendors.find((v) => v.id === vendorId);
+    const poCurrency = selectedVendor?.currency?.trim().toUpperCase() || "USD";
+    const poStatus = poSaveAsDraft ? "draft" : "issued";
     const poId = `PO-BOM-${Date.now().toString().slice(-6)}`;
     const plantId = activeBom?.plant_id || `${activeCompany}-01`;
+    const expectedDate = poExpectedDate || addDaysIso(14);
     setCreatingPo(true);
     try {
       await bomcadApi.createMaster(activeTenant, "purchase-orders", {
@@ -600,9 +635,10 @@ export function MaterialsBomView() {
         plant_id: plantId,
         vendor_id: vendorId,
         order_date: todayIsoDate(),
-        expected_date: poExpectedDate || addDaysIso(14),
-        currency: "USD",
-        status: "draft",
+        expected_date: expectedDate,
+        required_date: expectedDate,
+        currency: poCurrency,
+        status: poStatus,
         lines: buyShortageLines.map((l, idx) => ({
           line_no: idx + 1,
           item_id: l.id,
@@ -610,16 +646,21 @@ export function MaterialsBomView() {
           unit_cost: l.unitCost.toFixed(6),
           unit: normalizeRustUnit(l.unit),
           qty_ordered: String(l.moqRoundedOrderQty || l.shortageQty),
+          required_date: expectedDate,
         })),
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
+        queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
-        title: `Created Shortage PO ${poId}`,
-        detail: `${buyShortageLines.length} purchased component line(s) for vendor ${vendorId}.${
+        title: poSaveAsDraft ? `Saved Draft Shortage PO ${poId}` : `Issued Shortage PO ${poId}`,
+        detail: `${buyShortageLines.length} purchased component line(s) for vendor ${vendorId}${
+          poSaveAsDraft ? " (saved as Draft)." : " — immediately included in MD04 planning."
+        }${
           makeShortageLines.length > 0
             ? ` (${makeShortageLines.length} Make part(s) skipped — schedule a Work Order.)`
             : ""
@@ -632,6 +673,93 @@ export function MaterialsBomView() {
       setCreatingPo(false);
     }
   };
+
+  const handleOpenEditBom = () => {
+    try {
+      sessionStorage.setItem("bomcad.master.kind", "boms");
+      if (activeBom?.id) {
+        sessionStorage.setItem("bomcad.master.focusId", activeBom.id);
+      }
+    } catch {
+      // Ignore storage access restrictions.
+    }
+    navigate("ops.master");
+  };
+
+  const openWhereUsedForPart = (partId?: string) => {
+    const resolved =
+      partId?.trim() ||
+      selectedId ||
+      ctxSelectedPartId ||
+      lines[0]?.id ||
+      activeBom?.parent_item_id ||
+      liveItems[0]?.id ||
+      "";
+    setWhereUsedPartId(resolved);
+    setWhereUsedOpen(true);
+  };
+
+  useEffect(() => {
+    if (whereUsedOpen && !whereUsedPartId) {
+      const fallback =
+        selectedId || ctxSelectedPartId || lines[0]?.id || activeBom?.parent_item_id || liveItems[0]?.id || "";
+      if (fallback) setWhereUsedPartId(fallback);
+    }
+  }, [whereUsedOpen, whereUsedPartId, selectedId, ctxSelectedPartId, lines, activeBom, liveItems]);
+
+  const whereUsedParents = useMemo<ItemWhereUsedParentEntry[]>(() => {
+    if (isLiveServerConnected) {
+      return whereUsedQuery.data?.parents ?? [];
+    }
+    if (!whereUsedPartId.trim()) return [];
+    const matched = DEMO_ENGINEERING_PARTS.find((p) => p.id === whereUsedPartId.trim());
+    if (!matched) return [];
+    return [
+      {
+        parent_part_id: "ASM-PUMP-400",
+        parent_name: "Hydraulic Manifold Pump Assembly",
+        parent_rev: "C",
+        via_child_part_id: matched.id,
+        depth: 1,
+        qty_per: "1",
+        effective_qty_per: "1",
+        cumulative_qty_per: "1",
+        unit: "ea",
+        bom_id: "BOM-PUMP-400-C",
+        open_work_orders: 1,
+        open_sales_orders: 1,
+        open_work_order_ids: ["WO-8821"],
+        open_sales_order_ids: ["SO-2026-104"],
+      },
+    ];
+  }, [isLiveServerConnected, whereUsedQuery.data, whereUsedPartId]);
+
+  const whereUsedStats = useMemo(() => {
+    const totalParents = whereUsedParents.length;
+    const maxDepth = whereUsedParents.reduce((m, p) => Math.max(m, p.depth || 1), 0);
+    const woSet = new Set<string>();
+    const soSet = new Set<string>();
+    let woCount = 0;
+    let soCount = 0;
+    for (const p of whereUsedParents) {
+      if (p.open_work_order_ids?.length) {
+        for (const id of p.open_work_order_ids) woSet.add(id);
+      } else {
+        woCount += p.open_work_orders || 0;
+      }
+      if (p.open_sales_order_ids?.length) {
+        for (const id of p.open_sales_order_ids) soSet.add(id);
+      } else {
+        soCount += p.open_sales_orders || 0;
+      }
+    }
+    return {
+      totalParents,
+      maxDepth,
+      openWos: woSet.size > 0 ? woSet.size : woCount,
+      openSos: soSet.size > 0 ? soSet.size : soCount,
+    };
+  }, [whereUsedParents]);
 
   const columns = useMemo<ColumnDef<BomExplosionLine, unknown>[]>(
     () => [
@@ -699,6 +827,27 @@ export function MaterialsBomView() {
         header: "Ext Cost",
         meta: { align: "right" },
         cell: ({ row }) => <span className="money">{formatMoney(row.original.extendedCost)}</span>,
+      },
+      {
+        id: "whereUsed",
+        header: "Impact",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-testid={`bom-row-where-used-${row.original.id}`}
+            style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
+            title={`Show multi-level Where Used (CS15) for ${row.original.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              openWhereUsedForPart(row.original.id);
+            }}
+          >
+            <GitBranch size={11} />
+            <span>Where Used</span>
+          </button>
+        ),
       },
     ],
     [],
@@ -795,6 +944,26 @@ export function MaterialsBomView() {
               <span>{runningAnalyzer ? "Scanning…" : "Run Shortage Analyzer"}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            className="btn"
+            data-testid="bom-where-used-btn"
+            onClick={() => openWhereUsedForPart()}
+          >
+            <GitBranch size={13} />
+            <span>Where Used (CS15)</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            data-testid="bom-edit-btn"
+            onClick={handleOpenEditBom}
+          >
+            <Pencil size={13} />
+            <span>Edit BOM</span>
+          </button>
 
           <button type="button" className="btn" onClick={() => navigate("ops.master")}>
             <ArrowUpRight size={13} />
@@ -969,7 +1138,11 @@ export function MaterialsBomView() {
         open={poModalOpen}
         onClose={() => setPoModalOpen(false)}
         title="Create Shortage Purchase Order"
-        subtitle={`Convert ${buyShortageLines.length} purchased (Buy) shortage line(s) for Build Qty ${buildQty.toLocaleString()} into a draft PO.`}
+        subtitle={
+          poSaveAsDraft
+            ? `Stage ${buyShortageLines.length} purchased (Buy) shortage line(s) for Build Qty ${buildQty.toLocaleString()} as a Draft PO.`
+            : `Issue ${buyShortageLines.length} purchased (Buy) shortage line(s) for Build Qty ${buildQty.toLocaleString()} directly so supply enters MD04 immediately.`
+        }
         variant="drawer"
         width="md"
         testId="create-shortage-po-drawer"
@@ -981,11 +1154,18 @@ export function MaterialsBomView() {
             <button
               type="button"
               className="btn btn-primary"
+              data-testid="confirm-create-shortage-po-btn"
               disabled={creatingPo || buyShortageLines.length === 0}
               onClick={() => void handleCreateShortagePo()}
             >
               <ShoppingCart size={13} />
-              <span>{creatingPo ? "Creating PO…" : `Create Draft PO (${buyShortageLines.length})`}</span>
+              <span>
+                {creatingPo
+                  ? "Creating PO…"
+                  : poSaveAsDraft
+                    ? `Save Draft PO (${buyShortageLines.length})`
+                    : `Issue Shortage PO (${buyShortageLines.length})`}
+              </span>
             </button>
           </div>
         }
@@ -1034,6 +1214,26 @@ export function MaterialsBomView() {
             />
           </label>
 
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: "var(--text-sm)",
+              cursor: "pointer",
+            }}
+          >
+            <input
+              type="checkbox"
+              data-testid="shortage-po-save-draft-checkbox"
+              checked={poSaveAsDraft}
+              onChange={(e) => setPoSaveAsDraft(e.target.checked)}
+            />
+            <span>
+              <strong>Save as Draft</strong> — hold PO in Draft instead of issuing immediately into MD04 supply
+            </span>
+          </label>
+
           <div className="table-wrap">
             <table className="data-table">
               <thead>
@@ -1064,6 +1264,188 @@ export function MaterialsBomView() {
               </tbody>
             </table>
           </div>
+        </div>
+      </DrawerModal>
+      {/* Where Used (CS15) Reverse-BOM Impact Drawer */}
+      <DrawerModal
+        open={whereUsedOpen}
+        onClose={() => setWhereUsedOpen(false)}
+        title={`Where Used (CS15)${whereUsedPartId ? ` · ${whereUsedPartId}` : ""}`}
+        subtitle="Multi-level reverse BOM explosion showing every parent assembly, quantity per, revision, open Work Orders, and open Sales Orders."
+        variant="drawer"
+        width="lg"
+        testId="bom-where-used-drawer"
+        footer={
+          <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center", gap: 8 }}>
+            <button type="button" className="btn" onClick={handleOpenEditBom}>
+              <Pencil size={13} />
+              <span>Edit BOMs</span>
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => setWhereUsedOpen(false)}>
+              Done
+            </button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="field">
+            <label htmlFor="where-used-part-input">Component Part ID</label>
+            <input
+              id="where-used-part-input"
+              className="input mono"
+              data-testid="where-used-part-input"
+              list="bom-where-used-part-options"
+              placeholder="Choose or enter a component part ID…"
+              value={whereUsedPartId}
+              onChange={(e) => setWhereUsedPartId(e.target.value)}
+            />
+            <datalist id="bom-where-used-part-options">
+              {liveItems.map((it) => (
+                <option key={it.id} value={it.id}>
+                  {it.name}
+                </option>
+              ))}
+              {!isLiveServerConnected &&
+                DEMO_ENGINEERING_PARTS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+            </datalist>
+          </div>
+
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <span className="kpi-label">Parent Assemblies</span>
+              <span className="kpi-value mono num">{whereUsedStats.totalParents}</span>
+              <span className="kpi-sub">
+                {whereUsedStats.maxDepth > 0 ? `Up to Level ${whereUsedStats.maxDepth}` : "No parents found"}
+              </span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Open Work Orders</span>
+              <span
+                className="kpi-value mono num"
+                style={{ color: whereUsedStats.openWos > 0 ? "var(--status-orange)" : undefined }}
+              >
+                {whereUsedStats.openWos}
+              </span>
+              <span className="kpi-sub">Impacted shop orders</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Open Sales Orders</span>
+              <span
+                className="kpi-value mono num"
+                style={{ color: whereUsedStats.openSos > 0 ? "var(--status-red)" : undefined }}
+              >
+                {whereUsedStats.openSos}
+              </span>
+              <span className="kpi-sub">Customer demand exposed</span>
+            </div>
+          </div>
+
+          {isLiveServerConnected && whereUsedQuery.isLoading ? (
+            <div className="banner banner-info">Tracing multi-level where-used parents for {whereUsedPartId}…</div>
+          ) : isLiveServerConnected && whereUsedQuery.error ? (
+            <div className="banner banner-error">
+              Unable to load where-used data for <span className="mono">{whereUsedPartId}</span>. Check that the part ID exists.
+            </div>
+          ) : whereUsedParents.length === 0 ? (
+            <div className="banner banner-info" data-testid="where-used-empty-state">
+              <span>
+                No parent assemblies reference <strong className="mono">{whereUsedPartId || "this part"}</strong> in active BOMs.
+              </span>
+            </div>
+          ) : (
+            <div className="table-wrap" data-testid="where-used-results-table">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Level</th>
+                    <th>Parent Assembly</th>
+                    <th>Rev</th>
+                    <th className="align-right">Qty Per</th>
+                    <th className="align-right">Open WOs</th>
+                    <th className="align-right">Open SOs</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {whereUsedParents.map((entry, idx) => (
+                    <tr key={`${entry.bom_id}-${entry.parent_part_id}-${entry.depth}-${idx}`}>
+                      <td>
+                        <span className="badge badge-teal mono">L{entry.depth}</span>
+                      </td>
+                      <td>
+                        <div
+                          className="mono"
+                          style={{ fontWeight: 700, paddingLeft: Math.max(0, entry.depth - 1) * 12 }}
+                        >
+                          {entry.depth > 1 ? `↳ ${entry.parent_part_id}` : entry.parent_part_id}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: "var(--text-xs)",
+                            color: "var(--text-secondary)",
+                            paddingLeft: Math.max(0, entry.depth - 1) * 12,
+                          }}
+                        >
+                          {entry.parent_name}
+                          {entry.via_child_part_id && entry.via_child_part_id !== whereUsedPartId.trim()
+                            ? ` (via ${entry.via_child_part_id})`
+                            : ""}
+                        </div>
+                      </td>
+                      <td className="mono">{entry.parent_rev || "A"}</td>
+                      <td className="align-right mono num">
+                        <div>
+                          {entry.qty_per} {entry.unit}
+                        </div>
+                        {entry.depth > 1 && entry.cumulative_qty_per && entry.cumulative_qty_per !== entry.qty_per && (
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                            cum {entry.cumulative_qty_per}
+                          </div>
+                        )}
+                      </td>
+                      <td className="align-right">
+                        {entry.open_work_orders > 0 ? (
+                          <span
+                            className="badge badge-orange mono"
+                            title={(entry.open_work_order_ids ?? []).join(", ")}
+                          >
+                            {entry.open_work_orders}
+                            {entry.open_work_order_ids?.length
+                              ? ` (${entry.open_work_order_ids.slice(0, 2).join(", ")}${entry.open_work_order_ids.length > 2 ? "…" : ""})`
+                              : ""}
+                          </span>
+                        ) : (
+                          <span className="mono" style={{ color: "var(--text-muted)" }}>
+                            0
+                          </span>
+                        )}
+                      </td>
+                      <td className="align-right">
+                        {entry.open_sales_orders > 0 ? (
+                          <span
+                            className="badge badge-red mono"
+                            title={(entry.open_sales_order_ids ?? []).join(", ")}
+                          >
+                            {entry.open_sales_orders}
+                            {entry.open_sales_order_ids?.length
+                              ? ` (${entry.open_sales_order_ids.slice(0, 2).join(", ")}${entry.open_sales_order_ids.length > 2 ? "…" : ""})`
+                              : ""}
+                          </span>
+                        ) : (
+                          <span className="mono" style={{ color: "var(--text-muted)" }}>
+                            0
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </DrawerModal>
     </>

@@ -35,7 +35,7 @@ interface LivePartOption {
   id: string;
   name: string;
   material: string;
-  obbMm: [number, number, number];
+  obbMm: [number, number, number] | null;
   mrrPct: number | null;
   holeCount: number | null;
   setupCount: number | null;
@@ -313,41 +313,6 @@ function parseLivePrintResponse(
   };
 }
 
-/**
- * Builds a valid watertight closed box `InlineSceneInput` (8 vertices, 12 CCW triangles)
- * so `/cad/cnc-analyze` can compute real OBB, billet sizing, MRR, and alloy mass even
- * before a host `.step` file path is configured.
- */
-function buildBoxScenePayload(
-  name: string,
-  dimsMm: [number, number, number],
-  digest: string,
-): Record<string, unknown> {
-  const [lx, ly, lz] = dimsMm.map((v) => (Number.isFinite(v) && v > 0 ? v : 50));
-  const positions: Array<[number, number, number]> = [
-    [0, 0, 0],
-    [lx, 0, 0],
-    [lx, ly, 0],
-    [0, ly, 0],
-    [0, 0, lz],
-    [lx, 0, lz],
-    [lx, ly, lz],
-    [0, ly, lz],
-  ];
-  const indices: number[] = [
-    0, 2, 1, 0, 3, 2, // bottom (-Z)
-    4, 5, 6, 4, 6, 7, // top (+Z)
-    0, 1, 5, 0, 5, 4, // front (-Y)
-    2, 3, 7, 2, 7, 6, // back (+Y)
-    0, 4, 7, 0, 7, 3, // left (-X)
-    1, 2, 6, 1, 6, 5, // right (+X)
-  ];
-  return {
-    digest,
-    solids: [{ name, positions, indices }],
-  };
-}
-
 function mapDemoPart(p: EngineeringPart): LivePartOption {
   return {
     id: p.id,
@@ -501,7 +466,7 @@ export function CncGcodeView() {
           id: String(d.id ?? it.id),
           name: String(d.name ?? d.sku ?? it.id),
           material: String(d.description || d.kind || "Machined Part"),
-          obbMm: [142.0, 96.5, 48.0] as [number, number, number],
+          obbMm: null,
           mrrPct: null,
           holeCount: null,
           setupCount: null,
@@ -832,11 +797,11 @@ export function CncGcodeView() {
       });
       return;
     }
-    setAnalyzingDfm(true);
     const targetName = part?.id ?? "PRT-CNC-01";
-    const dimsMm = part?.obbMm ?? [142.0, 96.5, 48.0];
 
     if (!isLiveServerConnected) {
+      setAnalyzingDfm(true);
+      const dimsMm: [number, number, number] = part?.obbMm ?? [142.0, 96.5, 48.0];
       setDfmResult({
         name: targetName,
         obbMm: dimsMm,
@@ -862,20 +827,22 @@ export function CncGcodeView() {
       return;
     }
 
+    if (!cncFileId) {
+      pushToast({
+        tone: "warn",
+        title: "Upload or select a CAD file to measure bounding box",
+        detail: "Attach a .step, .stl, .3mf, .glb, or .mesh model before running live CNC machinability analysis.",
+      });
+      return;
+    }
+
+    setAnalyzingDfm(true);
     try {
       const payload: Record<string, unknown> = {
         company: activeCompany,
         display_units: unitDisplay,
+        file_id: cncFileId,
       };
-      if (cncFileId) {
-        payload.file_id = cncFileId;
-      } else {
-        payload.scene = buildBoxScenePayload(
-          targetName,
-          dimsMm,
-          part?.cadSha256 || `inline-${targetName}`,
-        );
-      }
 
       const res = await bomcadApi.cadCncAnalyze(activeTenant, payload);
       const parsed = parseDfmResponse(res);
@@ -1020,7 +987,12 @@ export function CncGcodeView() {
     };
 
     if (!isLiveServerConnected) {
-      const est = estimateLocalFffPrint({ ...params, isBoundingBoxEstimate: true });
+      const offlineObb: [number, number, number] = displayedObb ?? [120, 80, 40];
+      const est = estimateLocalFffPrint({
+        ...params,
+        obbMm: offlineObb,
+        isBoundingBoxEstimate: true,
+      });
       setPrintEstimate(est);
       pushToast({
         tone: "info",
@@ -1039,14 +1011,25 @@ export function CncGcodeView() {
       return;
     }
 
-    // No uploaded 3D file yet: compute an honest bounding-box estimate locally instead of failing with 422.
     if (!printFileId) {
-      const est = estimateLocalFffPrint({ ...params, isBoundingBoxEstimate: true });
+      if (!displayedObb) {
+        pushToast({
+          tone: "warn",
+          title: "Upload or select a CAD file to measure bounding box",
+          detail: "Upload a .stl, .3mf, .mesh, or .step model before estimating 3D print material and cost.",
+        });
+        return;
+      }
+      const est = estimateLocalFffPrint({
+        ...params,
+        obbMm: displayedObb,
+        isBoundingBoxEstimate: true,
+      });
       setPrintEstimate(est);
       pushToast({
         tone: "info",
-        title: `Estimate from bounding box (${printMaterial})`,
-        detail: `${est.filamentGrams.toFixed(1)} g · ${formatMoney(est.unitPrintCost)} / unit. Upload a .stl, .mesh, or .step file for exact mesh volume.`,
+        title: `Estimate from measured bounding box (${printMaterial})`,
+        detail: `${est.filamentGrams.toFixed(1)} g · ${formatMoney(est.unitPrintCost)} / unit.`,
       });
       return;
     }
@@ -1279,15 +1262,15 @@ export function CncGcodeView() {
 
       {/* Live CNC Metrics Strip */}
       <div className="kpi-grid">
-        <div className="kpi-card">
+        <div className="kpi-card" data-testid="cnc-obb-kpi-card">
           <span className="kpi-label">Bounding Box (OBB)</span>
           <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
-            {displayedObb ? formatDualLength(displayedObb[0], unitDisplay) : "Run DFM"}
+            {displayedObb ? formatDualLength(displayedObb[0], unitDisplay) : "—"}
           </span>
-          <span className="kpi-sub mono">
+          <span className="kpi-sub mono" data-testid={!displayedObb ? "cnc-no-cad-obb-state" : undefined}>
             {displayedObb
               ? `Y ${formatDualLength(displayedObb[1], unitDisplay)} · Z ${formatDualLength(displayedObb[2], unitDisplay)}`
-              : "Click Analyze STEP / Part DFM"}
+              : "Upload or select a CAD file to measure bounding box"}
           </span>
         </div>
         <div className="kpi-card">
@@ -1641,7 +1624,7 @@ export function CncGcodeView() {
           {isLiveServerConnected && printableFiles.length === 0 && (
             <div className="banner banner-info">
               <span>
-                No 3D CAD file uploaded yet. Click <strong>Upload 3D File</strong> above to add a <span className="mono">.stl</span>, <span className="mono">.mesh</span>, or <span className="mono">.step</span> model for exact volume slicing, or run an instant estimate from the part bounding box.
+                Upload or select a CAD file (<span className="mono">.stl</span>, <span className="mono">.3mf</span>, <span className="mono">.mesh</span>, or <span className="mono">.step</span>) to measure bounding box and calculate accurate filament volume and print cost.
               </span>
             </div>
           )}

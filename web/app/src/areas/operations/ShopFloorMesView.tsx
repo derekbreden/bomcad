@@ -1,29 +1,34 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowUpDown,
   CalendarClock,
   CheckCircle2,
   ClipboardCheck,
   DollarSign,
   FileText,
   Flame,
+  LayoutGrid,
   ListChecks,
   Moon,
   PackageCheck,
   PackageOpen,
   Play,
   Plus,
+  Printer,
   QrCode,
   RefreshCw,
   RotateCcw,
   Square,
+  Table2,
   Trash2,
   Wrench,
   XCircle,
 } from "lucide-react";
-import { bomcadApi, formatApiError } from "../../api/client";
+import { bomcadApi, BomcadApiError, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
+import { WoReleaseModal } from "./WoReleaseModal";
 import {
   formatMoney,
   parseDecimal,
@@ -37,11 +42,15 @@ import type {
   ItemRecord,
   MesExecutionDto,
   PlantRecord,
+  WorkOrderComponentAvailability,
   WorkOrderComponentRecord,
 } from "../../types/domain";
 
 type ClockPhase = "setup" | "run" | "unattended_spindle";
 type WoPriority = "normal" | "high" | "rush";
+type WoViewMode = "cards" | "table";
+type WoFilterPill = "all" | "rush" | "overdue" | "running" | "planned" | "on_hold";
+type WoSortMode = "due_asc" | "due_desc" | "priority";
 
 interface MesJob {
   workOrderId: string;
@@ -305,6 +314,28 @@ export function ShopFloorMesView() {
   const [liveOverrides, setLiveOverrides] = useState<Record<string, Partial<MesJob>>>({});
   const [selectedWo, setSelectedWo] = useState<string>(INITIAL_JOBS[0].workOrderId);
 
+  // View mode & COHV Control Table controls
+  const [viewMode, setViewMode] = useState<WoViewMode>("cards");
+  const [cohvFilter, setCohvFilter] = useState<WoFilterPill>("all");
+  const [cohvSort, setCohvSort] = useState<WoSortMode>("due_asc");
+  const [selectedCohvIds, setSelectedCohvIds] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  // Release & Missing-Parts Check modal (`GET /availability` + `POST /release`)
+  const [releasingJob, setReleasingJob] = useState<MesJob | null>(null);
+
+  useEffect(() => {
+    try {
+      const focusId = sessionStorage.getItem("bomcad.mes.focusWorkOrderId");
+      if (focusId) {
+        sessionStorage.removeItem("bomcad.mes.focusWorkOrderId");
+        setSelectedWo(focusId);
+      }
+    } catch {
+      // Ignore storage access issues.
+    }
+  }, [activeTenant]);
+
   // MES Complete Op modal
   const [completingJob, setCompletingJob] = useState<MesJob | null>(null);
   const [completeGoodQty, setCompleteGoodQty] = useState("1");
@@ -491,6 +522,236 @@ export function ShopFloorMesView() {
     retry: false,
   });
 
+  // Live availability inside Edit Components (CO02) modal
+  const editCompAvailabilityQuery = useQuery({
+    queryKey: ["wo-availability", activeTenant, editingCompJob?.workOrderId ?? "", activeCompany],
+    queryFn: () =>
+      bomcadApi.getWorkOrderAvailability(activeTenant, editingCompJob!.workOrderId, activeCompany),
+    enabled: liveAuthenticated && Boolean(editingCompJob?.workOrderId),
+    retry: false,
+  });
+
+  const stockLedgerQuery = useQuery({
+    queryKey: ["ledger-stock", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
+    enabled: liveAuthenticated && Boolean(editingCompJob),
+    retry: false,
+  });
+
+  const editCompAvailByPart = useMemo(() => {
+    const map = new Map<string, WorkOrderComponentAvailability>();
+    for (const c of editCompAvailabilityQuery.data?.components ?? []) {
+      map.set(c.part_id, c);
+    }
+    return map;
+  }, [editCompAvailabilityQuery.data]);
+
+  const stockFallbackByPart = useMemo(() => {
+    const map = new Map<string, { onHand: number; available: number }>();
+    const raw = stockLedgerQuery.data;
+    if (raw && Array.isArray(raw.positions)) {
+      for (const pos of raw.positions as Array<Record<string, unknown>>) {
+        const pid = String(pos.part_id ?? "").trim();
+        if (!pid) continue;
+        const bucketRaw = pos.bucket;
+        const bucketStr =
+          typeof bucketRaw === "string"
+            ? bucketRaw.toLowerCase()
+            : bucketRaw && typeof bucketRaw === "object"
+              ? String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted").toLowerCase()
+              : "unrestricted";
+        if (bucketStr !== "unrestricted") continue;
+        const oh = parseDecimal(String(pos.on_hand ?? "0"));
+        const res = parseDecimal(String(pos.reserved ?? "0"));
+        const av = pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, oh - res);
+        const prev = map.get(pid) ?? { onHand: 0, available: 0 };
+        map.set(pid, { onHand: prev.onHand + oh, available: prev.available + Math.max(0, av) });
+      }
+    }
+    return map;
+  }, [stockLedgerQuery.data]);
+
+  const todayIso = todayIsoDate();
+
+  const isJobClosedOrCancelled = (job: MesJob) =>
+    job.rawStatus === "completed" ||
+    job.rawStatus === "closed" ||
+    job.rawStatus === "cancelled" ||
+    job.status === "Completed" ||
+    job.status === "Cancelled";
+
+  const isJobPlanned = (job: MesJob) => job.rawStatus === "planned" || job.rawStatus === "draft";
+
+  const isJobOverdue = (job: MesJob) =>
+    !isJobClosedOrCancelled(job) && Boolean(job.dueDate) && job.dueDate < todayIso;
+
+  const cohvCounts = useMemo(() => {
+    return {
+      all: jobs.length,
+      rush: jobs.filter((j) => j.isRush).length,
+      overdue: jobs.filter((j) => isJobOverdue(j)).length,
+      running: jobs.filter((j) => j.status === "Running" || j.rawStatus === "in_progress").length,
+      planned: jobs.filter((j) => isJobPlanned(j)).length,
+      on_hold: jobs.filter((j) => j.status === "QA Hold" || j.rawStatus === "on_hold").length,
+    };
+  }, [jobs, todayIso]);
+
+  const filteredSortedCohvJobs = useMemo(() => {
+    const filtered = jobs.filter((j) => {
+      switch (cohvFilter) {
+        case "rush":
+          return j.isRush;
+        case "overdue":
+          return isJobOverdue(j);
+        case "running":
+          return j.status === "Running" || j.rawStatus === "in_progress";
+        case "planned":
+          return isJobPlanned(j);
+        case "on_hold":
+          return j.status === "QA Hold" || j.rawStatus === "on_hold";
+        default:
+          return true;
+      }
+    });
+    const priorityRank = (j: MesJob) => (j.isRush ? 0 : j.priority === "high" ? 1 : 2);
+    return [...filtered].sort((a, b) => {
+      if (cohvSort === "priority") {
+        const pd = priorityRank(a) - priorityRank(b);
+        if (pd !== 0) return pd;
+        return (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31");
+      }
+      if (cohvSort === "due_desc") {
+        return (b.dueDate || "0000-01-01").localeCompare(a.dueDate || "0000-01-01");
+      }
+      return (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31");
+    });
+  }, [jobs, cohvFilter, cohvSort, todayIso]);
+
+  const getDisplayWoStatus = (job: MesJob): { label: string; badgeClass: string } => {
+    if (isJobPlanned(job)) return { label: "Planned", badgeClass: "badge-amber" };
+    if (job.status === "Running") return { label: "Running", badgeClass: "badge-green" };
+    if (job.status === "QA Hold") return { label: "On Hold", badgeClass: "badge-red" };
+    if (job.status === "Cancelled") return { label: "Cancelled", badgeClass: "badge-red" };
+    if (job.status === "Completed") return { label: "Completed", badgeClass: "badge-blue" };
+    if (job.rawStatus === "released") return { label: "Released", badgeClass: "badge-teal" };
+    return { label: job.status, badgeClass: "badge-neutral" };
+  };
+
+  const getComponentReadinessBadge = (job: MesJob): { label: string; badgeClass: string } => {
+    if (job.components.length === 0) {
+      return { label: "No BOM lines", badgeClass: "badge-neutral" };
+    }
+    const fullyIssued = job.components.filter(
+      (c) => parseDecimal(c.qty_issued ?? "0") >= parseDecimal(c.qty_required),
+    ).length;
+    if (fullyIssued === job.components.length) {
+      return { label: `Kitted (${fullyIssued}/${job.components.length})`, badgeClass: "badge-green" };
+    }
+    if (fullyIssued > 0) {
+      return { label: `Partial (${fullyIssued}/${job.components.length})`, badgeClass: "badge-amber" };
+    }
+    return { label: `0/${job.components.length} kitted`, badgeClass: isJobPlanned(job) ? "badge-amber" : "badge-neutral" };
+  };
+
+  const handleBulkReleaseSelected = async () => {
+    const selectedJobs = filteredSortedCohvJobs.filter((j) => selectedCohvIds.has(j.workOrderId));
+    const plannedSelected = selectedJobs.filter((j) => isJobPlanned(j));
+    if (plannedSelected.length === 0) {
+      pushToast({
+        tone: "info",
+        title: "No Planned work orders selected",
+        detail: "Select one or more Planned work orders to bulk release.",
+      });
+      return;
+    }
+    setBulkBusy(true);
+    let releasedCount = 0;
+    let firstBlockedJob: MesJob | null = null;
+    try {
+      for (const job of plannedSelected) {
+        if (isLiveServerConnected) {
+          try {
+            await bomcadApi.releaseWorkOrder(activeTenant, job.workOrderId, {
+              company: activeCompany,
+              release_date: todayIsoDate(),
+              allow_missing_parts_override: false,
+            });
+            releasedCount += 1;
+          } catch (err) {
+            if (err instanceof BomcadApiError && err.code === "MISSING_PARTS") {
+              if (!firstBlockedJob) firstBlockedJob = job;
+            } else {
+              reportApiError(`Bulk release ${job.workOrderId}`, err);
+            }
+          }
+        } else {
+          setPreviewJobs((prev) =>
+            prev.map((j) => (j.workOrderId === job.workOrderId ? { ...j, rawStatus: "released" } : j)),
+          );
+          releasedCount += 1;
+        }
+      }
+      if (releasedCount > 0 && isLiveServerConnected) {
+        await invalidateLiveMes();
+      }
+      if (releasedCount > 0) {
+        pushToast({
+          tone: "ok",
+          title: `Released ${releasedCount} work order(s)`,
+          detail: firstBlockedJob
+            ? `Opened missing-parts check for ${firstBlockedJob.workOrderId} which is short of stock.`
+            : "Selected planned orders are now released to the shop floor.",
+        });
+      }
+      if (firstBlockedJob) {
+        setReleasingJob(firstBlockedJob);
+      }
+      setSelectedCohvIds(new Set());
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkPrintTravelers = async () => {
+    const selectedJobs = filteredSortedCohvJobs.filter((j) => selectedCohvIds.has(j.workOrderId));
+    if (selectedJobs.length === 0) return;
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Traveler PDF preview for ${selectedJobs.length} work order(s)`,
+        detail: "Connect to your Bomcad workspace to download signed QR shop traveler PDFs.",
+      });
+      return;
+    }
+    setBulkBusy(true);
+    let downloaded = 0;
+    try {
+      for (const job of selectedJobs) {
+        try {
+          const { blob, filename } = await bomcadApi.downloadTravelerPdf(activeTenant, {
+            work_order_id: job.workOrderId,
+            part_number: job.partId,
+            revision: job.revision,
+            quantity: String(job.targetQty),
+            company: activeCompany,
+          });
+          triggerBlobDownload(blob, filename || `traveler-${job.workOrderId}.pdf`);
+          downloaded += 1;
+        } catch (err) {
+          reportApiError(`Traveler PDF (${job.workOrderId})`, err);
+        }
+      }
+      if (downloaded > 0) {
+        pushToast({
+          tone: "ok",
+          title: `Downloaded ${downloaded} QR Traveler PDF(s)`,
+        });
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   useQueryErrorToast(
     `Job costing (${selectedJob?.workOrderId ?? ""})`,
     costingQuery.error,
@@ -507,7 +768,12 @@ export function ShopFloorMesView() {
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ...(woId ? [queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, woId] })] : []),
+      ...(woId
+        ? [
+            queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, woId] }),
+            queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant, woId] }),
+          ]
+        : [queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant] })]),
     ]);
   };
 
@@ -1200,6 +1466,26 @@ export function ShopFloorMesView() {
           </p>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          <div className="segmented" role="group" aria-label="Work order view mode">
+            <button
+              type="button"
+              className={viewMode === "cards" ? "active" : ""}
+              data-testid="wo-view-cards-btn"
+              onClick={() => setViewMode("cards")}
+            >
+              <LayoutGrid size={12} />
+              <span>Shop Cards</span>
+            </button>
+            <button
+              type="button"
+              className={viewMode === "table" ? "active" : ""}
+              data-testid="wo-view-table-btn"
+              onClick={() => setViewMode("table")}
+            >
+              <Table2 size={12} />
+              <span>Control Table (COHV)</span>
+            </button>
+          </div>
           <button
             type="button"
             className="btn btn-primary"
@@ -1257,6 +1543,270 @@ export function ShopFloorMesView() {
             </div>
           </div>
         </div>
+      ) : viewMode === "table" ? (
+        /* =================================================================== */
+        /* CONTROL TABLE VIEW (COHV / COOIS Multi-Order Cockpit)               */
+        /* =================================================================== */
+        <div className="card" data-testid="wo-cohv-table">
+          <div className="frontline-table-toolbar" style={{ flexWrap: "wrap", gap: 8 }}>
+            <div className="segmented" role="group" aria-label="Filter work orders">
+              {(
+                [
+                  ["all", `All (${cohvCounts.all})`],
+                  ["rush", `Rush (${cohvCounts.rush})`],
+                  ["overdue", `Overdue (${cohvCounts.overdue})`],
+                  ["running", `Running (${cohvCounts.running})`],
+                  ["planned", `Planned (${cohvCounts.planned})`],
+                  ["on_hold", `On Hold (${cohvCounts.on_hold})`],
+                ] as Array<[WoFilterPill, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  data-testid={`wo-filter-${key}`}
+                  className={cohvFilter === key ? "active" : ""}
+                  onClick={() => setCohvFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn"
+                data-testid="wo-cohv-sort-btn"
+                onClick={() =>
+                  setCohvSort((prev) =>
+                    prev === "due_asc" ? "due_desc" : prev === "due_desc" ? "priority" : "due_asc",
+                  )
+                }
+              >
+                <ArrowUpDown size={12} />
+                <span>
+                  Sort:{" "}
+                  {cohvSort === "due_asc"
+                    ? "Due Date ↑"
+                    : cohvSort === "due_desc"
+                      ? "Due Date ↓"
+                      : "Priority First"}
+                </span>
+              </button>
+              {selectedCohvIds.size > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="wo-bulk-release-btn"
+                    disabled={bulkBusy}
+                    onClick={() => void handleBulkReleaseSelected()}
+                  >
+                    <Play size={12} />
+                    <span>Bulk Release ({selectedCohvIds.size})</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="wo-bulk-travelers-btn"
+                    disabled={bulkBusy}
+                    onClick={() => void handleBulkPrintTravelers()}
+                  >
+                    <Printer size={12} />
+                    <span>Print Travelers ({selectedCohvIds.size})</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {filteredSortedCohvJobs.length === 0 ? (
+            <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+              No work orders match the selected filter.
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 32 }}>
+                      <input
+                        type="checkbox"
+                        aria-label="Select all visible work orders"
+                        checked={
+                          filteredSortedCohvJobs.length > 0 &&
+                          filteredSortedCohvJobs.every((j) => selectedCohvIds.has(j.workOrderId))
+                        }
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSelectedCohvIds(new Set(filteredSortedCohvJobs.map((j) => j.workOrderId)));
+                          } else {
+                            setSelectedCohvIds(new Set());
+                          }
+                        }}
+                      />
+                    </th>
+                    <th>WO #</th>
+                    <th>Part</th>
+                    <th className="align-right">Qty</th>
+                    <th>Due Date</th>
+                    <th>Priority</th>
+                    <th>Status</th>
+                    <th>Component Readiness</th>
+                    <th>Work Center</th>
+                    <th className="align-right">Quick Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredSortedCohvJobs.map((job) => {
+                    const closed = isJobClosedOrCancelled(job);
+                    const planned = isJobPlanned(job);
+                    const overdue = isJobOverdue(job);
+                    const statusBadge = getDisplayWoStatus(job);
+                    const readiness = getComponentReadinessBadge(job);
+                    const isBusy = busyActionWoId === job.workOrderId;
+                    const checked = selectedCohvIds.has(job.workOrderId);
+                    return (
+                      <tr
+                        key={job.workOrderId}
+                        className={selectedWo === job.workOrderId ? "selected" : undefined}
+                        data-testid={`wo-table-row-${job.workOrderId}`}
+                        onClick={() => setSelectedWo(job.workOrderId)}
+                      >
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            data-testid={`wo-select-${job.workOrderId}`}
+                            aria-label={`Select ${job.workOrderId}`}
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedCohvIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(job.workOrderId);
+                                else next.delete(job.workOrderId);
+                                return next;
+                              });
+                            }}
+                          />
+                        </td>
+                        <td className="mono" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+                          {job.workOrderId}
+                        </td>
+                        <td>
+                          <span className="mono" style={{ fontWeight: 600 }}>
+                            {job.partId}
+                          </span>
+                          <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginLeft: 5 }}>
+                            Rev {job.revision}
+                          </span>
+                        </td>
+                        <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
+                          {job.goodQty} / {job.targetQty}
+                        </td>
+                        <td style={{ whiteSpace: "nowrap" }}>
+                          <span
+                            className="mono"
+                            style={{ color: overdue ? "var(--status-red)" : undefined, fontWeight: overdue ? 700 : 500 }}
+                          >
+                            {job.dueDate || "—"}
+                          </span>
+                          {overdue && (
+                            <span className="badge badge-red" style={{ marginLeft: 6, fontSize: 10 }}>
+                              Overdue
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          {job.isRush ? (
+                            <span className="rush-pill" data-testid={`wo-rush-pill-${job.workOrderId}`}>
+                              <Flame size={10} />
+                              <span>RUSH</span>
+                            </span>
+                          ) : job.priority === "high" ? (
+                            <span className="badge badge-amber">HIGH</span>
+                          ) : (
+                            <span className="badge badge-neutral">Normal</span>
+                          )}
+                        </td>
+                        <td>
+                          <span className={`badge ${statusBadge.badgeClass}`}>{statusBadge.label}</span>
+                        </td>
+                        <td>
+                          <span className={`badge ${readiness.badgeClass} mono`}>{readiness.label}</span>
+                        </td>
+                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                          {job.station}
+                        </td>
+                        <td className="align-right" onClick={(e) => e.stopPropagation()} style={{ whiteSpace: "nowrap" }}>
+                          {!closed ? (
+                            <div style={{ display: "inline-flex", gap: 4, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                              {planned && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  data-testid={`wo-release-btn-${job.workOrderId}`}
+                                  onClick={() => setReleasingJob(job)}
+                                >
+                                  <Play size={11} />
+                                  <span>Release</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid={`wo-kit-btn-${job.workOrderId}`}
+                                disabled={isBusy}
+                                onClick={() => void handleKitWorkOrder(job)}
+                              >
+                                <PackageOpen size={11} />
+                                <span>Kit</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid={`wo-edit-components-btn-${job.workOrderId}`}
+                                onClick={() => openEditComponentsModal(job)}
+                              >
+                                <ListChecks size={11} />
+                                <span>Components</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                data-testid={`wo-complete-btn-${job.workOrderId}`}
+                                onClick={() => openCompleteWoModal(job)}
+                              >
+                                <PackageCheck size={11} />
+                                <span>Complete</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid={`wo-reschedule-btn-${job.workOrderId}`}
+                                onClick={() => openRescheduleModal(job)}
+                              >
+                                <CalendarClock size={11} />
+                                <span>Resched</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              onClick={() => void handleDownloadTraveler(job)}
+                              title="Download QR Shop Traveler PDF"
+                            >
+                              <FileText size={12} />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       ) : (
         <div style={{ display: "grid", gap: "var(--gap-md)" }}>
           {jobs.map((job) => {
@@ -1265,12 +1815,9 @@ export function ShopFloorMesView() {
               parseDecimal(job.actualMaterial) +
               parseDecimal(job.actualOverhead) +
               parseDecimal(job.actualOutside);
-            const isClosedOrCancelled =
-              job.rawStatus === "completed" ||
-              job.rawStatus === "closed" ||
-              job.rawStatus === "cancelled" ||
-              job.status === "Completed" ||
-              job.status === "Cancelled";
+            const isClosedOrCancelled = isJobClosedOrCancelled(job);
+            const isPlanned = isJobPlanned(job);
+            const statusBadge = getDisplayWoStatus(job);
             const isBusy = busyActionWoId === job.workOrderId;
 
             return (
@@ -1365,19 +1912,7 @@ export function ShopFloorMesView() {
                     {!job.isRush && job.priority === "high" && (
                       <span className="badge badge-amber">HIGH PRIORITY</span>
                     )}
-                    <span
-                      className={`badge ${
-                        job.status === "Running"
-                          ? "badge-green"
-                          : job.status === "QA Hold" || job.status === "Cancelled"
-                            ? "badge-red"
-                            : job.status === "Completed"
-                              ? "badge-blue"
-                              : "badge-neutral"
-                      }`}
-                    >
-                      {job.status}
-                    </span>
+                    <span className={`badge ${statusBadge.badgeClass}`}>{statusBadge.label}</span>
                     <span className="badge badge-teal mono">{formatPhaseLabel(job.phase)}</span>
                     {job.dueDate && (
                       <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
@@ -1477,6 +2012,17 @@ export function ShopFloorMesView() {
                       style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}
                       onClick={(e) => e.stopPropagation()}
                     >
+                      {isPlanned && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          data-testid={`wo-release-btn-${job.workOrderId}`}
+                          onClick={() => setReleasingJob(job)}
+                        >
+                          <Play size={12} />
+                          <span>Release</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn"
@@ -1902,8 +2448,23 @@ export function ShopFloorMesView() {
               </div>
             </div>
 
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: "var(--text-sm)" }}>Component List ({compDrafts.length})</strong>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: "var(--text-sm)" }}>Component List ({compDrafts.length})</strong>
+                {isLiveServerConnected && editCompAvailabilityQuery.isLoading && (
+                  <span className="badge badge-neutral">Checking stock…</span>
+                )}
+                {isLiveServerConnected && editCompAvailabilityQuery.data && (
+                  <span
+                    className={`badge ${editCompAvailabilityQuery.data.missing_count > 0 ? "badge-red" : "badge-green"}`}
+                    data-testid="wo-comp-modal-avail-summary"
+                  >
+                    {editCompAvailabilityQuery.data.missing_count > 0
+                      ? `${editCompAvailabilityQuery.data.missing_count} short of stock`
+                      : "All components available"}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 className="btn"
@@ -1926,98 +2487,173 @@ export function ShopFloorMesView() {
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {compDrafts.map((row, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "1.4fr 1.5fr 0.7fr 0.7fr auto",
-                      gap: 8,
-                      alignItems: "end",
-                      padding: 8,
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px solid var(--border-hairline)",
-                      background: "var(--bg-panel)",
-                    }}
-                  >
-                    <div className="field">
-                      <label>Part ID</label>
-                      <input
-                        className="input mono"
-                        list="mes-part-options"
-                        required
-                        value={row.part_id}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          const matched = itemsList.find((it) => it.id === val || it.sku === val);
-                          setCompDrafts((prev) =>
-                            prev.map((c, i) =>
-                              i === idx
-                                ? {
-                                    ...c,
-                                    part_id: val,
-                                    ...(matched ? { description: matched.name, unit: matched.base_unit || c.unit } : {}),
-                                  }
-                                : c,
-                            ),
-                          );
-                        }}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>Description</label>
-                      <input
-                        className="input"
-                        value={row.description}
-                        onChange={(e) =>
-                          setCompDrafts((prev) =>
-                            prev.map((c, i) => (i === idx ? { ...c, description: e.target.value } : c)),
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="field">
-                      <label>Qty Req</label>
-                      <input
-                        className="input mono num"
-                        required
-                        value={row.qty_required}
-                        onChange={(e) =>
-                          setCompDrafts((prev) =>
-                            prev.map((c, i) => (i === idx ? { ...c, qty_required: e.target.value } : c)),
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="field">
-                      <label>Unit</label>
-                      <select
-                        className="select mono"
-                        value={row.unit}
-                        onChange={(e) =>
-                          setCompDrafts((prev) =>
-                            prev.map((c, i) => (i === idx ? { ...c, unit: e.target.value } : c)),
-                          )
-                        }
-                      >
-                        {UNIT_OPTIONS.map((u) => (
-                          <option key={u} value={u}>
-                            {u}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-icon btn-ghost"
-                      title="Remove component"
-                      aria-label={`Remove component ${idx + 1}`}
-                      onClick={() => setCompDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                {compDrafts.map((row, idx) => {
+                  const availEntry = editCompAvailByPart.get(row.part_id.trim());
+                  const fallbackStock = stockFallbackByPart.get(row.part_id.trim());
+                  const onHandNum = availEntry
+                    ? parseDecimal(availEntry.on_hand)
+                    : fallbackStock
+                      ? fallbackStock.onHand
+                      : null;
+                  const availableNum = availEntry
+                    ? parseDecimal(availEntry.available)
+                    : fallbackStock
+                      ? fallbackStock.available
+                      : null;
+                  const reqRemaining = Math.max(0, parseDecimal(row.qty_required) - parseDecimal(row.qty_issued));
+                  const isShort = availableNum !== null && reqRemaining > availableNum;
+
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        padding: 8,
+                        borderRadius: "var(--radius-sm)",
+                        border: `1px solid ${isShort ? "var(--status-red)" : "var(--border-hairline)"}`,
+                        background: "var(--bg-panel)",
+                      }}
                     >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "1.3fr 1.4fr 0.65fr 0.65fr 0.65fr auto",
+                          gap: 8,
+                          alignItems: "end",
+                        }}
+                      >
+                        <div className="field">
+                          <label>Part ID</label>
+                          <input
+                            className="input mono"
+                            list="mes-part-options"
+                            required
+                            value={row.part_id}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              const matched = itemsList.find((it) => it.id === val || it.sku === val);
+                              setCompDrafts((prev) =>
+                                prev.map((c, i) =>
+                                  i === idx
+                                    ? {
+                                        ...c,
+                                        part_id: val,
+                                        ...(matched ? { description: matched.name, unit: matched.base_unit || c.unit } : {}),
+                                      }
+                                    : c,
+                                ),
+                              );
+                            }}
+                          />
+                        </div>
+                        <div className="field">
+                          <label>Description</label>
+                          <input
+                            className="input"
+                            value={row.description}
+                            onChange={(e) =>
+                              setCompDrafts((prev) =>
+                                prev.map((c, i) => (i === idx ? { ...c, description: e.target.value } : c)),
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label>Qty Req</label>
+                          <input
+                            className="input mono num"
+                            required
+                            value={row.qty_required}
+                            onChange={(e) =>
+                              setCompDrafts((prev) =>
+                                prev.map((c, i) => (i === idx ? { ...c, qty_required: e.target.value } : c)),
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label>Qty Issued</label>
+                          <input
+                            className="input mono num"
+                            value={row.qty_issued}
+                            onChange={(e) =>
+                              setCompDrafts((prev) =>
+                                prev.map((c, i) => (i === idx ? { ...c, qty_issued: e.target.value } : c)),
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label>Unit</label>
+                          <select
+                            className="select mono"
+                            value={row.unit}
+                            onChange={(e) =>
+                              setCompDrafts((prev) =>
+                                prev.map((c, i) => (i === idx ? { ...c, unit: e.target.value } : c)),
+                              )
+                            }
+                          >
+                            {UNIT_OPTIONS.map((u) => (
+                              <option key={u} value={u}>
+                                {u}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-ghost"
+                          title="Remove component"
+                          aria-label={`Remove component ${idx + 1}`}
+                          onClick={() => setCompDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+
+                      {/* Live On Hand / Available indicator */}
+                      <div
+                        data-testid={`wo-comp-avail-${idx}`}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          fontSize: "var(--text-xs)",
+                          color: "var(--text-secondary)",
+                          paddingTop: 4,
+                          borderTop: "1px dashed var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span className="mono">
+                            On Hand: <strong>{onHandNum !== null ? onHandNum : "—"}</strong>
+                          </span>
+                          <span className="mono">
+                            Available: <strong>{availableNum !== null ? availableNum : "—"}</strong> {row.unit}
+                          </span>
+                          {availableNum !== null && (
+                            <span className={`badge ${isShort ? "badge-red" : "badge-green"}`} style={{ fontSize: 10 }}>
+                              {isShort
+                                ? `Short ${Math.max(0, reqRemaining - availableNum).toFixed(2).replace(/\.00$/, "")} ${row.unit}`
+                                : "In Stock"}
+                            </span>
+                          )}
+                        </div>
+                        {availEntry?.next_po_date && (
+                          <span className="mono" style={{ color: "var(--accent)" }}>
+                            Next PO: {availEntry.next_po_id ? `${availEntry.next_po_id} · ` : ""}
+                            {availEntry.next_po_date} (+{availEntry.incoming_qty})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </form>
@@ -2276,6 +2912,35 @@ export function ShopFloorMesView() {
           </div>
         </form>
       </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Release Work Order & Live ATP Missing-Parts Gate               */}
+      {/* ===================================================================== */}
+      <WoReleaseModal
+        job={releasingJob}
+        activeTenant={activeTenant}
+        activeCompany={activeCompany}
+        isLiveServerConnected={isLiveServerConnected}
+        liveAuthenticated={liveAuthenticated}
+        onClose={() => setReleasingJob(null)}
+        onReleased={async (woId) => {
+          if (isLiveServerConnected) {
+            setLiveOverrides((prev) => {
+              const next = { ...prev };
+              delete next[woId];
+              return next;
+            });
+            await invalidateLiveMes(woId);
+          } else {
+            setPreviewJobs((prev) =>
+              prev.map((j) => (j.workOrderId === woId ? { ...j, rawStatus: "released" } : j)),
+            );
+          }
+        }}
+        navigate={navigate}
+        pushToast={pushToast}
+        reportApiError={reportApiError}
+      />
 
       {/* Complete Operation Drawer (MES Clocking) */}
       <DrawerModal

@@ -1,10 +1,17 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Plus, Printer, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import {
+  formatMoney,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+} from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
+import { ContactPickerField } from "./ContactsBookPanel";
 
 export interface CheckbookAccountOption {
   code: string;
@@ -174,6 +181,15 @@ export interface CheckbookWriteCheckModalProps {
   onPreviewPosted?: (accountCode: string, entry: JournalEntryView) => void;
 }
 
+interface CheckSplitDraft {
+  id: string;
+  accountCode: string;
+  amount: string;
+  enterprise: string;
+  fieldTract: string;
+  memo: string;
+}
+
 export function CheckbookWriteCheckModal({
   open,
   onClose,
@@ -182,17 +198,28 @@ export function CheckbookWriteCheckModal({
   allAccounts,
   onPreviewPosted,
 }: CheckbookWriteCheckModalProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    activeTenantObj,
+    activeTenantProfile,
+    isLiveServerConnected,
+    liveAuthenticated,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
+  const isAgFarm = activeTenantProfile === "ag_farm";
 
   const [bankAccount, setBankAccount] = useState(defaultBankAccount || "1100");
   const [checkNumber, setCheckNumber] = useState("");
   const [date, setDate] = useState(todayIsoDate);
+  const [payeeVendorId, setPayeeVendorId] = useState("");
+  const [payeeVendor1099, setPayeeVendor1099] = useState(false);
   const [payeeName, setPayeeName] = useState("");
-  const [categoryAccount, setCategoryAccount] = useState("6320");
-  const [amount, setAmount] = useState("");
   const [memo, setMemo] = useState("");
+  const [lines, setLines] = useState<CheckSplitDraft[]>([
+    { id: "chk-l-1", accountCode: "6320", amount: "", enterprise: "", fieldTract: "", memo: "" },
+  ]);
   const [submitting, setSubmitting] = useState(false);
 
   const nextNumQuery = useQuery({
@@ -211,12 +238,16 @@ export function CheckbookWriteCheckModal({
       bankAccounts.some((b) => b.code === defaultBankAccount && b.role !== "credit_card")
         ? defaultBankAccount
         : bankAccounts.find((b) => b.code === "1100")?.code ?? defaultBankAccount ?? "1100";
+    const defCat = defaultExpenseAccount(allAccounts, resolvedBank);
     setBankAccount(resolvedBank);
     setDate(todayIsoDate());
+    setPayeeVendorId("");
+    setPayeeVendor1099(false);
     setPayeeName("");
-    setAmount("");
     setMemo("");
-    setCategoryAccount(defaultExpenseAccount(allAccounts, resolvedBank));
+    setLines([
+      { id: "chk-l-1", accountCode: defCat, amount: "", enterprise: "", fieldTract: "", memo: "" },
+    ]);
   }, [open, defaultBankAccount, bankAccounts, allAccounts]);
 
   useEffect(() => {
@@ -227,21 +258,36 @@ export function CheckbookWriteCheckModal({
     }
   }, [open, nextNumQuery.data, isLiveServerConnected]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const amtNum = parseDecimal(amount);
+  const totalAmount = useMemo(
+    () => lines.reduce((sum, l) => sum + Math.max(0, parseDecimal(l.amount)), 0),
+    [lines],
+  );
+
+  const submitCheck = async (printPdf: boolean) => {
     if (!payeeName.trim()) {
       pushToast({ tone: "warn", title: "Enter a payee name" });
       return;
     }
-    if (amtNum <= 0) {
+    const cleanedLines = lines
+      .filter((l) => l.accountCode.trim() && parseDecimal(l.amount) > 0)
+      .map((l) => {
+        const dims: Record<string, string> = {};
+        if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
+        if (l.fieldTract.trim()) dims.field_tract = l.fieldTract.trim();
+        return {
+          account_code: l.accountCode.trim(),
+          amount: parseDecimal(l.amount).toFixed(2),
+          memo: l.memo.trim() || memo.trim() || `Check to ${payeeName.trim()}`,
+          ...(Object.keys(dims).length > 0 ? { dimensions: dims } : {}),
+        };
+      });
+
+    if (cleanedLines.length === 0 || totalAmount <= 0) {
       pushToast({ tone: "warn", title: "Check amount must be greater than $0.00" });
       return;
     }
-    const catCode = categoryAccount.trim() || "6320";
 
     if (!isLiveServerConnected) {
-      const catName = allAccounts.find((a) => a.code === catCode)?.name ?? `Account ${catCode}`;
       const bankName = bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
       const numLabel = checkNumber.trim() || "1043";
       onPreviewPosted?.(bankAccount, {
@@ -250,19 +296,33 @@ export function CheckbookWriteCheckModal({
         description: `${payeeName.trim()}${memo.trim() ? ` — ${memo.trim()}` : ""}`,
         reference: `CHK #${numLabel}`,
         is_reversed: false,
-        total_debit: amtNum.toFixed(2),
-        total_credit: amtNum.toFixed(2),
-        account_delta: (-amtNum).toFixed(2),
+        total_debit: totalAmount.toFixed(2),
+        total_credit: totalAmount.toFixed(2),
+        account_delta: (-totalAmount).toFixed(2),
         running_balance: "0.00",
         lines: [
-          { account: catCode, account_name: catName, debit: amtNum.toFixed(2), credit: "0.00", memo: memo.trim() || payeeName.trim() },
-          { account: bankAccount, account_name: bankName, debit: "0.00", credit: amtNum.toFixed(2), memo: `Check #${numLabel}` },
+          ...cleanedLines.map((cl) => ({
+            account: cl.account_code,
+            account_name: allAccounts.find((a) => a.code === cl.account_code)?.name ?? `Account ${cl.account_code}`,
+            debit: cl.amount,
+            credit: "0.00",
+            memo: cl.memo,
+          })),
+          {
+            account: bankAccount,
+            account_name: bankName,
+            debit: "0.00",
+            credit: totalAmount.toFixed(2),
+            memo: `Check #${numLabel}`,
+          },
         ],
       });
       pushToast({
         tone: "ok",
-        title: `Recorded Check #${numLabel} to ${payeeName.trim()} (${formatMoney(amtNum)})`,
-        detail: "Added to preview register.",
+        title: `Recorded Check #${numLabel} to ${payeeName.trim()} (${formatMoney(totalAmount)})`,
+        detail: printPdf
+          ? "Preview mode — sign in to download printable 3-part Laser Check PDF."
+          : "Added to preview register.",
       });
       onClose();
       return;
@@ -270,22 +330,17 @@ export function CheckbookWriteCheckModal({
 
     setSubmitting(true);
     try {
-      const res = await bomcadApi.booksOp<{ check_number?: string }>(
+      const res = await bomcadApi.booksOp<{ check_id?: string; check_number?: string }>(
         activeTenant,
         "books.checks.write",
         {
           check_number: checkNumber.trim() || undefined,
           bank_account_code: bankAccount,
           date,
+          ...(payeeVendorId.trim() ? { payee_vendor_id: payeeVendorId.trim() } : {}),
           payee_name: payeeName.trim(),
           memo: memo.trim(),
-          lines: [
-            {
-              account_code: catCode,
-              amount: amtNum.toFixed(2),
-              memo: memo.trim() || `Check to ${payeeName.trim()}`,
-            },
-          ],
+          lines: cleanedLines,
         },
       );
       await Promise.all([
@@ -293,13 +348,46 @@ export function CheckbookWriteCheckModal({
         queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-checks-next-number", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-1099", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
+
+      const writtenCheckNum = String(res.check_number ?? checkNumber);
+      if (printPdf) {
+        try {
+          if (res.check_id) {
+            const pdf = await bomcadApi.downloadBookCheckPdf(activeTenant, res.check_id, {
+              company: activeTenantObj?.companies?.[0],
+            });
+            triggerBlobDownload(pdf.blob, pdf.filename);
+          } else {
+            const pdf = await bomcadApi.downloadCheckPdf(activeTenant, {
+              company: activeTenantObj?.companies?.[0],
+              check_number: writtenCheckNum,
+              date,
+              payee_name: payeeName.trim(),
+              amount: totalAmount.toFixed(2),
+              memo: memo.trim(),
+              stub_lines: cleanedLines.map((cl) => ({
+                reference: `CHK-${writtenCheckNum}`,
+                date,
+                account_code: cl.account_code,
+                description: cl.memo,
+                amount: cl.amount,
+              })),
+            });
+            triggerBlobDownload(pdf.blob, pdf.filename);
+          }
+        } catch (pdfErr) {
+          reportApiError(`Download check #${writtenCheckNum} PDF`, pdfErr);
+        }
+      }
+
       pushToast({
         tone: "ok",
-        title: `Recorded Check #${String(res.check_number ?? checkNumber)} (${formatMoney(amtNum)})`,
-        detail: `Paid ${payeeName.trim()} from account ${bankAccount}.`,
+        title: `${printPdf ? "Recorded & Downloaded" : "Recorded"} Check #${writtenCheckNum} (${formatMoney(totalAmount)})`,
+        detail: `Paid ${payeeName.trim()} across ${cleanedLines.length} line(s) from account ${bankAccount}.`,
       });
       onClose();
     } catch (err) {
@@ -309,19 +397,34 @@ export function CheckbookWriteCheckModal({
     }
   };
 
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitCheck(false);
+  };
+
   return (
     <DrawerModal
       open={open}
       onClose={onClose}
       title="Write Check"
-      subtitle="Records a check directly in your checkbook register and updates your running balance."
+      subtitle="Supports multi-line category splits, Enterprise/Field tags, 1099 vendor links, and printable voucher PDFs."
       variant="modal"
-      width="md"
+      width="lg"
       testId="checkbook-write-check-drawer"
       footer={
         <>
           <button type="button" className="btn" onClick={onClose} disabled={submitting}>
             Cancel
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={submitting}
+            onClick={() => void submitCheck(true)}
+            data-testid="checkbook-write-check-print-btn"
+          >
+            <Printer size={13} />
+            <span>{submitting ? "Working…" : "Save & Print Check PDF"}</span>
           </button>
           <button
             type="submit"
@@ -330,14 +433,14 @@ export function CheckbookWriteCheckModal({
             disabled={submitting}
             data-testid="checkbook-write-check-submit"
           >
-            {submitting ? "Recording…" : "Record Check"}
+            {submitting ? "Recording…" : `Record Check (${formatMoney(totalAmount)})`}
           </button>
         </>
       }
     >
       <form
         id="checkbook-write-check-form"
-        onSubmit={(e) => void handleSubmit(e)}
+        onSubmit={handleSubmit}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
         <datalist id="checkbook-check-coa">
@@ -389,54 +492,177 @@ export function CheckbookWriteCheckModal({
               required
             />
           </div>
-          <div className="field">
-            <label htmlFor="cb-chk-amt">Amount ($)</label>
-            <input
-              id="cb-chk-amt"
-              className="input mono num"
-              placeholder="0.00"
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-              required
-            />
-          </div>
         </div>
+
+        <ContactPickerField
+          kind="vendors"
+          label="Saved Vendor / 1099 Payee (Optional)"
+          selectedId={payeeVendorId}
+          selectedName={payeeName}
+          testId="checkbook-check-vendor-picker"
+          onSelect={(vendor) => {
+            setPayeeVendorId(vendor.id);
+            setPayeeName(vendor.name);
+            setPayeeVendor1099(Boolean(vendor.track1099));
+            if (vendor.defaultExpenseAccount && lines.length === 1) {
+              setLines((prev) =>
+                prev.map((row, i) =>
+                  i === 0 ? { ...row, accountCode: vendor.defaultExpenseAccount! } : row,
+                ),
+              );
+            }
+          }}
+        />
 
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="cb-chk-payee">Pay to the Order of</label>
+            <label htmlFor="cb-chk-payee">
+              Pay to the Order of
+              {payeeVendor1099 && (
+                <span className="badge badge-amber" style={{ marginLeft: 6 }}>
+                  1099 Tracked
+                </span>
+              )}
+            </label>
             <input
               id="cb-chk-payee"
               className="input"
-              placeholder="e.g. Frontier Co-op"
+              placeholder={isAgFarm ? "e.g. Frontier Ag Co-op" : "e.g. Supplier or Payee Name"}
               value={payeeName}
               onChange={(e) => setPayeeName(e.target.value)}
               required
             />
           </div>
           <div className="field">
-            <label htmlFor="cb-chk-cat">Expense / Category Account</label>
+            <label htmlFor="cb-chk-memo">Check Memo (Optional)</label>
             <input
-              id="cb-chk-cat"
-              list="checkbook-check-coa"
-              className="input mono"
-              placeholder="e.g. 6320"
-              value={categoryAccount}
-              onChange={(e) => setCategoryAccount(e.target.value)}
-              required
+              id="cb-chk-memo"
+              className="input"
+              placeholder="Printed on check memo line"
+              value={memo}
+              onChange={(e) => setMemo(e.target.value)}
             />
           </div>
         </div>
 
-        <div className="field">
-          <label htmlFor="cb-chk-memo">Memo (Optional)</label>
-          <input
-            id="cb-chk-memo"
-            className="input"
-            placeholder="What is this check for?"
-            value={memo}
-            onChange={(e) => setMemo(e.target.value)}
-          />
+        {/* Multi-line category splits with Enterprise & Field tags */}
+        <div className="card" style={{ margin: 0 }}>
+          <div className="card-header">
+            <span className="card-title">Category Splits ({lines.length})</span>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                setLines((prev) => [
+                  ...prev,
+                  {
+                    id: `chk-l-${Date.now()}-${prev.length}`,
+                    accountCode: defaultExpenseAccount(allAccounts, bankAccount),
+                    amount: "",
+                    enterprise: "",
+                    fieldTract: "",
+                    memo: "",
+                  },
+                ])
+              }
+              data-testid="checkbook-check-add-split-btn"
+            >
+              <Plus size={12} />
+              <span>Add Split Line</span>
+            </button>
+          </div>
+          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {lines.map((line, idx) => (
+              <div
+                key={line.id}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "minmax(115px, 1.2fr) minmax(95px, 0.9fr) minmax(105px, 1fr) minmax(105px, 1fr) auto",
+                  gap: 6,
+                  alignItems: "end",
+                }}
+              >
+                <div className="field">
+                  <label htmlFor={`cb-chk-cat-${idx}`}>Category Account</label>
+                  <input
+                    id={`cb-chk-cat-${idx}`}
+                    list="checkbook-check-coa"
+                    className="input mono"
+                    placeholder="e.g. 6320"
+                    value={line.accountCode}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) => (r.id === line.id ? { ...r, accountCode: e.target.value } : r)),
+                      )
+                    }
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`cb-chk-amt-${idx}`}>
+                    {idx === 0 ? "Amount ($)" : `Line ${idx + 1} ($)`}
+                  </label>
+                  <input
+                    id={`cb-chk-amt-${idx}`}
+                    className="input mono num"
+                    placeholder="0.00"
+                    value={line.amount}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
+                      )
+                    }
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`cb-chk-ent-${idx}`}>Enterprise</label>
+                  <input
+                    id={`cb-chk-ent-${idx}`}
+                    className="input"
+                    placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
+                    value={line.enterprise}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)),
+                      )
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor={`cb-chk-field-${idx}`}>
+                    {isAgFarm ? "Field / Tract" : "Line Note"}
+                  </label>
+                  <input
+                    id={`cb-chk-field-${idx}`}
+                    className="input"
+                    placeholder={isAgFarm ? "e.g. North 80" : "Optional"}
+                    value={isAgFarm ? line.fieldTract : line.memo}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((r) =>
+                          r.id === line.id
+                            ? isAgFarm
+                              ? { ...r, fieldTract: e.target.value }
+                              : { ...r, memo: e.target.value }
+                            : r,
+                        ),
+                      )
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-icon btn-ghost"
+                  aria-label="Remove check split line"
+                  disabled={lines.length <= 1}
+                  onClick={() => setLines((prev) => prev.filter((r) => r.id !== line.id))}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       </form>
     </DrawerModal>
@@ -460,17 +686,23 @@ export function CheckbookRecordDepositModal({
   allAccounts,
   onPreviewPosted,
 }: CheckbookRecordDepositModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const { activeTenant, activeTenantProfile, isLiveServerConnected, pushToast, reportApiError } =
+    useAppState();
   const queryClient = useQueryClient();
+  const isAgFarm = activeTenantProfile === "ag_farm";
 
-  const [depositKind, setDepositKind] = useState<"direct" | "customer_retainer">("direct");
+  const [depositKind, setDepositKind] = useState<"direct" | "undeposited" | "customer_retainer">(
+    "direct",
+  );
   const [bankAccount, setBankAccount] = useState(defaultBankAccount || "1100");
   const [date, setDate] = useState(todayIsoDate);
-  const [amount, setAmount] = useState("");
   const [fromName, setFromName] = useState("");
-  const [offsetAccount, setOffsetAccount] = useState("4000");
+  const [retainerAmount, setRetainerAmount] = useState("");
   const [reference, setReference] = useState("");
   const [memo, setMemo] = useState("");
+  const [splitLines, setSplitLines] = useState<CheckSplitDraft[]>([
+    { id: "dep-l-1", accountCode: "4000", amount: "", enterprise: "", fieldTract: "", memo: "" },
+  ]);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -479,51 +711,155 @@ export function CheckbookRecordDepositModal({
       bankAccounts.some((b) => b.code === defaultBankAccount)
         ? defaultBankAccount
         : "1100";
+    const defRev = defaultRevenueAccount(allAccounts, resolvedBank);
     setBankAccount(resolvedBank);
     setDepositKind("direct");
     setDate(todayIsoDate());
-    setAmount("");
     setFromName("");
+    setRetainerAmount("");
     setReference("");
     setMemo("");
-    setOffsetAccount(defaultRevenueAccount(allAccounts, resolvedBank));
+    setSplitLines([
+      { id: "dep-l-1", accountCode: defRev, amount: "", enterprise: "", fieldTract: "", memo: "" },
+    ]);
   }, [open, defaultBankAccount, bankAccounts, allAccounts]);
+
+  const effectiveBankAccount = depositKind === "undeposited" ? "1120" : bankAccount;
+  const totalDepositAmount = useMemo(() => {
+    if (depositKind === "customer_retainer") {
+      return Math.max(0, parseDecimal(retainerAmount));
+    }
+    return splitLines.reduce((sum, l) => sum + Math.max(0, parseDecimal(l.amount)), 0);
+  }, [depositKind, retainerAmount, splitLines]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const amtNum = parseDecimal(amount);
-    if (amtNum <= 0) {
+    if (totalDepositAmount <= 0) {
       pushToast({ tone: "warn", title: "Deposit amount must be greater than $0.00" });
       return;
     }
 
-    const offsetCode = depositKind === "customer_retainer" ? "2400" : offsetAccount.trim() || "4000";
     const desc =
       memo.trim() ||
       (fromName.trim() ? `Deposit — ${fromName.trim()}` : "Bank Deposit");
 
+    if (depositKind === "customer_retainer") {
+      if (!isLiveServerConnected) {
+        const bankName =
+          bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
+        onPreviewPosted?.(bankAccount, {
+          id: `JE-DEP-${Date.now().toString().slice(-5)}`,
+          date,
+          description: desc,
+          reference: reference.trim() || "DEPOSIT",
+          is_reversed: false,
+          total_debit: totalDepositAmount.toFixed(2),
+          total_credit: totalDepositAmount.toFixed(2),
+          account_delta: totalDepositAmount.toFixed(2),
+          running_balance: "0.00",
+          lines: [
+            { account: bankAccount, account_name: bankName, debit: totalDepositAmount.toFixed(2), credit: "0.00", memo: desc },
+            { account: "2400", account_name: "Customer Deposits", debit: "0.00", credit: totalDepositAmount.toFixed(2), memo: desc },
+          ],
+        });
+        pushToast({ tone: "ok", title: `Recorded Customer Deposit (${formatMoney(totalDepositAmount)})` });
+        onClose();
+        return;
+      }
+
+      setSubmitting(true);
+      try {
+        const cleanCustomer = fromName.trim() || "Customer";
+        const slug =
+          cleanCustomer
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, 14) || "CUST";
+        await bomcadApi.booksOp(activeTenant, "books.deposits.record", {
+          deposit_id: `DEP-${date.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
+          date,
+          customer_id: `C-${slug}`,
+          customer_name: cleanCustomer,
+          amount: totalDepositAmount.toFixed(2),
+          deposit_account: bankAccount,
+          deferred_revenue_account: "2400",
+          description: desc,
+        });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+        ]);
+        pushToast({
+          tone: "ok",
+          title: `Recorded Customer Deposit (${formatMoney(totalDepositAmount)})`,
+          detail: `Deposited into ${bankAccount} / Cr 2400 Unearned Revenue.`,
+        });
+        onClose();
+      } catch (err) {
+        reportApiError("Record customer deposit", err);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    const cleanedSplits = splitLines
+      .filter((l) => l.accountCode.trim() && parseDecimal(l.amount) > 0)
+      .map((l) => {
+        const dims: Record<string, string> = {};
+        if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
+        if (l.fieldTract.trim()) dims.field_tract = l.fieldTract.trim();
+        return {
+          account: l.accountCode.trim(),
+          credit: parseDecimal(l.amount).toFixed(2),
+          memo: l.memo.trim() || desc,
+          ...(Object.keys(dims).length > 0 ? { dimensions: dims } : {}),
+        };
+      });
+
+    if (cleanedSplits.length === 0) {
+      pushToast({ tone: "warn", title: "Add at least one deposit source line" });
+      return;
+    }
+
     if (!isLiveServerConnected) {
-      const offsetName = allAccounts.find((a) => a.code === offsetCode)?.name ?? `Account ${offsetCode}`;
-      const bankName = bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
-      onPreviewPosted?.(bankAccount, {
+      const bankName =
+        bankAccounts.find((a) => a.code === effectiveBankAccount)?.name ??
+        `Account ${effectiveBankAccount}`;
+      onPreviewPosted?.(effectiveBankAccount, {
         id: `JE-DEP-${Date.now().toString().slice(-5)}`,
         date,
         description: desc,
         reference: reference.trim() || "DEPOSIT",
         is_reversed: false,
-        total_debit: amtNum.toFixed(2),
-        total_credit: amtNum.toFixed(2),
-        account_delta: amtNum.toFixed(2),
+        total_debit: totalDepositAmount.toFixed(2),
+        total_credit: totalDepositAmount.toFixed(2),
+        account_delta: totalDepositAmount.toFixed(2),
         running_balance: "0.00",
         lines: [
-          { account: bankAccount, account_name: bankName, debit: amtNum.toFixed(2), credit: "0.00", memo: desc },
-          { account: offsetCode, account_name: offsetName, debit: "0.00", credit: amtNum.toFixed(2), memo: desc },
+          {
+            account: effectiveBankAccount,
+            account_name: bankName,
+            debit: totalDepositAmount.toFixed(2),
+            credit: "0.00",
+            memo: desc,
+          },
+          ...cleanedSplits.map((cl) => ({
+            account: cl.account,
+            account_name: allAccounts.find((a) => a.code === cl.account)?.name ?? `Account ${cl.account}`,
+            debit: "0.00",
+            credit: cl.credit,
+            memo: cl.memo,
+          })),
         ],
       });
       pushToast({
         tone: "ok",
-        title: `Recorded Deposit (${formatMoney(amtNum)})`,
-        detail: "Added to preview register.",
+        title: `Recorded Deposit (${formatMoney(totalDepositAmount)})`,
+        detail: `Added to ${effectiveBankAccount} preview register.`,
       });
       onClose();
       return;
@@ -531,44 +867,30 @@ export function CheckbookRecordDepositModal({
 
     setSubmitting(true);
     try {
-      if (depositKind === "customer_retainer") {
-        const cleanCustomer = fromName.trim() || "Customer";
-        const slug = cleanCustomer
-          .toUpperCase()
-          .replace(/[^A-Z0-9]+/g, "-")
-          .replace(/^-+|-+$/g, "")
-          .slice(0, 14) || "CUST";
-        await bomcadApi.booksOp(activeTenant, "books.deposits.record", {
-          deposit_id: `DEP-${date.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
-          date,
-          customer_id: `C-${slug}`,
-          customer_name: cleanCustomer,
-          amount: amtNum.toFixed(2),
-          deposit_account: bankAccount,
-          description: desc,
-        });
-      } else {
-        await bomcadApi.booksOp(activeTenant, "books.journal.post", {
-          entry_id: `DEP-${date.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
-          date,
-          reference: reference.trim() || "DEPOSIT",
-          memo: desc,
-          lines: [
-            { account: bankAccount, debit: amtNum.toFixed(2), memo: desc },
-            { account: offsetCode, credit: amtNum.toFixed(2), memo: desc },
-          ],
-        });
-      }
+      await bomcadApi.booksOp(activeTenant, "books.journal.post", {
+        entry_id: `DEP-${date.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
+        date,
+        reference: reference.trim() || (depositKind === "undeposited" ? "UNDEP-1120" : "DEPOSIT"),
+        memo: desc,
+        lines: [
+          { account: effectiveBankAccount, debit: totalDepositAmount.toFixed(2), memo: desc },
+          ...cleanedSplits,
+        ],
+      });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-undeposited", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
-        title: `Recorded Deposit (${formatMoney(amtNum)})`,
-        detail: `Deposited into account ${bankAccount}.`,
+        title: `Recorded Deposit (${formatMoney(totalDepositAmount)})`,
+        detail:
+          depositKind === "undeposited"
+            ? "Held in Undeposited Funds (1120) until your bank deposit batch."
+            : `Deposited into account ${effectiveBankAccount} across ${cleanedSplits.length} line(s).`,
       });
       onClose();
     } catch (err) {
@@ -583,9 +905,9 @@ export function CheckbookRecordDepositModal({
       open={open}
       onClose={onClose}
       title="Record Deposit"
-      subtitle="Add a bank deposit, cash sale, owner contribution, or customer prepayment to your register."
+      subtitle="Supports multi-line income splits, Enterprise/Field tags, Undeposited Funds (1120), and customer prepayments."
       variant="modal"
-      width="md"
+      width="lg"
       testId="checkbook-record-deposit-drawer"
       footer={
         <>
@@ -599,7 +921,7 @@ export function CheckbookRecordDepositModal({
             disabled={submitting}
             data-testid="checkbook-record-deposit-submit"
           >
-            {submitting ? "Recording…" : "Record Deposit"}
+            {submitting ? "Recording…" : `Record Deposit (${formatMoney(totalDepositAmount)})`}
           </button>
         </>
       }
@@ -611,7 +933,7 @@ export function CheckbookRecordDepositModal({
       >
         <datalist id="checkbook-deposit-coa">
           {allAccounts
-            .filter((a) => a.code !== bankAccount)
+            .filter((a) => a.code !== effectiveBankAccount)
             .map((a) => (
               <option key={a.code} value={a.code}>
                 {a.code} — {a.name}
@@ -625,33 +947,48 @@ export function CheckbookRecordDepositModal({
             className={depositKind === "direct" ? "active" : ""}
             onClick={() => setDepositKind("direct")}
           >
-            Direct Deposit / Income
+            Direct Bank Deposit
+          </button>
+          <button
+            type="button"
+            className={depositKind === "undeposited" ? "active" : ""}
+            onClick={() => setDepositKind("undeposited")}
+            data-testid="deposit-kind-undeposited"
+          >
+            Undeposited Funds (1120)
           </button>
           <button
             type="button"
             className={depositKind === "customer_retainer" ? "active" : ""}
             onClick={() => setDepositKind("customer_retainer")}
           >
-            Customer Prepayment / Retainer
+            Customer Prepayment (2400)
           </button>
         </div>
 
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="cb-dep-bank">Deposit Into Account</label>
-            <select
-              id="cb-dep-bank"
-              className="select mono"
-              value={bankAccount}
-              onChange={(e) => setBankAccount(e.target.value)}
-            >
-              {bankAccounts.map((a) => (
-                <option key={a.code} value={a.code}>
-                  {a.code} — {a.name}
-                </option>
-              ))}
-            </select>
-          </div>
+          {depositKind !== "undeposited" ? (
+            <div className="field">
+              <label htmlFor="cb-dep-bank">Deposit Into Account</label>
+              <select
+                id="cb-dep-bank"
+                className="select mono"
+                value={bankAccount}
+                onChange={(e) => setBankAccount(e.target.value)}
+              >
+                {bankAccounts.map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.code} — {a.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <div className="field">
+              <label>Holding Account</label>
+              <input className="input mono" value="1120 — Undeposited Funds" readOnly />
+            </div>
+          )}
           <div className="field">
             <label htmlFor="cb-dep-date">Date</label>
             <input
@@ -664,45 +1001,31 @@ export function CheckbookRecordDepositModal({
             />
           </div>
           <div className="field">
-            <label htmlFor="cb-dep-amt">Amount ($)</label>
-            <input
-              id="cb-dep-amt"
-              className="input mono num"
-              placeholder="0.00"
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
             <label htmlFor="cb-dep-from">
               {depositKind === "customer_retainer" ? "Customer Name" : "Received From"}
             </label>
             <input
               id="cb-dep-from"
               className="input"
-              placeholder="e.g. Grain Elevator / Customer"
+              placeholder={isAgFarm ? "e.g. Grain Elevator / Auction Barn" : "e.g. Customer Name"}
               value={fromName}
               onChange={(e) => setFromName(e.target.value)}
               required={depositKind === "customer_retainer"}
             />
           </div>
-        </div>
-
-        {depositKind === "direct" && (
-          <div className="form-grid">
+          {depositKind === "customer_retainer" ? (
             <div className="field">
-              <label htmlFor="cb-dep-offset">Category / Source Account</label>
+              <label htmlFor="cb-dep-amt">Amount ($)</label>
               <input
-                id="cb-dep-offset"
-                list="checkbook-deposit-coa"
-                className="input mono"
-                placeholder="e.g. 4000 Revenue or 1120 Undeposited"
-                value={offsetAccount}
-                onChange={(e) => setOffsetAccount(e.target.value)}
+                id="cb-dep-amt"
+                className="input mono num"
+                placeholder="0.00"
+                value={retainerAmount}
+                onChange={(e) => setRetainerAmount(e.target.value)}
                 required
               />
             </div>
+          ) : (
             <div className="field">
               <label htmlFor="cb-dep-ref">Reference / Deposit Slip #</label>
               <input
@@ -713,6 +1036,127 @@ export function CheckbookRecordDepositModal({
                 onChange={(e) => setReference(e.target.value)}
               />
             </div>
+          )}
+        </div>
+
+        {depositKind !== "customer_retainer" && (
+          <div className="card" style={{ margin: 0 }}>
+            <div className="card-header">
+              <span className="card-title">Deposit Source Splits ({splitLines.length})</span>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  setSplitLines((prev) => [
+                    ...prev,
+                    {
+                      id: `dep-l-${Date.now()}-${prev.length}`,
+                      accountCode: defaultRevenueAccount(allAccounts, effectiveBankAccount),
+                      amount: "",
+                      enterprise: "",
+                      fieldTract: "",
+                      memo: "",
+                    },
+                  ])
+                }
+                data-testid="checkbook-deposit-add-split-btn"
+              >
+                <Plus size={12} />
+                <span>Add Split Line</span>
+              </button>
+            </div>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {splitLines.map((line, idx) => (
+                <div
+                  key={line.id}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "minmax(115px, 1.2fr) minmax(95px, 0.9fr) minmax(105px, 1fr) minmax(105px, 1fr) auto",
+                    gap: 6,
+                    alignItems: "end",
+                  }}
+                >
+                  <div className="field">
+                    <label htmlFor={`cb-dep-cat-${idx}`}>Source / Income Account</label>
+                    <input
+                      id={`cb-dep-cat-${idx}`}
+                      list="checkbook-deposit-coa"
+                      className="input mono"
+                      placeholder="e.g. 4100 or 1120"
+                      value={line.accountCode}
+                      onChange={(e) =>
+                        setSplitLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, accountCode: e.target.value } : r)),
+                        )
+                      }
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`cb-dep-amt-${idx}`}>
+                      {idx === 0 ? "Amount ($)" : `Line ${idx + 1} ($)`}
+                    </label>
+                    <input
+                      id={`cb-dep-amt-${idx}`}
+                      className="input mono num"
+                      placeholder="0.00"
+                      value={line.amount}
+                      onChange={(e) =>
+                        setSplitLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
+                        )
+                      }
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`cb-dep-ent-${idx}`}>Enterprise</label>
+                    <input
+                      id={`cb-dep-ent-${idx}`}
+                      className="input"
+                      placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
+                      value={line.enterprise}
+                      onChange={(e) =>
+                        setSplitLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`cb-dep-field-${idx}`}>
+                      {isAgFarm ? "Field / Tract" : "Line Note"}
+                    </label>
+                    <input
+                      id={`cb-dep-field-${idx}`}
+                      className="input"
+                      placeholder={isAgFarm ? "e.g. South 160" : "Optional"}
+                      value={isAgFarm ? line.fieldTract : line.memo}
+                      onChange={(e) =>
+                        setSplitLines((prev) =>
+                          prev.map((r) =>
+                            r.id === line.id
+                              ? isAgFarm
+                                ? { ...r, fieldTract: e.target.value }
+                                : { ...r, memo: e.target.value }
+                              : r,
+                          ),
+                        )
+                      }
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-icon btn-ghost"
+                    aria-label="Remove deposit split line"
+                    disabled={splitLines.length <= 1}
+                    onClick={() => setSplitLines((prev) => prev.filter((r) => r.id !== line.id))}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -721,7 +1165,7 @@ export function CheckbookRecordDepositModal({
           <input
             id="cb-dep-memo"
             className="input"
-            placeholder="e.g. Corn delivery settlement or weekly deposit"
+            placeholder={isAgFarm ? "e.g. Corn delivery settlement or auction proceeds" : "e.g. Weekly bank deposit"}
             value={memo}
             onChange={(e) => setMemo(e.target.value)}
           />

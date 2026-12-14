@@ -12,21 +12,55 @@
 import type { components } from "./generated/schema";
 import type {
   AddSalesOrderNoteRequest,
+  AddTenantMemberRequest,
+  AddTenantMemberResponse,
+  AgCccLoanRecord,
+  AgCccLoanRequest,
+  AgCccLoanSettlementRecord,
+  AgCoopEquityRedemptionRecord,
+  AgCropShareLandlordStatement,
+  AgCropShareLeaseRecord,
+  AgCropShareLeaseRequest,
+  AgCropShareSplitRecord,
+  AgCropShareSplitRequest,
+  AgGrainBinDepositRecord,
+  AgGrainBinDepositRequest,
+  AgGrainBinSummary,
+  AgGrainContractRecord,
+  AgGrainContractRequest,
+  AgGrainScaleTicketRecord,
+  AgGrainScaleTicketRequest,
+  AgPatronageDividendRecord,
+  AgPatronageDividendRequest,
+  AgRedeemCoopEquityRequest,
+  AgSettleCccLoanRequest,
+  ApproveEcoRequest,
   AwardSalesQuoteRequest,
   BatchApproveAndExecuteRequest,
   BatchConvertPlannedOrdersRequest,
+  BooksAccountDto,
+  BooksUpdateAccountRequest,
   BusinessProfile,
+  CadClashScanRequest,
+  CadClashScanResponse,
   CadFitRequest,
+  CadFitRuleDto,
+  CadFitRunsListResponse,
   CadMaterialsOverlayResponse,
   CadPrintRequest,
   CancelOrderRequest,
   ClockAction,
+  CompanyBrandingDto,
+  CompleteCapaActionRequest,
   CompleteWorkOrderRequest,
+  ConfiguratorDomainsRequest,
+  ConfiguratorDomainsResponse,
   ConfiguratorFamiliesResponse,
   ConfigureVariantRequest,
   ConfigureVariantResponse,
   ConvertRequisitionToPoRequest,
   CreateEcoRequest,
+  CreateEtoProjectRequest,
   CreateQualityCapaRequest,
   CreateQualityGaugeRequest,
   CreateQualityInspectionRequest,
@@ -34,10 +68,30 @@ import type {
   CreateQualityPlanRequest,
   CreateSalesQuoteRequest,
   CreateWorkOrderRequest,
+  CustomConfiguratorFamiliesResponse,
+  CustomConfiguratorFamilyDto,
+  Customer360Response,
   CutRemnantRequest,
   DispatchMrpCm25Request,
+  DispositionNcrRequest,
+  DispositionNcrResponse,
+  DrawingBalloonDto,
+  DrawingBalloonsListResponse,
+  EcoCommentDto,
+  EcoDetailResponse,
   EcoRecordDto,
+  EcoWorkflowDto,
+  EtoPhaseTransitionResponse,
+  EtoProjectDto,
+  EtoProjectsListResponse,
   ExecuteMrpExceptionRequest,
+  ExpeditePurchaseOrderRequest,
+  ExpeditePurchaseOrderResponse,
+  ExportEcoToJiraRequest,
+  ExportEcoToJiraResponse,
+  FileCheckinRequest,
+  FileHistoryResponse,
+  FilePdmMutationResponse,
   FinanceJournalQuery,
   FinanceJournalResponse,
   HanaChangeAuditResponse,
@@ -51,11 +105,15 @@ import type {
   ImplementEcoResponse,
   IntegrationCredentialSummary,
   InvoiceMatchAnalyzerRequest,
+  IssuePurchaseOrderRequest,
+  IssuePurchaseOrderResponse,
+  ItemWhereUsedResponse,
   KitWorkOrderRequest,
   LandedCostRequest,
   LedgerMovementsQuery,
   LedgerMovementsResponse,
   LedgerReconcileResponse,
+  ListTenantMembersResponse,
   MasterEntitySlug,
   MesExecutionDto,
   MrpCm25Response,
@@ -64,7 +122,20 @@ import type {
   NexusSummaryResponse,
   OutsideProcessReceiveRequest,
   OutsideProcessSendRequest,
+  PaperReconcileCompleteRequest,
+  PaperReconcileStatusReport,
+  PaperReconcileStatusRequest,
+  PaperReconcileToggleRequest,
+  PaperReconcileToggleResult,
+  PatchEcoRequest,
+  PatchSalesOrderNoteRequest,
   PayrollFilingSummaryResponse,
+  PcMarsMigrationReport,
+  PcMarsMigrationRequest,
+  PostEcoCommentRequest,
+  PurchaseOrderPdfRequest,
+  PushEcoToWorkOrdersRequest,
+  PushEcoToWorkOrdersResponse,
   QualityCapaDto,
   QualityGaugeDto,
   QualityInspectionDto,
@@ -73,12 +144,27 @@ import type {
   QuotePdfDoc,
   ReceivePurchaseOrderRequest,
   ReceiveRemnantRequest,
+  RejectEcoRequest,
+  ReleaseWorkOrderRequest,
+  ReleaseWorkOrderResponse,
   RemnantReturnRequest,
+  RemoveTenantMemberResponse,
+  RequestEcoChangesRequest,
   RescheduleOrderRequest,
   ResolveSalesOrderNoteRequest,
+  RunCadFitRulesRequest,
+  RunCadFitRulesResponse,
   RunMrpRequest,
+  SalesAtpRequest,
+  SalesAtpResponse,
+  SalesEscalationsQuery,
+  SalesEscalationsResponse,
   SalesOrderDiagnosticsResponse,
   SalesOrderNoteMutationResponse,
+  SalesOrdersReadinessSummaryResponse,
+  SalesPriceListsResponse,
+  SalesPriceLookupRequest,
+  SalesPriceLookupResponse,
   SapAuditAnalyzerRequest,
   SaveMrpExceptionTriageRequest,
   ScrapAndRemakeInput,
@@ -86,18 +172,44 @@ import type {
   SeedSampleTenantResponse,
   ShipSalesOrderRequest,
   ShortageAnalyzerRequest,
+  SignoffEcoRequest,
+  SignoffEcoResponse,
+  SpawnCapaEcoResponse,
+  SpawnNcrEcoResponse,
+  SpawnQualityEcoRequest,
   SplitPlannedOrderRequest,
+  StageRescueStoRequest,
+  StageRescueStoResponse,
+  SubmitEcoRequest,
+  SubmitEcoResponse,
   TenantBackupDownload,
   TenantFileMeta,
   TenantFilesListResponse,
+  TenantMemberDto,
   TenantSummary,
+  TransitionFilePdmRequest,
+  TransitionFilePdmResponse,
   TriggerIntegrationSyncRequest,
+  UpdateCompanyBrandingRequest,
+  UpdateEcoChecklistItemRequest,
+  UpdateEcoChecklistItemResponse,
+  UpdateEtoProjectPhaseRequest,
   UpdateSalesOrderBlocksRequest,
   UpdateSalesOrderBlocksResponse,
+  UpdateTenantMemberRequest,
   UpdateWorkOrderComponentsRequest,
   UpdateWorkOrderComponentsResponse,
   UploadTenantFileRequest,
+  UpsertCadFitRuleRequest,
+  UpsertCustomConfiguratorFamilyResponse,
+  UpsertDrawingBalloonRequest,
+  UpsertEcoWorkflowRequest,
   UpsertIntegrationCredentialRequest,
+  UpsertSalesPriceListRequest,
+  UpsertSalesPriceListResponse,
+  VerifyCloseCapaRequest,
+  VerifyCloseCapaResponse,
+  WorkOrderAvailabilityReport,
 } from "../types/domain";
 import type { OfflineQueuedMutation } from "../offline/queue";
 
@@ -890,6 +1002,30 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/master/accounts`,
       { query: { company } },
     ),
+  getItemWhereUsed: (tenant: string, itemId: string, company?: string) =>
+    apiRequest<ItemWhereUsedResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/master/items/${encodeURIComponent(itemId)}/where-used`,
+      { query: company ? { company } : undefined },
+    ),
+  listTenantMembers: (tenant: string) =>
+    apiRequest<ListTenantMembersResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/members`,
+    ),
+  addTenantMember: (tenant: string, body: AddTenantMemberRequest) =>
+    apiRequest<AddTenantMemberResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/members`,
+      { method: "POST", body },
+    ),
+  updateTenantMember: (tenant: string, userId: string, body: UpdateTenantMemberRequest) =>
+    apiRequest<{ member: TenantMemberDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/members/${encodeURIComponent(userId)}`,
+      { method: "PUT", body },
+    ),
+  removeTenantMember: (tenant: string, userId: string) =>
+    apiRequest<RemoveTenantMemberResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    ),
 
   // Finance & Books
   getStatements: (
@@ -932,6 +1068,148 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
+  getCompanyBranding: (tenant: string, company?: string) =>
+    apiRequest<CompanyBrandingDto>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.company.branding`,
+      { method: "POST", body: company ? { company } : {} },
+    ),
+  setCompanyBranding: (tenant: string, body: UpdateCompanyBrandingRequest) =>
+    apiRequest<CompanyBrandingDto>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.company.branding.set`,
+      { method: "POST", body },
+    ),
+  updateBooksAccount: (tenant: string, body: BooksUpdateAccountRequest) =>
+    apiRequest<BooksAccountDto>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.accounts.update`,
+      { method: "POST", body },
+    ),
+  getPaperReconcileStatus: (tenant: string, body: PaperReconcileStatusRequest) =>
+    apiRequest<PaperReconcileStatusReport>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.reconcile.paper_status`,
+      { method: "POST", body },
+    ),
+  togglePaperReconcile: (tenant: string, body: PaperReconcileToggleRequest) =>
+    apiRequest<PaperReconcileToggleResult>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.reconcile.paper_toggle`,
+      { method: "POST", body },
+    ),
+  completePaperReconcile: (tenant: string, body: PaperReconcileCompleteRequest) =>
+    apiRequest<PaperReconcileStatusReport>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.reconcile.paper_complete`,
+      { method: "POST", body },
+    ),
+  listAgGrainBins: (tenant: string, company?: string) =>
+    apiRequest<AgGrainBinSummary[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.grain.bins.list`,
+      { method: "POST", body: company ? { company } : {} },
+    ),
+  depositAgGrainBin: (tenant: string, body: AgGrainBinDepositRequest) =>
+    apiRequest<AgGrainBinDepositRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.grain.bin.deposit`,
+      { method: "POST", body },
+    ),
+  listAgGrainContracts: (tenant: string, company?: string) =>
+    apiRequest<AgGrainContractRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.grain.contracts.list`,
+      { method: "POST", body: company ? { company } : {} },
+    ),
+  upsertAgGrainContract: (tenant: string, body: AgGrainContractRequest) =>
+    apiRequest<AgGrainContractRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.grain.contract.upsert`,
+      { method: "POST", body },
+    ),
+  listAgGrainTickets: (tenant: string, params?: { company?: string; tax_year?: number; year?: number }) =>
+    apiRequest<AgGrainScaleTicketRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.grain.tickets.list`,
+      { method: "POST", body: params ?? {} },
+    ),
+  recordAgGrainTicket: (tenant: string, body: AgGrainScaleTicketRequest) =>
+    apiRequest<AgGrainScaleTicketRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.grain.ticket.record`,
+      { method: "POST", body },
+    ),
+  listAgPatronage: (tenant: string, params?: { company?: string; tax_year?: number; year?: number }) =>
+    apiRequest<AgPatronageDividendRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.patronage.list`,
+      { method: "POST", body: params ?? {} },
+    ),
+  recordAgPatronage: (tenant: string, body: AgPatronageDividendRequest) =>
+    apiRequest<AgPatronageDividendRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.patronage.record`,
+      { method: "POST", body },
+    ),
+  redeemAgPatronage: (tenant: string, body: AgRedeemCoopEquityRequest) =>
+    apiRequest<AgCoopEquityRedemptionRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.patronage.redeem`,
+      { method: "POST", body },
+    ),
+  listAgPatronageRedemptions: (
+    tenant: string,
+    params?: { company?: string; tax_year?: number; year?: number },
+  ) =>
+    apiRequest<AgCoopEquityRedemptionRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.patronage.redemptions.list`,
+      { method: "POST", body: params ?? {} },
+    ),
+  listAgCccLoans: (tenant: string, company?: string) =>
+    apiRequest<AgCccLoanRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.ccc_loan.list`,
+      { method: "POST", body: company ? { company } : {} },
+    ),
+  recordAgCccLoan: (tenant: string, body: AgCccLoanRequest) =>
+    apiRequest<AgCccLoanRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.ccc_loan.record`,
+      { method: "POST", body },
+    ),
+  settleAgCccLoan: (tenant: string, body: AgSettleCccLoanRequest) =>
+    apiRequest<AgCccLoanSettlementRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.ccc_loan.settle`,
+      { method: "POST", body },
+    ),
+  listAgCccLoanSettlements: (tenant: string, params?: { company?: string; loan_id?: string }) =>
+    apiRequest<AgCccLoanSettlementRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.ccc_loan.settlements.list`,
+      { method: "POST", body: params ?? {} },
+    ),
+  listAgCropShareLeases: (tenant: string, company?: string) =>
+    apiRequest<AgCropShareLeaseRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.crop_share.list`,
+      { method: "POST", body: company ? { company } : {} },
+    ),
+  upsertAgCropShareLease: (tenant: string, body: AgCropShareLeaseRequest) =>
+    apiRequest<AgCropShareLeaseRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.crop_share.lease.upsert`,
+      { method: "POST", body },
+    ),
+  recordAgCropShareSplit: (tenant: string, body: AgCropShareSplitRequest) =>
+    apiRequest<AgCropShareSplitRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.crop_share.record`,
+      { method: "POST", body },
+    ),
+  listAgCropShareSplits: (
+    tenant: string,
+    params?: { company?: string; lease_id?: string; tax_year?: number; year?: number },
+  ) =>
+    apiRequest<AgCropShareSplitRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.crop_share.splits.list`,
+      { method: "POST", body: params ?? {} },
+    ),
+  getAgCropShareStatement: (
+    tenant: string,
+    params: { company?: string; lease_id: string; tax_year?: number; year?: number },
+  ) =>
+    apiRequest<AgCropShareLandlordStatement>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.crop_share.statement`,
+      { method: "POST", body: params },
+    ),
+  getAgCropShareSummary: (
+    tenant: string,
+    params?: { company?: string; tax_year?: number; year?: number },
+  ) =>
+    apiRequest<AgCropShareLandlordStatement[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.crop_share.summary`,
+      { method: "POST", body: params ?? {} },
+    ),
   downloadCpaZip: (
     tenant: string,
     query: { from?: string; to?: string; profile?: string; company?: string; extended?: boolean },
@@ -1155,6 +1433,20 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(woId)}/components`,
       { method: "PUT", body },
     ),
+  getWorkOrderAvailability: (tenant: string, woId: string, company?: string) =>
+    apiRequest<WorkOrderAvailabilityReport>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(woId)}/availability`,
+      { query: company ? { company } : undefined },
+    ),
+  releaseWorkOrder: (
+    tenant: string,
+    woId: string,
+    body: ReleaseWorkOrderRequest = {},
+  ) =>
+    apiRequest<ReleaseWorkOrderResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(woId)}/release`,
+      { method: "POST", body },
+    ),
   kitWorkOrder: (
     tenant: string,
     id: string,
@@ -1228,6 +1520,24 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/procure/landed-cost`,
       { method: "POST", body: payload },
     ),
+  issuePurchaseOrder: (
+    tenant: string,
+    poId: string,
+    body: IssuePurchaseOrderRequest = {},
+  ) =>
+    apiRequest<IssuePurchaseOrderResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/purchase-orders/${encodeURIComponent(poId)}/issue`,
+      { method: "POST", body },
+    ),
+  expeditePurchaseOrder: (
+    tenant: string,
+    poId: string,
+    body: ExpeditePurchaseOrderRequest,
+  ) =>
+    apiRequest<ExpeditePurchaseOrderResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/purchase-orders/${encodeURIComponent(poId)}/expedite`,
+      { method: "POST", body },
+    ),
   receivePurchaseOrder: (
     tenant: string,
     id: string,
@@ -1295,6 +1605,11 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/diagnostics`,
       { query: company ? { company } : undefined },
     ),
+  getSalesOrdersReadinessSummary: (tenant: string, company?: string) =>
+    apiRequest<SalesOrdersReadinessSummaryResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/readiness-summary`,
+      { query: company ? { company } : undefined },
+    ),
   updateSalesOrderBlocks: (
     tenant: string,
     orderId: string,
@@ -1309,6 +1624,16 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/notes`,
       { method: "POST", body },
     ),
+  patchSalesOrderNote: (
+    tenant: string,
+    orderId: string,
+    noteId: string,
+    body: PatchSalesOrderNoteRequest,
+  ) =>
+    apiRequest<SalesOrderNoteMutationResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/notes/${encodeURIComponent(noteId)}`,
+      { method: "PATCH", body },
+    ),
   resolveSalesOrderNote: (
     tenant: string,
     orderId: string,
@@ -1319,6 +1644,41 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/notes/${encodeURIComponent(noteId)}/resolve`,
       { method: "POST", body: body ?? {} },
     ),
+  getSalesEscalations: (tenant: string, params?: SalesEscalationsQuery) =>
+    apiRequest<SalesEscalationsResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/escalations`,
+      { query: params as Record<string, string | number | boolean | undefined | null> | undefined },
+    ),
+  getCustomer360: (tenant: string, customerId: string, company?: string) =>
+    apiRequest<Customer360Response>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/customers/${encodeURIComponent(customerId)}/360`,
+      { query: company ? { company } : undefined },
+    ),
+  evaluateSalesAtp: (tenant: string, body: SalesAtpRequest) =>
+    apiRequest<SalesAtpResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/atp`,
+      { method: "POST", body },
+    ),
+  stageRescueStoProposal: (tenant: string, body: StageRescueStoRequest) =>
+    apiRequest<StageRescueStoResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/atp/stage-rescue-sto`,
+      { method: "POST", body },
+    ),
+  listSalesPriceLists: (tenant: string, company?: string) =>
+    apiRequest<SalesPriceListsResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/price-lists`,
+      { query: company ? { company } : undefined },
+    ),
+  upsertSalesPriceList: (tenant: string, body: UpsertSalesPriceListRequest) =>
+    apiRequest<UpsertSalesPriceListResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/price-lists`,
+      { method: "POST", body },
+    ),
+  lookupSalesPrice: (tenant: string, body: SalesPriceLookupRequest) =>
+    apiRequest<SalesPriceLookupResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/price-lookup`,
+      { method: "POST", body },
+    ),
   getConfiguratorFamilies: (tenant: string, company?: string) =>
     apiRequest<ConfiguratorFamiliesResponse>(
       `/tenants/${encodeURIComponent(tenant)}/configurator/families`,
@@ -1327,6 +1687,24 @@ export const bomcadApi = {
   configureVariant: (tenant: string, body: ConfigureVariantRequest) =>
     apiRequest<ConfigureVariantResponse>(
       `/tenants/${encodeURIComponent(tenant)}/configurator/configure`,
+      { method: "POST", body },
+    ),
+  getConfiguratorDomains: (tenant: string, body: ConfiguratorDomainsRequest) =>
+    apiRequest<ConfiguratorDomainsResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/configurator/domains`,
+      { method: "POST", body },
+    ),
+  listCustomConfiguratorFamilies: (tenant: string, company?: string) =>
+    apiRequest<CustomConfiguratorFamiliesResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/configurator/custom-families`,
+      { query: company ? { company } : undefined },
+    ),
+  upsertCustomConfiguratorFamily: (
+    tenant: string,
+    body: CustomConfiguratorFamilyDto | Record<string, unknown>,
+  ) =>
+    apiRequest<UpsertCustomConfiguratorFamilyResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/configurator/custom-families`,
       { method: "POST", body },
     ),
   postQuoteMatrix: (tenant: string, payload: Record<string, unknown>) =>
@@ -1409,16 +1787,66 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
-  listQualityCapas: (tenant: string, query?: { company?: string; ncr_id?: string }) =>
+  dispositionNcr: (tenant: string, ncrId: string, body: DispositionNcrRequest) =>
+    apiRequest<DispositionNcrResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/quality/ncrs/${encodeURIComponent(ncrId)}/disposition`,
+      { method: "POST", body },
+    ),
+  spawnEcoFromNcr: (
+    tenant: string,
+    ncrId: string,
+    body: SpawnQualityEcoRequest = {},
+  ) =>
+    apiRequest<SpawnNcrEcoResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/quality/ncrs/${encodeURIComponent(ncrId)}/spawn-eco`,
+      { method: "POST", body },
+    ),
+  listQualityCapas: (
+    tenant: string,
+    queryOrCompany?: string | { company?: string; ncr_id?: string },
+  ) =>
     apiRequest<{ capas: QualityCapaDto[] }>(
       `/tenants/${encodeURIComponent(tenant)}/quality/capas`,
-      { query },
+      {
+        query:
+          typeof queryOrCompany === "string"
+            ? { company: queryOrCompany }
+            : queryOrCompany,
+      },
     ),
   createQualityCapa: (tenant: string, payload: CreateQualityCapaRequest) =>
     apiRequest<{ capa: QualityCapaDto }>(`/tenants/${encodeURIComponent(tenant)}/quality/capas`, {
       method: "POST",
       body: payload,
     }),
+  completeCapaAction: (
+    tenant: string,
+    capaId: string,
+    actionId: string,
+    body: CompleteCapaActionRequest = {},
+  ) =>
+    apiRequest<{ capa: QualityCapaDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/quality/capas/${encodeURIComponent(capaId)}/actions/${encodeURIComponent(actionId)}/complete`,
+      { method: "POST", body },
+    ),
+  verifyCloseCapa: (
+    tenant: string,
+    capaId: string,
+    body: VerifyCloseCapaRequest = {},
+  ) =>
+    apiRequest<VerifyCloseCapaResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/quality/capas/${encodeURIComponent(capaId)}/verify-close`,
+      { method: "POST", body },
+    ),
+  spawnEcoFromCapa: (
+    tenant: string,
+    capaId: string,
+    body: SpawnQualityEcoRequest = {},
+  ) =>
+    apiRequest<SpawnCapaEcoResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/quality/capas/${encodeURIComponent(capaId)}/spawn-eco`,
+      { method: "POST", body },
+    ),
 
   // White-Label PDF & Honest Server-Hydrated Compliance Generators
   downloadCheckPdf: (tenant: string, payload: Record<string, unknown>) =>
@@ -1448,6 +1876,15 @@ export const bomcadApi = {
     apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/invoice`, {
       method: "POST",
       body: payload,
+      accept: "application/pdf",
+    }),
+  downloadPurchaseOrderPdf: (
+    tenant: string,
+    body: PurchaseOrderPdfRequest | Record<string, unknown>,
+  ) =>
+    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/purchase-order`, {
+      method: "POST",
+      body,
       accept: "application/pdf",
     }),
   downloadFaiPdf: (tenant: string, payload: Record<string, unknown>) =>
@@ -1488,21 +1925,67 @@ export const bomcadApi = {
       { method: "GET", query, accept: "application/pdf" },
     ),
 
-  // Tenant SHA-256 File Vault
+  // Tenant SHA-256 File Vault & PDM Lifecycle / Drawing Balloons
   uploadTenantFile: (tenant: string, payload: UploadTenantFileRequest) =>
+    apiRequest<TenantFileMeta>(`/tenants/${encodeURIComponent(tenant)}/files`, {
+      method: "POST",
+      body: payload,
+    }),
+  uploadFile: (tenant: string, payload: UploadTenantFileRequest) =>
     apiRequest<TenantFileMeta>(`/tenants/${encodeURIComponent(tenant)}/files`, {
       method: "POST",
       body: payload,
     }),
   listTenantFiles: (
     tenant: string,
-    query?: { linked_entity_id?: string; linked_entity_kind?: string },
+    query?: {
+      company?: string;
+      linked_entity_id?: string;
+      linked_entity_kind?: string;
+      pdm_state?: string;
+      doc_number?: string;
+    },
   ) =>
     apiRequest<TenantFilesListResponse>(`/tenants/${encodeURIComponent(tenant)}/files`, { query }),
   getTenantFileUrl: (tenant: string, fileId: string): string =>
     `${getApiBaseUrl()}/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}`,
+  checkoutFile: (tenant: string, fileId: string, body: { company?: string } = {}) =>
+    apiRequest<FilePdmMutationResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/checkout`,
+      { method: "POST", body },
+    ),
+  checkinFile: (tenant: string, fileId: string, body: FileCheckinRequest = {}) =>
+    apiRequest<FilePdmMutationResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/checkin`,
+      { method: "POST", body },
+    ),
+  transitionFilePdm: (tenant: string, fileId: string, body: TransitionFilePdmRequest) =>
+    apiRequest<TransitionFilePdmResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/transition`,
+      { method: "POST", body },
+    ),
+  getFileHistory: (tenant: string, fileId: string, company?: string) =>
+    apiRequest<FileHistoryResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/history`,
+      { query: company ? { company } : undefined },
+    ),
+  listDrawingBalloons: (tenant: string, fileId: string, company?: string) =>
+    apiRequest<DrawingBalloonsListResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/balloons`,
+      { query: company ? { company } : undefined },
+    ),
+  upsertDrawingBalloon: (tenant: string, fileId: string, body: UpsertDrawingBalloonRequest) =>
+    apiRequest<{ balloon: DrawingBalloonDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/balloons`,
+      { method: "POST", body },
+    ),
+  deleteDrawingBalloon: (tenant: string, fileId: string, balloonId: string, company?: string) =>
+    apiRequest<{ deleted: boolean; file_id: string; balloon_id: string }>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/balloons/${encodeURIComponent(balloonId)}`,
+      { method: "DELETE", query: company ? { company } : undefined },
+    ),
 
-  // CAD Bridge, 3D Models, Fit/Print, CNC/NC Analysis & ECM ECOs
+  // CAD Bridge, 3D Models, Fit/Clash/Print, CNC/NC Analysis, ECM Workflows/ECOs & ETO Projects
   getCadModelUrl: (tenant: string, fileId: string): string =>
     `${getApiBaseUrl()}/tenants/${encodeURIComponent(tenant)}/cad/models/${encodeURIComponent(fileId)}`,
   cadSync: (tenant: string, payload: { project_root: string; company?: string; plant?: string }) =>
@@ -1514,6 +1997,46 @@ export const bomcadApi = {
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/cad/fit`, {
       method: "POST",
       body: payload,
+    }),
+  runCadClashScan: (tenant: string, body: CadClashScanRequest) =>
+    apiRequest<CadClashScanResponse>(`/tenants/${encodeURIComponent(tenant)}/cad/clash-scan`, {
+      method: "POST",
+      body,
+    }),
+  listCadFitRules: (
+    tenant: string,
+    partIdOrParams?: string | { part_id?: string; company?: string },
+  ) =>
+    apiRequest<{ company: string; rules: CadFitRuleDto[] }>(
+      `/tenants/${encodeURIComponent(tenant)}/cad/fit-rules`,
+      {
+        query:
+          typeof partIdOrParams === "string"
+            ? { part_id: partIdOrParams }
+            : partIdOrParams,
+      },
+    ),
+  upsertCadFitRule: (tenant: string, body: UpsertCadFitRuleRequest) =>
+    apiRequest<{ rule: CadFitRuleDto }>(`/tenants/${encodeURIComponent(tenant)}/cad/fit-rules`, {
+      method: "POST",
+      body,
+    }),
+  deleteCadFitRule: (tenant: string, ruleId: string, company?: string) =>
+    apiRequest<{ deleted: boolean; rule_id: string }>(
+      `/tenants/${encodeURIComponent(tenant)}/cad/fit-rules/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE", query: company ? { company } : undefined },
+    ),
+  runCadFitRules: (tenant: string, body: RunCadFitRulesRequest) =>
+    apiRequest<RunCadFitRulesResponse>(`/tenants/${encodeURIComponent(tenant)}/cad/fit-rules/run`, {
+      method: "POST",
+      body,
+    }),
+  listCadFitRuns: (
+    tenant: string,
+    params?: { part_id?: string; file_id?: string; company?: string },
+  ) =>
+    apiRequest<CadFitRunsListResponse>(`/tenants/${encodeURIComponent(tenant)}/cad/fit-runs`, {
+      query: params,
     }),
   postCadPrint: (tenant: string, payload: CadPrintRequest | Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/cad/print`, {
@@ -1540,7 +2063,27 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
-  listEcos: (tenant: string, query?: { company?: string; status?: string }) =>
+  listEcoWorkflows: (tenant: string, params?: { company?: string; lane?: string }) =>
+    apiRequest<{ company: string; workflows: EcoWorkflowDto[] }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/workflows`,
+      { query: params },
+    ),
+  createEcoWorkflow: (tenant: string, body: UpsertEcoWorkflowRequest) =>
+    apiRequest<{ workflow: EcoWorkflowDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/workflows`,
+      { method: "POST", body },
+    ),
+  updateEcoWorkflow: (tenant: string, workflowId: string, body: UpsertEcoWorkflowRequest) =>
+    apiRequest<{ workflow: EcoWorkflowDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/workflows/${encodeURIComponent(workflowId)}`,
+      { method: "PUT", body },
+    ),
+  deleteEcoWorkflow: (tenant: string, workflowId: string, company?: string) =>
+    apiRequest<{ deleted: boolean; workflow_id: string }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/workflows/${encodeURIComponent(workflowId)}`,
+      { method: "DELETE", query: company ? { company } : undefined },
+    ),
+  listEcos: (tenant: string, query?: { company?: string; status?: string; lane?: string }) =>
     apiRequest<{ ecos: EcoRecordDto[] }>(`/tenants/${encodeURIComponent(tenant)}/ecm/ecos`, {
       query,
     }),
@@ -1549,15 +2092,89 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
-  approveEco: (tenant: string, ecoId: string, payload: { note?: string } = {}) =>
+  getEcoDetail: (tenant: string, ecoId: string, company?: string) =>
+    apiRequest<EcoDetailResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/detail`,
+      { query: company ? { company } : undefined },
+    ),
+  patchEco: (tenant: string, ecoId: string, body: PatchEcoRequest) =>
     apiRequest<{ eco: EcoRecordDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}`,
+      { method: "PATCH", body },
+    ),
+  submitEco: (tenant: string, ecoId: string, body: SubmitEcoRequest = {}) =>
+    apiRequest<SubmitEcoResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/submit`,
+      { method: "POST", body },
+    ),
+  approveEco: (tenant: string, ecoId: string, payload: ApproveEcoRequest = {}) =>
+    apiRequest<{ eco: EcoRecordDto; single_owner_override?: boolean }>(
       `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/approve`,
       { method: "POST", body: payload },
+    ),
+  rejectEco: (tenant: string, ecoId: string, body: RejectEcoRequest) =>
+    apiRequest<{ eco: EcoRecordDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/reject`,
+      { method: "POST", body },
+    ),
+  requestEcoChanges: (tenant: string, ecoId: string, body: RequestEcoChangesRequest) =>
+    apiRequest<{ eco: EcoRecordDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/request-changes`,
+      { method: "POST", body },
+    ),
+  signoffEco: (tenant: string, ecoId: string, body: SignoffEcoRequest) =>
+    apiRequest<SignoffEcoResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/signoff`,
+      { method: "POST", body },
+    ),
+  updateEcoChecklistItem: (
+    tenant: string,
+    ecoId: string,
+    itemId: string,
+    body: UpdateEcoChecklistItemRequest,
+  ) =>
+    apiRequest<UpdateEcoChecklistItemResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/checklist/${encodeURIComponent(itemId)}`,
+      { method: "PATCH", body },
+    ),
+  listEcoComments: (tenant: string, ecoId: string, company?: string) =>
+    apiRequest<{ company: string; eco_id: string; comments: EcoCommentDto[] }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/comments`,
+      { query: company ? { company } : undefined },
+    ),
+  postEcoComment: (tenant: string, ecoId: string, body: PostEcoCommentRequest) =>
+    apiRequest<{ comment: EcoCommentDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/comments`,
+      { method: "POST", body },
+    ),
+  pushEcoToWorkOrders: (tenant: string, ecoId: string, body: PushEcoToWorkOrdersRequest) =>
+    apiRequest<PushEcoToWorkOrdersResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/push-work-orders`,
+      { method: "POST", body },
     ),
   implementEco: (tenant: string, ecoId: string, payload: ImplementEcoRequest = {}) =>
     apiRequest<ImplementEcoResponse>(
       `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/implement`,
       { method: "POST", body: payload },
+    ),
+  listEtoProjects: (tenant: string, company?: string) =>
+    apiRequest<EtoProjectsListResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/eto/projects`,
+      { query: company ? { company } : undefined },
+    ),
+  createEtoProject: (tenant: string, body: CreateEtoProjectRequest) =>
+    apiRequest<{ project: EtoProjectDto }>(
+      `/tenants/${encodeURIComponent(tenant)}/eto/projects`,
+      { method: "POST", body },
+    ),
+  updateEtoProjectPhase: (
+    tenant: string,
+    projectId: string,
+    body: UpdateEtoProjectPhaseRequest,
+  ) =>
+    apiRequest<EtoPhaseTransitionResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/eto/projects/${encodeURIComponent(projectId)}/phase`,
+      { method: "POST", body },
     ),
 
   // Wave 3 ProposalBus, Deterministic Analyzers, External Integrations & Migrations
@@ -1700,12 +2317,22 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/integrations/payments/link`,
       { method: "POST", body: payload },
     ),
+  exportEcoToJira: (tenant: string, body: ExportEcoToJiraRequest) =>
+    apiRequest<ExportEcoToJiraResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/integrations/jira/export-eco`,
+      { method: "POST", body },
+    ),
 
-  // Migrations (Real `/migrations/quickbooks` & `/migrations/sap`)
+  // Migrations (Real `/migrations/quickbooks`, `/migrations/pcmars` & `/migrations/sap`)
   migrateQuickbooks: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/migrations/quickbooks`,
       { method: "POST", body: payload },
+    ),
+  migratePcMars: (tenant: string, body: PcMarsMigrationRequest | Record<string, unknown>) =>
+    apiRequest<PcMarsMigrationReport>(
+      `/tenants/${encodeURIComponent(tenant)}/migrations/pcmars`,
+      { method: "POST", body },
     ),
   migrateSap: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(

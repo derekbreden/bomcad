@@ -36,33 +36,29 @@ test.describe("Voss Family Farm — Hierarchy, Dynamic P&L/BS, Inspector & 2x2 M
     const pnlCard = page.getByTestId("pnl-statement");
     await expect(pnlCard).toBeVisible();
 
-    // Accrual P&L: verify dynamic line-by-line Operating Expenses with ZERO em-dash bugs
+    // Ag / Farm defaults directly to Cash Basis: verify dynamic line-by-line OpEx with ZERO em-dash bugs
     const totalOpexRow = page.getByTestId("pnl-total-opex");
-    await expect(totalOpexRow).toContainText("$113,450.00");
-    await expect(totalOpexRow).not.toContainText("—");
-
-    const accrualMoneyCells = await pnlCard.locator("tbody td.money").allInnerTexts();
-    expect(accrualMoneyCells.length).toBeGreaterThanOrEqual(15);
-    for (const cell of accrualMoneyCells) {
-      expect(cell).not.toContain("—");
-      expect(cell).toMatch(/^\-?\$[\d,]+\.\d{2}$/);
-    }
-
-    // Toggle Cash basis on dynamic line-by-line P&L and assert live recalculation + ZERO em-dash
-    await page.getByTestId("basis-cash-btn").click();
     await expect(pnlCard).toContainText("Cash Basis");
     await expect(totalOpexRow).toContainText("$111,875.00");
     await expect(totalOpexRow).not.toContainText("—");
 
     const cashMoneyCells = await pnlCard.locator("tbody td.money").allInnerTexts();
+    expect(cashMoneyCells.length).toBeGreaterThanOrEqual(15);
     for (const cell of cashMoneyCells) {
       expect(cell).not.toContain("—");
       expect(cell).toMatch(/^\-?\$[\d,]+\.\d{2}$/);
     }
 
-    // Toggle back to Accrual
+    // Toggle to Accrual basis on dynamic line-by-line P&L and assert live recalculation + ZERO em-dash
     await page.getByTestId("basis-accrual-btn").click();
     await expect(totalOpexRow).toContainText("$113,450.00");
+    await expect(totalOpexRow).not.toContainText("—");
+
+    const accrualMoneyCells = await pnlCard.locator("tbody td.money").allInnerTexts();
+    for (const cell of accrualMoneyCells) {
+      expect(cell).not.toContain("—");
+      expect(cell).toMatch(/^\-?\$[\d,]+\.\d{2}$/);
+    }
 
     // Full Expanded Balance Sheet: verify required GL accounts & balanced equation
     await page.getByRole("tab", { name: /^Balance Sheet$/i }).click();

@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ArrowRight,
   Award,
   Box,
   Calculator,
@@ -11,20 +12,24 @@ import {
   Download,
   Edit3,
   FileText,
+  Flag,
   GitBranch,
   Layers,
   MessageSquarePlus,
   Plus,
   Save,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   ShoppingCart,
   Sliders,
+  Tag,
   Trash2,
   Truck,
   Unlock,
   Users,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -43,6 +48,7 @@ import { useAppState } from "../../state/AppStateContext";
 import type {
   ConfiguratorFamilyInfo,
   ConfigureVariantResponse,
+  DestinationId,
   ItemRecord,
   PlantRecord,
   PostalAddress,
@@ -61,10 +67,38 @@ import {
   type ExtendedSalesOrderRecord,
   type SalesOrderPrefill,
 } from "./SalesOrderModal";
+import { SalesAtpModal, type SalesAtpInitialContext } from "./SalesAtpModal";
+import { SalesCustomer360Panel } from "./SalesCustomer360Panel";
+import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
+import { SalesEscalationsPanel } from "./SalesEscalationsPanel";
+import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 
-type SalesSubtab = "orders" | "quotes" | "configurator" | "hana-sd";
+type SalesSubtab = "orders" | "escalations" | "customers" | "quotes" | "configurator" | "hana-sd";
 type QuoteBuilderMode = "standard" | "cnc";
 type OrdersFilter = "all" | "open" | "ready" | "blocked" | "closed";
+
+interface ExtendedSalesOrderBlocker extends SalesOrderBlocker {
+  owner_name?: string;
+  owner_contact?: string | null;
+  target_route?: string | null;
+  target_id?: string | null;
+}
+
+interface LiveHanaCustomerSalesArea {
+  kunnr: string;
+  vkorg: string;
+  vtweg: string;
+  spart: string;
+  currency: string;
+  incoterms?: string;
+  paymentTerms?: string;
+  priceGroup?: string;
+  deliveryPriority?: string;
+  aufsd?: string;
+  lifsd?: string;
+  faksd?: string;
+  partnerFunctions: Array<{ parvw: string; partnerKunn2: string }>;
+}
 
 interface QuoteTier {
   qty: number;
@@ -153,6 +187,7 @@ interface LiveHanaPricingStep {
   currency: string;
   statistical?: boolean;
   isTotal?: boolean;
+  inactiveReason?: string;
 }
 
 interface LiveHanaOrderLine {
@@ -220,6 +255,7 @@ interface LiveHanaOrderView {
     zzTagNo: string;
     characteristics: Array<{ name: string; value: string; surcharge?: string }>;
   };
+  customerSalesArea?: LiveHanaCustomerSalesArea;
   returnInfo?: {
     originalInvoice: string;
     returnDelivery: string;
@@ -450,6 +486,14 @@ function parseCharacteristicDef(raw: Record<string, unknown>): ParsedCharacteris
   }
 
   return { name, label, unit, required, kind, enumOptions, min, max, step, defaultValue };
+}
+
+function unwrapCharValue(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "object" && "value" in (raw as Record<string, unknown>)) {
+    return String((raw as Record<string, unknown>).value ?? "");
+  }
+  return String(raw);
 }
 
 function buildInitialSelections(family: ConfiguratorFamilyInfo): Record<string, string | number | boolean> {
@@ -722,21 +766,29 @@ function buildLinePricingWaterfall(
     const kschl = String(c.kschl ?? c.condition_type ?? `C${idx + 1}`);
     const stat = Boolean(c.is_statistical ?? c.statistical ?? kschl.toUpperCase() === "VPRS");
     const rateVal = c.rate !== undefined ? String(c.rate) : "";
-    const rateUnit = String(c.currency_or_unit ?? c.unit ?? "");
-    const amtRaw = c.amount ?? c.value ?? 0;
+    const rateUnit = String(c.rate_unit ?? c.currency_or_unit ?? c.unit ?? "");
+    const amtRaw = c.condition_value ?? c.amount ?? c.value ?? 0;
     const amtNum =
       typeof amtRaw === "object" && amtRaw !== null
         ? parseDecimal(String((amtRaw as Record<string, unknown>).amount ?? "0"))
         : parseDecimal(String(amtRaw));
+    const inactiveRaw = c.inactive_reason ?? c.kinak;
+    const inactiveReason =
+      typeof inactiveRaw === "string" && inactiveRaw.trim()
+        ? inactiveRaw.trim()
+        : Boolean(c.is_inactive)
+          ? "X"
+          : undefined;
     return {
       step: Number(c.step ?? (idx + 1) * 10),
       kschl,
       label: String(c.description ?? c.label ?? kschl),
       rate: rateVal ? `${rateVal}${rateUnit ? ` ${rateUnit}` : ""}` : "—",
-      amount: fmtCcy(amtRaw, ccy, amtNum > 0 && kschl !== "PR00" && !stat),
+      amount: fmtCcy(amtRaw, ccy, amtNum > 0 && kschl !== "PR00" && !stat && !inactiveReason),
       currency: ccy,
       statistical: stat,
       isTotal: kschl.toUpperCase() === "NETWR",
+      inactiveReason,
     };
   });
 
@@ -906,6 +958,9 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
     : [];
   const topBillingPlans = Array.isArray(raw.billing_plans)
     ? (raw.billing_plans as Array<Record<string, unknown>>)
+    : [];
+  const topSalesAreas = Array.isArray(raw.customer_sales_areas)
+    ? (raw.customer_sales_areas as Array<Record<string, unknown>>)
     : [];
 
   return (raw.orders as Array<Record<string, unknown>>).map((o) => {
@@ -1163,6 +1218,43 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
 
     const overLimitNum = parseDecimal(String(o.credit_over_limit ?? "0"));
 
+    const rawSalesArea = (o.customer_sales_area && typeof o.customer_sales_area === "object"
+      ? (o.customer_sales_area as Record<string, unknown>)
+      : topSalesAreas.find(
+          (sa) =>
+            String(sa.kunnr ?? "").replace(/^0+/, "") ===
+              String(o.sold_to_kunnr ?? "").replace(/^0+/, "") &&
+            (!sa.vkorg || String(sa.vkorg) === vkorg),
+        ) ??
+        topSalesAreas.find(
+          (sa) =>
+            String(sa.kunnr ?? "").replace(/^0+/, "") ===
+            String(o.sold_to_kunnr ?? "").replace(/^0+/, ""),
+        )) as Record<string, unknown> | undefined;
+
+    const customerSalesArea: LiveHanaCustomerSalesArea | undefined = rawSalesArea
+      ? {
+          kunnr: String(rawSalesArea.kunnr ?? o.sold_to_kunnr ?? ""),
+          vkorg: String(rawSalesArea.vkorg ?? vkorg),
+          vtweg: String(rawSalesArea.vtweg ?? "10"),
+          spart: String(rawSalesArea.spart ?? "00"),
+          currency: String(rawSalesArea.currency ?? ccy),
+          incoterms: rawSalesArea.incoterms ? String(rawSalesArea.incoterms) : o.incoterms ? String(o.incoterms) : undefined,
+          paymentTerms: rawSalesArea.payment_terms ? String(rawSalesArea.payment_terms) : o.payment_terms ? String(o.payment_terms) : undefined,
+          priceGroup: rawSalesArea.price_group ? String(rawSalesArea.price_group) : undefined,
+          deliveryPriority: rawSalesArea.delivery_priority ? String(rawSalesArea.delivery_priority) : undefined,
+          aufsd: rawSalesArea.aufsd ? String(rawSalesArea.aufsd) : undefined,
+          lifsd: rawSalesArea.lifsd ? String(rawSalesArea.lifsd) : o.delivery_block_lifsk ? String(o.delivery_block_lifsk) : undefined,
+          faksd: rawSalesArea.faksd ? String(rawSalesArea.faksd) : o.billing_block_faksk ? String(o.billing_block_faksk) : undefined,
+          partnerFunctions: Array.isArray(rawSalesArea.partner_functions)
+            ? (rawSalesArea.partner_functions as Array<Record<string, unknown>>).map((pf) => ({
+                parvw: String(pf.parvw ?? ""),
+                partnerKunn2: String(pf.partner_kunn2 ?? pf.partner_id ?? ""),
+              }))
+            : [],
+        }
+      : undefined;
+
     return {
       vbeln,
       auart,
@@ -1194,6 +1286,7 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
       billingDocs,
       milestonePlans,
       kmatConfig,
+      customerSalesArea,
       returnInfo,
     };
   });
@@ -1212,6 +1305,8 @@ export function SalesCpqView() {
     isLiveServerConnected,
     liveAuthenticated,
     theme,
+    navigate,
+    setFocusedProposalId,
     inspect,
     pushToast,
     reportApiError,
@@ -1235,7 +1330,20 @@ export function SalesCpqView() {
     profileConfig.showHanaTabs &&
     (isOfflineBkq || (isLiveServerConnected && hanaMeta.active));
 
-  const [subtab, setSubtab] = useState<SalesSubtab>(shouldDefaultHana ? "hana-sd" : "orders");
+  const [subtab, setSubtab] = useState<SalesSubtab>(() => {
+    try {
+      const hint = sessionStorage.getItem("bomcad.sales.tab");
+      if (hint === "orders") return "orders";
+      if (hint === "escalations") return "escalations";
+      if (hint === "customers" || hint === "customer360") return "customers";
+      if (hint === "quotes" || hint === "price-lists") return "quotes";
+      if (hint === "configurator") return "configurator";
+      if (hint === "atp") return "orders";
+    } catch {
+      // ignore storage access issues
+    }
+    return shouldDefaultHana ? "hana-sd" : "orders";
+  });
 
   // --------------------------------------------------------------------------
   // Tab 1: Front-Line Sales Orders state
@@ -1284,12 +1392,50 @@ export function SalesCpqView() {
   const [cancelReason, setCancelReason] = useState("");
   const [submittingCancel, setSubmittingCancel] = useState(false);
 
-  // Add Order Note inline form
+  // Add Order Note / Escalation / Workaround inline form
   const [noteKind, setNoteKind] = useState<"note" | "escalation" | "workaround">("note");
   const [noteDept, setNoteDept] = useState("Sales");
+  const [notePriority, setNotePriority] = useState<"low" | "normal" | "high" | "critical">("normal");
+  const [noteAssignee, setNoteAssignee] = useState("");
+  const [noteLinkedBlocker, setNoteLinkedBlocker] = useState("");
+  const [noteWorkaround, setNoteWorkaround] = useState("");
   const [noteBody, setNoteBody] = useState("");
   const [submittingNote, setSubmittingNote] = useState(false);
   const [togglingNoteId, setTogglingNoteId] = useState<string | null>(null);
+  const noteFormRef = useRef<HTMLFormElement | null>(null);
+
+  // Staged Approval Banner (VKM3 202 Accepted) + Request Engineering ECO Drawer
+  const [stagedApprovalBanner, setStagedApprovalBanner] = useState<{
+    orderId: string;
+    proposalId: string;
+    message: string;
+  } | null>(null);
+  const [ecoRequestTarget, setEcoRequestTarget] = useState<{
+    orderId?: string;
+    customerId?: string;
+    partId: string;
+    beforeFileId?: string;
+    title: string;
+    reason: string;
+  } | null>(null);
+  const [ecoPartId, setEcoPartId] = useState("");
+  const [ecoFromRev, setEcoFromRev] = useState("A");
+  const [ecoToRev, setEcoToRev] = useState("B");
+  const [ecoTitle, setEcoTitle] = useState("");
+  const [ecoReason, setEcoReason] = useState("");
+  const [submittingEco, setSubmittingEco] = useState(false);
+  const [createdEcoBanner, setCreatedEcoBanner] = useState<{
+    ecoId: string;
+    title: string;
+    context: "order" | "configurator";
+  } | null>(null);
+
+  // Multi-Plant ATP Modal (CO09), Price Lists Drawer (VK11), Custom Product Family Drawer, Customer 360 focus
+  const [atpModalOpen, setAtpModalOpen] = useState(false);
+  const [atpInitial, setAtpInitial] = useState<SalesAtpInitialContext | null>(null);
+  const [priceListsOpen, setPriceListsOpen] = useState(false);
+  const [customFamilyOpen, setCustomFamilyOpen] = useState(false);
+  const [focusCustomerId, setFocusCustomerId] = useState<string | null>(null);
 
   // --------------------------------------------------------------------------
   // Tab 2: Quotes state (Standard Multi-Line OR CNC Quantity-Break)
@@ -1374,6 +1520,8 @@ export function SalesCpqView() {
   const [configuringVariant, setConfiguringVariant] = useState(false);
   const [configResult, setConfigResult] = useState<ConfigureVariantResponse | null>(null);
   const [selectedConfigSolid, setSelectedConfigSolid] = useState<string | null>(null);
+  const [savingConfigQuote, setSavingConfigQuote] = useState(false);
+  const [savedConfigQuote, setSavedConfigQuote] = useState<{ quoteId: string; sku: string } | null>(null);
 
   // --------------------------------------------------------------------------
   // Tab 4: SAP SD Sandbox state (including selectedHanaLinePosnr fix!)
@@ -1385,8 +1533,50 @@ export function SalesCpqView() {
   const [selectedVbfaDoc, setSelectedVbfaDoc] = useState<string | null>(null);
   const [releasingId, setReleasingId] = useState<string | null>(null);
 
-  // Reset tenant-scoped defaults when switching workspace / profile
+  // Consume ⌘K sessionStorage hints on mount (`CU50`, `XD03`, `VK11`, `CO09`, `VA01`, focus IDs)
   useEffect(() => {
+    try {
+      const hintTab = sessionStorage.getItem("bomcad.sales.tab");
+      const focusOrder = sessionStorage.getItem("bomcad.sales.focusOrderId");
+      const focusCust = sessionStorage.getItem("bomcad.sales.focusCustomerId");
+      if (hintTab) {
+        sessionStorage.removeItem("bomcad.sales.tab");
+        if (hintTab === "orders") setSubtab("orders");
+        else if (hintTab === "escalations") setSubtab("escalations");
+        else if (hintTab === "customers" || hintTab === "customer360") setSubtab("customers");
+        else if (hintTab === "quotes") setSubtab("quotes");
+        else if (hintTab === "price-lists") {
+          setSubtab("quotes");
+          setPriceListsOpen(true);
+        } else if (hintTab === "configurator") setSubtab("configurator");
+        else if (hintTab === "atp") {
+          setSubtab("orders");
+          setAtpInitial(null);
+          setAtpModalOpen(true);
+        }
+      }
+      if (focusOrder) {
+        sessionStorage.removeItem("bomcad.sales.focusOrderId");
+        setSelectedSoId(focusOrder);
+        setSubtab("orders");
+      }
+      if (focusCust) {
+        sessionStorage.removeItem("bomcad.sales.focusCustomerId");
+        setFocusCustomerId(focusCust);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Reset tenant-scoped defaults ONLY when switching workspace / profile after mount
+  const tenantKeyRef = useRef(
+    `${activeTenant}|${activeCompany}|${activeTenantProfile}|${String(isLiveServerConnected)}|${String(hanaMeta.active)}|${String(profileConfig.showHanaTabs)}`,
+  );
+  useEffect(() => {
+    const nextKey = `${activeTenant}|${activeCompany}|${activeTenantProfile}|${String(isLiveServerConnected)}|${String(hanaMeta.active)}|${String(profileConfig.showHanaTabs)}`;
+    if (tenantKeyRef.current === nextKey) return;
+    tenantKeyRef.current = nextKey;
     const wantHana =
       profileConfig.showHanaTabs &&
       ((!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
@@ -1396,6 +1586,8 @@ export function SalesCpqView() {
     setLiveMatrixTiers(null);
     setSelectedSoId(null);
     setConfigResult(null);
+    setStagedApprovalBanner(null);
+    setCreatedEcoBanner(null);
     setPreviewOrders(buildPreviewSalesOrders(activeCompany));
     setQtyBreaksInput(isLiveServerConnected ? "1, 10, 50, 250" : "10, 25, 50, 100");
   }, [activeTenant, activeCompany, activeTenantProfile, isLiveServerConnected, hanaMeta.active, profileConfig.showHanaTabs]);
@@ -1415,6 +1607,24 @@ export function SalesCpqView() {
       bomcadApi.listMaster<ExtendedSalesOrderRecord>(activeTenant, "sales-orders", {
         company: activeCompany,
         limit: 250,
+      }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const readinessSummaryQuery = useQuery({
+    queryKey: ["sales-orders-readiness", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.getSalesOrdersReadinessSummary(activeTenant, activeCompany),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const openEscalationsBadgeQuery = useQuery({
+    queryKey: ["sales-escalations", activeTenant, activeCompany, "All", "open"],
+    queryFn: () =>
+      bomcadApi.getSalesEscalations(activeTenant, {
+        company: activeCompany,
+        status: "unresolved",
       }),
     enabled: liveAuthenticated,
     retry: false,
@@ -1586,34 +1796,42 @@ export function SalesCpqView() {
     return selectedSoEntry.data;
   }, [selectedSoEntry, activeDiagnostics]);
 
-  // Order KPIs
+  // Order KPIs (backed directly by batch `/sales/orders/readiness-summary` when live — zero jumping!)
+  const readinessByOrder = readinessSummaryQuery.data?.by_order ?? {};
+  const openEscalationsCount = openEscalationsBadgeQuery.data?.open_count ?? 0;
+
   const orderKpis = useMemo(() => {
+    const primaryCurrency = salesOrderEntries[0]?.data?.currency || "USD";
+    if (isLiveServerConnected && readinessSummaryQuery.data) {
+      const rs = readinessSummaryQuery.data;
+      return {
+        openCount: rs.open_orders,
+        readyCount: rs.ready_to_ship,
+        blockedCount: rs.needs_attention,
+        openValue: parseDecimal(rs.open_order_value),
+        primaryCurrency,
+      };
+    }
+
     let openCount = 0;
     let readyCount = 0;
     let blockedCount = 0;
     let openValue = 0;
-    let primaryCurrency = "USD";
 
     for (const entry of salesOrderEntries) {
       const ord = entry.data;
-      if (!primaryCurrency || primaryCurrency === "USD") {
-        primaryCurrency = ord.currency || "USD";
-      }
       if (isOrderClosedStatus(ord.status)) continue;
       openCount += 1;
       openValue += computeOpenOrderValue(ord);
       const cust = customerMap.get(ord.customer_id);
-      const isSelected = ord.id === selectedSoId && activeDiagnostics;
-      const blocked = isSelected
-        ? !activeDiagnostics.can_ship
-        : orderHasHeaderBlock(ord, cust);
+      const blocked = orderHasHeaderBlock(ord, cust);
       if (blocked) blockedCount += 1;
       else readyCount += 1;
     }
     return { openCount, readyCount, blockedCount, openValue, primaryCurrency };
-  }, [salesOrderEntries, customerMap, selectedSoId, activeDiagnostics]);
+  }, [salesOrderEntries, customerMap, isLiveServerConnected, readinessSummaryQuery.data]);
 
-  // Filtered Sales Orders
+  // Filtered Sales Orders (uses batch readiness summary for every row consistently!)
   const filteredOrderEntries = useMemo(() => {
     const q = ordersSearch.trim().toLowerCase();
     return salesOrderEntries.filter((entry) => {
@@ -1621,9 +1839,9 @@ export function SalesCpqView() {
       const cust = customerMap.get(ord.customer_id);
       const custName = resolveCustomerName(ord.customer_id, ord).toLowerCase();
       const closed = isOrderClosedStatus(ord.status);
-      const isSelected = ord.id === selectedSoId && activeDiagnostics;
-      const blocked = isSelected
-        ? !activeDiagnostics.can_ship
+      const rowReadiness = readinessByOrder[ord.id];
+      const blocked = rowReadiness
+        ? !rowReadiness.can_ship
         : orderHasHeaderBlock(ord, cust);
 
       if (ordersFilter === "open" && closed) return false;
@@ -1644,7 +1862,7 @@ export function SalesCpqView() {
         )
       );
     });
-  }, [salesOrderEntries, ordersSearch, ordersFilter, customerMap]);
+  }, [salesOrderEntries, ordersSearch, ordersFilter, customerMap, readinessByOrder]);
 
   // Inspect selected Sales Order in always-on right-side Properties Inspector
   const inspectSalesOrder = (
@@ -1872,6 +2090,8 @@ export function SalesCpqView() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-order-diagnostics", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
@@ -1902,8 +2122,7 @@ export function SalesCpqView() {
     setBlockReason("");
   };
 
-  const handleSaveBlocks = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitBlocksUpdate = async (requestApproval: boolean) => {
     if (!blocksTarget) return;
 
     const payload = {
@@ -1913,9 +2132,25 @@ export function SalesCpqView() {
       credit_status: blockCreditStatus ? blockCreditStatus : null,
       department: blockDepartment,
       reason: blockReason.trim() || undefined,
+      request_approval: requestApproval,
     };
 
     if (!isLiveServerConnected) {
+      if (requestApproval) {
+        const fakeProp = `PROP-${Date.now().toString().slice(-4)}`;
+        setStagedApprovalBanner({
+          orderId: blocksTarget.id,
+          proposalId: fakeProp,
+          message: "Approval request staged in preview.",
+        });
+        pushToast({
+          tone: "info",
+          title: `Staged Approval Request ${fakeProp}`,
+          detail: "Routed to Pending Review for Finance / Engineering sign-off.",
+        });
+        setBlocksTarget(null);
+        return;
+      }
       setPreviewOrders((prev) =>
         prev.map((o) => {
           if (o.id !== blocksTarget.id) return o;
@@ -1944,24 +2179,59 @@ export function SalesCpqView() {
 
     setSubmittingBlocks(true);
     try {
-      await bomcadApi.updateSalesOrderBlocks(activeTenant, blocksTarget.id, payload);
+      const res = await bomcadApi.updateSalesOrderBlocks(activeTenant, blocksTarget.id, payload);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
         queryClient.invalidateQueries({
           queryKey: ["sales-order-diagnostics", activeTenant, blocksTarget.id],
         }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
       ]);
-      pushToast({
-        tone: "ok",
-        title: `Updated holds on ${blocksTarget.id}`,
-        detail: "Shipment readiness checks have been refreshed.",
-      });
+      const resObj = (res ?? {}) as unknown as Record<string, unknown>;
+      const isStaged = Boolean(resObj.staged_for_approval ?? resObj.approval_required);
+      const proposalId = String(
+        resObj.proposal_id ??
+          resObj.staged_proposal_id ??
+          (resObj.proposal as Record<string, unknown> | undefined)?.id ??
+          "",
+      );
+      if (isStaged) {
+        const msg = String(
+          resObj.message ?? "Release request routed to Operations → Pending Review for sign-off.",
+        );
+        setStagedApprovalBanner({
+          orderId: blocksTarget.id,
+          proposalId,
+          message: msg,
+        });
+        pushToast({
+          tone: "info",
+          title: proposalId
+            ? `Approval Request ${proposalId} Staged`
+            : `Approval Requested for ${blocksTarget.id}`,
+          detail: `${msg} Open Pending Review to approve and execute.`,
+        });
+      } else {
+        setStagedApprovalBanner(null);
+        pushToast({
+          tone: "ok",
+          title: `Updated holds on ${blocksTarget.id}`,
+          detail: "Shipment readiness checks have been refreshed.",
+        });
+      }
       setBlocksTarget(null);
     } catch (err) {
       reportApiError(`Update holds on ${blocksTarget.id}`, err);
     } finally {
       setSubmittingBlocks(false);
     }
+  };
+
+  const handleSaveBlocks = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitBlocksUpdate(false);
   };
 
   const openRescheduleDrawerFor = (so: ExtendedSalesOrderRecord) => {
@@ -2005,6 +2275,7 @@ export function SalesCpqView() {
         queryClient.invalidateQueries({
           queryKey: ["sales-order-diagnostics", activeTenant, rescheduleTarget.id],
         }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
@@ -2042,6 +2313,8 @@ export function SalesCpqView() {
         queryClient.invalidateQueries({
           queryKey: ["sales-order-diagnostics", activeTenant, cancelTarget.id],
         }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
       pushToast({
@@ -2070,6 +2343,11 @@ export function SalesCpqView() {
         kind: noteKind,
         body: noteBody.trim(),
         resolved: false,
+        status: "open",
+        priority: notePriority,
+        assignee: noteAssignee.trim() || undefined,
+        linked_blocker_code: noteLinkedBlocker.trim() || undefined,
+        workaround_summary: noteWorkaround.trim() || undefined,
       };
       setPreviewOrders((prev) =>
         prev.map((o) =>
@@ -2079,6 +2357,8 @@ export function SalesCpqView() {
         ),
       );
       setNoteBody("");
+      setNoteWorkaround("");
+      setNoteLinkedBlocker("");
       pushToast({ tone: "ok", title: "Note added to order" });
       return;
     }
@@ -2090,19 +2370,73 @@ export function SalesCpqView() {
         department: noteDept,
         kind: noteKind,
         body: noteBody.trim(),
+        status: "open",
+        priority: notePriority,
+        assignee: noteAssignee.trim() || undefined,
+        linked_blocker_code: noteLinkedBlocker.trim() || undefined,
+        workaround_summary: noteWorkaround.trim() || undefined,
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
         queryClient.invalidateQueries({
           queryKey: ["sales-order-diagnostics", activeTenant, activeSelectedOrder.id],
         }),
+        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
       ]);
       setNoteBody("");
+      setNoteWorkaround("");
+      setNoteLinkedBlocker("");
       pushToast({ tone: "ok", title: `Added ${noteKind} to ${activeSelectedOrder.id}` });
     } catch (err) {
       reportApiError(`Add note to ${activeSelectedOrder.id}`, err);
     } finally {
       setSubmittingNote(false);
+    }
+  };
+
+  const handlePatchOrderNoteStatus = async (
+    orderIdVal: string,
+    note: SalesOrderNoteRecord,
+    nextStatus: string,
+  ) => {
+    const isResolved = nextStatus === "resolved";
+    if (!isLiveServerConnected) {
+      setPreviewOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderIdVal
+            ? {
+                ...o,
+                notes: (o.notes ?? []).map((n) =>
+                  n.id === note.id ? { ...n, status: nextStatus, resolved: isResolved } : n,
+                ),
+              }
+            : o,
+        ),
+      );
+      return;
+    }
+    setTogglingNoteId(note.id);
+    try {
+      await bomcadApi.patchSalesOrderNote(activeTenant, orderIdVal, note.id, {
+        company: activeCompany,
+        status: nextStatus,
+        resolved: isResolved,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, orderIdVal],
+        }),
+        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Updated note status to ${nextStatus.replace(/_/g, " ")}`,
+      });
+    } catch (err) {
+      reportApiError("Update note status", err);
+    } finally {
+      setTogglingNoteId(null);
     }
   };
 
@@ -2114,7 +2448,9 @@ export function SalesCpqView() {
             ? {
                 ...o,
                 notes: (o.notes ?? []).map((n) =>
-                  n.id === note.id ? { ...n, resolved: !n.resolved } : n,
+                  n.id === note.id
+                    ? { ...n, resolved: !n.resolved, status: !n.resolved ? "resolved" : "open" }
+                    : n,
                 ),
               }
             : o,
@@ -2134,6 +2470,7 @@ export function SalesCpqView() {
         queryClient.invalidateQueries({
           queryKey: ["sales-order-diagnostics", activeTenant, orderIdVal],
         }),
+        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
@@ -2143,6 +2480,90 @@ export function SalesCpqView() {
       reportApiError("Update note status", err);
     } finally {
       setTogglingNoteId(null);
+    }
+  };
+
+  const handlePrefillEscalationFromBlocker = (blocker: ExtendedSalesOrderBlocker) => {
+    setNoteKind("escalation");
+    const mappedDept = ["Finance", "Operations", "Engineering", "Sales"].includes(blocker.department)
+      ? blocker.department
+      : "Operations";
+    setNoteDept(mappedDept);
+    setNotePriority(blocker.severity === "error" ? "high" : "normal");
+    setNoteLinkedBlocker(blocker.code);
+    setNoteAssignee(blocker.owner_name ?? "");
+    setNoteBody(`${blocker.title}: ${blocker.detail}`);
+    setNoteWorkaround(blocker.suggested_action || "");
+    window.setTimeout(() => {
+      noteFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 40);
+  };
+
+  const openEcoRequestForOrder = (order: ExtendedSalesOrderRecord) => {
+    const firstLine = order.lines?.[0];
+    const part = firstLine?.item_id || "PART-001";
+    const title = `Fast-Track Special Order Change for ${order.id} (${part})`;
+    const reason = `Requested from Sales Order ${order.id} (${resolveCustomerName(order.customer_id, order)}). Customer PO: ${order.customer_po || "N/A"}.`;
+    setEcoRequestTarget({
+      orderId: order.id,
+      customerId: order.customer_id,
+      partId: part,
+      title,
+      reason,
+    });
+    setEcoPartId(part);
+    setEcoFromRev("A");
+    setEcoToRev("B");
+    setEcoTitle(title);
+    setEcoReason(reason);
+  };
+
+  const handleSubmitEcoRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ecoRequestTarget || !ecoPartId.trim() || !ecoTitle.trim()) return;
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: "Connect to your live workspace to submit an Engineering Change Order",
+      });
+      return;
+    }
+    setSubmittingEco(true);
+    try {
+      const res = await bomcadApi.createEco(activeTenant, {
+        company: activeCompany,
+        part_id: ecoPartId.trim(),
+        from_rev: ecoFromRev.trim() || "A",
+        to_rev: ecoToRev.trim() || "B",
+        title: ecoTitle.trim(),
+        reason: ecoReason.trim() || undefined,
+        sales_order_id: ecoRequestTarget.orderId,
+        customer_id: ecoRequestTarget.customerId,
+        before_file_id: ecoRequestTarget.beforeFileId,
+        lane: "special_order_fast_track",
+        priority: "high",
+      });
+      const ecoId = res.eco?.eco_id || "ECO";
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["ecos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-order-diagnostics", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+      ]);
+      setCreatedEcoBanner({
+        ecoId,
+        title: ecoTitle.trim(),
+        context: ecoRequestTarget.orderId ? "order" : "configurator",
+      });
+      pushToast({
+        tone: "ok",
+        title: `Created Engineering Change ${ecoId}`,
+        detail: `Routed to Engineering (Special Order Fast-Track) for ${ecoPartId.trim()}.`,
+      });
+      setEcoRequestTarget(null);
+    } catch (err) {
+      reportApiError("Create Engineering ECO", err);
+    } finally {
+      setSubmittingEco(false);
     }
   };
 
@@ -2700,6 +3121,7 @@ export function SalesCpqView() {
         queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
@@ -2757,6 +3179,45 @@ export function SalesCpqView() {
     [activeFamily],
   );
 
+  // Live interactive domain pruning whenever an option changes (CU50)
+  const configSelectionsKey = useMemo(
+    () => JSON.stringify(configSelections),
+    [configSelections],
+  );
+
+  const configuratorDomainsQuery = useQuery({
+    queryKey: ["configurator-domains", activeTenant, activeCompany, activeFamily?.family_id, configSelectionsKey],
+    queryFn: () =>
+      bomcadApi.getConfiguratorDomains(activeTenant, {
+        company: activeCompany,
+        family_id: activeFamily!.family_id,
+        selections: configSelections,
+      }),
+    enabled:
+      liveAuthenticated &&
+      subtab === "configurator" &&
+      Boolean(activeFamily?.family_id) &&
+      Object.keys(configSelections).length > 0,
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const prunedByCharacteristic = useMemo(() => {
+    const map = new Map<string, Map<string, { ruleId: string; reason: string }>>();
+    const data = configuratorDomainsQuery.data;
+    if (!data) return map;
+    for (const p of data.pruned_options ?? []) {
+      const valStr = unwrapCharValue(p.value);
+      let inner = map.get(p.characteristic);
+      if (!inner) {
+        inner = new Map();
+        map.set(p.characteristic, inner);
+      }
+      inner.set(valStr, { ruleId: p.rule_id, reason: p.reason });
+    }
+    return map;
+  }, [configuratorDomainsQuery.data]);
+
   const handleSelectFamily = (famId: string) => {
     setSelectedFamilyId(famId);
     const fam = configuratorFamilies.find((f) => f.family_id === famId);
@@ -2765,6 +3226,7 @@ export function SalesCpqView() {
     }
     setConfigResult(null);
     setSelectedConfigSolid(null);
+    setSavedConfigQuote(null);
   };
 
   const handleRunConfigurator = async () => {
@@ -2864,10 +3326,111 @@ export function SalesCpqView() {
           qty_ordered: String(Math.max(1, configQty)),
           unit: "ea",
           unit_price: configResult.unit_price ?? "0.00",
+          configuration_json: {
+            family_id: configResult.family_id,
+            selections: configSelections,
+            ...(configResult.configuration ?? {}),
+          },
+          configured_sku: configResult.configured_sku,
+          configured_file_id: configResult.file_id ?? null,
+          is_configured_mto: true,
         },
       ],
     });
     setSoModalOpen(true);
+  };
+
+  const handleSaveConfigAsQuote = async () => {
+    if (!configResult || !configResult.configured_sku || !isLiveServerConnected) return;
+    const custId =
+      configResult.customer_id ||
+      configCustomerId ||
+      liveCustomers[0]?.id ||
+      "CUST-01";
+    const today = todayIsoDate();
+    const qty = Math.max(1, configQty);
+    const unitPriceNum = parseDecimal(configResult.unit_price ?? "0");
+    const extPriceNum = unitPriceNum * qty;
+    const quoteId = `QTE-CFG-${Date.now().toString().slice(-5)}`;
+    const selSummary = Object.entries(configSelections)
+      .map(([k, v]) => `${k}=${String(v)}`)
+      .join(", ");
+
+    setSavingConfigQuote(true);
+    try {
+      const res = await bomcadApi.createSalesQuote(activeTenant, {
+        id: quoteId,
+        company: activeCompany,
+        customer_id: custId,
+        title: `${activeFamily?.name ?? configResult.family_id} (${configResult.configured_sku})`,
+        quote_date: today,
+        valid_until: addDaysIso(today, 30),
+        mode: "standard_lines",
+        lines: [
+          {
+            line_no: 10,
+            item_id: configResult.configured_sku,
+            description: `${activeFamily?.name ?? configResult.family_id} — ${configResult.configured_sku}`,
+            qty: String(qty),
+            unit: "ea",
+            unit_price: unitPriceNum.toFixed(2),
+            line_total: extPriceNum.toFixed(2),
+            taxable: true,
+          },
+        ],
+        notes: `Configured 3D Variant · Lead ${configResult.lead_days ?? "—"}d · Options: ${selSummary}`,
+      });
+      const savedId = String(
+        (res.quote as Record<string, unknown> | undefined)?.id ?? res.id ?? quoteId,
+      );
+      await queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] });
+      setSavedConfigQuote({ quoteId: savedId, sku: configResult.configured_sku });
+      pushToast({
+        tone: "ok",
+        title: `Saved Configured Quote ${savedId}`,
+        detail: `${configResult.configured_sku} · ${fmtCcy(extPriceNum, configResult.currency)} ready for PDF export or award.`,
+      });
+    } catch (err) {
+      reportApiError("Save configured quote", err);
+    } finally {
+      setSavingConfigQuote(false);
+    }
+  };
+
+  const handleRequestConfigEtoEco = () => {
+    if (!configResult || !activeFamily) return;
+    const findings = (configResult.violations ?? [])
+      .map(
+        (v) =>
+          `${String(v.name ?? v.rule_id ?? "Issue")}: ${String(v.summary ?? v.explanation ?? "")}${
+            v.recommendation ? ` (Recommendation: ${String(v.recommendation)})` : ""
+          }`,
+      )
+      .join(" | ");
+    const selSummary = Object.entries(configSelections)
+      .map(([k, v]) => `${k}=${String(v)}`)
+      .join(", ");
+    const part = configResult.configured_sku || activeFamily.family_id;
+    const title = `ETO Engineering Exception — ${activeFamily.name} (${part})`;
+    const reason = [
+      `3D Configurator blocked variant (${configResult.status}).`,
+      `Selections: ${selSummary}.`,
+      findings ? `Findings: ${findings}` : configResult.error || "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    setEcoRequestTarget({
+      customerId: configCustomerId || undefined,
+      partId: part,
+      beforeFileId: configResult.file_id ?? undefined,
+      title,
+      reason,
+    });
+    setEcoPartId(part);
+    setEcoFromRev(activeFamily.revision || "A");
+    setEcoToRev("ETO-1");
+    setEcoTitle(title);
+    setEcoReason(reason);
   };
 
   // --------------------------------------------------------------------------
@@ -3034,14 +3597,16 @@ export function SalesCpqView() {
           title: `PRCD_ELEMENTS Waterfall — Line ${line.posnr}`,
           items: [
             ...lineWaterfall.map((step) => ({
-              label: `${step.kschl} · ${step.label}`,
+              label: `${step.kschl} · ${step.label}${step.inactiveReason ? ` [Inactive ${step.inactiveReason}]` : ""}`,
               value: step.amount,
               mono: true,
-              tone: step.isTotal
-                ? ("green" as const)
-                : step.statistical
-                  ? ("orange" as const)
-                  : undefined,
+              tone: step.inactiveReason
+                ? ("neutral" as const)
+                : step.isTotal
+                  ? ("green" as const)
+                  : step.statistical
+                    ? ("orange" as const)
+                    : undefined,
             })),
             ...(lineMarginPct
               ? [
@@ -3225,6 +3790,32 @@ export function SalesCpqView() {
           <ShoppingCart size={13} />
           <span>Sales Orders</span>
           <span className="nav-badge">{orderKpis.openCount}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "escalations"}
+          className={`subtab${subtab === "escalations" ? " active" : ""}`}
+          data-testid="sales-tab-escalations"
+          onClick={() => setSubtab("escalations")}
+        >
+          <Flag size={13} />
+          <span>Escalations</span>
+          {openEscalationsCount > 0 && <span className="nav-badge">{openEscalationsCount}</span>}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "customers"}
+          className={`subtab${subtab === "customers" ? " active" : ""}`}
+          data-testid="sales-tab-customers"
+          onClick={() => setSubtab("customers")}
+        >
+          <Users size={13} />
+          <span>Customers (360)</span>
+          {liveCustomers.length > 0 && <span className="nav-badge">{liveCustomers.length}</span>}
         </button>
 
         <button
@@ -3447,7 +4038,17 @@ export function SalesCpqView() {
                       const total = computeOrderTotal(ord);
                       const statusMeta = humanOrderStatus(ord.status);
                       const closed = isOrderClosedStatus(ord.status);
-                      const hasHold = !closed && orderHasHeaderBlock(ord, cust);
+                      const rowReadiness = readinessByOrder[ord.id];
+                      const rowBlockerCount = rowReadiness
+                        ? rowReadiness.error_count
+                        : !closed && orderHasHeaderBlock(ord, cust)
+                          ? 1
+                          : 0;
+                      const rowBlocked = !closed && rowBlockerCount > 0;
+                      const rowReady = !closed && (rowReadiness ? rowReadiness.can_ship : !rowBlocked);
+                      const rowBlockerTip = rowReadiness?.top_blocker_title
+                        ? `${rowReadiness.top_blocker_department ? `${rowReadiness.top_blocker_department}: ` : ""}${rowReadiness.top_blocker_title}`
+                        : "Order has active readiness blockers — open order details to resolve before shipping.";
 
                       return (
                         <tr
@@ -3494,10 +4095,24 @@ export function SalesCpqView() {
                               <span className={`badge ${statusMeta.badge}`}>
                                 {statusMeta.label}
                               </span>
-                              {hasHold && (
-                                <span className="badge badge-red">
+                              {rowBlocked && (
+                                <span
+                                  className="badge badge-red"
+                                  data-testid={`so-row-blocker-badge-${ord.id}`}
+                                  title={rowBlockerTip}
+                                >
                                   <ShieldAlert size={11} />
-                                  <span>Hold</span>
+                                  <span>
+                                    {rowBlockerCount} Blocker{rowBlockerCount === 1 ? "" : "s"}
+                                  </span>
+                                </span>
+                              )}
+                              {rowReady && (
+                                <span
+                                  className="badge badge-green"
+                                  data-testid={`so-row-ready-badge-${ord.id}`}
+                                >
+                                  Ready
                                 </span>
                               )}
                             </div>
@@ -3509,12 +4124,13 @@ export function SalesCpqView() {
                             >
                               <button
                                 type="button"
-                                className="btn btn-primary"
-                                disabled={closed}
+                                className={`btn${!rowBlocked && !closed ? " btn-primary" : ""}`}
+                                disabled={closed || rowBlocked}
+                                title={rowBlocked ? rowBlockerTip : "Post outbound shipment"}
                                 onClick={() => openShipDrawerFor(ord)}
                               >
                                 <Truck size={12} />
-                                <span>Ship</span>
+                                <span>{rowBlocked ? `Blocked (${rowBlockerCount})` : "Ship"}</span>
                               </button>
                               <button
                                 type="button"
@@ -3586,77 +4202,172 @@ export function SalesCpqView() {
                 </div>
 
                 {/* Order Action Bar */}
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className={`btn${activeDiagnostics?.can_ship !== false ? " btn-primary" : ""}`}
-                    data-testid="so-action-ship"
-                    disabled={isOrderClosedStatus(activeSelectedOrder.status)}
-                    onClick={() => openShipDrawerFor(activeSelectedOrder)}
-                  >
-                    <Truck size={13} />
-                    <span>Ship Order</span>
-                  </button>
+                {(() => {
+                  const detailErrCount =
+                    activeDiagnostics?.error_count ??
+                    readinessByOrder[activeSelectedOrder.id]?.error_count ??
+                    0;
+                  const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
+                  const shipBlocked = !shipClosed && detailErrCount > 0;
+                  const shipTooltip = shipBlocked
+                    ? `Shipment blocked by ${detailErrCount} active issue${detailErrCount === 1 ? "" : "s"}: ${(
+                        activeDiagnostics?.blockers ?? []
+                      )
+                        .filter((b) => b.severity === "error")
+                        .map((b) => b.title)
+                        .join("; ") || readinessByOrder[activeSelectedOrder.id]?.top_blocker_title || "Clear holds below before shipping."}`
+                    : "Post outbound shipment and deduct stock";
 
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="so-action-edit"
-                    onClick={() => {
-                      setEditingOrderEntry({
-                        id: selectedSoEntry.id,
-                        version: selectedSoEntry.version,
-                        data: activeSelectedOrder,
-                      });
-                      setSoPrefill(null);
-                      setSoModalOpen(true);
-                    }}
-                  >
-                    <Edit3 size={13} />
-                    <span>Edit Order</span>
-                  </button>
+                  return (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className={`btn${!shipBlocked && !shipClosed ? " btn-primary" : ""}`}
+                        data-testid="so-action-ship"
+                        disabled={shipClosed || shipBlocked}
+                        title={shipTooltip}
+                        onClick={() => openShipDrawerFor(activeSelectedOrder)}
+                      >
+                        <Truck size={13} />
+                        <span>{shipBlocked ? `Blocked (${detailErrCount})` : "Ship Order"}</span>
+                      </button>
 
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="so-action-blocks"
-                    onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
-                  >
-                    <Unlock size={13} />
-                    <span>Release Credit / Manage Blocks</span>
-                  </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="so-action-edit"
+                        onClick={() => {
+                          setEditingOrderEntry({
+                            id: selectedSoEntry.id,
+                            version: selectedSoEntry.version,
+                            data: activeSelectedOrder,
+                          });
+                          setSoPrefill(null);
+                          setSoModalOpen(true);
+                        }}
+                      >
+                        <Edit3 size={13} />
+                        <span>Edit Order</span>
+                      </button>
 
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="so-action-reschedule"
-                    disabled={isOrderClosedStatus(activeSelectedOrder.status)}
-                    onClick={() => openRescheduleDrawerFor(activeSelectedOrder)}
-                  >
-                    <Calendar size={13} />
-                    <span>Reschedule</span>
-                  </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="so-action-blocks"
+                        onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                      >
+                        <Unlock size={13} />
+                        <span>Release Credit / Manage Blocks</span>
+                      </button>
 
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="so-action-cancel"
-                    disabled={isOrderClosedStatus(activeSelectedOrder.status)}
-                    onClick={() => {
-                      setCancelTarget(activeSelectedOrder);
-                      setCancelReason("");
-                    }}
-                  >
-                    <XCircle size={13} />
-                    <span>Cancel Order</span>
-                  </button>
-                </div>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="so-action-request-eco"
+                        disabled={shipClosed}
+                        onClick={() => openEcoRequestForOrder(activeSelectedOrder)}
+                      >
+                        <Wrench size={13} />
+                        <span>Request Engineering ECO</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="so-action-reschedule"
+                        disabled={shipClosed}
+                        onClick={() => openRescheduleDrawerFor(activeSelectedOrder)}
+                      >
+                        <Calendar size={13} />
+                        <span>Reschedule</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="so-action-cancel"
+                        disabled={shipClosed}
+                        onClick={() => {
+                          setCancelTarget(activeSelectedOrder);
+                          setCancelReason("");
+                        }}
+                      >
+                        <XCircle size={13} />
+                        <span>Cancel Order</span>
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div
                 className="card-body"
                 style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
               >
+                {/* Staged Approval Banner (VKM3 202 Accepted) & Created ECO Banner */}
+                {stagedApprovalBanner && stagedApprovalBanner.orderId === activeSelectedOrder.id && (
+                  <div
+                    className="blocker-banner blocker-banner--warning"
+                    data-testid="so-staged-approval-banner"
+                  >
+                    <div style={{ flex: "1 1 280px" }}>
+                      <div className="blocker-banner-title">
+                        Approval Request Staged
+                        {stagedApprovalBanner.proposalId
+                          ? ` — ${stagedApprovalBanner.proposalId}`
+                          : ""}
+                      </div>
+                      <div className="blocker-banner-detail">
+                        {stagedApprovalBanner.message} Track or sign off in Operations → Pending Review.
+                      </div>
+                    </div>
+                    <div className="blocker-banner-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        data-testid="so-open-pending-review-btn"
+                        onClick={() => {
+                          if (stagedApprovalBanner.proposalId) {
+                            setFocusedProposalId(stagedApprovalBanner.proposalId);
+                          }
+                          navigate("ops.review");
+                        }}
+                      >
+                        <span>Open Pending Review</span>
+                        <ArrowRight size={13} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {createdEcoBanner && createdEcoBanner.context === "order" && (
+                  <div className="blocker-banner blocker-banner--ok" data-testid="so-created-eco-banner">
+                    <div style={{ flex: "1 1 280px" }}>
+                      <div className="blocker-banner-title">
+                        Engineering Change {createdEcoBanner.ecoId} Created
+                      </div>
+                      <div className="blocker-banner-detail">{createdEcoBanner.title}</div>
+                    </div>
+                    <div className="blocker-banner-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => {
+                          try {
+                            sessionStorage.setItem("bomcad.eco.focusEcoId", createdEcoBanner.ecoId);
+                          } catch {
+                            // ignore
+                          }
+                          navigate("eng.eco");
+                        }}
+                      >
+                        <span>Open in Engineering ECO</span>
+                        <ArrowRight size={13} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Plain-English Readiness & Blocker Banners */}
                 <div
                   data-testid="so-diagnostics-banners"
@@ -3695,11 +4406,130 @@ export function SalesCpqView() {
                         </div>
                       )}
 
-                      {activeDiagnostics.blockers.map((blocker, idx) => {
+                      {activeDiagnostics.blockers.map((rawBlocker, idx) => {
+                        const blocker = rawBlocker as ExtendedSalesOrderBlocker;
                         const isErr = blocker.severity === "error";
-                        const isHoldBlocker =
-                          blocker.code.includes("CREDIT") ||
-                          blocker.code.includes("BLOCK");
+                        const code = blocker.code.toUpperCase();
+
+                        const resolveBlockerAction = (): { label: string; run: () => void } | null => {
+                          if (code === "ENGINEERING_ECO_HOLD" || blocker.target_route === "eng.eco") {
+                            return {
+                              label: "Open ECO",
+                              run: () => {
+                                if (blocker.target_id) {
+                                  try {
+                                    sessionStorage.setItem("bomcad.eco.focusEcoId", blocker.target_id);
+                                  } catch {
+                                    // ignore
+                                  }
+                                }
+                                navigate("eng.eco");
+                              },
+                            };
+                          }
+                          if (code === "STOCK_SHORTAGE" || code === "STOCK_PARTIAL_SHORTAGE") {
+                            const matchedLine = (activeSelectedOrder.lines ?? []).find(
+                              (l) => l.item_id === blocker.target_id,
+                            );
+                            const matchedAvail = activeDiagnostics.line_availability.find(
+                              (a) => a.item_id === (matchedLine?.item_id ?? blocker.target_id),
+                            );
+                            return {
+                              label: "Check Multi-Plant ATP",
+                              run: () => {
+                                setAtpInitial({
+                                  partId: matchedLine?.item_id || blocker.target_id || activeSelectedOrder.lines?.[0]?.item_id || "",
+                                  description: matchedLine?.description,
+                                  requestedPlant: activeSelectedOrder.plant_id,
+                                  qtyRequested: matchedAvail?.qty_open || matchedLine?.qty_ordered || "1",
+                                  requestedDate: matchedLine?.requested_date || activeSelectedOrder.requested_date,
+                                  salesOrderId: activeSelectedOrder.id,
+                                });
+                                setAtpModalOpen(true);
+                              },
+                            };
+                          }
+                          if (
+                            code === "CREDIT_BLOCKED" ||
+                            code === "CUSTOMER_CREDIT_HOLD" ||
+                            code === "CREDIT_LIMIT_EXCEEDED"
+                          ) {
+                            return {
+                              label: "Request Credit Release",
+                              run: () => openBlocksDrawerFor(activeSelectedOrder),
+                            };
+                          }
+                          if (code === "ORDER_DELIVERY_BLOCK" || code === "ORDER_BILLING_BLOCK") {
+                            return {
+                              label: "Manage Blocks",
+                              run: () => openBlocksDrawerFor(activeSelectedOrder),
+                            };
+                          }
+                          if (
+                            code === "MISSING_TAX_EXEMPTION_CERT" ||
+                            code === "CUSTOMER_DELIVERY_BLOCK" ||
+                            code === "CUSTOMER_BILLING_BLOCK"
+                          ) {
+                            return {
+                              label: "Edit Customer",
+                              run: () => {
+                                setFocusCustomerId(blocker.target_id || activeSelectedOrder.customer_id);
+                                setSubtab("customers");
+                              },
+                            };
+                          }
+                          if (
+                            code === "MISSING_SHIP_TO" ||
+                            code === "MISSING_BILL_TO" ||
+                            code === "MISSING_LINE_ITEMS" ||
+                            code === "INVALID_UNIT_PRICE" ||
+                            code === "BELOW_MARGIN_FLOOR" ||
+                            code === "BELOW_STANDARD_COST"
+                          ) {
+                            return {
+                              label: "Edit Order",
+                              run: () => {
+                                setEditingOrderEntry({
+                                  id: selectedSoEntry.id,
+                                  version: selectedSoEntry.version,
+                                  data: activeSelectedOrder,
+                                });
+                                setSoPrefill(null);
+                                setSoModalOpen(true);
+                              },
+                            };
+                          }
+                          if (
+                            code === "UNKNOWN_CUSTOMER" ||
+                            code === "UNKNOWN_PAYER" ||
+                            code === "UNCATALOGED_SKU"
+                          ) {
+                            return {
+                              label: "Open Master Data",
+                              run: () => navigate("ops.master"),
+                            };
+                          }
+                          if (
+                            code === "MATERIAL_STATUS_BLOCKED" ||
+                            code === "ITEM_INACTIVE" ||
+                            code === "ITEM_DISCONTINUED"
+                          ) {
+                            return {
+                              label: "Inspect Part",
+                              run: () => navigate("eng.parts"),
+                            };
+                          }
+                          if (blocker.target_route) {
+                            return {
+                              label: "Open",
+                              run: () => navigate(blocker.target_route as DestinationId),
+                            };
+                          }
+                          return null;
+                        };
+
+                        const primaryAction = resolveBlockerAction();
+
                         return (
                           <div
                             key={`${blocker.code}-${idx}`}
@@ -3729,6 +4559,17 @@ export function SalesCpqView() {
                                   {blocker.department}
                                 </span>
                                 <span className="blocker-banner-title">{blocker.title}</span>
+                                {blocker.owner_name && (
+                                  <span
+                                    style={{
+                                      fontSize: "var(--text-xs)",
+                                      color: "var(--text-muted)",
+                                    }}
+                                  >
+                                    · Owner: <strong>{blocker.owner_name}</strong>
+                                    {blocker.owner_contact ? ` (${blocker.owner_contact})` : ""}
+                                  </span>
+                                )}
                               </div>
                               <div className="blocker-banner-detail">{blocker.detail}</div>
                               <div
@@ -3738,18 +4579,28 @@ export function SalesCpqView() {
                                 <strong>Suggested next step:</strong> {blocker.suggested_action}
                               </div>
                             </div>
-                            {isHoldBlocker && (
-                              <div className="blocker-banner-actions">
+                            <div className="blocker-banner-actions">
+                              {primaryAction && (
                                 <button
                                   type="button"
-                                  className="btn"
-                                  onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                                  className="btn btn-primary"
+                                  data-testid={`so-blocker-action-${blocker.code}`}
+                                  onClick={primaryAction.run}
                                 >
-                                  <Unlock size={12} />
-                                  <span>Manage Blocks</span>
+                                  <span>{primaryAction.label}</span>
+                                  <ArrowRight size={12} />
                                 </button>
-                              </div>
-                            )}
+                              )}
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid={`so-blocker-escalate-${blocker.code}`}
+                                onClick={() => handlePrefillEscalationFromBlocker(blocker)}
+                              >
+                                <Flag size={12} />
+                                <span>Log Escalation &amp; Workaround</span>
+                              </button>
+                            </div>
                           </div>
                         );
                       })}
@@ -3781,6 +4632,7 @@ export function SalesCpqView() {
                           <th className="align-right">Unit Price</th>
                           <th className="align-right">Extended</th>
                           <th>Availability</th>
+                          <th className="align-right">ATP (CO09)</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3809,6 +4661,11 @@ export function SalesCpqView() {
                               <td>
                                 <div className="mono" style={{ fontWeight: 650 }}>
                                   {line.item_id}
+                                  {line.is_configured_mto && (
+                                    <span className="badge badge-blue" style={{ marginLeft: 6 }}>
+                                      3D MTO
+                                    </span>
+                                  )}
                                 </div>
                                 <div
                                   style={{
@@ -3853,6 +4710,28 @@ export function SalesCpqView() {
                                     Short {avail.shortfall}
                                   </div>
                                 )}
+                              </td>
+                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid={`so-line-atp-${line.line_no}`}
+                                  style={{ fontSize: "var(--text-xs)", padding: "3px 8px" }}
+                                  onClick={() => {
+                                    setAtpInitial({
+                                      partId: line.item_id,
+                                      description: line.description,
+                                      requestedPlant: activeSelectedOrder.plant_id,
+                                      qtyRequested: avail?.qty_open || line.qty_ordered,
+                                      requestedDate:
+                                        line.requested_date || activeSelectedOrder.requested_date,
+                                      salesOrderId: activeSelectedOrder.id,
+                                    });
+                                    setAtpModalOpen(true);
+                                  }}
+                                >
+                                  Check ATP (CO09)
+                                </button>
                               </td>
                             </tr>
                           );
@@ -4016,6 +4895,7 @@ export function SalesCpqView() {
                         >
                           {[...(activeSelectedOrder.notes ?? [])].reverse().map((note) => {
                             const kindInfo = noteKindMeta(note.kind);
+                            const effStatus = note.resolved ? "resolved" : note.status || "open";
                             return (
                               <div
                                 key={note.id}
@@ -4048,22 +4928,75 @@ export function SalesCpqView() {
                                         {note.department}
                                       </span>
                                     )}
+                                    {note.priority && note.priority !== "normal" && (
+                                      <span
+                                        className={`badge ${
+                                          note.priority === "critical"
+                                            ? "badge-red"
+                                            : note.priority === "high"
+                                              ? "badge-orange"
+                                              : "badge-neutral"
+                                        }`}
+                                      >
+                                        {note.priority.toUpperCase()}
+                                      </span>
+                                    )}
+                                    {note.linked_blocker_code && (
+                                      <span className="badge badge-neutral mono">
+                                        {note.linked_blocker_code}
+                                      </span>
+                                    )}
+                                    {note.proposal_id && (
+                                      <button
+                                        type="button"
+                                        className="badge badge-blue mono"
+                                        style={{ cursor: "pointer", border: "none" }}
+                                        onClick={() => {
+                                          setFocusedProposalId(note.proposal_id!);
+                                          navigate("ops.review");
+                                        }}
+                                      >
+                                        {note.proposal_id} →
+                                      </button>
+                                    )}
                                     {note.resolved && (
                                       <span className="badge badge-green">Resolved</span>
                                     )}
                                   </div>
-                                  <button
-                                    type="button"
-                                    className="btn btn-ghost"
-                                    data-testid={`so-note-resolve-${note.id}`}
-                                    disabled={togglingNoteId === note.id}
-                                    style={{ fontSize: "var(--text-xs)", padding: "2px 7px" }}
-                                    onClick={() =>
-                                      void handleToggleResolveNote(activeSelectedOrder.id, note)
-                                    }
-                                  >
-                                    {note.resolved ? "Reopen" : "Resolve"}
-                                  </button>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                                    <select
+                                      className="select inline-select"
+                                      aria-label={`Ticket status for ${note.id}`}
+                                      data-testid={`so-note-status-${note.id}`}
+                                      disabled={togglingNoteId === note.id}
+                                      value={effStatus}
+                                      style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
+                                      onChange={(e) =>
+                                        void handlePatchOrderNoteStatus(
+                                          activeSelectedOrder.id,
+                                          note,
+                                          e.target.value,
+                                        )
+                                      }
+                                    >
+                                      <option value="open">Open</option>
+                                      <option value="in_progress">In Progress</option>
+                                      <option value="waiting_on_customer">Waiting Customer</option>
+                                      <option value="resolved">Resolved</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost"
+                                      data-testid={`so-note-resolve-${note.id}`}
+                                      disabled={togglingNoteId === note.id}
+                                      style={{ fontSize: "var(--text-xs)", padding: "2px 7px" }}
+                                      onClick={() =>
+                                        void handleToggleResolveNote(activeSelectedOrder.id, note)
+                                      }
+                                    >
+                                      {note.resolved ? "Reopen" : "Resolve"}
+                                    </button>
+                                  </div>
                                 </div>
                                 <div
                                   style={{
@@ -4074,6 +5007,20 @@ export function SalesCpqView() {
                                 >
                                   {note.body}
                                 </div>
+                                {note.workaround_summary && (
+                                  <div
+                                    style={{
+                                      fontSize: "var(--text-xs)",
+                                      marginTop: 4,
+                                      padding: "4px 7px",
+                                      borderRadius: "var(--radius-sm)",
+                                      background: "var(--bg-card)",
+                                      border: "1px solid var(--border-hairline)",
+                                    }}
+                                  >
+                                    <strong>Workaround:</strong> {note.workaround_summary}
+                                  </div>
+                                )}
                                 <div
                                   style={{
                                     fontSize: "var(--text-xs)",
@@ -4082,6 +5029,7 @@ export function SalesCpqView() {
                                   }}
                                 >
                                   {note.author} · {formatNoteTimestamp(note.created_at)}
+                                  {note.assignee ? ` · Owner: ${note.assignee}` : ""}
                                 </div>
                               </div>
                             );
@@ -4091,6 +5039,7 @@ export function SalesCpqView() {
 
                       {/* Inline Add Note / Escalation / Workaround Form */}
                       <form
+                        ref={noteFormRef}
                         data-testid="so-add-note-form"
                         onSubmit={(e) => void handleAddOrderNote(e)}
                         style={{
@@ -4101,7 +5050,7 @@ export function SalesCpqView() {
                           borderTop: "1px solid var(--border-hairline)",
                         }}
                       >
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                           <select
                             className="select inline-select"
                             aria-label="Note type"
@@ -4127,7 +5076,61 @@ export function SalesCpqView() {
                             <option value="Finance">Finance</option>
                             <option value="Engineering">Engineering</option>
                           </select>
+                          <select
+                            className="select inline-select"
+                            aria-label="Priority"
+                            data-testid="so-note-priority-select"
+                            value={notePriority}
+                            onChange={(e) =>
+                              setNotePriority(
+                                e.target.value as "low" | "normal" | "high" | "critical",
+                              )
+                            }
+                          >
+                            <option value="low">Low</option>
+                            <option value="normal">Normal</option>
+                            <option value="high">High</option>
+                            <option value="critical">Critical</option>
+                          </select>
+                          <input
+                            className="input"
+                            style={{ flex: "1 1 120px", minWidth: 110 }}
+                            data-testid="so-note-assignee-input"
+                            value={noteAssignee}
+                            onChange={(e) => setNoteAssignee(e.target.value)}
+                            placeholder="Owner / Assignee"
+                            aria-label="Escalation owner"
+                          />
+                          {noteLinkedBlocker && (
+                            <span className="badge badge-orange mono">
+                              Blocker: {noteLinkedBlocker}
+                              <button
+                                type="button"
+                                style={{
+                                  marginLeft: 4,
+                                  background: "none",
+                                  border: "none",
+                                  cursor: "pointer",
+                                  color: "inherit",
+                                }}
+                                onClick={() => setNoteLinkedBlocker("")}
+                                aria-label="Clear linked blocker"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          )}
                         </div>
+                        {(noteKind === "escalation" || noteKind === "workaround" || noteWorkaround) && (
+                          <input
+                            className="input"
+                            data-testid="so-note-workaround-input"
+                            value={noteWorkaround}
+                            onChange={(e) => setNoteWorkaround(e.target.value)}
+                            placeholder="Workaround or recovery plan (e.g. split shipment, deposit override, cross-plant transfer)…"
+                            aria-label="Workaround summary"
+                          />
+                        )}
                         <div style={{ display: "flex", gap: 6 }}>
                           <input
                             className="input"
@@ -4157,6 +5160,57 @@ export function SalesCpqView() {
       )}
 
       {/* =====================================================================
+       * TAB 1B: CENTRAL ESCALATIONS & WORKAROUNDS QUEUE
+       * ===================================================================== */}
+      {subtab === "escalations" && (
+        <SalesEscalationsPanel
+          tenant={activeTenant}
+          company={activeCompany}
+          isLiveServerConnected={isLiveServerConnected}
+          onOpenOrder={(orderId) => {
+            setSelectedSoId(orderId);
+            setSubtab("orders");
+          }}
+          onOpenProposal={(proposalId) => {
+            setFocusedProposalId(proposalId);
+            navigate("ops.review");
+          }}
+          onInspect={inspect}
+          onToast={pushToast}
+          onError={reportApiError}
+        />
+      )}
+
+      {/* =====================================================================
+       * TAB 1C: B2B CUSTOMERS (360)
+       * ===================================================================== */}
+      {subtab === "customers" && (
+        <SalesCustomer360Panel
+          tenant={activeTenant}
+          company={activeCompany}
+          isLiveServerConnected={isLiveServerConnected}
+          customers={liveCustomers}
+          focusCustomerId={focusCustomerId}
+          onFocusConsumed={() => setFocusCustomerId(null)}
+          onOpenOrder={(orderId) => {
+            setSelectedSoId(orderId);
+            setSubtab("orders");
+          }}
+          onOpenQuote={() => setSubtab("quotes")}
+          onCreateOrderForCustomer={(custId) => {
+            setEditingOrderEntry(null);
+            setSoPrefill({ customerId: custId, lines: [] });
+            setSoModalOpen(true);
+          }}
+          onOpenPriceLists={() => setPriceListsOpen(true)}
+          onOpenBooksReceivables={() => navigate("books.money-in")}
+          onInspect={inspect}
+          onToast={pushToast}
+          onError={reportApiError}
+        />
+      )}
+
+      {/* =====================================================================
        * TAB 2: QUOTES (STANDARD MULTI-LINE OR CNC QUANTITY-BREAK + UNIFIED LIST)
        * ===================================================================== */}
       {subtab === "quotes" && (
@@ -4164,7 +5218,7 @@ export function SalesCpqView() {
           data-testid="sales-quotes-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
         >
-          {/* Quote Mode Toggle */}
+          {/* Quote Mode Toggle + VK11 Price Lists Drawer trigger */}
           <div
             style={{
               display: "flex",
@@ -4194,11 +5248,22 @@ export function SalesCpqView() {
                 <span>CNC Quantity-Break Quote</span>
               </button>
             </div>
-            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              {quoteMode === "standard"
-                ? "Build a multi-line customer quote and convert it into a Sales Order in one click."
-                : "Amortize setup, NRE, and outside processing across mutually exclusive quantity tiers."}
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {quoteMode === "standard"
+                  ? "Build a multi-line customer quote and convert it into a Sales Order in one click."
+                  : "Amortize setup, NRE, and outside processing across mutually exclusive quantity tiers."}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                data-testid="quotes-open-price-lists-btn"
+                onClick={() => setPriceListsOpen(true)}
+              >
+                <Tag size={13} />
+                <span>Price Lists (VK11)</span>
+              </button>
+            </div>
           </div>
 
           {/* Standard Multi-Line Quote Builder */}
@@ -5031,7 +6096,7 @@ export function SalesCpqView() {
       )}
 
       {/* =====================================================================
-       * TAB 3: 3D VARIANT CONFIGURATOR
+       * TAB 3: 3D VARIANT CONFIGURATOR (2-COLUMN ABOVE-THE-FOLD SPLIT)
        * ===================================================================== */}
       {subtab === "configurator" && (
         <div
@@ -5050,536 +6115,876 @@ export function SalesCpqView() {
                 Loading configurable product families…
               </div>
             </div>
-          ) : configuratorFamilies.length === 0 ? (
-            <div className="card">
-              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                No configurable product families are available in this workspace yet.
-              </div>
-            </div>
           ) : (
             <>
-              {/* Product Family Selector Cards */}
-              <div className="kpi-grid">
-                {configuratorFamilies.map((fam) => {
-                  const selected = fam.family_id === activeFamily?.family_id;
-                  return (
-                    <div
-                      key={fam.family_id}
-                      className={`kpi-card${selected ? " selected" : ""}`}
-                      data-testid={`configurator-family-${fam.family_id}`}
-                      onClick={() => handleSelectFamily(fam.family_id)}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", gap: 6, alignItems: "center" }}>
-                        <span className="mono" style={{ fontWeight: 700, fontSize: "var(--text-md)" }}>
+              {/* Compact Product Family Strip + Custom Family Button */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {configuratorFamilies.map((fam) => {
+                    const selected = fam.family_id === activeFamily?.family_id;
+                    return (
+                      <button
+                        key={fam.family_id}
+                        type="button"
+                        className={`btn${selected ? " btn-primary" : ""}`}
+                        data-testid={`configurator-family-${fam.family_id}`}
+                        onClick={() => handleSelectFamily(fam.family_id)}
+                        title={`${fam.description} · Base ${formatMoney(fam.base_price, fam.currency)}`}
+                      >
+                        <Box size={13} />
+                        <span className="mono" style={{ fontWeight: 700 }}>
                           {fam.family_id}
                         </span>
-                        <span className="badge badge-teal mono">Rev {fam.revision}</span>
-                      </div>
-                      <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>{fam.name}</div>
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                        {fam.description}
-                      </div>
-                      <div className="kpi-sub mono">
-                        Base {formatMoney(fam.base_price, fam.currency)} · {fam.super_bom_items} BOM parts ·{" "}
-                        {fam.super_routing_ops} ops
-                      </div>
-                    </div>
-                  );
-                })}
+                        <span>· {fam.name}</span>
+                        <span className="badge badge-neutral mono">
+                          {formatMoney(fam.base_price, fam.currency)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="configurator-custom-family-btn"
+                  onClick={() => setCustomFamilyOpen(true)}
+                >
+                  <Plus size={13} />
+                  <span>Custom Product Family</span>
+                </button>
               </div>
 
-              {/* Dynamic Option Pickers */}
-              {activeFamily && (
+              {configuratorFamilies.length === 0 ? (
                 <div className="card">
-                  <div className="card-header">
-                    <h2 className="card-title">
-                      <Sliders size={14} />
-                      <span>Configure {activeFamily.name}</span>
-                    </h2>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      data-testid="configurator-run-btn"
-                      disabled={configuringVariant}
-                      onClick={() => void handleRunConfigurator()}
-                    >
-                      <Box size={13} />
-                      <span>
-                        {configuringVariant ? "Checking 3D Fit…" : "Configure & Check 3D Fit"}
-                      </span>
-                    </button>
+                  <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                    No configurable product families are available yet. Click Custom Product Family above to define one.
                   </div>
-                  <div className="card-body form-grid">
-                    {parsedFamilyCharacteristics.map((ch) => {
-                      const curVal = configSelections[ch.name] ?? ch.defaultValue;
-                      return (
-                        <div className="field" key={ch.name}>
-                          <label htmlFor={`cfg-opt-${ch.name}`}>
-                            {ch.label}
-                            {ch.unit ? ` (${ch.unit})` : ""}
-                          </label>
-                          {ch.kind === "enum" ? (
-                            <select
-                              id={`cfg-opt-${ch.name}`}
-                              data-testid={`cfg-opt-${ch.name}`}
-                              className="select"
-                              value={String(curVal)}
-                              onChange={(e) =>
-                                setConfigSelections((prev) => ({
-                                  ...prev,
-                                  [ch.name]: e.target.value,
-                                }))
-                              }
-                            >
-                              {ch.enumOptions.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
-                          ) : ch.kind === "bool" ? (
-                            <label
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 8,
-                                paddingTop: 6,
-                                fontWeight: 500,
-                                color: "var(--text-primary)",
-                              }}
-                            >
+                </div>
+              ) : (
+                activeFamily && (
+                  <>
+                    {/* 2-Column Split: Options Left, Live 3D Model + Pricing/Verdict Right (ABOVE THE FOLD!) */}
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "minmax(290px, 390px) minmax(0, 1fr)",
+                        gap: "var(--gap-md)",
+                        alignItems: "start",
+                      }}
+                    >
+                      {/* LEFT COLUMN: Option Pickers with Live Domain Pruning */}
+                      <div className="card" data-testid="configurator-options-card">
+                        <div className="card-header">
+                          <div>
+                            <h2 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                              <Sliders size={14} />
+                              <span>{activeFamily.name}</span>
+                            </h2>
+                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
+                              Rev {activeFamily.revision} · {activeFamily.super_bom_items} BOM parts ·{" "}
+                              {activeFamily.super_routing_ops} ops
+                            </div>
+                          </div>
+                          {configuratorDomainsQuery.isFetching && (
+                            <span className="badge badge-neutral">Checking rules…</span>
+                          )}
+                        </div>
+                        <div
+                          className="card-body"
+                          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                        >
+                          {parsedFamilyCharacteristics.map((ch) => {
+                            const curVal = configSelections[ch.name] ?? ch.defaultValue;
+                            const prunedMap = prunedByCharacteristic.get(ch.name);
+                            const prunedList = prunedMap ? Array.from(prunedMap.entries()) : [];
+
+                            return (
+                              <div className="field" key={ch.name}>
+                                <label htmlFor={`cfg-opt-${ch.name}`}>
+                                  {ch.label}
+                                  {ch.unit ? ` (${ch.unit})` : ""}
+                                </label>
+                                {ch.kind === "enum" ? (
+                                  <>
+                                    <select
+                                      id={`cfg-opt-${ch.name}`}
+                                      data-testid={`cfg-opt-${ch.name}`}
+                                      className="select"
+                                      value={String(curVal)}
+                                      onChange={(e) =>
+                                        setConfigSelections((prev) => ({
+                                          ...prev,
+                                          [ch.name]: e.target.value,
+                                        }))
+                                      }
+                                    >
+                                      {ch.enumOptions.map((opt) => {
+                                        const pruned = prunedMap?.get(opt);
+                                        return (
+                                          <option key={opt} value={opt}>
+                                            {pruned ? `${opt} (Incompatible — ${pruned.ruleId})` : opt}
+                                          </option>
+                                        );
+                                      })}
+                                    </select>
+                                    {/* Interactive pill strip showing pruned incompatible options dimmed with plain-English tooltip */}
+                                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                                      {ch.enumOptions.map((opt) => {
+                                        const pruned = prunedMap?.get(opt);
+                                        const isPicked = String(curVal) === opt;
+                                        return (
+                                          <button
+                                            key={opt}
+                                            type="button"
+                                            data-testid={`cfg-pill-${ch.name}-${opt}`}
+                                            title={
+                                              pruned
+                                                ? `Unavailable (${pruned.ruleId}): ${pruned.reason}`
+                                                : `Select ${opt}`
+                                            }
+                                            onClick={() =>
+                                              setConfigSelections((prev) => ({
+                                                ...prev,
+                                                [ch.name]: opt,
+                                              }))
+                                            }
+                                            style={{
+                                              fontSize: "11px",
+                                              padding: "2px 7px",
+                                              borderRadius: "var(--radius-sm)",
+                                              border: isPicked
+                                                ? "1px solid var(--accent)"
+                                                : pruned
+                                                  ? "1px dashed var(--border-strong)"
+                                                  : "1px solid var(--border-hairline)",
+                                              background: isPicked ? "var(--accent-soft)" : "var(--bg-panel)",
+                                              color: isPicked
+                                                ? "var(--accent)"
+                                                : pruned
+                                                  ? "var(--text-muted)"
+                                                  : "var(--text-primary)",
+                                              opacity: pruned ? 0.48 : 1,
+                                              textDecoration: pruned ? "line-through" : "none",
+                                              cursor: "pointer",
+                                              fontWeight: isPicked ? 700 : 500,
+                                            }}
+                                          >
+                                            {opt}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                    {prunedList.length > 0 && (
+                                      <div
+                                        data-testid={`cfg-pruned-info-${ch.name}`}
+                                        style={{
+                                          fontSize: "11px",
+                                          color: "var(--text-muted)",
+                                          marginTop: 3,
+                                        }}
+                                      >
+                                        {prunedList.slice(0, 2).map(([val, info]) => (
+                                          <div key={val}>
+                                            <span className="mono">{val}</span> dimmed ({info.ruleId}): {info.reason}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </>
+                                ) : ch.kind === "bool" ? (
+                                  <label
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 8,
+                                      paddingTop: 4,
+                                      fontWeight: 500,
+                                      color: "var(--text-primary)",
+                                    }}
+                                  >
+                                    <input
+                                      id={`cfg-opt-${ch.name}`}
+                                      data-testid={`cfg-opt-${ch.name}`}
+                                      type="checkbox"
+                                      checked={Boolean(curVal)}
+                                      onChange={(e) =>
+                                        setConfigSelections((prev) => ({
+                                          ...prev,
+                                          [ch.name]: e.target.checked,
+                                        }))
+                                      }
+                                    />
+                                    <span>{Boolean(curVal) ? "Included" : "Not included"}</span>
+                                    {prunedMap?.get(String(!curVal)) && (
+                                      <span
+                                        className="badge badge-neutral"
+                                        title={prunedMap.get(String(!curVal))?.reason}
+                                      >
+                                        Rule {prunedMap.get(String(!curVal))?.ruleId}
+                                      </span>
+                                    )}
+                                  </label>
+                                ) : (
+                                  <div>
+                                    <input
+                                      id={`cfg-opt-${ch.name}`}
+                                      data-testid={`cfg-opt-${ch.name}`}
+                                      type="number"
+                                      min={ch.min}
+                                      max={ch.max}
+                                      step={ch.step ?? (ch.kind === "int_range" ? 1 : "any")}
+                                      className="input mono num"
+                                      value={String(curVal)}
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        setConfigSelections((prev) => ({
+                                          ...prev,
+                                          [ch.name]:
+                                            ch.kind === "int_range"
+                                              ? Number.parseInt(raw, 10) || ch.min || 0
+                                              : Number.parseFloat(raw) || ch.min || 0,
+                                        }));
+                                      }}
+                                    />
+                                    {ch.min !== undefined && ch.max !== undefined && (
+                                      <div
+                                        style={{
+                                          fontSize: "var(--text-xs)",
+                                          color: "var(--text-muted)",
+                                          marginTop: 2,
+                                        }}
+                                      >
+                                        Range: {ch.min} – {ch.max}
+                                        {ch.unit ? ` ${ch.unit}` : ""}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+
+                          <div style={{ display: "grid", gridTemplateColumns: "100px 1fr", gap: 8 }}>
+                            <div className="field">
+                              <label htmlFor="cfg-qty">Quantity</label>
                               <input
-                                id={`cfg-opt-${ch.name}`}
-                                data-testid={`cfg-opt-${ch.name}`}
-                                type="checkbox"
-                                checked={Boolean(curVal)}
-                                onChange={(e) =>
-                                  setConfigSelections((prev) => ({
-                                    ...prev,
-                                    [ch.name]: e.target.checked,
-                                  }))
-                                }
-                              />
-                              <span>{Boolean(curVal) ? "Included" : "Not included"}</span>
-                            </label>
-                          ) : (
-                            <div>
-                              <input
-                                id={`cfg-opt-${ch.name}`}
-                                data-testid={`cfg-opt-${ch.name}`}
+                                id="cfg-qty"
+                                data-testid="configurator-qty-input"
                                 type="number"
-                                min={ch.min}
-                                max={ch.max}
-                                step={ch.step ?? (ch.kind === "int_range" ? 1 : "any")}
+                                min={1}
                                 className="input mono num"
-                                value={String(curVal)}
-                                onChange={(e) => {
-                                  const raw = e.target.value;
-                                  setConfigSelections((prev) => ({
-                                    ...prev,
-                                    [ch.name]:
-                                      ch.kind === "int_range"
-                                        ? Number.parseInt(raw, 10) || ch.min || 0
-                                        : Number.parseFloat(raw) || ch.min || 0,
-                                  }));
+                                value={configQty}
+                                onChange={(e) => setConfigQty(Math.max(1, Number(e.target.value) || 1))}
+                              />
+                            </div>
+                            <div className="field">
+                              <label htmlFor="cfg-customer">Customer</label>
+                              <select
+                                id="cfg-customer"
+                                className="select"
+                                value={configCustomerId}
+                                onChange={(e) => setConfigCustomerId(e.target.value)}
+                              >
+                                <option value="">Select later…</option>
+                                {liveCustomers.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.data.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            data-testid="configurator-run-btn"
+                            disabled={configuringVariant}
+                            onClick={() => void handleRunConfigurator()}
+                            style={{ width: "100%", justifyContent: "center" }}
+                          >
+                            <Box size={14} />
+                            <span>
+                              {configuringVariant ? "Checking 3D Fit…" : "Configure & Check 3D Fit"}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* RIGHT COLUMN: Live 3D Viewer + Fit Verdict + Pricing (ABOVE THE FOLD!) */}
+                      <div
+                        style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
+                        data-testid={configResult ? "configurator-result-panel" : "configurator-stage-panel"}
+                      >
+                        {/* Verdict & Action Banner */}
+                        {configResult &&
+                          (configResult.status === "verified" ? (
+                            <div
+                              className="blocker-banner blocker-banner--ok"
+                              data-testid="configurator-verdict-verified"
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 240px" }}>
+                                <ShieldCheck size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />
+                                <div>
+                                  <div className="blocker-banner-title">
+                                    3D Fit &amp; Rules Passed —{" "}
+                                    <span className="mono" data-testid="configurator-sku">
+                                      {configResult.configured_sku}
+                                    </span>
+                                  </div>
+                                  <div className="blocker-banner-detail">
+                                    {(configResult.fit_results ?? []).length} clearance check
+                                    {(configResult.fit_results ?? []).length === 1 ? "" : "s"} passed. Ready to quote or order.
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="blocker-banner-actions">
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid="configurator-save-quote-btn"
+                                  disabled={savingConfigQuote}
+                                  onClick={() => void handleSaveConfigAsQuote()}
+                                >
+                                  <FileText size={13} />
+                                  <span>{savingConfigQuote ? "Saving…" : "Save as Quote"}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  data-testid="configurator-create-order-btn"
+                                  onClick={handleCreateOrderFromConfig}
+                                >
+                                  <ShoppingCart size={13} />
+                                  <span>Create Order from Configuration</span>
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              className="blocker-banner blocker-banner--error"
+                              data-testid="configurator-verdict-blocked"
+                            >
+                              <div style={{ flex: "1 1 260px" }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
+                                  <span className="blocker-banner-title">
+                                    {configResult.status === "blocked_by_geometry"
+                                      ? "3D Fit Issue Found — Assembly Blocked"
+                                      : "Incompatible Option Combination"}
+                                  </span>
+                                </div>
+                                {configResult.error && (
+                                  <div className="blocker-banner-detail">{configResult.error}</div>
+                                )}
+                                {(configResult.violations ?? []).map((v, idx) => (
+                                  <div key={idx} className="blocker-banner-detail" style={{ marginTop: 3 }}>
+                                    <strong>{String(v.name ?? v.rule_id ?? "Issue")}:</strong>{" "}
+                                    {String(v.summary ?? v.explanation ?? "")}
+                                    {v.recommendation ? ` — ${String(v.recommendation)}` : ""}
+                                  </div>
+                                ))}
+                              </div>
+                              <div className="blocker-banner-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  data-testid="configurator-request-eto-btn"
+                                  onClick={handleRequestConfigEtoEco}
+                                >
+                                  <Wrench size={13} />
+                                  <span>Request ETO / Engineering Exception</span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+
+                        {savedConfigQuote && (
+                          <div className="blocker-banner blocker-banner--ok" data-testid="configurator-saved-quote-banner">
+                            <div>
+                              <div className="blocker-banner-title">
+                                Saved Quote {savedConfigQuote.quoteId} ({savedConfigQuote.sku})
+                              </div>
+                              <div className="blocker-banner-detail">
+                                Persisted to Saved Quotes — download PDF or convert to a Sales Order anytime.
+                              </div>
+                            </div>
+                            <div className="blocker-banner-actions">
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={async () => {
+                                  try {
+                                    const pdf = await bomcadApi.downloadSalesQuotePdf(
+                                      activeTenant,
+                                      savedConfigQuote.quoteId,
+                                      { company: activeCompany },
+                                    );
+                                    triggerBlobDownload(pdf.blob, pdf.filename);
+                                    pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
+                                  } catch (err) {
+                                    reportApiError("Download configured quote PDF", err);
+                                  }
+                                }}
+                              >
+                                <Download size={12} />
+                                <span>Download PDF</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                onClick={() => setSubtab("quotes")}
+                              >
+                                <span>View in Quotes</span>
+                                <ArrowRight size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {createdEcoBanner && createdEcoBanner.context === "configurator" && (
+                          <div className="blocker-banner blocker-banner--ok" data-testid="configurator-created-eco-banner">
+                            <div>
+                              <div className="blocker-banner-title">
+                                ETO Engineering Change {createdEcoBanner.ecoId} Created
+                              </div>
+                              <div className="blocker-banner-detail">{createdEcoBanner.title}</div>
+                            </div>
+                            <div className="blocker-banner-actions">
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                onClick={() => {
+                                  try {
+                                    sessionStorage.setItem("bomcad.eco.focusEcoId", createdEcoBanner.ecoId);
+                                  } catch {
+                                    // ignore
+                                  }
+                                  navigate("eng.eco");
+                                }}
+                              >
+                                <span>Open in Engineering ECO</span>
+                                <ArrowRight size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Live 3D Assembly Viewport Card */}
+                        <div className="card">
+                          <div className="card-header">
+                            <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                              <Box size={13} />
+                              <span>Live 3D Configured Assembly</span>
+                            </h3>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                              {configResult?.solid_count != null && (
+                                <span className="badge badge-neutral mono">
+                                  {configResult.solid_count} solids · {configResult.triangle_count ?? 0} tris
+                                </span>
+                              )}
+                              {!configResult && (
+                                <span className="badge badge-teal mono">{activeFamily.family_id}</span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="card-body" style={{ padding: 0 }}>
+                            {configResult?.mesh_url || configResult?.file_id ? (
+                              <BomcadViewer3D
+                                src={configResult.mesh_url ?? undefined}
+                                tenant={activeTenant}
+                                fileId={configResult.file_id ?? undefined}
+                                fileName={`${configResult.configured_sku ?? configResult.family_id}.mesh`}
+                                theme={theme}
+                                selectedSolid={selectedConfigSolid}
+                                height={340}
+                                onSelectSolid={(detail) => {
+                                  setSelectedConfigSolid(detail.solid);
+                                  if (detail.solid) {
+                                    inspect({
+                                      id: `${configResult.configured_sku ?? configResult.family_id}:${detail.solid}`,
+                                      kind: "Configured 3D Solid",
+                                      area: "operations",
+                                      title: detail.solid,
+                                      status: {
+                                        label: configResult.status === "verified" ? "Verified" : "Check Fit",
+                                        tone: configResult.status === "verified" ? "green" : "red",
+                                      },
+                                      deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${configResult.family_id}/${detail.solid}`,
+                                      sections: [
+                                        {
+                                          title: "3D Component",
+                                          items: [
+                                            { label: "Solid Name", value: detail.solid, mono: true },
+                                            {
+                                              label: "Triangles",
+                                              value: String(detail.triangles ?? "—"),
+                                              mono: true,
+                                            },
+                                          ],
+                                        },
+                                      ],
+                                    });
+                                  }
                                 }}
                               />
-                              {ch.min !== undefined && ch.max !== undefined && (
-                                <div
-                                  style={{
-                                    fontSize: "var(--text-xs)",
-                                    color: "var(--text-muted)",
-                                    marginTop: 2,
-                                  }}
-                                >
-                                  Range: {ch.min} – {ch.max}
-                                  {ch.unit ? ` ${ch.unit}` : ""}
+                            ) : (
+                              <div
+                                style={{
+                                  height: 300,
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  gap: 10,
+                                  padding: 24,
+                                  color: "var(--text-muted)",
+                                  fontSize: "var(--text-sm)",
+                                  textAlign: "center",
+                                }}
+                              >
+                                <Box size={28} style={{ opacity: 0.45 }} />
+                                <div>
+                                  {configResult
+                                    ? "No 3D mesh generated for this option combination (adjust conflicting options or request an ETO exception)."
+                                    : `Choose options on the left and click Configure & Check 3D Fit to generate the live 3D ${activeFamily.name} assembly.`}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Compact Commercial Pricing & Lead-Time KPI Strip */}
+                        {configResult && (
+                          <div className="kpi-grid">
+                            <div className="kpi-card" style={{ cursor: "default" }}>
+                              <span className="kpi-label">Unit Price</span>
+                              <span className="kpi-value mono money">
+                                {configResult.unit_price
+                                  ? fmtCcy(configResult.unit_price, configResult.currency)
+                                  : "—"}
+                              </span>
+                              <span className="kpi-sub">
+                                Qty {configResult.qty} {configResult.currency}
+                              </span>
+                            </div>
+                            <div className="kpi-card" style={{ cursor: "default" }}>
+                              <span className="kpi-label">Extended Price</span>
+                              <span className="kpi-value mono money" style={{ color: "var(--accent)" }}>
+                                {configResult.extended_price
+                                  ? fmtCcy(configResult.extended_price, configResult.currency)
+                                  : "—"}
+                              </span>
+                              <span className="kpi-sub">
+                                {configResult.extended_cost
+                                  ? `Est. Cost ${fmtCcy(configResult.extended_cost, configResult.currency)}`
+                                  : "Configured total"}
+                              </span>
+                            </div>
+                            <div className="kpi-card" style={{ cursor: "default" }}>
+                              <span className="kpi-label">Gross Margin</span>
+                              <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
+                                {configResult.margin_pct
+                                  ? `${parseDecimal(configResult.margin_pct).toFixed(1)}%`
+                                  : "—"}
+                              </span>
+                              <span className="kpi-sub">Live BOM + routing roll-up</span>
+                            </div>
+                            <div className="kpi-card" style={{ cursor: "default" }}>
+                              <span className="kpi-label">Lead Time</span>
+                              <span className="kpi-value mono num">
+                                {configResult.lead_days != null ? `${configResult.lead_days}d` : "—"}
+                              </span>
+                              <span className="kpi-sub">
+                                {configResult.shop_lead_days != null
+                                  ? `${configResult.shop_lead_days}d shop floor`
+                                  : "Material + shop"}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Detailed Results Below the Fold: Fit Checks, Option Pricing Surcharges, Routing Ops & Exploded BOM */}
+                    {configResult && (() => {
+                      const pricingObj = (configResult.pricing ?? null) as Record<string, unknown> | null;
+                      const rawPricingLines = Array.isArray(pricingObj?.breakdown)
+                        ? (pricingObj!.breakdown as Array<Record<string, unknown>>)
+                        : Array.isArray(pricingObj?.lines)
+                          ? (pricingObj!.lines as Array<Record<string, unknown>>)
+                          : [];
+                      const routingObj = (configResult.routing ?? null) as Record<string, unknown> | null;
+                      const rawRoutingOps = Array.isArray(routingObj?.operations)
+                        ? (routingObj!.operations as Array<Record<string, unknown>>)
+                        : Array.isArray(routingObj?.ops)
+                          ? (routingObj!.ops as Array<Record<string, unknown>>)
+                          : [];
+
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+                          {/* 3D Fit Checks Table */}
+                          {(configResult.fit_results ?? []).length > 0 && (
+                            <div className="card">
+                              <div className="card-header">
+                                <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                                  <ShieldCheck size={13} />
+                                  <span>3D Fit &amp; Clearance Checks</span>
+                                </h3>
+                                <span className="badge badge-neutral mono">
+                                  {(configResult.fit_results ?? []).length} check
+                                  {(configResult.fit_results ?? []).length === 1 ? "" : "s"}
+                                </span>
+                              </div>
+                              <div className="table-wrap">
+                                <table className="data-table">
+                                  <thead>
+                                    <tr>
+                                      <th>Check</th>
+                                      <th>Components</th>
+                                      <th className="align-right">Measured Gap</th>
+                                      <th>Verdict</th>
+                                      <th>Summary</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {(configResult.fit_results ?? []).map((f, idx) => {
+                                      const passed = Boolean(f.passed);
+                                      const gapMm = Number(f.gap_mm ?? 0);
+                                      const sideA = Array.isArray(f.side_a) ? f.side_a.join(", ") : "";
+                                      const sideB = Array.isArray(f.side_b) ? f.side_b.join(", ") : "";
+                                      return (
+                                        <tr key={`${String(f.spec_id ?? idx)}`}>
+                                          <td style={{ fontWeight: 600 }}>
+                                            {String(f.name ?? f.spec_id ?? `Check ${idx + 1}`)}
+                                          </td>
+                                          <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                                            {sideA} ↔ {sideB}
+                                          </td>
+                                          <td className="align-right mono num">{gapMm.toFixed(2)} mm</td>
+                                          <td>
+                                            <span className={`badge ${passed ? "badge-green" : "badge-red"}`}>
+                                              {passed ? "Pass" : String(f.fit_state ?? "Clash")}
+                                            </span>
+                                          </td>
+                                          <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                                            {String(f.summary ?? "")}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Option Pricing Surcharges & Exploded Routing Operations */}
+                          {(pricingObj || rawRoutingOps.length > 0) && (
+                            <div className="grid-2">
+                              {pricingObj && (
+                                <div className="card" data-testid="configurator-pricing-breakdown">
+                                  <div className="card-header">
+                                    <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                                      <Calculator size={13} />
+                                      <span>Option Pricing Surcharges &amp; Cost Roll-Up</span>
+                                    </h3>
+                                    <span className="badge badge-teal mono">
+                                      {rawPricingLines.length} surcharge{rawPricingLines.length === 1 ? "" : "s"}
+                                    </span>
+                                  </div>
+                                  <div className="table-wrap">
+                                    <table className="data-table">
+                                      <thead>
+                                        <tr>
+                                          <th>Rule</th>
+                                          <th>Option / Description</th>
+                                          <th className="align-right">Amount</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        <tr style={{ cursor: "default" }}>
+                                          <td className="mono">BASE</td>
+                                          <td>Base Family Price</td>
+                                          <td className="align-right money">
+                                            {fmtCcy(pricingObj.base_price, configResult.currency)}
+                                          </td>
+                                        </tr>
+                                        {rawPricingLines.map((pl, idx) => (
+                                          <tr key={`${String(pl.rule_id ?? idx)}`} style={{ cursor: "default" }}>
+                                            <td className="mono">{String(pl.rule_id ?? `OPT-${idx + 1}`)}</td>
+                                            <td>{String(pl.description ?? pl.label ?? "Option Surcharge")}</td>
+                                            <td className="align-right money">
+                                              {fmtCcy(pl.amount, configResult.currency, true)}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                        <tr className="stmt-grand-row" style={{ cursor: "default" }}>
+                                          <td className="mono">LIST</td>
+                                          <td>Configured Unit Selling Price</td>
+                                          <td className="align-right money" style={{ fontWeight: 700 }}>
+                                            {fmtCcy(
+                                              pricingObj.list_price ?? configResult.unit_price,
+                                              configResult.currency,
+                                            )}
+                                          </td>
+                                        </tr>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                  <div
+                                    className="card-body mono"
+                                    style={{
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      flexWrap: "wrap",
+                                      gap: 8,
+                                      fontSize: "var(--text-xs)",
+                                      color: "var(--text-secondary)",
+                                      borderTop: "1px solid var(--border-hairline)",
+                                    }}
+                                  >
+                                    <span>
+                                      Material {fmtCcy(pricingObj.material_cost, configResult.currency)}
+                                    </span>
+                                    <span>
+                                      Conversion {fmtCcy(pricingObj.conversion_cost, configResult.currency)}
+                                    </span>
+                                    <span>
+                                      Total Cost {fmtCcy(pricingObj.total_cost, configResult.currency)}
+                                    </span>
+                                    <span style={{ color: "var(--status-green)", fontWeight: 650 }}>
+                                      Margin {fmtCcy(pricingObj.gross_margin, configResult.currency)}
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+
+                              {rawRoutingOps.length > 0 && (
+                                <div className="card" data-testid="configurator-routing-table">
+                                  <div className="card-header">
+                                    <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                                      <Wrench size={13} />
+                                      <span>Exploded Shop Routing Operations</span>
+                                    </h3>
+                                    <span className="badge badge-neutral mono">
+                                      {rawRoutingOps.length} op{rawRoutingOps.length === 1 ? "" : "s"}
+                                    </span>
+                                  </div>
+                                  <div className="table-wrap">
+                                    <table className="data-table">
+                                      <thead>
+                                        <tr>
+                                          <th>Seq</th>
+                                          <th>Work Center</th>
+                                          <th>Operation</th>
+                                          <th className="align-right">Setup (m)</th>
+                                          <th className="align-right">Run (m/ea)</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {rawRoutingOps.map((op, idx) => (
+                                          <tr key={`${String(op.seq ?? op.op_seq ?? idx)}`} style={{ cursor: "default" }}>
+                                            <td className="mono">{String(op.seq ?? op.op_seq ?? (idx + 1) * 10)}</td>
+                                            <td className="mono" style={{ fontWeight: 650 }}>
+                                              {String(op.work_center_id ?? "WC")}
+                                            </td>
+                                            <td>{String(op.description ?? op.name ?? "Operation")}</td>
+                                            <td className="align-right mono num">
+                                              {String(op.setup_minutes ?? "0")}
+                                            </td>
+                                            <td className="align-right mono num">
+                                              {String(op.run_minutes_per_unit ?? op.run_minutes ?? "0")}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
                                 </div>
                               )}
                             </div>
                           )}
+
+                          {/* Exploded BOM Lines */}
+                          {(configResult.bom_lines ?? []).length > 0 && (
+                            <div className="card">
+                              <div className="card-header">
+                                <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                                  <Layers size={13} />
+                                  <span>Exploded Variant Bill of Materials</span>
+                                </h3>
+                                <span className="badge badge-teal mono">
+                                  {(configResult.bom_lines ?? []).length} component
+                                  {(configResult.bom_lines ?? []).length === 1 ? "" : "s"}
+                                </span>
+                              </div>
+                              <div className="table-wrap">
+                                <table className="data-table">
+                                  <thead>
+                                    <tr>
+                                      <th>Item</th>
+                                      <th>Part</th>
+                                      <th>Description</th>
+                                      <th>Category</th>
+                                      <th className="align-right">Qty</th>
+                                      <th className="align-right">Unit Cost</th>
+                                      <th className="align-right">Extended Cost</th>
+                                      <th className="align-right">Lead</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {(configResult.bom_lines ?? []).map((bl, idx) => {
+                                      const solidName =
+                                        typeof bl.solid_name === "string" ? bl.solid_name : null;
+                                      return (
+                                        <tr
+                                          key={`${String(bl.item_no ?? idx)}-${String(bl.part_id ?? idx)}`}
+                                          onClick={() => {
+                                            if (solidName) setSelectedConfigSolid(solidName);
+                                          }}
+                                        >
+                                          <td className="mono">{String(bl.item_no ?? (idx + 1) * 10)}</td>
+                                          <td className="mono" style={{ fontWeight: 650 }}>
+                                            {String(bl.part_id ?? "")}
+                                          </td>
+                                          <td>{String(bl.description ?? "")}</td>
+                                          <td>
+                                            <span className="badge badge-neutral">
+                                              {String(bl.category ?? "Component")}
+                                            </span>
+                                          </td>
+                                          <td className="align-right mono num">{formatQtyField(bl.qty)}</td>
+                                          <td className="align-right money">
+                                            {fmtCcy(bl.unit_cost, configResult.currency)}
+                                          </td>
+                                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                                            {fmtCcy(bl.extended_cost, configResult.currency)}
+                                          </td>
+                                          <td className="align-right mono">
+                                            {bl.lead_time_days != null ? `${String(bl.lead_time_days)}d` : "—"}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
-                    })}
-
-                    <div className="field">
-                      <label htmlFor="cfg-qty">Order Quantity</label>
-                      <input
-                        id="cfg-qty"
-                        data-testid="configurator-qty-input"
-                        type="number"
-                        min={1}
-                        className="input mono num"
-                        value={configQty}
-                        onChange={(e) => setConfigQty(Math.max(1, Number(e.target.value) || 1))}
-                      />
-                    </div>
-
-                    <div className="field">
-                      <label htmlFor="cfg-customer">Customer (Optional)</label>
-                      <select
-                        id="cfg-customer"
-                        className="select"
-                        value={configCustomerId}
-                        onChange={(e) => setConfigCustomerId(e.target.value)}
-                      >
-                        <option value="">Select customer later…</option>
-                        {liveCustomers.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.data.name} ({c.data.code || c.id})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Live Configuration Result: 3D Model + Commercial Summary + Fit & BOM */}
-              {configResult && (
-                <div
-                  data-testid="configurator-result-panel"
-                  style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
-                >
-                  {/* Verdict Banner */}
-                  {configResult.status === "verified" ? (
-                    <div
-                      className="blocker-banner blocker-banner--ok"
-                      data-testid="configurator-verdict-verified"
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <ShieldCheck size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />
-                        <div>
-                          <div className="blocker-banner-title">
-                            3D Fit &amp; Product Rules Passed — {configResult.configured_sku}
-                          </div>
-                          <div className="blocker-banner-detail">
-                            All geometry clearance checks passed ({(configResult.fit_results ?? []).length} check
-                            {(configResult.fit_results ?? []).length === 1 ? "" : "s"}). Ready to create a Sales Order.
-                          </div>
-                        </div>
-                      </div>
-                      <div className="blocker-banner-actions">
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          data-testid="configurator-create-order-btn"
-                          onClick={handleCreateOrderFromConfig}
-                        >
-                          <ShoppingCart size={13} />
-                          <span>Create Order from Configuration</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div
-                      className="blocker-banner blocker-banner--error"
-                      data-testid="configurator-verdict-blocked"
-                    >
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
-                          <span className="blocker-banner-title">
-                            {configResult.status === "blocked_by_geometry"
-                              ? "3D Fit Issue Found — Assembly Cannot Be Ordered As Configured"
-                              : "Incompatible Option Combination"}
-                          </span>
-                        </div>
-                        {configResult.error && (
-                          <div className="blocker-banner-detail">{configResult.error}</div>
-                        )}
-                        {(configResult.violations ?? []).map((v, idx) => (
-                          <div key={idx} className="blocker-banner-detail" style={{ marginTop: 4 }}>
-                            <strong>{String(v.name ?? v.rule_id ?? "Issue")}:</strong>{" "}
-                            {String(v.summary ?? v.explanation ?? "")}
-                            {v.recommendation ? ` — ${String(v.recommendation)}` : ""}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 3D Viewer + Commercial Breakdown */}
-                  <div className="grid-2">
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
-                          <Box size={13} />
-                          <span>Live 3D Configured Assembly</span>
-                        </h3>
-                        {configResult.solid_count != null && (
-                          <span className="badge badge-neutral mono">
-                            {configResult.solid_count} solids · {configResult.triangle_count ?? 0} tris
-                          </span>
-                        )}
-                      </div>
-                      <div className="card-body" style={{ padding: 0 }}>
-                        {configResult.mesh_url || configResult.file_id ? (
-                          <BomcadViewer3D
-                            src={configResult.mesh_url ?? undefined}
-                            tenant={activeTenant}
-                            fileId={configResult.file_id ?? undefined}
-                            fileName={`${configResult.configured_sku ?? configResult.family_id}.mesh`}
-                            theme={theme}
-                            selectedSolid={selectedConfigSolid}
-                            height={380}
-                            onSelectSolid={(detail) => {
-                              setSelectedConfigSolid(detail.solid);
-                              if (detail.solid) {
-                                inspect({
-                                  id: `${configResult.configured_sku ?? configResult.family_id}:${detail.solid}`,
-                                  kind: "Configured 3D Solid",
-                                  area: "operations",
-                                  title: detail.solid,
-                                  status: {
-                                    label: configResult.status === "verified" ? "Verified" : "Check Fit",
-                                    tone: configResult.status === "verified" ? "green" : "red",
-                                  },
-                                  deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${configResult.family_id}/${detail.solid}`,
-                                  sections: [
-                                    {
-                                      title: "3D Component",
-                                      items: [
-                                        { label: "Solid Name", value: detail.solid, mono: true },
-                                        {
-                                          label: "Triangles",
-                                          value: String(detail.triangles ?? "—"),
-                                          mono: true,
-                                        },
-                                      ],
-                                    },
-                                  ],
-                                });
-                              }
-                            }}
-                          />
-                        ) : (
-                          <div
-                            style={{
-                              height: 320,
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              padding: 24,
-                              color: "var(--text-muted)",
-                              fontSize: "var(--text-sm)",
-                              textAlign: "center",
-                            }}
-                          >
-                            Adjust the conflicting option selections above and click Configure &amp; Check 3D Fit to generate the 3D assembly.
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
-                          <Calculator size={13} />
-                          <span>Pricing, Margin &amp; Delivery</span>
-                        </h3>
-                        {configResult.configured_sku && (
-                          <span className="badge badge-teal mono" data-testid="configurator-sku">
-                            {configResult.configured_sku}
-                          </span>
-                        )}
-                      </div>
-                      <div
-                        className="card-body"
-                        style={{ display: "flex", flexDirection: "column", gap: 12 }}
-                      >
-                        <div
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                            gap: 10,
-                          }}
-                        >
-                          <div className="kpi-card" style={{ cursor: "default" }}>
-                            <span className="kpi-label">Unit Price</span>
-                            <span className="kpi-value mono money">
-                              {configResult.unit_price
-                                ? fmtCcy(configResult.unit_price, configResult.currency)
-                                : "—"}
-                            </span>
-                            <span className="kpi-sub">
-                              Qty {configResult.qty} {configResult.currency}
-                            </span>
-                          </div>
-                          <div className="kpi-card" style={{ cursor: "default" }}>
-                            <span className="kpi-label">Extended Price</span>
-                            <span className="kpi-value mono money" style={{ color: "var(--accent)" }}>
-                              {configResult.extended_price
-                                ? fmtCcy(configResult.extended_price, configResult.currency)
-                                : "—"}
-                            </span>
-                            <span className="kpi-sub">
-                              {configResult.extended_cost
-                                ? `Est. Cost ${fmtCcy(configResult.extended_cost, configResult.currency)}`
-                                : "Configured total"}
-                            </span>
-                          </div>
-                          <div className="kpi-card" style={{ cursor: "default" }}>
-                            <span className="kpi-label">Gross Margin</span>
-                            <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                              {configResult.margin_pct
-                                ? `${parseDecimal(configResult.margin_pct).toFixed(1)}%`
-                                : "—"}
-                            </span>
-                            <span className="kpi-sub">Live BOM + routing roll-up</span>
-                          </div>
-                          <div className="kpi-card" style={{ cursor: "default" }}>
-                            <span className="kpi-label">Estimated Lead Time</span>
-                            <span className="kpi-value mono num">
-                              {configResult.lead_days != null ? `${configResult.lead_days} days` : "—"}
-                            </span>
-                            <span className="kpi-sub">
-                              {configResult.shop_lead_days != null
-                                ? `Includes ${configResult.shop_lead_days} shop days`
-                                : "Procurement + shop floor"}
-                            </span>
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={!configResult.configured_sku || configResult.status !== "verified"}
-                          title={
-                            configResult.status !== "verified"
-                              ? "Resolve 3D fit or rule issues before creating an order."
-                              : "Pre-fill a new sales order with this configured SKU"
-                          }
-                          onClick={handleCreateOrderFromConfig}
-                        >
-                          <ShoppingCart size={14} />
-                          <span>Create Order from Configuration</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 3D Fit Checks Table */}
-                  {(configResult.fit_results ?? []).length > 0 && (
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
-                          <ShieldCheck size={13} />
-                          <span>3D Fit &amp; Clearance Checks</span>
-                        </h3>
-                        <span className="badge badge-neutral mono">
-                          {(configResult.fit_results ?? []).length} check
-                          {(configResult.fit_results ?? []).length === 1 ? "" : "s"}
-                        </span>
-                      </div>
-                      <div className="table-wrap">
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>Check</th>
-                              <th>Components</th>
-                              <th className="align-right">Measured Gap</th>
-                              <th>Verdict</th>
-                              <th>Summary</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {(configResult.fit_results ?? []).map((f, idx) => {
-                              const passed = Boolean(f.passed);
-                              const gapMm = Number(f.gap_mm ?? 0);
-                              const sideA = Array.isArray(f.side_a) ? f.side_a.join(", ") : "";
-                              const sideB = Array.isArray(f.side_b) ? f.side_b.join(", ") : "";
-                              return (
-                                <tr key={`${String(f.spec_id ?? idx)}`}>
-                                  <td style={{ fontWeight: 600 }}>{String(f.name ?? f.spec_id ?? `Check ${idx + 1}`)}</td>
-                                  <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                                    {sideA} ↔ {sideB}
-                                  </td>
-                                  <td className="align-right mono num">{gapMm.toFixed(2)} mm</td>
-                                  <td>
-                                    <span className={`badge ${passed ? "badge-green" : "badge-red"}`}>
-                                      {passed ? "Pass" : String(f.fit_state ?? "Clash")}
-                                    </span>
-                                  </td>
-                                  <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                                    {String(f.summary ?? "")}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Exploded BOM Lines */}
-                  {(configResult.bom_lines ?? []).length > 0 && (
-                    <div className="card">
-                      <div className="card-header">
-                        <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
-                          <Layers size={13} />
-                          <span>Exploded Variant Bill of Materials</span>
-                        </h3>
-                        <span className="badge badge-teal mono">
-                          {(configResult.bom_lines ?? []).length} component
-                          {(configResult.bom_lines ?? []).length === 1 ? "" : "s"}
-                        </span>
-                      </div>
-                      <div className="table-wrap">
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>Item</th>
-                              <th>Part</th>
-                              <th>Description</th>
-                              <th>Category</th>
-                              <th className="align-right">Qty</th>
-                              <th className="align-right">Unit Cost</th>
-                              <th className="align-right">Extended Cost</th>
-                              <th className="align-right">Lead</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {(configResult.bom_lines ?? []).map((bl, idx) => {
-                              const solidName =
-                                typeof bl.solid_name === "string" ? bl.solid_name : null;
-                              return (
-                                <tr
-                                  key={`${String(bl.item_no ?? idx)}-${String(bl.part_id ?? idx)}`}
-                                  onClick={() => {
-                                    if (solidName) setSelectedConfigSolid(solidName);
-                                  }}
-                                >
-                                  <td className="mono">{String(bl.item_no ?? (idx + 1) * 10)}</td>
-                                  <td className="mono" style={{ fontWeight: 650 }}>
-                                    {String(bl.part_id ?? "")}
-                                  </td>
-                                  <td>{String(bl.description ?? "")}</td>
-                                  <td>
-                                    <span className="badge badge-neutral">
-                                      {String(bl.category ?? "Component")}
-                                    </span>
-                                  </td>
-                                  <td className="align-right mono num">{formatQtyField(bl.qty)}</td>
-                                  <td className="align-right money">
-                                    {fmtCcy(bl.unit_cost, configResult.currency)}
-                                  </td>
-                                  <td className="align-right money" style={{ fontWeight: 650 }}>
-                                    {fmtCcy(bl.extended_cost, configResult.currency)}
-                                  </td>
-                                  <td className="align-right mono">
-                                    {bl.lead_time_days != null ? `${String(bl.lead_time_days)}d` : "—"}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                    })()}
+                  </>
+                )
               )}
             </>
           )}
@@ -5894,40 +7299,63 @@ export function SalesCpqView() {
                         </tr>
                       </thead>
                       <tbody>
-                        {activeHanaWaterfall.map((step, idx) => (
-                          <tr
-                            key={`${activeHanaLine?.posnr ?? "0"}-${step.step}-${step.kschl}-${idx}`}
-                            className={step.isTotal ? "stmt-grand-row" : undefined}
-                            onClick={() =>
-                              activeHanaLine &&
-                              inspectHanaOrderLine(selectedHanaOrder, activeHanaLine.posnr)
-                            }
-                          >
-                            <td className="mono num">{step.step}</td>
-                            <td className="mono" style={{ fontWeight: 700 }}>
-                              {step.kschl}
-                              {step.statistical && (
-                                <span className="badge badge-neutral" style={{ marginLeft: 5 }}>
-                                  KSTAT=X
-                                </span>
-                              )}
-                            </td>
-                            <td>{step.label}</td>
-                            <td className="align-right mono num">{step.rate}</td>
-                            <td
-                              className={`align-right money ${
-                                step.amount.startsWith("-")
-                                  ? "money-neg"
-                                  : step.isTotal
-                                    ? "money-pos"
-                                    : ""
-                              }`}
-                              style={{ fontWeight: step.isTotal ? 750 : 600 }}
+                        {activeHanaWaterfall.map((step, idx) => {
+                          const isInactive = Boolean(step.inactiveReason);
+                          return (
+                            <tr
+                              key={`${activeHanaLine?.posnr ?? "0"}-${step.step}-${step.kschl}-${idx}`}
+                              className={step.isTotal ? "stmt-grand-row" : undefined}
+                              style={
+                                isInactive
+                                  ? { opacity: 0.56, textDecoration: "line-through" }
+                                  : undefined
+                              }
+                              onClick={() =>
+                                activeHanaLine &&
+                                inspectHanaOrderLine(selectedHanaOrder, activeHanaLine.posnr)
+                              }
                             >
-                              {step.amount}
-                            </td>
-                          </tr>
-                        ))}
+                              <td className="mono num">{step.step}</td>
+                              <td className="mono" style={{ fontWeight: 700 }}>
+                                {step.kschl}
+                                {step.statistical && (
+                                  <span
+                                    className="badge badge-neutral"
+                                    style={{ marginLeft: 5, textDecoration: "none", display: "inline-flex" }}
+                                  >
+                                    KSTAT=X
+                                  </span>
+                                )}
+                                {step.inactiveReason && (
+                                  <span
+                                    className="badge badge-amber mono"
+                                    data-testid={`hana-cond-inactive-${step.kschl}`}
+                                    style={{ marginLeft: 5, textDecoration: "none", display: "inline-flex" }}
+                                    title={`SAP KINAK=${step.inactiveReason} (Inactive condition excluded from totals)`}
+                                  >
+                                    KINAK={step.inactiveReason}
+                                  </span>
+                                )}
+                              </td>
+                              <td>{step.label}</td>
+                              <td className="align-right mono num">{step.rate}</td>
+                              <td
+                                className={`align-right money ${
+                                  isInactive
+                                    ? ""
+                                    : step.amount.startsWith("-")
+                                      ? "money-neg"
+                                      : step.isTotal
+                                        ? "money-pos"
+                                        : ""
+                                }`}
+                                style={{ fontWeight: step.isTotal ? 750 : 600 }}
+                              >
+                                {step.amount}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -6013,6 +7441,68 @@ export function SalesCpqView() {
                   </div>
                 </div>
               </div>
+
+              {/* Customer Sales Area (KNVV) Card */}
+              {selectedHanaOrder.customerSalesArea && (
+                <div className="card" data-testid="hana-knvv-sales-area">
+                  <div className="card-header">
+                    <h2 className="card-title">
+                      <Users size={14} />
+                      <span>
+                        Customer Sales Area (KNVV) — {selectedHanaOrder.customerSalesArea.kunnr}
+                      </span>
+                    </h2>
+                    <span className="badge badge-teal mono">
+                      {selectedHanaOrder.customerSalesArea.vkorg} /{" "}
+                      {selectedHanaOrder.customerSalesArea.vtweg} /{" "}
+                      {selectedHanaOrder.customerSalesArea.spart}
+                    </span>
+                  </div>
+                  <div className="card-body kpi-grid">
+                    <div className="kpi-card" style={{ cursor: "default" }}>
+                      <span className="kpi-label">Sales Area (VKORG / VTWEG / SPART)</span>
+                      <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
+                        {selectedHanaOrder.customerSalesArea.vkorg} ·{" "}
+                        {selectedHanaOrder.customerSalesArea.vtweg} ·{" "}
+                        {selectedHanaOrder.customerSalesArea.spart}
+                      </span>
+                      <span className="kpi-sub mono">
+                        Currency {selectedHanaOrder.customerSalesArea.currency}
+                      </span>
+                    </div>
+                    <div className="kpi-card" style={{ cursor: "default" }}>
+                      <span className="kpi-label">Incoterms &amp; Payment Terms</span>
+                      <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
+                        {selectedHanaOrder.customerSalesArea.incoterms || "—"}
+                      </span>
+                      <span className="kpi-sub mono">
+                        Terms {selectedHanaOrder.customerSalesArea.paymentTerms || "Standard"}
+                      </span>
+                    </div>
+                    <div className="kpi-card" style={{ cursor: "default" }}>
+                      <span className="kpi-label">Price Group &amp; Priority</span>
+                      <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
+                        {selectedHanaOrder.customerSalesArea.priceGroup || "Standard"}
+                      </span>
+                      <span className="kpi-sub mono">
+                        Delivery Priority {selectedHanaOrder.customerSalesArea.deliveryPriority || "02"}
+                      </span>
+                    </div>
+                    <div className="kpi-card" style={{ cursor: "default" }}>
+                      <span className="kpi-label">Blocks (AUFSD / LIFSD / FAKSD)</span>
+                      <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
+                        {selectedHanaOrder.customerSalesArea.aufsd || "—"} /{" "}
+                        {selectedHanaOrder.customerSalesArea.lifsd || "—"} /{" "}
+                        {selectedHanaOrder.customerSalesArea.faksd || "—"}
+                      </span>
+                      <span className="kpi-sub mono">
+                        {selectedHanaOrder.customerSalesArea.partnerFunctions.length} KNVP partner function
+                        {selectedHanaOrder.customerSalesArea.partnerFunctions.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* VBEP Schedule Lines + VBRK/VBRP Billing + FPLA/FPLT Milestones */}
               {(selectedHanaOrder.scheduleLines.length > 0 ||
@@ -6294,6 +7784,8 @@ export function SalesCpqView() {
               queryClient.invalidateQueries({
                 queryKey: ["sales-order-diagnostics", activeTenant],
               }),
+              queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+              queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
               queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
             ]);
           }
@@ -6323,9 +7815,19 @@ export function SalesCpqView() {
         width="sm"
         testId="so-blocks-drawer"
         footer={
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
             <button type="button" className="btn" onClick={() => setBlocksTarget(null)}>
               Cancel
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-testid="so-blocks-request-approval-btn"
+              disabled={submittingBlocks}
+              onClick={() => void submitBlocksUpdate(true)}
+            >
+              <Send size={13} />
+              <span>{submittingBlocks ? "Staging…" : "Request Approval (Finance / Engineering)"}</span>
             </button>
             <button
               type="submit"
@@ -6774,6 +8276,149 @@ export function SalesCpqView() {
               </tbody>
             </table>
           </div>
+        </form>
+      </DrawerModal>
+
+      {/* Multi-Plant ATP / CTP (CO09) & Rescue STO Modal */}
+      <SalesAtpModal
+        open={atpModalOpen}
+        onClose={() => setAtpModalOpen(false)}
+        tenant={activeTenant}
+        company={activeCompany}
+        isLiveServerConnected={isLiveServerConnected}
+        initial={atpInitial}
+        items={liveItems}
+        plants={livePlants}
+        onOpenApprovals={(proposalId) => {
+          if (proposalId) setFocusedProposalId(proposalId);
+          navigate("ops.review");
+        }}
+        onToast={pushToast}
+        onError={reportApiError}
+      />
+
+      {/* Sales Price Lists & Margin Floors Drawer (VK11) */}
+      <SalesPriceListsDrawer
+        open={priceListsOpen}
+        onClose={() => setPriceListsOpen(false)}
+        tenant={activeTenant}
+        company={activeCompany}
+        isLiveServerConnected={isLiveServerConnected}
+        customers={liveCustomers}
+        items={liveItems}
+        onToast={pushToast}
+        onError={reportApiError}
+      />
+
+      {/* Custom Configurable Product Family Drawer (CU50) */}
+      <SalesCustomFamilyDrawer
+        open={customFamilyOpen}
+        onClose={() => setCustomFamilyOpen(false)}
+        tenant={activeTenant}
+        company={activeCompany}
+        isLiveServerConnected={isLiveServerConnected}
+        plants={livePlants}
+        onSavedFamily={(familyCode) => {
+          setSelectedFamilyId(familyCode);
+          setSubtab("configurator");
+        }}
+        onToast={pushToast}
+        onError={reportApiError}
+      />
+
+      {/* Request Engineering ECO / ETO Exception Drawer */}
+      <DrawerModal
+        open={Boolean(ecoRequestTarget)}
+        onClose={() => setEcoRequestTarget(null)}
+        title={
+          ecoRequestTarget?.orderId
+            ? `Request Engineering ECO — ${ecoRequestTarget.orderId}`
+            : "Request ETO / Engineering Exception"
+        }
+        subtitle="Creates a fast-track Engineering Change Order (special_order_fast_track) linked to this customer request."
+        width="sm"
+        testId="sales-request-eco-drawer"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setEcoRequestTarget(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="sales-request-eco-form"
+              className="btn btn-primary"
+              data-testid="sales-request-eco-submit-btn"
+              disabled={submittingEco || !ecoPartId.trim() || !ecoTitle.trim()}
+            >
+              <Wrench size={13} />
+              <span>{submittingEco ? "Creating ECO…" : "Submit Engineering ECO"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="sales-request-eco-form"
+          onSubmit={(e) => void handleSubmitEcoRequest(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <div className="field">
+            <label htmlFor="so-eco-part">Affected Part / Configured SKU</label>
+            <input
+              id="so-eco-part"
+              data-testid="sales-eco-part-input"
+              className="input mono"
+              value={ecoPartId}
+              onChange={(e) => setEcoPartId(e.target.value)}
+              required
+            />
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div className="field">
+              <label htmlFor="so-eco-from">From Revision</label>
+              <input
+                id="so-eco-from"
+                className="input mono"
+                value={ecoFromRev}
+                onChange={(e) => setEcoFromRev(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="so-eco-to">To Revision</label>
+              <input
+                id="so-eco-to"
+                className="input mono"
+                value={ecoToRev}
+                onChange={(e) => setEcoToRev(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="so-eco-title">Change Request Title</label>
+            <input
+              id="so-eco-title"
+              data-testid="sales-eco-title-input"
+              className="input"
+              value={ecoTitle}
+              onChange={(e) => setEcoTitle(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="so-eco-reason">Engineering Justification &amp; Findings</label>
+            <textarea
+              id="so-eco-reason"
+              data-testid="sales-eco-reason-input"
+              className="textarea"
+              rows={4}
+              value={ecoReason}
+              onChange={(e) => setEcoReason(e.target.value)}
+            />
+          </div>
+          {ecoRequestTarget?.beforeFileId && (
+            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              Attached 3D Geometry File: <strong>{ecoRequestTarget.beforeFileId}</strong>
+            </div>
+          )}
         </form>
       </DrawerModal>
     </>

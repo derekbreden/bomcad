@@ -9,9 +9,11 @@ import {
   Download,
   FileText,
   Landmark,
+  Package,
   Plus,
   RefreshCw,
   RotateCcw,
+  Sprout,
   Trash2,
   Truck,
   Users,
@@ -42,7 +44,9 @@ import {
 } from "../../offline/queue";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import { useAppState } from "../../state/AppStateContext";
-import type { VisitAddOnLine, VisitStatus } from "../../types/domain";
+import type { SalesOrderRecord, VisitAddOnLine, VisitStatus } from "../../types/domain";
+import { ContactsBookPanel } from "./components/ContactsBookPanel";
+import { FarmRegistersPanel } from "./components/FarmRegistersPanel";
 import {
   AgDomainQuickPanel,
   CreateEstimateModal,
@@ -323,6 +327,7 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
 export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const {
     activeTenant,
+    activeTenantObj,
     activeTenantProfile,
     hanaMeta,
     isLiveServerConnected,
@@ -342,10 +347,14 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     [activeTenantProfile, isLiveServerConnected, hanaMeta.active],
   );
 
-  const defaultTab: "batch" | "invoices" | "visits" | "crm" =
+  const isAgFarm = activeTenantProfile === "ag_farm";
+  const defaultTab: "batch" | "invoices" | "customers" | "farm" | "visits" | "crm" =
     profileCfg.defaultMoneyInTab === "routes" ? "batch" : "invoices";
 
-  const [subtab, setSubtab] = useState<"batch" | "invoices" | "visits" | "crm">(defaultTab);
+  const [subtab, setSubtab] = useState<
+    "batch" | "invoices" | "customers" | "farm" | "visits" | "crm"
+  >(defaultTab);
+  const [convertingEstId, setConvertingEstId] = useState<string | null>(null);
   const [previewInvoices, setPreviewInvoices] = useState<RichInvoiceRow[]>(DEMO_INVOICES);
   const [previewRoutes, setPreviewRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
   const [cachedOfflineRoutes, setCachedOfflineRoutes] = useState<LiveServiceRouteRaw[]>([]);
@@ -597,6 +606,77 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       title: `Batched ${count} properties in 1 click (${formatMoney(total)})`,
       detail: "Replaced 42 individual invoice modals with 1 atomic summary confirmation.",
     });
+  };
+
+  const handleConvertEstimateToSalesOrder = async (est: LiveEstimateRow) => {
+    const soId = `SO-${est.estimate_id.replace(/^EST-?/i, "") || Date.now().toString().slice(-5)}`;
+    const companyCode = activeTenantObj?.companies?.[0] ?? "US01";
+    const orderDate = todayIsoDate();
+    const lines = (
+      est.lines.length > 0
+        ? est.lines
+        : [
+            {
+              part_id: "SERVICE",
+              description: `From Estimate ${est.estimate_id}`,
+              quantity: "1",
+              unit_price: est.total,
+            },
+          ]
+    ).map((l, idx) => ({
+      line_no: idx + 1,
+      item_id: (l.part_id && l.part_id.trim()) || `LINE-${idx + 1}`,
+      description: l.description || `Item ${idx + 1}`,
+      qty_ordered: l.quantity || "1",
+      unit: "ea",
+      unit_price: parseDecimal(l.unit_price).toFixed(2),
+      requested_date: est.valid_until || orderDate,
+    }));
+
+    const payload: SalesOrderRecord = {
+      id: soId,
+      company: companyCode,
+      plant_id: "P01",
+      customer_id: est.customer_id || "CUST-001",
+      customer_po: est.estimate_id,
+      order_date: orderDate,
+      requested_date: est.valid_until || orderDate,
+      currency: "USD",
+      payment_terms_days: 30,
+      status: "confirmed",
+      lines,
+    };
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Created Sales Order ${soId} from Estimate ${est.estimate_id}`,
+        detail: `${lines.length} line(s) — preview mode.`,
+      });
+      return;
+    }
+
+    setConvertingEstId(est.estimate_id);
+    try {
+      await bomcadApi.createMaster(
+        activeTenant,
+        "sales-orders",
+        payload as unknown as Record<string, unknown>,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Created Sales Order ${soId}`,
+        detail: `Converted ${est.estimate_id} (${lines.length} line${lines.length === 1 ? "" : "s"}) to a confirmed Sales Order.`,
+      });
+    } catch (err) {
+      reportApiError(`Convert estimate ${est.estimate_id} to Sales Order`, err);
+    } finally {
+      setConvertingEstId(null);
+    }
   };
 
   const handleDownloadInvoicePdf = async (inv: RichInvoiceRow) => {
@@ -1025,6 +1105,26 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           <FileText size={13} />
           <span>Invoices & Credit Memos ({invoices.length})</span>
         </button>
+        {isAgFarm && (
+          <button
+            type="button"
+            className={`subtab${subtab === "farm" ? " active" : ""}`}
+            onClick={() => setSubtab("farm")}
+            data-testid="tab-farm-registers"
+          >
+            <Sprout size={13} />
+            <span>Farm Registers</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className={`subtab${subtab === "customers" ? " active" : ""}`}
+          onClick={() => setSubtab("customers")}
+          data-testid="tab-customers"
+        >
+          <Users size={13} />
+          <span>Customers</span>
+        </button>
         {showServiceTabs && (
           <>
             <button
@@ -1180,22 +1280,39 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                           <span className="badge badge-neutral">{est.status}</span>
                         </td>
                         <td className="align-right">
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            onClick={() => {
-                              setInvoicePrefill({
-                                estimateId: est.estimate_id,
-                                customerId: est.customer_id,
-                                customerName: est.customer_name,
-                                lines: est.lines,
-                                estimatedTax: est.estimated_tax,
-                              });
-                              setCreateInvoiceOpen(true);
-                            }}
-                          >
-                            Convert → Invoice
-                          </button>
+                          <div style={{ display: "inline-flex", gap: 6, flexWrap: "nowrap" }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={convertingEstId === est.estimate_id}
+                              onClick={() => void handleConvertEstimateToSalesOrder(est)}
+                              data-testid={`convert-est-so-${est.estimate_id}`}
+                            >
+                              <Package size={12} />
+                              <span>
+                                {convertingEstId === est.estimate_id
+                                  ? "Creating…"
+                                  : "Convert → Sales Order"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              onClick={() => {
+                                setInvoicePrefill({
+                                  estimateId: est.estimate_id,
+                                  customerId: est.customer_id,
+                                  customerName: est.customer_name,
+                                  lines: est.lines,
+                                  estimatedTax: est.estimated_tax,
+                                });
+                                setCreateInvoiceOpen(true);
+                              }}
+                              data-testid={`convert-est-inv-${est.estimate_id}`}
+                            >
+                              Convert → Invoice
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1205,6 +1322,12 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             </div>
           )}
         </div>
+      )}
+
+      {subtab === "farm" && isAgFarm && <FarmRegistersPanel />}
+
+      {subtab === "customers" && (
+        <ContactsBookPanel kind="customers" title="Customers & Buyers" isFarm={isAgFarm} />
       )}
 
       {subtab === "visits" && showServiceTabs && (

@@ -71,6 +71,7 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(ag.showHanaTabs).toBe(false);
     expect(ag.hiddenByDefaultRoutes).toContain("eng.cnc");
     expect(ag.hiddenByDefaultRoutes).toContain("ops.planning");
+    expect(ag.recommendedRoutes.every((r) => r.startsWith("books."))).toBe(true);
     expect(getDestinationDisplayLabel("books.assets-tax", "Assets & Tax", "ag_farm", true)).toBe(
       "Equipment, Loans & Tax",
     );
@@ -99,6 +100,9 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(hw.showAdditive3dPrintTab).toBe(true);
     expect(hw.showMasterCountBadge).toBe(true);
     expect(hw.showHanaTabs).toBe(false);
+    expect(hw.recommendedRoutes).toEqual(
+      expect.arrayContaining(["ops.planning", "ops.quality"]),
+    );
     expect(hw.destinationLabelOverrides["eng.cnc"]).toBe("CNC & 3D Print");
 
     const cnc = getProfileConfig("cnc_job_shop", { isLive: true, hasHanaSandbox: false });

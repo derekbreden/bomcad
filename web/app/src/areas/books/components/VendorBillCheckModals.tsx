@@ -10,6 +10,7 @@ import {
   triggerBlobDownload,
 } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
+import { ContactPickerField } from "./ContactsBookPanel";
 
 interface BillDraftLine {
   id: string;
@@ -216,6 +217,25 @@ export function NewVendorBillModal({
             />
           </div>
         </div>
+
+        <ContactPickerField
+          kind="vendors"
+          label="Saved Vendor (Optional)"
+          selectedId={vendorId}
+          selectedName={vendorName}
+          testId="bill-vendor-picker"
+          onSelect={(vendor) => {
+            setVendorId(vendor.id);
+            setVendorName(vendor.name);
+            if (vendor.defaultExpenseAccount && lines.length === 1) {
+              setLines((prev) =>
+                prev.map((row, idx) =>
+                  idx === 0 ? { ...row, account_code: vendor.defaultExpenseAccount! } : row,
+                ),
+              );
+            }
+          }}
+        />
 
         <div className="form-grid">
           <div className="field">
@@ -889,6 +909,21 @@ export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalPr
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
+        <ContactPickerField
+          kind="vendors"
+          label="Saved Vendor (Optional)"
+          selectedId={vendorId}
+          selectedName={legalName}
+          testId="w9-vendor-picker"
+          onSelect={(vendor) => {
+            setVendorId(vendor.id);
+            setLegalName(vendor.name);
+            if (vendor.taxIdTin) setTinOrEin(vendor.taxIdTin);
+            if (vendor.form1099Type === "misc_rent" || vendor.form1099Type === "nec") {
+              setFormType(vendor.form1099Type);
+            }
+          }}
+        />
         <div className="form-grid">
           <div className="field">
             <label htmlFor="w9-vid">Vendor ID</label>

@@ -1,20 +1,317 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Archive, Database, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { Archive, BookOpen, Copy, Database, Pencil, Plus, RotateCcw, SlidersHorizontal, Trash2, UserPlus } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { apiRequest, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_MASTER_ROWS } from "../../data/demoWorkspace";
+import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { todayIsoDate } from "../../lib/format";
+import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
 import {
   MASTER_ENTITY_KINDS,
   type ItemRecord,
   type MasterEntitySlug,
   type PlantRecord,
+  type SalesPriceListDto,
+  type VendorRecord,
+  type WorkCenterRecord,
 } from "../../types/domain";
+import { MrpItemMasterModal } from "./MrpItemMasterModal";
+
+type MasterViewTab = MasterEntitySlug | "accounts";
+
+const AG_FARM_TABS: Array<{ slug: MasterViewTab; label: string }> = [
+  { slug: "customers", label: "Customers" },
+  { slug: "vendors", label: "Vendors" },
+  { slug: "accounts", label: "Accounts" },
+  { slug: "fixed-assets", label: "Equipment / Fixed Assets" },
+];
+
+const ACCOUNT_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "asset", label: "Asset" },
+  { value: "liability", label: "Liability" },
+  { value: "equity", label: "Equity" },
+  { value: "revenue", label: "Revenue" },
+  { value: "expense", label: "Expense" },
+  { value: "contra_asset", label: "Contra Asset" },
+  { value: "clearing", label: "Clearing" },
+];
+
+interface AccountMasterRow {
+  code: string;
+  name: string;
+  account_type: string;
+  role: string;
+  tax_line_hint: string;
+  parent_code: string;
+  is_active: boolean;
+  rawData?: Record<string, unknown>;
+}
+
+const DEMO_ACCOUNTS_SEED: AccountMasterRow[] = [
+  { code: "1100", name: "Operating Checking", account_type: "asset", role: "bank", tax_line_hint: "", parent_code: "", is_active: true },
+  { code: "1200", name: "Accounts Receivable", account_type: "asset", role: "ar", tax_line_hint: "", parent_code: "", is_active: true },
+  { code: "1510", name: "Farm Machinery & Equipment", account_type: "asset", role: "fixed_asset", tax_line_hint: "Form 4562", parent_code: "", is_active: true },
+  { code: "2000", name: "Accounts Payable", account_type: "liability", role: "ap", tax_line_hint: "", parent_code: "", is_active: true },
+  { code: "4100", name: "Crop & Grain Sales", account_type: "revenue", role: "income", tax_line_hint: "Schedule F Line 2", parent_code: "", is_active: true },
+  { code: "5110", name: "Seed, Fertilizer & Chemicals", account_type: "expense", role: "cogs", tax_line_hint: "Schedule F Line 17", parent_code: "", is_active: true },
+  { code: "6120", name: "Off-Road Diesel & Farm Fuel", account_type: "expense", role: "fuel", tax_line_hint: "Schedule F Line 19 / Form 4136", parent_code: "", is_active: true },
+];
+
+interface BomLineDraft {
+  line_no: number;
+  component_item_id: string;
+  qty_per: string;
+  unit: string;
+  component_scrap_pct: string;
+  effective_from: string;
+  effective_to: string;
+  is_phantom: boolean;
+  preserved?: Record<string, unknown>;
+}
+
+function createEmptyBomLine(lineNo: number): BomLineDraft {
+  return {
+    line_no: lineNo,
+    component_item_id: "",
+    qty_per: "1",
+    unit: "ea",
+    component_scrap_pct: "0",
+    effective_from: "",
+    effective_to: "",
+    is_phantom: false,
+  };
+}
+
+function extractBomLinesFromRaw(raw: Record<string, unknown>): BomLineDraft[] {
+  if (!Array.isArray(raw.lines)) return [];
+  return (raw.lines as Array<Record<string, unknown>>).map((l, idx) => ({
+    line_no: Number(l.line_no ?? (idx + 1) * 10),
+    component_item_id: String(l.component_item_id ?? l.component_part_id ?? ""),
+    qty_per: String(l.qty_per ?? "1"),
+    unit: String(l.unit ?? "ea").toLowerCase(),
+    component_scrap_pct: String(l.component_scrap_pct ?? l.scrap_pct ?? "0"),
+    effective_from: String(l.effective_from ?? l.valid_from ?? ""),
+    effective_to: String(l.effective_to ?? l.valid_to ?? ""),
+    is_phantom: Boolean(l.is_phantom),
+    preserved: l,
+  }));
+}
+
+function buildBomLinesPayload(drafts: BomLineDraft[]): Array<Record<string, unknown>> {
+  return drafts
+    .filter((d) => d.component_item_id.trim().length > 0)
+    .map((d) => {
+      const base = d.preserved ? { ...d.preserved } : {};
+      delete base.valid_from;
+      delete base.valid_to;
+      delete base.effective_from;
+      delete base.effective_to;
+      const effFrom = d.effective_from.trim();
+      const effTo = d.effective_to.trim();
+      return {
+        ...base,
+        component_item_id: d.component_item_id.trim(),
+        qty_per: decVal(d.qty_per, "1"),
+        unit: strVal(d.unit, "ea").toLowerCase(),
+        component_scrap_pct: decVal(d.component_scrap_pct, "0"),
+        is_phantom: d.is_phantom,
+        ...(effFrom ? { effective_from: effFrom } : {}),
+        ...(effTo ? { effective_to: effTo } : {}),
+      };
+    });
+}
+
+interface RoutingOpDraft {
+  op_seq: string;
+  name: string;
+  work_center_id: string;
+  setup_minutes: string;
+  run_minutes_per_unit: string;
+  is_outside_process: boolean;
+  subcontract_vendor_id: string;
+  preserved?: Record<string, unknown>;
+}
+
+function createEmptyRoutingOp(seq: number): RoutingOpDraft {
+  return {
+    op_seq: String(seq),
+    name: "",
+    work_center_id: "",
+    setup_minutes: "15",
+    run_minutes_per_unit: "5",
+    is_outside_process: false,
+    subcontract_vendor_id: "",
+  };
+}
+
+function extractRoutingOpsFromRaw(raw: Record<string, unknown>): RoutingOpDraft[] {
+  if (!Array.isArray(raw.ops)) return [];
+  return (raw.ops as Array<Record<string, unknown>>).map((op, idx) => ({
+    op_seq: String(op.op_seq ?? (idx + 1) * 10),
+    name: String(op.name ?? ""),
+    work_center_id: String(op.work_center_id ?? ""),
+    setup_minutes: String(op.setup_minutes ?? "0"),
+    run_minutes_per_unit: String(op.run_minutes_per_unit ?? "0"),
+    is_outside_process: Boolean(op.is_outside_process),
+    subcontract_vendor_id: String(op.subcontract_vendor_id ?? ""),
+    preserved: op,
+  }));
+}
+
+function buildRoutingOpsPayload(drafts: RoutingOpDraft[]): Array<Record<string, unknown>> {
+  return drafts
+    .filter((d) => d.name.trim().length > 0 || d.work_center_id.trim().length > 0)
+    .map((d, idx) => {
+      const base = d.preserved ? { ...d.preserved } : {};
+      delete base.subcontract_vendor_id;
+      const vendor = d.subcontract_vendor_id.trim();
+      const seq = Math.max(1, intVal(d.op_seq, (idx + 1) * 10));
+      return {
+        ...base,
+        op_seq: seq,
+        name: d.name.trim() || `Operation ${seq}`,
+        work_center_id: d.work_center_id.trim() || "WC-01",
+        setup_minutes: decVal(d.setup_minutes, "0"),
+        run_minutes_per_unit: decVal(d.run_minutes_per_unit, "0"),
+        is_outside_process: d.is_outside_process,
+        ...(d.is_outside_process && vendor ? { subcontract_vendor_id: vendor } : {}),
+      };
+    });
+}
+
+interface PostalAddressDraft {
+  street: string;
+  street2: string;
+  city: string;
+  state: string;
+  postal_code: string;
+  country_iso2: string;
+}
+
+interface CustomerContactDraft {
+  id: string;
+  name: string;
+  role: string;
+  email: string;
+  phone: string;
+  is_primary: boolean;
+}
+
+interface CustomerExtraDraft {
+  billing_address: PostalAddressDraft;
+  shipping_address: PostalAddressDraft;
+  contacts: CustomerContactDraft[];
+}
+
+function createEmptyAddress(): PostalAddressDraft {
+  return {
+    street: "",
+    street2: "",
+    city: "",
+    state: "",
+    postal_code: "",
+    country_iso2: "US",
+  };
+}
+
+function createEmptyContact(idx: number): CustomerContactDraft {
+  return {
+    id: `CNT-${idx + 1}`,
+    name: "",
+    role: "",
+    email: "",
+    phone: "",
+    is_primary: idx === 0,
+  };
+}
+
+function createEmptyCustomerExtra(): CustomerExtraDraft {
+  return {
+    billing_address: createEmptyAddress(),
+    shipping_address: createEmptyAddress(),
+    contacts: [],
+  };
+}
+
+function extractAddressFromRaw(addr: unknown): PostalAddressDraft {
+  if (!addr || typeof addr !== "object") return createEmptyAddress();
+  const a = addr as Record<string, unknown>;
+  return {
+    street: String(a.street ?? ""),
+    street2: String(a.street2 ?? ""),
+    city: String(a.city ?? ""),
+    state: String(a.state ?? ""),
+    postal_code: String(a.postal_code ?? ""),
+    country_iso2: String(a.country_iso2 ?? "US"),
+  };
+}
+
+function buildAddressPayload(draft: PostalAddressDraft): Record<string, unknown> | undefined {
+  const hasContent =
+    draft.street.trim().length > 0 ||
+    draft.street2.trim().length > 0 ||
+    draft.city.trim().length > 0 ||
+    draft.state.trim().length > 0 ||
+    draft.postal_code.trim().length > 0;
+  if (!hasContent) return undefined;
+  return {
+    street: draft.street.trim(),
+    ...(draft.street2.trim() ? { street2: draft.street2.trim() } : {}),
+    city: draft.city.trim(),
+    state: draft.state.trim(),
+    postal_code: draft.postal_code.trim(),
+    country_iso2: (draft.country_iso2.trim() || "US").toUpperCase(),
+  };
+}
+
+function extractCustomerExtraFromRaw(raw: Record<string, unknown>): CustomerExtraDraft {
+  const rawContacts = Array.isArray(raw.contacts) ? (raw.contacts as Array<Record<string, unknown>>) : [];
+  return {
+    billing_address: extractAddressFromRaw(raw.billing_address),
+    shipping_address: extractAddressFromRaw(raw.shipping_address),
+    contacts: rawContacts.map((c, idx) => ({
+      id: String(c.id ?? `CNT-${idx + 1}`),
+      name: String(c.name ?? ""),
+      role: String(c.role ?? ""),
+      email: String(c.email ?? ""),
+      phone: String(c.phone ?? ""),
+      is_primary: Boolean(c.is_primary),
+    })),
+  };
+}
+
+function applyCustomerExtraToPayload(
+  base: Record<string, unknown>,
+  extra: CustomerExtraDraft,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...base };
+  const billing = buildAddressPayload(extra.billing_address);
+  const shipping = buildAddressPayload(extra.shipping_address);
+  if (billing) next.billing_address = billing;
+  else delete next.billing_address;
+  if (shipping) next.shipping_address = shipping;
+  else delete next.shipping_address;
+
+  const contacts = extra.contacts
+    .filter((c) => c.name.trim().length > 0)
+    .map((c, idx) => ({
+      id: c.id.trim() || `CNT-${idx + 1}`,
+      name: c.name.trim(),
+      ...(c.role.trim() ? { role: c.role.trim() } : {}),
+      ...(c.email.trim() ? { email: c.email.trim() } : {}),
+      ...(c.phone.trim() ? { phone: c.phone.trim() } : {}),
+      is_primary: c.is_primary,
+    }));
+  if (contacts.length > 0) next.contacts = contacts;
+  else delete next.contacts;
+
+  return next;
+}
 
 interface OrderLineDraft {
   line_no: number;
@@ -137,6 +434,8 @@ interface SchemaFieldDef {
   placeholder?: string;
   options?: Array<{ value: string; label: string }>;
   width?: number;
+  optional?: boolean;
+  datalistId?: string;
 }
 
 interface EntityFormSchema {
@@ -241,6 +540,15 @@ function optStr(v: string | boolean | undefined): string | undefined {
   if (typeof v !== "string") return undefined;
   const t = v.trim();
   return t.length > 0 ? t : undefined;
+}
+
+function optDec(v: string | boolean | undefined): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const cleaned = v.trim().replace(/[$,\s]/g, "");
+  if (cleaned.length > 0 && !Number.isNaN(Number(cleaned))) {
+    return cleaned;
+  }
+  return undefined;
 }
 
 /**
@@ -377,10 +685,17 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
     nameLabel: "Customer Name",
     namePlaceholder: "AeroDynamics Systems Inc.",
     extraFields: [
-      { key: "email", label: "Email", input: "text", placeholder: "ap@customer.com", width: 175 },
+      { key: "email", label: "Email", input: "text", placeholder: "ap@customer.com", width: 170 },
       { key: "phone", label: "Phone", input: "text", placeholder: "555-0100", width: 120 },
-      { key: "payment_terms_days", label: "Net Days", input: "number", defaultValue: "30", width: 86 },
+      { key: "payment_terms_days", label: "Net Days", input: "number", defaultValue: "30", width: 84 },
+      { key: "credit_limit", label: "Credit Limit", input: "decimal", placeholder: "e.g. 50000.00", width: 118 },
+      { key: "customer_tier", label: "Customer Tier", input: "text", placeholder: "Standard / VIP / OEM", width: 128, datalistId: "md-customer-tier-options" },
+      { key: "price_list_id", label: "Price List", input: "text", placeholder: "Optional ID", width: 124, datalistId: "md-price-list-options" },
+      { key: "delivery_block", label: "Delivery Block", input: "text", placeholder: "None", width: 118, datalistId: "md-delivery-block-options" },
+      { key: "billing_block", label: "Billing Block", input: "text", placeholder: "None", width: 118, datalistId: "md-billing-block-options" },
+      { key: "exemption_cert_no", label: "Tax Exempt Cert #", input: "text", placeholder: "Cert number", width: 132 },
       { key: "tax_exempt", label: "Tax Exempt", input: "checkbox", defaultValue: false },
+      { key: "credit_hold", label: "Credit Hold", input: "checkbox", defaultValue: false },
     ],
     buildCreatePayload: ({ id, code, name, company, values }) => ({
       id,
@@ -390,7 +705,14 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
       ...(optStr(values.email) ? { email: optStr(values.email) } : {}),
       ...(optStr(values.phone) ? { phone: optStr(values.phone) } : {}),
       payment_terms_days: intVal(values.payment_terms_days, 30),
+      ...(optDec(values.credit_limit) ? { credit_limit: optDec(values.credit_limit) } : {}),
       tax_exempt: boolVal(values.tax_exempt, false),
+      ...(optStr(values.exemption_cert_no) ? { exemption_cert_no: optStr(values.exemption_cert_no) } : {}),
+      credit_hold: boolVal(values.credit_hold, false),
+      ...(optStr(values.delivery_block) ? { delivery_block: optStr(values.delivery_block) } : {}),
+      ...(optStr(values.billing_block) ? { billing_block: optStr(values.billing_block) } : {}),
+      ...(optStr(values.customer_tier) ? { customer_tier: optStr(values.customer_tier) } : {}),
+      ...(optStr(values.price_list_id) ? { price_list_id: optStr(values.price_list_id) } : {}),
     }),
     extractEditValues: (raw, fallbackName) => ({
       displayName: String(raw.name ?? fallbackName),
@@ -398,7 +720,14 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
         email: String(raw.email ?? ""),
         phone: String(raw.phone ?? ""),
         payment_terms_days: String(raw.payment_terms_days ?? 30),
+        credit_limit: raw.credit_limit !== undefined && raw.credit_limit !== null ? String(raw.credit_limit) : "",
+        customer_tier: String(raw.customer_tier ?? ""),
+        price_list_id: String(raw.price_list_id ?? ""),
+        delivery_block: String(raw.delivery_block ?? ""),
+        billing_block: String(raw.billing_block ?? ""),
+        exemption_cert_no: String(raw.exemption_cert_no ?? ""),
         tax_exempt: Boolean(raw.tax_exempt),
+        credit_hold: Boolean(raw.credit_hold),
       },
     }),
     applyEditPayload: (existing, displayName, values) => ({
@@ -407,7 +736,14 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
       email: optStr(values.email),
       phone: optStr(values.phone),
       payment_terms_days: intVal(values.payment_terms_days, 30),
+      credit_limit: optDec(values.credit_limit),
       tax_exempt: boolVal(values.tax_exempt, false),
+      exemption_cert_no: optStr(values.exemption_cert_no),
+      credit_hold: boolVal(values.credit_hold, false),
+      delivery_block: optStr(values.delivery_block),
+      billing_block: optStr(values.billing_block),
+      customer_tier: optStr(values.customer_tier),
+      price_list_id: optStr(values.price_list_id),
     }),
   },
 
@@ -631,41 +967,32 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
     extraFields: [
       { key: "plant_id", label: "Plant ID", input: "text", placeholder: "Default plant", width: 115 },
       { key: "revision", label: "Rev", input: "text", defaultValue: "A", width: 68 },
+      { key: "alt_bom", label: "Alt BOM", input: "text", defaultValue: "01", width: 76 },
       { key: "base_qty", label: "Base Qty", input: "decimal", defaultValue: "1", width: 88 },
-      { key: "component_item_id", label: "Component ID", input: "text", placeholder: "Optional line", width: 130 },
-      { key: "qty_per", label: "Qty Per", input: "decimal", defaultValue: "1", width: 80 },
-      { key: "line_unit", label: "Line UOM", input: "select", defaultValue: "ea", options: UNIT_OPTIONS, width: 108 },
-      { key: "component_scrap_pct", label: "Scrap %", input: "decimal", defaultValue: "0", width: 80 },
+      { key: "valid_from", label: "Valid From", input: "date", optional: true, width: 136 },
+      { key: "valid_to", label: "Valid To", input: "date", optional: true, width: 136 },
     ],
-    buildCreatePayload: ({ id, name, company, defaultPlant, values }) => {
-      const comp = optStr(values.component_item_id);
-      return {
-        id,
-        company,
-        plant_id: strVal(values.plant_id, defaultPlant),
-        parent_item_id: name,
-        revision: strVal(values.revision, "A"),
-        alt_bom: "01",
-        base_qty: decVal(values.base_qty, "1"),
-        lines: comp
-          ? [
-              {
-                component_item_id: comp,
-                qty_per: decVal(values.qty_per, "1"),
-                unit: strVal(values.line_unit, "ea").toLowerCase(),
-                component_scrap_pct: decVal(values.component_scrap_pct, "0"),
-                is_phantom: false,
-              },
-            ]
-          : [],
-      };
-    },
+    buildCreatePayload: ({ id, name, company, defaultPlant, values }) => ({
+      id,
+      company,
+      plant_id: strVal(values.plant_id, defaultPlant),
+      parent_item_id: name,
+      revision: strVal(values.revision, "A"),
+      alt_bom: strVal(values.alt_bom, "01"),
+      base_qty: decVal(values.base_qty, "1"),
+      ...(optStr(values.valid_from) ? { valid_from: optStr(values.valid_from) } : {}),
+      ...(optStr(values.valid_to) ? { valid_to: optStr(values.valid_to) } : {}),
+      lines: [],
+    }),
     extractEditValues: (raw, fallbackName) => ({
       displayName: String(raw.parent_item_id ?? fallbackName),
       values: {
         plant_id: String(raw.plant_id ?? ""),
         revision: String(raw.revision ?? "A"),
+        alt_bom: String(raw.alt_bom ?? "01"),
         base_qty: String(raw.base_qty ?? "1"),
+        valid_from: String(raw.valid_from ?? ""),
+        valid_to: String(raw.valid_to ?? ""),
       },
     }),
     applyEditPayload: (existing, displayName, values) => ({
@@ -673,7 +1000,10 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
       parent_item_id: displayName,
       plant_id: strVal(values.plant_id, String(existing.plant_id ?? "")),
       revision: strVal(values.revision, String(existing.revision ?? "A")),
+      alt_bom: strVal(values.alt_bom, String(existing.alt_bom ?? "01")),
       base_qty: decVal(values.base_qty, String(existing.base_qty ?? "1")),
+      valid_from: optStr(values.valid_from),
+      valid_to: optStr(values.valid_to),
     }),
   },
 
@@ -683,36 +1013,17 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
     nameLabel: "Item ID",
     namePlaceholder: "PRT-MNT-401",
     extraFields: [
-      { key: "plant_id", label: "Plant ID", input: "text", placeholder: "Default plant", width: 112 },
-      { key: "revision", label: "Rev", input: "text", defaultValue: "A", width: 66 },
-      { key: "op_seq", label: "Op Seq", input: "number", defaultValue: "10", width: 78 },
-      { key: "op_name", label: "Op Name", input: "text", defaultValue: "CNC Mill Op 10", width: 145 },
-      { key: "op_work_center_id", label: "Work Center", input: "text", placeholder: "WC-HAAS-VF4", width: 122 },
-      { key: "setup_minutes", label: "Setup (min)", input: "decimal", defaultValue: "15", width: 92 },
-      { key: "run_minutes_per_unit", label: "Run/ea (min)", input: "decimal", defaultValue: "5", width: 96 },
+      { key: "plant_id", label: "Plant ID", input: "text", placeholder: "Default plant", width: 115 },
+      { key: "revision", label: "Rev", input: "text", defaultValue: "A", width: 72 },
     ],
-    buildCreatePayload: ({ id, name, company, defaultPlant, values }) => {
-      const wc = optStr(values.op_work_center_id);
-      return {
-        id,
-        company,
-        plant_id: strVal(values.plant_id, defaultPlant),
-        item_id: name,
-        revision: strVal(values.revision, "A"),
-        ops: wc
-          ? [
-              {
-                op_seq: intVal(values.op_seq, 10),
-                name: strVal(values.op_name, "Machining Op 10"),
-                work_center_id: wc,
-                setup_minutes: decVal(values.setup_minutes, "15"),
-                run_minutes_per_unit: decVal(values.run_minutes_per_unit, "5"),
-                is_outside_process: false,
-              },
-            ]
-          : [],
-      };
-    },
+    buildCreatePayload: ({ id, name, company, defaultPlant, values }) => ({
+      id,
+      company,
+      plant_id: strVal(values.plant_id, defaultPlant),
+      item_id: name,
+      revision: strVal(values.revision, "A"),
+      ops: [],
+    }),
     extractEditValues: (raw, fallbackName) => ({
       displayName: String(raw.item_id ?? fallbackName),
       values: {
@@ -1360,7 +1671,12 @@ function defaultFieldValuesForKind(kind: MasterEntitySlug, defaultPlant: string)
     if (field.key === "plant_id") {
       out[field.key] = defaultPlant;
     } else if (field.input === "date") {
-      out[field.key] = typeof field.defaultValue === "string" ? field.defaultValue : todayIsoDate();
+      out[field.key] =
+        typeof field.defaultValue === "string"
+          ? field.defaultValue
+          : field.optional
+            ? ""
+            : todayIsoDate();
     } else if (field.defaultValue !== undefined) {
       out[field.key] = field.defaultValue;
     } else {
@@ -1403,6 +1719,20 @@ function normalizeLiveMasterItems(
     if (d.kind) metaParts.push(String(d.kind));
     if (d.base_unit) metaParts.push(String(d.base_unit));
     if (d.currency ?? d.base_currency) metaParts.push(String(d.currency ?? d.base_currency));
+    if (d.plant_mrp && typeof d.plant_mrp === "object") {
+      const plantCount = Object.keys(d.plant_mrp as Record<string, unknown>).length;
+      if (plantCount > 0) metaParts.push(`${plantCount} plant${plantCount === 1 ? "" : "s"}`);
+    }
+    if (d.material_status) metaParts.push(`Status ${String(d.material_status)}`);
+    if (Array.isArray(d.lines) && d.parent_item_id) {
+      metaParts.push(`${d.lines.length} component${d.lines.length === 1 ? "" : "s"}`);
+    }
+    if (Array.isArray(d.ops)) {
+      metaParts.push(`${d.ops.length} op${d.ops.length === 1 ? "" : "s"}`);
+    }
+    if (d.credit_hold) metaParts.push("Credit Hold");
+    if (d.customer_tier) metaParts.push(`Tier ${String(d.customer_tier)}`);
+    if (d.credit_limit) metaParts.push(`Limit $${String(d.credit_limit)}`);
     return {
       id: item.id,
       code,
@@ -1418,7 +1748,12 @@ function normalizeLiveMasterItems(
 export function MasterDataView() {
   const {
     activeTenant,
+    activeTenantProfile,
     tenants,
+    hanaMeta,
+    showAllWorkspaces,
+    setShowAllWorkspaces,
+    commandPaletteOpen,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -1432,6 +1767,26 @@ export function MasterDataView() {
     [tenants, activeTenant],
   );
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
+
+  const profileConfig = useMemo(
+    () =>
+      getProfileConfig(activeTenantProfile, {
+        isLive: isLiveServerConnected,
+        hasHanaSandbox: hanaMeta.active,
+        isOfflineHanaTenant: isHanaSandboxTenant(activeTenant),
+        showAllWorkspaces,
+      }),
+    [activeTenantProfile, isLiveServerConnected, hanaMeta.active, activeTenant, showAllWorkspaces],
+  );
+  const isAgFarmFocused = profileConfig.profile === "ag_farm" && !showAllWorkspaces;
+
+  const visibleTabs = useMemo<Array<{ slug: MasterViewTab; label: string }>>(
+    () =>
+      isAgFarmFocused
+        ? AG_FARM_TABS
+        : MASTER_ENTITY_KINDS.map((k) => ({ slug: k.slug as MasterViewTab, label: k.label })),
+    [isAgFarmFocused],
+  );
 
   const plantsQuery = useQuery({
     queryKey: ["master", activeTenant, "plants"],
@@ -1447,6 +1802,31 @@ export function MasterDataView() {
     retry: false,
   });
 
+  const vendorsQuery = useQuery({
+    queryKey: ["master", activeTenant, "vendors"],
+    queryFn: () => bomcadApi.listMaster<VendorRecord>(activeTenant, "vendors", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const workCentersQuery = useQuery({
+    queryKey: ["master", activeTenant, "work-centers"],
+    queryFn: () => bomcadApi.listMaster<WorkCenterRecord>(activeTenant, "work-centers", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const priceListsQuery = useQuery({
+    queryKey: ["sales-price-lists", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.listSalesPriceLists(activeTenant, activeCompany),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const plantsList = useMemo<PlantRecord[]>(
+    () => (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data),
+    [plantsQuery.data],
+  );
   const tenantPlants = (activeTenantObj as (typeof activeTenantObj & { plants?: string[] }) | undefined)?.plants;
   const liveFirstPlant = plantsQuery.data?.items?.find((p) => !p.archived)?.id;
   const defaultPlant = tenantPlants?.[0] ?? liveFirstPlant ?? "P100";
@@ -1455,11 +1835,50 @@ export function MasterDataView() {
     () => (catalogItemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
     [catalogItemsQuery.data],
   );
+  const vendorsList = useMemo<VendorRecord[]>(
+    () => (vendorsQuery.data?.items ?? []).filter((v) => !v.archived).map((v) => v.data),
+    [vendorsQuery.data],
+  );
+  const workCentersList = useMemo<WorkCenterRecord[]>(
+    () => (workCentersQuery.data?.items ?? []).filter((w) => !w.archived).map((w) => w.data),
+    [workCentersQuery.data],
+  );
+  const priceLists = useMemo<SalesPriceListDto[]>(
+    () => priceListsQuery.data?.price_lists ?? [],
+    [priceListsQuery.data],
+  );
 
-  const [kind, setKind] = useState<MasterEntitySlug>("customers");
-  const isOrderKind = kind === "sales-orders" || kind === "purchase-orders";
+  const [activeTab, setActiveTab] = useState<MasterViewTab>(() => {
+    try {
+      const hint = sessionStorage.getItem("bomcad.master.kind");
+      if (hint === "accounts") return "accounts";
+      if (hint && MASTER_ENTITY_KINDS.some((k) => k.slug === hint)) {
+        return hint as MasterEntitySlug;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return "customers";
+  });
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem("bomcad.master.focusId");
+    } catch {
+      return null;
+    }
+  });
+
+  const isAccountsTab = activeTab === "accounts";
+  const kind: MasterEntitySlug = isAccountsTab ? "customers" : activeTab;
+  const isOrderKind = !isAccountsTab && (kind === "sales-orders" || kind === "purchase-orders");
+  const isBomKind = !isAccountsTab && kind === "boms";
+  const isRoutingKind = !isAccountsTab && kind === "routings";
+  const isCustomerKind = !isAccountsTab && kind === "customers";
+  const isItemsKind = !isAccountsTab && kind === "items";
+
   const [previewRowsByKind, setPreviewRowsByKind] =
     useState<Record<MasterEntitySlug, MasterRow[]>>(DEMO_MASTER_ROWS);
+  const [previewAccounts, setPreviewAccounts] = useState<AccountMasterRow[]>(DEMO_ACCOUNTS_SEED);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [newCode, setNewCode] = useState("");
   const [newName, setNewName] = useState("");
@@ -1467,33 +1886,107 @@ export function MasterDataView() {
     defaultFieldValuesForKind("customers", defaultPlant),
   );
   const [createOrderLines, setCreateOrderLines] = useState<OrderLineDraft[]>(() => [createEmptyOrderLine(10)]);
+  const [createBomLines, setCreateBomLines] = useState<BomLineDraft[]>(() => [createEmptyBomLine(10)]);
+  const [createRoutingOps, setCreateRoutingOps] = useState<RoutingOpDraft[]>(() => [createEmptyRoutingOp(10)]);
+  const [createCustomerExtra, setCreateCustomerExtra] = useState<CustomerExtraDraft>(() => createEmptyCustomerExtra());
+  const [showCreateCustomerDetails, setShowCreateCustomerDetails] = useState(false);
 
-  // Edit Drawer state (typed fields + multi-line order builder + optional raw JSON editor)
+  // MM01 / MM02 Tabbed Material Master Modal state
+  const [mm02Modal, setMm02Modal] = useState<{
+    open: boolean;
+    mode: "create" | "edit";
+    row: MasterRow | null;
+  }>({ open: false, mode: "create", row: null });
+
+  // Edit Drawer state (typed fields + structured line editors + optional raw JSON editor)
   const [editingRow, setEditingRow] = useState<MasterRow | null>(null);
   const [editName, setEditName] = useState("");
   const [editValues, setEditValues] = useState<Record<string, string | boolean>>({});
   const [editOrderLines, setEditOrderLines] = useState<OrderLineDraft[]>([]);
+  const [editBomLines, setEditBomLines] = useState<BomLineDraft[]>([]);
+  const [editRoutingOps, setEditRoutingOps] = useState<RoutingOpDraft[]>([]);
+  const [editCustomerExtra, setEditCustomerExtra] = useState<CustomerExtraDraft>(() => createEmptyCustomerExtra());
   const [editJsonMode, setEditJsonMode] = useState(false);
   const [editJsonText, setEditJsonText] = useState("");
 
+  // Accounts tab state
+  const [newAcctCode, setNewAcctCode] = useState("");
+  const [newAcctName, setNewAcctName] = useState("");
+  const [newAcctType, setNewAcctType] = useState("expense");
+  const [newAcctRole, setNewAcctRole] = useState("");
+  const [newAcctTaxHint, setNewAcctTaxHint] = useState("");
+  const [editingAccount, setEditingAccount] = useState<AccountMasterRow | null>(null);
+  const [editAcctName, setEditAcctName] = useState("");
+  const [editAcctRole, setEditAcctRole] = useState("");
+  const [editAcctTaxHint, setEditAcctTaxHint] = useState("");
+  const [editAcctActive, setEditAcctActive] = useState(true);
+
+  // Consume sessionStorage navigation hints (`⌘K` MM02/CS02/CA02 or `"Edit BOM"` button)
   useEffect(() => {
+    if (commandPaletteOpen) return;
+    try {
+      const hintKind = sessionStorage.getItem("bomcad.master.kind");
+      if (hintKind) {
+        if (hintKind === "accounts") {
+          setActiveTab("accounts");
+        } else if (MASTER_ENTITY_KINDS.some((k) => k.slug === hintKind)) {
+          setActiveTab(hintKind as MasterEntitySlug);
+        }
+        sessionStorage.removeItem("bomcad.master.kind");
+      }
+      const focus = sessionStorage.getItem("bomcad.master.focusId");
+      if (focus) {
+        setPendingFocusId(focus);
+        sessionStorage.removeItem("bomcad.master.focusId");
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTenant, commandPaletteOpen]);
+
+  // Enforce ag_farm focused tab list when Show All Workspaces is off
+  useEffect(() => {
+    if (isAgFarmFocused && !AG_FARM_TABS.some((t) => t.slug === activeTab)) {
+      setActiveTab("customers");
+      setSelectedId(null);
+      setEditingRow(null);
+    }
+  }, [isAgFarmFocused, activeTab]);
+
+  useEffect(() => {
+    if (isAccountsTab) return;
     setExtraValues(defaultFieldValuesForKind(kind, defaultPlant));
     setCreateOrderLines([createEmptyOrderLine(10)]);
-  }, [kind, defaultPlant]);
+    setCreateBomLines([createEmptyBomLine(10)]);
+    setCreateRoutingOps([createEmptyRoutingOp(10)]);
+    setCreateCustomerExtra(createEmptyCustomerExtra());
+    setShowCreateCustomerDetails(false);
+  }, [kind, defaultPlant, isAccountsTab]);
 
   const masterQuery = useQuery({
     queryKey: ["master", activeTenant, kind],
     queryFn: () => bomcadApi.listMaster(activeTenant, kind, { include_archived: true }),
-    enabled: liveAuthenticated,
+    enabled: liveAuthenticated && !isAccountsTab,
     retry: false,
   });
 
-  useQueryErrorToast(`Master data (${kind})`, masterQuery.error, liveAuthenticated);
+  const accountsQuery = useQuery({
+    queryKey: ["master-accounts", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.listAccounts(activeTenant, activeCompany),
+    enabled: liveAuthenticated && isAccountsTab,
+    retry: false,
+  });
 
-  const currentKindMeta = MASTER_ENTITY_KINDS.find((k) => k.slug === kind) ?? MASTER_ENTITY_KINDS[0];
+  useQueryErrorToast(`Master data (${activeTab})`, isAccountsTab ? accountsQuery.error : masterQuery.error, liveAuthenticated);
+
+  const currentTabMeta =
+    visibleTabs.find((t) => t.slug === activeTab) ??
+    MASTER_ENTITY_KINDS.find((k) => k.slug === activeTab) ??
+    { slug: activeTab, label: activeTab === "accounts" ? "Accounts" : "Records" };
   const currentSchema = ENTITY_FORM_SCHEMA[kind];
 
   const rows = useMemo<MasterRow[]>(() => {
+    if (isAccountsTab) return [];
     if (isLiveServerConnected) {
       if (masterQuery.data?.items) {
         return normalizeLiveMasterItems(masterQuery.data.items);
@@ -1501,9 +1994,31 @@ export function MasterDataView() {
       return [];
     }
     return previewRowsByKind[kind] ?? [];
-  }, [isLiveServerConnected, masterQuery.data, previewRowsByKind, kind]);
+  }, [isAccountsTab, isLiveServerConnected, masterQuery.data, previewRowsByKind, kind]);
+
+  const accountRows = useMemo<AccountMasterRow[]>(() => {
+    if (!isAccountsTab) return [];
+    if (isLiveServerConnected) {
+      const list = accountsQuery.data?.accounts ?? [];
+      return list.map((a) => ({
+        code: String(a.code ?? ""),
+        name: String(a.name ?? ""),
+        account_type: String(a.account_type ?? "expense"),
+        role: String(a.role ?? ""),
+        tax_line_hint: String(a.tax_line_hint ?? ""),
+        parent_code: String(a.parent_code ?? ""),
+        is_active: a.is_active !== false,
+        rawData: a,
+      }));
+    }
+    return previewAccounts;
+  }, [isAccountsTab, isLiveServerConnected, accountsQuery.data, previewAccounts]);
 
   const openEditDrawer = (row: MasterRow) => {
+    if (kind === "items") {
+      setMm02Modal({ open: true, mode: "edit", row });
+      return;
+    }
     setEditingRow(row);
     setEditJsonMode(false);
     const raw = row.rawData ?? { id: row.id, company: activeCompany, code: row.code, name: row.name };
@@ -1516,12 +2031,73 @@ export function MasterDataView() {
     } else {
       setEditOrderLines([]);
     }
+    if (kind === "boms") {
+      const existingBomLines = extractBomLinesFromRaw(raw);
+      setEditBomLines(existingBomLines.length > 0 ? existingBomLines : [createEmptyBomLine(10)]);
+    } else {
+      setEditBomLines([]);
+    }
+    if (kind === "routings") {
+      const existingOps = extractRoutingOpsFromRaw(raw);
+      setEditRoutingOps(existingOps.length > 0 ? existingOps : [createEmptyRoutingOp(10)]);
+    } else {
+      setEditRoutingOps([]);
+    }
+    if (kind === "customers") {
+      setEditCustomerExtra(extractCustomerExtraFromRaw(raw));
+    } else {
+      setEditCustomerExtra(createEmptyCustomerExtra());
+    }
     setEditJsonText(JSON.stringify(raw, null, 2));
+  };
+
+  // Focus and open BOM/Item when jumped from MaterialsBomView ("Edit BOM") or CommandPalette
+  useEffect(() => {
+    if (!pendingFocusId || isAccountsTab || rows.length === 0) return;
+    const match = rows.find((r) => r.id === pendingFocusId || r.code === pendingFocusId);
+    if (match) {
+      setSelectedId(match.id);
+      if (kind === "boms" || kind === "items") {
+        openEditDrawer(match);
+      }
+      setPendingFocusId(null);
+    }
+  }, [pendingFocusId, rows, kind, isAccountsTab]);
+
+  const buildStructuredEditPayload = (
+    base: Record<string, unknown>,
+    displayName: string,
+    values: Record<string, string | boolean>,
+  ): Record<string, unknown> => {
+    const editedPayload = currentSchema.applyEditPayload(base, displayName, values, defaultPlant);
+    if (kind === "sales-orders" || kind === "purchase-orders") {
+      const builtLines = buildOrderLinesPayload(editOrderLines, kind);
+      return {
+        ...editedPayload,
+        lines: builtLines.length > 0 ? builtLines : Array.isArray(base.lines) ? base.lines : [],
+      };
+    }
+    if (kind === "boms") {
+      return {
+        ...editedPayload,
+        lines: buildBomLinesPayload(editBomLines),
+      };
+    }
+    if (kind === "routings") {
+      return {
+        ...editedPayload,
+        ops: buildRoutingOpsPayload(editRoutingOps),
+      };
+    }
+    if (kind === "customers") {
+      return applyCustomerExtraToPayload(editedPayload, editCustomerExtra);
+    }
+    return editedPayload;
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
+    if (isAccountsTab || !newName.trim()) return;
     const code = (
       newCode.trim() || `${kind.slice(0, 3).toUpperCase()}-${rows.length + 1}`
     ).toUpperCase();
@@ -1533,13 +2109,16 @@ export function MasterDataView() {
       defaultPlant,
       values: extraValues,
     });
-    const payload =
-      kind === "sales-orders" || kind === "purchase-orders"
-        ? {
-            ...basePayload,
-            lines: buildOrderLinesPayload(createOrderLines, kind),
-          }
-        : basePayload;
+    let payload: Record<string, unknown> = basePayload;
+    if (kind === "sales-orders" || kind === "purchase-orders") {
+      payload = { ...basePayload, lines: buildOrderLinesPayload(createOrderLines, kind) };
+    } else if (kind === "boms") {
+      payload = { ...basePayload, lines: buildBomLinesPayload(createBomLines) };
+    } else if (kind === "routings") {
+      payload = { ...basePayload, ops: buildRoutingOpsPayload(createRoutingOps) };
+    } else if (kind === "customers") {
+      payload = applyCustomerExtraToPayload(basePayload, createCustomerExtra);
+    }
 
     if (isLiveServerConnected) {
       try {
@@ -1549,9 +2128,12 @@ export function MasterDataView() {
         setNewName("");
         setExtraValues(defaultFieldValuesForKind(kind, defaultPlant));
         setCreateOrderLines([createEmptyOrderLine(10)]);
-        pushToast({ tone: "ok", title: `Created ${currentKindMeta.label} record ${code}` });
+        setCreateBomLines([createEmptyBomLine(10)]);
+        setCreateRoutingOps([createEmptyRoutingOp(10)]);
+        setCreateCustomerExtra(createEmptyCustomerExtra());
+        pushToast({ tone: "ok", title: `Created ${currentTabMeta.label} record ${code}` });
       } catch (err) {
-        reportApiError(`Create ${currentKindMeta.label}`, err);
+        reportApiError(`Create ${currentTabMeta.label}`, err);
       }
       return;
     }
@@ -1569,7 +2151,165 @@ export function MasterDataView() {
     setNewCode("");
     setNewName("");
     setCreateOrderLines([createEmptyOrderLine(10)]);
-    pushToast({ tone: "ok", title: `Created ${currentKindMeta.label} record ${code}` });
+    setCreateBomLines([createEmptyBomLine(10)]);
+    setCreateRoutingOps([createEmptyRoutingOp(10)]);
+    setCreateCustomerExtra(createEmptyCustomerExtra());
+    pushToast({ tone: "ok", title: `Created ${currentTabMeta.label} record ${code}` });
+  };
+
+  const handleSubmitMm02 = async (payload: Record<string, unknown>, mode: "create" | "edit") => {
+    const partId = String(payload.id ?? payload.sku ?? `PRT-${rows.length + 1}`);
+    const partName = String(payload.name ?? partId);
+    if (isLiveServerConnected) {
+      try {
+        if (mode === "create") {
+          await bomcadApi.createMaster(activeTenant, "items", payload);
+          pushToast({ tone: "ok", title: `Created material ${partId}` });
+        } else if (mm02Modal.row) {
+          await bomcadApi.updateMaster(
+            activeTenant,
+            "items",
+            mm02Modal.row.id,
+            mm02Modal.row.version,
+            payload,
+          );
+          pushToast({
+            tone: "ok",
+            title: `Updated material ${mm02Modal.row.id} (v${mm02Modal.row.version} → v${mm02Modal.row.version + 1})`,
+          });
+        }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
+          queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
+        ]);
+        setMm02Modal({ open: false, mode: "create", row: null });
+      } catch (err) {
+        reportApiError(mode === "create" ? `Create material ${partId}` : `Update material ${partId}`, err);
+        throw err;
+      }
+      return;
+    }
+
+    const plantCount =
+      payload.plant_mrp && typeof payload.plant_mrp === "object"
+        ? Object.keys(payload.plant_mrp as Record<string, unknown>).length
+        : 0;
+    const meta = `Co ${activeCompany} · ${String(payload.kind ?? "manufactured")} · ${String(payload.base_unit ?? "ea")}${plantCount > 0 ? ` · ${plantCount} plant${plantCount === 1 ? "" : "s"}` : ""}`;
+    if (mode === "create") {
+      const created: MasterRow = {
+        id: partId,
+        code: String(payload.sku ?? partId),
+        name: partName,
+        status: "active",
+        version: 1,
+        meta,
+        rawData: payload,
+      };
+      setPreviewRowsByKind((prev) => ({ ...prev, items: [created, ...(prev.items ?? [])] }));
+      pushToast({ tone: "ok", title: `Created material ${partId}` });
+    } else if (mm02Modal.row) {
+      const targetId = mm02Modal.row.id;
+      const prevVersion = mm02Modal.row.version;
+      setPreviewRowsByKind((prev) => ({
+        ...prev,
+        items: (prev.items ?? []).map((r) =>
+          r.id === targetId
+            ? { ...r, code: String(payload.sku ?? r.code), name: partName, version: r.version + 1, meta, rawData: payload }
+            : r,
+        ),
+      }));
+      pushToast({ tone: "ok", title: `Updated material ${targetId} (v${prevVersion} → v${prevVersion + 1})` });
+    }
+    setMm02Modal({ open: false, mode: "create", row: null });
+  };
+
+  const handleCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newAcctCode.trim() || !newAcctName.trim()) return;
+    const code = newAcctCode.trim();
+    const name = newAcctName.trim();
+    const body = {
+      code,
+      company: activeCompany,
+      name,
+      account_type: newAcctType,
+      ...(newAcctRole.trim() ? { role: newAcctRole.trim() } : {}),
+      ...(newAcctTaxHint.trim() ? { tax_line_hint: newAcctTaxHint.trim() } : {}),
+      is_active: true,
+    };
+    if (isLiveServerConnected) {
+      try {
+        await apiRequest(`/tenants/${encodeURIComponent(activeTenant)}/master/accounts`, {
+          method: "POST",
+          body,
+        });
+        await queryClient.invalidateQueries({ queryKey: ["master-accounts", activeTenant, activeCompany] });
+        setNewAcctCode("");
+        setNewAcctName("");
+        setNewAcctRole("");
+        setNewAcctTaxHint("");
+        pushToast({ tone: "ok", title: `Saved account ${code} · ${name}` });
+      } catch (err) {
+        reportApiError(`Save account ${code}`, err);
+      }
+      return;
+    }
+
+    const row: AccountMasterRow = {
+      code,
+      name,
+      account_type: newAcctType,
+      role: newAcctRole.trim(),
+      tax_line_hint: newAcctTaxHint.trim(),
+      parent_code: "",
+      is_active: true,
+      rawData: body,
+    };
+    setPreviewAccounts((prev) => [row, ...prev.filter((a) => a.code !== code)]);
+    setNewAcctCode("");
+    setNewAcctName("");
+    setNewAcctRole("");
+    setNewAcctTaxHint("");
+    pushToast({ tone: "ok", title: `Saved account ${code} · ${name}` });
+  };
+
+  const handleSaveAccountEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAccount || !editAcctName.trim()) return;
+    if (isLiveServerConnected) {
+      try {
+        await bomcadApi.updateBooksAccount(activeTenant, {
+          company: activeCompany,
+          code: editingAccount.code,
+          name: editAcctName.trim(),
+          role: editAcctRole.trim() || undefined,
+          tax_line_hint: editAcctTaxHint.trim() || null,
+          active: editAcctActive,
+        });
+        await queryClient.invalidateQueries({ queryKey: ["master-accounts", activeTenant, activeCompany] });
+        pushToast({ tone: "ok", title: `Updated account ${editingAccount.code}` });
+        setEditingAccount(null);
+      } catch (err) {
+        reportApiError(`Update account ${editingAccount.code}`, err);
+      }
+      return;
+    }
+    setPreviewAccounts((prev) =>
+      prev.map((a) =>
+        a.code === editingAccount.code
+          ? {
+              ...a,
+              name: editAcctName.trim(),
+              role: editAcctRole.trim(),
+              tax_line_hint: editAcctTaxHint.trim(),
+              is_active: editAcctActive,
+            }
+          : a,
+      ),
+    );
+    pushToast({ tone: "ok", title: `Updated account ${editingAccount.code}` });
+    setEditingAccount(null);
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -1592,6 +2332,8 @@ export function MasterDataView() {
             payloadToSave.legal_name ??
             payloadToSave.title ??
             payloadToSave.institution_name ??
+            payloadToSave.parent_item_id ??
+            payloadToSave.item_id ??
             nextDisplayName,
         );
       } catch (parseErr) {
@@ -1614,16 +2356,7 @@ export function MasterDataView() {
           defaultPlant,
           values: editValues,
         });
-      const editedPayload = currentSchema.applyEditPayload(base, editName.trim(), editValues, defaultPlant);
-      if (kind === "sales-orders" || kind === "purchase-orders") {
-        const builtLines = buildOrderLinesPayload(editOrderLines, kind);
-        payloadToSave = {
-          ...editedPayload,
-          lines: builtLines.length > 0 ? builtLines : Array.isArray(base.lines) ? base.lines : [],
-        };
-      } else {
-        payloadToSave = editedPayload;
-      }
+      payloadToSave = buildStructuredEditPayload(base, editName.trim(), editValues);
     }
 
     if (isLiveServerConnected) {
@@ -1774,8 +2507,9 @@ export function MasterDataView() {
               <button
                 type="button"
                 className="btn btn-ghost"
+                data-testid={`md-edit-btn-${row.original.id}`}
                 onClick={() => openEditDrawer(row.original)}
-                title="Edit record"
+                title={kind === "items" ? "Edit Material Master (MM02)" : "Edit record"}
                 aria-label={`Edit ${row.original.id}`}
               >
                 <Pencil size={12} />
@@ -1809,6 +2543,76 @@ export function MasterDataView() {
     [kind, isLiveServerConnected, activeTenant, activeCompany],
   );
 
+  const accountColumns = useMemo<ColumnDef<AccountMasterRow, unknown>[]>(
+    () => [
+      {
+        accessorKey: "code",
+        header: "Code",
+        cell: ({ row }) => (
+          <span className="mono" style={{ fontWeight: 700 }}>
+            {row.original.code}
+          </span>
+        ),
+      },
+      { accessorKey: "name", header: "Account Name" },
+      {
+        accessorKey: "account_type",
+        header: "Type",
+        cell: ({ row }) => <span className="badge badge-neutral">{row.original.account_type}</span>,
+      },
+      {
+        accessorKey: "role",
+        header: "Role",
+        cell: ({ row }) => (
+          <span className="mono" style={{ color: "var(--text-secondary)" }}>
+            {row.original.role || "—"}
+          </span>
+        ),
+      },
+      {
+        accessorKey: "tax_line_hint",
+        header: "Tax Line",
+        cell: ({ row }) => (
+          <span style={{ color: "var(--text-secondary)" }}>{row.original.tax_line_hint || "—"}</span>
+        ),
+      },
+      {
+        accessorKey: "is_active",
+        header: "Status",
+        cell: ({ row }) => (
+          <span className={`badge ${row.original.is_active ? "badge-green" : "badge-neutral"}`}>
+            {row.original.is_active ? "active" : "inactive"}
+          </span>
+        ),
+      },
+      {
+        id: "actions",
+        header: "",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-testid={`md-edit-account-${row.original.code}`}
+            title="Edit account"
+            aria-label={`Edit account ${row.original.code}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setEditingAccount(row.original);
+              setEditAcctName(row.original.name);
+              setEditAcctRole(row.original.role);
+              setEditAcctTaxHint(row.original.tax_line_hint);
+              setEditAcctActive(row.original.is_active);
+            }}
+          >
+            <Pencil size={12} />
+          </button>
+        ),
+      },
+    ],
+    [],
+  );
+
   const renderSchemaField = (
     field: SchemaFieldDef,
     values: Record<string, string | boolean>,
@@ -1833,6 +2637,7 @@ export function MasterDataView() {
         >
           <input
             id={inputId}
+            data-testid={inputId}
             type="checkbox"
             checked={Boolean(values[field.key])}
             onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.checked }))}
@@ -1848,6 +2653,7 @@ export function MasterDataView() {
           <label htmlFor={inputId}>{field.label}</label>
           <select
             id={inputId}
+            data-testid={inputId}
             className="select"
             value={String(values[field.key] ?? "")}
             onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
@@ -1867,7 +2673,9 @@ export function MasterDataView() {
         <label htmlFor={inputId}>{field.label}</label>
         <input
           id={inputId}
+          data-testid={inputId}
           type={field.input === "date" ? "date" : field.input === "number" ? "number" : "text"}
+          list={field.datalistId}
           className={`input ${field.input === "decimal" || field.input === "number" ? "mono num" : ""}`}
           placeholder={field.placeholder}
           value={String(values[field.key] ?? "")}
@@ -2053,8 +2861,717 @@ export function MasterDataView() {
     </div>
   );
 
+  const renderBomLinesEditor = (
+    lines: BomLineDraft[],
+    setLines: React.Dispatch<React.SetStateAction<BomLineDraft[]>>,
+    prefix: "create" | "edit",
+  ) => (
+    <div
+      data-testid={`md-${prefix}-bom-lines`}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        width: "100%",
+        paddingTop: 10,
+        borderTop: "1px solid var(--border-hairline)",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
+          BOM Components (CS02) · {lines.length} line{lines.length === 1 ? "" : "s"}
+        </span>
+        <button
+          type="button"
+          className="btn"
+          data-testid={`md-${prefix}-add-bom-line-btn`}
+          onClick={() =>
+            setLines((prev) => [
+              ...prev,
+              createEmptyBomLine((prev[prev.length - 1]?.line_no ?? 0) + 10),
+            ])
+          }
+        >
+          <Plus size={12} />
+          <span>+ Add Component</span>
+        </button>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {lines.map((line, idx) => (
+          <div
+            key={`${prefix}-bom-line-${idx}`}
+            style={{
+              display: "grid",
+              gridTemplateColumns: "0.45fr 1.55fr 0.65fr 0.72fr 0.65fr 1.05fr 1.05fr auto",
+              gap: 6,
+              alignItems: "end",
+            }}
+          >
+            <div className="field">
+              <label>Line</label>
+              <input
+                type="number"
+                className="input mono num"
+                value={line.line_no}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) =>
+                      i === idx ? { ...l, line_no: Math.max(1, Number.parseInt(e.target.value, 10) || (idx + 1) * 10) } : l,
+                    ),
+                  )
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Component Part ID</label>
+              <input
+                className="input mono"
+                list="md-catalog-item-options"
+                data-testid={`md-${prefix}-bom-comp-${idx}`}
+                placeholder="Start typing part ID..."
+                value={line.component_item_id}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const matched = catalogItems.find((it) => it.id === val || it.sku === val);
+                  setLines((prev) =>
+                    prev.map((l, i) =>
+                      i === idx
+                        ? {
+                            ...l,
+                            component_item_id: val,
+                            ...(matched && matched.base_unit ? { unit: matched.base_unit.toLowerCase() } : {}),
+                          }
+                        : l,
+                    ),
+                  );
+                }}
+              />
+            </div>
+            <div className="field">
+              <label>Qty Per</label>
+              <input
+                className="input mono num"
+                data-testid={`md-${prefix}-bom-qty-${idx}`}
+                value={line.qty_per}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, qty_per: e.target.value } : l)),
+                  )
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Unit</label>
+              <select
+                className="select mono"
+                value={line.unit}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, unit: e.target.value } : l)),
+                  )
+                }
+              >
+                {UNIT_OPTIONS.map((u) => (
+                  <option key={u.value} value={u.value}>
+                    {u.value}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Scrap %</label>
+              <input
+                className="input mono num"
+                value={line.component_scrap_pct}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, component_scrap_pct: e.target.value } : l)),
+                  )
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Effective From</label>
+              <input
+                type="date"
+                className="input mono"
+                value={line.effective_from}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, effective_from: e.target.value } : l)),
+                  )
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Effective To</label>
+              <input
+                type="date"
+                className="input mono"
+                value={line.effective_to}
+                onChange={(e) =>
+                  setLines((prev) =>
+                    prev.map((l, i) => (i === idx ? { ...l, effective_to: e.target.value } : l)),
+                  )
+                }
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              title="Remove component"
+              aria-label={`Remove BOM component ${idx + 1}`}
+              onClick={() =>
+                setLines((prev) => (prev.length <= 1 ? [createEmptyBomLine(10)] : prev.filter((_, i) => i !== idx)))
+              }
+            >
+              <Trash2 size={13} />
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const renderRoutingOpsEditor = (
+    ops: RoutingOpDraft[],
+    setOps: React.Dispatch<React.SetStateAction<RoutingOpDraft[]>>,
+    prefix: "create" | "edit",
+  ) => (
+    <div
+      data-testid={`md-${prefix}-routing-ops`}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        width: "100%",
+        paddingTop: 10,
+        borderTop: "1px solid var(--border-hairline)",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
+          Routing Operations (CA02) · {ops.length} step{ops.length === 1 ? "" : "s"}
+        </span>
+        <button
+          type="button"
+          className="btn"
+          data-testid={`md-${prefix}-add-routing-op-btn`}
+          onClick={() =>
+            setOps((prev) => {
+              const lastSeq = intVal(prev[prev.length - 1]?.op_seq, 0);
+              return [...prev, createEmptyRoutingOp(lastSeq + 10)];
+            })
+          }
+        >
+          <Plus size={12} />
+          <span>+ Add Operation</span>
+        </button>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {ops.map((op, idx) => (
+          <div
+            key={`${prefix}-op-${idx}`}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              padding: "8px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-subtle)",
+            }}
+          >
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "0.55fr 1.6fr 1.25fr 0.8fr 0.85fr auto auto",
+                gap: 6,
+                alignItems: "end",
+              }}
+            >
+              <div className="field">
+                <label>Seq</label>
+                <input
+                  type="number"
+                  className="input mono num"
+                  data-testid={`md-${prefix}-op-seq-${idx}`}
+                  value={op.op_seq}
+                  onChange={(e) =>
+                    setOps((prev) => prev.map((o, i) => (i === idx ? { ...o, op_seq: e.target.value } : o)))
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>Operation Name</label>
+                <input
+                  className="input"
+                  data-testid={`md-${prefix}-op-name-${idx}`}
+                  placeholder="e.g. CNC Mill Op 10"
+                  value={op.name}
+                  onChange={(e) =>
+                    setOps((prev) => prev.map((o, i) => (i === idx ? { ...o, name: e.target.value } : o)))
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>Work Center</label>
+                <input
+                  className="input mono"
+                  list="md-work-center-options"
+                  data-testid={`md-${prefix}-op-wc-${idx}`}
+                  placeholder="WC-HAAS-VF4"
+                  value={op.work_center_id}
+                  onChange={(e) =>
+                    setOps((prev) =>
+                      prev.map((o, i) => (i === idx ? { ...o, work_center_id: e.target.value } : o)),
+                    )
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>Setup (min)</label>
+                <input
+                  className="input mono num"
+                  value={op.setup_minutes}
+                  onChange={(e) =>
+                    setOps((prev) =>
+                      prev.map((o, i) => (i === idx ? { ...o, setup_minutes: e.target.value } : o)),
+                    )
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>Run/Unit (min)</label>
+                <input
+                  className="input mono num"
+                  value={op.run_minutes_per_unit}
+                  onChange={(e) =>
+                    setOps((prev) =>
+                      prev.map((o, i) => (i === idx ? { ...o, run_minutes_per_unit: e.target.value } : o)),
+                    )
+                  }
+                />
+              </div>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  height: 32,
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid={`md-${prefix}-op-outside-${idx}`}
+                  checked={op.is_outside_process}
+                  onChange={(e) =>
+                    setOps((prev) =>
+                      prev.map((o, i) => (i === idx ? { ...o, is_outside_process: e.target.checked } : o)),
+                    )
+                  }
+                />
+                <span>Outside Proc</span>
+              </label>
+              <button
+                type="button"
+                className="btn btn-icon btn-ghost"
+                title="Remove operation"
+                aria-label={`Remove operation ${idx + 1}`}
+                onClick={() =>
+                  setOps((prev) => (prev.length <= 1 ? [createEmptyRoutingOp(10)] : prev.filter((_, i) => i !== idx)))
+                }
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+            {op.is_outside_process && (
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+                <div className="field" style={{ width: 220 }}>
+                  <label>Subcontract Vendor (Outside Process)</label>
+                  <input
+                    className="input mono"
+                    list="md-vendor-options"
+                    placeholder="Vendor ID (e.g. VEND-ANODIZE)"
+                    value={op.subcontract_vendor_id}
+                    onChange={(e) =>
+                      setOps((prev) =>
+                        prev.map((o, i) => (i === idx ? { ...o, subcontract_vendor_id: e.target.value } : o)),
+                      )
+                    }
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const renderCustomerExtraEditor = (
+    draft: CustomerExtraDraft,
+    setDraft: React.Dispatch<React.SetStateAction<CustomerExtraDraft>>,
+    prefix: "create" | "edit",
+  ) => (
+    <div
+      data-testid={`md-${prefix}-customer-details`}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 12,
+        width: "100%",
+        paddingTop: 10,
+        borderTop: "1px solid var(--border-hairline)",
+      }}
+    >
+      {/* Billing & Shipping Addresses */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12 }}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            padding: 10,
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--border-hairline)",
+            background: "var(--bg-subtle)",
+          }}
+        >
+          <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
+            Billing Address
+          </span>
+          <input
+            className="input"
+            data-testid={`md-${prefix}-billing-street`}
+            placeholder="Street address"
+            value={draft.billing_address.street}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                billing_address: { ...prev.billing_address, street: e.target.value },
+              }))
+            }
+          />
+          <input
+            className="input"
+            placeholder="Suite / Unit (optional)"
+            value={draft.billing_address.street2}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                billing_address: { ...prev.billing_address, street2: e.target.value },
+              }))
+            }
+          />
+          <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.65fr 0.85fr 0.55fr", gap: 6 }}>
+            <input
+              className="input"
+              data-testid={`md-${prefix}-billing-city`}
+              placeholder="City"
+              value={draft.billing_address.city}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  billing_address: { ...prev.billing_address, city: e.target.value },
+                }))
+              }
+            />
+            <input
+              className="input"
+              data-testid={`md-${prefix}-billing-state`}
+              placeholder="State"
+              value={draft.billing_address.state}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  billing_address: { ...prev.billing_address, state: e.target.value },
+                }))
+              }
+            />
+            <input
+              className="input mono"
+              data-testid={`md-${prefix}-billing-zip`}
+              placeholder="ZIP"
+              value={draft.billing_address.postal_code}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  billing_address: { ...prev.billing_address, postal_code: e.target.value },
+                }))
+              }
+            />
+            <input
+              className="input mono"
+              placeholder="US"
+              value={draft.billing_address.country_iso2}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  billing_address: { ...prev.billing_address, country_iso2: e.target.value },
+                }))
+              }
+            />
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            padding: 10,
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--border-hairline)",
+            background: "var(--bg-subtle)",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
+              Shipping Address
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-testid={`md-${prefix}-copy-billing-btn`}
+              style={{ fontSize: 11, padding: "2px 6px", height: 22 }}
+              onClick={() =>
+                setDraft((prev) => ({
+                  ...prev,
+                  shipping_address: { ...prev.billing_address },
+                }))
+              }
+            >
+              <Copy size={11} />
+              <span>Copy Billing</span>
+            </button>
+          </div>
+          <input
+            className="input"
+            data-testid={`md-${prefix}-shipping-street`}
+            placeholder="Street address"
+            value={draft.shipping_address.street}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                shipping_address: { ...prev.shipping_address, street: e.target.value },
+              }))
+            }
+          />
+          <input
+            className="input"
+            placeholder="Dock / Receiving note (optional)"
+            value={draft.shipping_address.street2}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                shipping_address: { ...prev.shipping_address, street2: e.target.value },
+              }))
+            }
+          />
+          <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.65fr 0.85fr 0.55fr", gap: 6 }}>
+            <input
+              className="input"
+              data-testid={`md-${prefix}-shipping-city`}
+              placeholder="City"
+              value={draft.shipping_address.city}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  shipping_address: { ...prev.shipping_address, city: e.target.value },
+                }))
+              }
+            />
+            <input
+              className="input"
+              data-testid={`md-${prefix}-shipping-state`}
+              placeholder="State"
+              value={draft.shipping_address.state}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  shipping_address: { ...prev.shipping_address, state: e.target.value },
+                }))
+              }
+            />
+            <input
+              className="input mono"
+              data-testid={`md-${prefix}-shipping-zip`}
+              placeholder="ZIP"
+              value={draft.shipping_address.postal_code}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  shipping_address: { ...prev.shipping_address, postal_code: e.target.value },
+                }))
+              }
+            />
+            <input
+              className="input mono"
+              placeholder="US"
+              value={draft.shipping_address.country_iso2}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  shipping_address: { ...prev.shipping_address, country_iso2: e.target.value },
+                }))
+              }
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Customer Contacts */}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
+            Customer Contacts ({draft.contacts.length})
+          </span>
+          <button
+            type="button"
+            className="btn"
+            data-testid={`md-${prefix}-add-contact-btn`}
+            onClick={() =>
+              setDraft((prev) => ({
+                ...prev,
+                contacts: [...prev.contacts, createEmptyContact(prev.contacts.length)],
+              }))
+            }
+          >
+            <UserPlus size={12} />
+            <span>+ Add Contact</span>
+          </button>
+        </div>
+        {draft.contacts.length === 0 ? (
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+            No additional contacts added yet. Click &ldquo;+ Add Contact&rdquo; for buyers, AP, or receiving contacts.
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {draft.contacts.map((contact, idx) => (
+              <div
+                key={`${prefix}-contact-${idx}`}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1.2fr 1fr 1.3fr 0.95fr auto auto",
+                  gap: 6,
+                  alignItems: "end",
+                }}
+              >
+                <div className="field">
+                  <label>Name</label>
+                  <input
+                    className="input"
+                    data-testid={`md-${prefix}-contact-name-${idx}`}
+                    placeholder="Full name"
+                    value={contact.name}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        contacts: prev.contacts.map((c, i) => (i === idx ? { ...c, name: e.target.value } : c)),
+                      }))
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Role</label>
+                  <input
+                    className="input"
+                    placeholder="Buyer / AP / Receiving"
+                    value={contact.role}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        contacts: prev.contacts.map((c, i) => (i === idx ? { ...c, role: e.target.value } : c)),
+                      }))
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Email</label>
+                  <input
+                    className="input"
+                    placeholder="contact@company.com"
+                    value={contact.email}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        contacts: prev.contacts.map((c, i) => (i === idx ? { ...c, email: e.target.value } : c)),
+                      }))
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Phone</label>
+                  <input
+                    className="input"
+                    placeholder="555-0100"
+                    value={contact.phone}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        contacts: prev.contacts.map((c, i) => (i === idx ? { ...c, phone: e.target.value } : c)),
+                      }))
+                    }
+                  />
+                </div>
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    height: 32,
+                    fontSize: "var(--text-xs)",
+                    color: "var(--text-secondary)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={contact.is_primary}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        contacts: prev.contacts.map((c, i) =>
+                          i === idx ? { ...c, is_primary: e.target.checked } : c,
+                        ),
+                      }))
+                    }
+                  />
+                  <span>Primary</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-icon btn-ghost"
+                  title="Remove contact"
+                  aria-label={`Remove contact ${idx + 1}`}
+                  onClick={() =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      contacts: prev.contacts.filter((_, i) => i !== idx),
+                    }))
+                  }
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  const editDrawerWidth =
+    isBomKind || isRoutingKind || isCustomerKind || isOrderKind ? "lg" : "md";
+
   return (
     <>
+      {/* Shared Autocomplete Datalists */}
       <datalist id="md-catalog-item-options">
         {catalogItems.map((it) => (
           <option key={it.id} value={it.id}>
@@ -2062,33 +3579,107 @@ export function MasterDataView() {
           </option>
         ))}
       </datalist>
+      <datalist id="md-work-center-options">
+        {workCentersList.map((wc) => (
+          <option key={wc.id} value={wc.id}>
+            {wc.name}
+          </option>
+        ))}
+      </datalist>
+      <datalist id="md-vendor-options">
+        {vendorsList.map((v) => (
+          <option key={v.id} value={v.id}>
+            {v.name}
+          </option>
+        ))}
+      </datalist>
+      <datalist id="md-price-list-options">
+        {priceLists.map((pl) => (
+          <option key={pl.id} value={pl.id}>
+            {pl.name} ({pl.currency})
+          </option>
+        ))}
+      </datalist>
+      <datalist id="md-customer-tier-options">
+        <option value="standard">Standard</option>
+        <option value="preferred">Preferred</option>
+        <option value="vip">VIP / Key Account</option>
+        <option value="wholesale">Wholesale</option>
+        <option value="oem">OEM</option>
+        <option value="distributor">Distributor</option>
+      </datalist>
+      <datalist id="md-delivery-block-options">
+        <option value="01">01 — Credit Review</option>
+        <option value="02">02 — Engineering / Quality Hold</option>
+        <option value="03">03 — Customer Requested Hold</option>
+      </datalist>
+      <datalist id="md-billing-block-options">
+        <option value="01">01 — Price Check</option>
+        <option value="02">02 — Dispute / Manual Review</option>
+        <option value="03">03 — Missing PO / Tax Cert</option>
+      </datalist>
+
       <div className="view-header">
         <div>
           <h1 className="view-title">Master Data &amp; Contacts</h1>
           <p className="view-subtitle">
-            Manage customers, vendors, parts, accounts, and plant records for Company {activeCompany} with versioned edit protection.
+            {isAgFarmFocused
+              ? `Manage farm customers, vendors, accounts, and equipment records for Company ${activeCompany}.`
+              : `Manage customers, vendors, materials (MM02), BOMs (CS02), routings (CA02), and plant records for Company ${activeCompany}.`}
           </p>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          {isAgFarmFocused && (
+            <button
+              type="button"
+              className="btn"
+              data-testid="md-show-all-entities-btn"
+              onClick={() => setShowAllWorkspaces(true)}
+            >
+              Show All Workspaces
+            </button>
+          )}
+          {isItemsKind && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="md-new-item-mm02-btn"
+              onClick={() => setMm02Modal({ open: true, mode: "create", row: null })}
+            >
+              <Plus size={14} />
+              <span>New Material (MM01 / MM02)</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* 21-Entity Pill Grid */}
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-        {MASTER_ENTITY_KINDS.map((item) => {
+      {/* Profile-Aware Entity Pill Bar */}
+      <div data-testid="md-tab-bar" style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+        {visibleTabs.map((item) => {
+          const isActive = activeTab === item.slug;
           const count =
-            isLiveServerConnected && kind === item.slug
-              ? rows.length
-              : isLiveServerConnected
-                ? null
-                : (previewRowsByKind[item.slug] ?? []).length;
+            item.slug === "accounts"
+              ? isActive
+                ? accountRows.length
+                : isLiveServerConnected
+                  ? null
+                  : previewAccounts.length
+              : isLiveServerConnected && isActive
+                ? rows.length
+                : isLiveServerConnected
+                  ? null
+                  : (previewRowsByKind[item.slug as MasterEntitySlug] ?? []).length;
           return (
             <button
               key={item.slug}
               type="button"
-              className={`btn ${kind === item.slug ? "btn-primary" : ""}`}
+              data-testid={`md-tab-${item.slug}`}
+              className={`btn ${isActive ? "btn-primary" : ""}`}
               onClick={() => {
-                setKind(item.slug);
+                setActiveTab(item.slug);
                 setSelectedId(null);
                 setEditingRow(null);
+                setEditingAccount(null);
               }}
               style={{ fontSize: "var(--text-xs)" }}
             >
@@ -2103,67 +3694,265 @@ export function MasterDataView() {
         })}
       </div>
 
-      {/* Schema-Driven Create Bar (pinned to crates/master/src/types.rs) */}
-      <form className="card" onSubmit={handleCreate}>
-        <div
-          className="card-body"
-          style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}
-        >
-          <div className="field" style={{ width: 155 }}>
-            <label htmlFor="md-code">{currentSchema.codeLabel}</label>
-            <input
-              id="md-code"
-              className="input mono"
-              placeholder={currentSchema.codePlaceholder}
-              value={newCode}
-              onChange={(e) => setNewCode(e.target.value)}
-            />
+      {/* Tab-Specific Create Bar */}
+      {isAccountsTab ? (
+        <form className="card" onSubmit={handleCreateAccount} data-testid="md-accounts-create-form">
+          <div
+            className="card-body"
+            style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}
+          >
+            <div className="field" style={{ width: 110 }}>
+              <label htmlFor="md-acct-code">Account Code</label>
+              <input
+                id="md-acct-code"
+                className="input mono"
+                required
+                placeholder="5120"
+                value={newAcctCode}
+                onChange={(e) => setNewAcctCode(e.target.value)}
+              />
+            </div>
+            <div className="field" style={{ flex: 1, minWidth: 200 }}>
+              <label htmlFor="md-acct-name">Account Name</label>
+              <input
+                id="md-acct-name"
+                className="input"
+                required
+                placeholder="Custom Harvesting & Hauling"
+                value={newAcctName}
+                onChange={(e) => setNewAcctName(e.target.value)}
+              />
+            </div>
+            <div className="field" style={{ width: 135 }}>
+              <label htmlFor="md-acct-type">Type</label>
+              <select
+                id="md-acct-type"
+                className="select"
+                value={newAcctType}
+                onChange={(e) => setNewAcctType(e.target.value)}
+              >
+                {ACCOUNT_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field" style={{ width: 135 }}>
+              <label htmlFor="md-acct-role">Role (Optional)</label>
+              <input
+                id="md-acct-role"
+                className="input"
+                placeholder="e.g. bank, fuel"
+                value={newAcctRole}
+                onChange={(e) => setNewAcctRole(e.target.value)}
+              />
+            </div>
+            <div className="field" style={{ width: 190 }}>
+              <label htmlFor="md-acct-tax">Tax Line Hint</label>
+              <input
+                id="md-acct-tax"
+                className="input"
+                placeholder="e.g. Schedule F Line 15"
+                value={newAcctTaxHint}
+                onChange={(e) => setNewAcctTaxHint(e.target.value)}
+              />
+            </div>
+            <button type="submit" className="btn btn-primary" data-testid="md-accounts-add-btn">
+              <Plus size={14} />
+              <span>Save Account</span>
+            </button>
           </div>
-          <div className="field" style={{ flex: 1, minWidth: 200 }}>
-            <label htmlFor="md-name">{currentSchema.nameLabel}</label>
-            <input
-              id="md-name"
-              className="input"
-              required
-              placeholder={currentSchema.namePlaceholder}
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-            />
+        </form>
+      ) : isItemsKind ? (
+        <div className="card" data-testid="md-mm02-banner">
+          <div
+            className="card-body"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <strong style={{ fontSize: "var(--text-sm)" }}>
+                Material Master (MM01 / MM02) · Full Multi-Plant MRP 1–4 &amp; Purchasing Editor
+              </strong>
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                Configure Basic Data, lot sizing, procurement type, lead times, strategy group, consumption windows, discontinuation, and purchasing per plant without editing raw JSON. Click the pencil icon on any material row below to edit.
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setMm02Modal({ open: true, mode: "create", row: null })}
+            >
+              <SlidersHorizontal size={14} />
+              <span>Create Material (MM01)</span>
+            </button>
           </div>
-          {currentSchema.extraFields.map((field) =>
-            renderSchemaField(field, extraValues, setExtraValues, "md-create"),
-          )}
-          <button type="submit" className="btn btn-primary">
-            <Plus size={14} />
-            <span>Add Record</span>
-          </button>
-          {isOrderKind &&
-            renderOrderLinesEditor(
-              kind as "sales-orders" | "purchase-orders",
-              createOrderLines,
-              setCreateOrderLines,
-              "create",
-            )}
         </div>
-      </form>
+      ) : (
+        <form className="card" onSubmit={handleCreate}>
+          <div
+            className="card-body"
+            style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}
+          >
+            <div className="field" style={{ width: 155 }}>
+              <label htmlFor="md-code">{currentSchema.codeLabel}</label>
+              <input
+                id="md-code"
+                className="input mono"
+                placeholder={currentSchema.codePlaceholder}
+                value={newCode}
+                onChange={(e) => setNewCode(e.target.value)}
+              />
+            </div>
+            <div className="field" style={{ flex: 1, minWidth: 200 }}>
+              <label htmlFor="md-name">{currentSchema.nameLabel}</label>
+              <input
+                id="md-name"
+                className="input"
+                required
+                list={isBomKind || isRoutingKind ? "md-catalog-item-options" : undefined}
+                placeholder={currentSchema.namePlaceholder}
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+              />
+            </div>
+            {currentSchema.extraFields.map((field) =>
+              renderSchemaField(field, extraValues, setExtraValues, "md-create"),
+            )}
+            {isCustomerKind && (
+              <button
+                type="button"
+                className="btn"
+                data-testid="md-create-toggle-customer-details"
+                onClick={() => setShowCreateCustomerDetails((v) => !v)}
+              >
+                {showCreateCustomerDetails ? "Hide Addresses & Contacts" : "+ Addresses & Contacts"}
+              </button>
+            )}
+            <button type="submit" className="btn btn-primary" data-testid="md-create-submit-btn">
+              <Plus size={14} />
+              <span>Add Record</span>
+            </button>
+            {isOrderKind &&
+              renderOrderLinesEditor(
+                kind as "sales-orders" | "purchase-orders",
+                createOrderLines,
+                setCreateOrderLines,
+                "create",
+              )}
+            {isBomKind && renderBomLinesEditor(createBomLines, setCreateBomLines, "create")}
+            {isRoutingKind && renderRoutingOpsEditor(createRoutingOps, setCreateRoutingOps, "create")}
+            {isCustomerKind &&
+              showCreateCustomerDetails &&
+              renderCustomerExtraEditor(createCustomerExtra, setCreateCustomerExtra, "create")}
+          </div>
+        </form>
+      )}
 
-      {/* CAS PUT Edit Drawer */}
+      {/* Full Tabbed Material Master (MM01 / MM02) Modal */}
+      <MrpItemMasterModal
+        open={mm02Modal.open}
+        mode={mm02Modal.mode}
+        existingRow={mm02Modal.row}
+        activeCompany={activeCompany}
+        defaultPlant={defaultPlant}
+        plantsList={plantsList}
+        vendorsList={vendorsList}
+        catalogItems={catalogItems}
+        onClose={() => setMm02Modal({ open: false, mode: "create", row: null })}
+        onSubmitPayload={handleSubmitMm02}
+        pushToast={pushToast}
+      />
+
+      {/* Account Edit Drawer */}
+      <DrawerModal
+        open={Boolean(editingAccount)}
+        onClose={() => setEditingAccount(null)}
+        title={editingAccount ? `Edit Account · ${editingAccount.code}` : "Edit Account"}
+        subtitle={editingAccount ? `Company ${activeCompany} · ${editingAccount.account_type}` : undefined}
+        width="md"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setEditingAccount(null)}>
+              Cancel
+            </button>
+            <button type="submit" form="md-account-edit-form" className="btn btn-primary">
+              Save Account
+            </button>
+          </>
+        }
+      >
+        {editingAccount && (
+          <form
+            id="md-account-edit-form"
+            onSubmit={handleSaveAccountEdit}
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            <div className="field">
+              <label htmlFor="md-edit-acct-name">Account Name</label>
+              <input
+                id="md-edit-acct-name"
+                className="input"
+                required
+                value={editAcctName}
+                onChange={(e) => setEditAcctName(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="md-edit-acct-role">Account Role</label>
+              <input
+                id="md-edit-acct-role"
+                className="input"
+                placeholder="bank, ar, ap, cogs, fuel..."
+                value={editAcctRole}
+                onChange={(e) => setEditAcctRole(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="md-edit-acct-tax">Tax Line Hint</label>
+              <input
+                id="md-edit-acct-tax"
+                className="input"
+                placeholder="e.g. Schedule F Line 19"
+                value={editAcctTaxHint}
+                onChange={(e) => setEditAcctTaxHint(e.target.value)}
+              />
+            </div>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={editAcctActive}
+                onChange={(e) => setEditAcctActive(e.target.checked)}
+              />
+              <span>Account is active</span>
+            </label>
+          </form>
+        )}
+      </DrawerModal>
+
+      {/* CAS PUT Edit Drawer (Customers, BOMs CS02, Routings CA02, Orders, & All Other Entities) */}
       <DrawerModal
         open={Boolean(editingRow)}
         onClose={() => setEditingRow(null)}
-        title={editingRow ? `Edit ${currentKindMeta.label} · ${editingRow.id}` : "Edit Record"}
+        title={editingRow ? `Edit ${currentTabMeta.label} · ${editingRow.id}` : "Edit Record"}
         subtitle={
           editingRow
             ? `Version ${editingRow.version} · Company ${activeCompany}`
             : undefined
         }
-        width="md"
+        width={editDrawerWidth}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setEditingRow(null)}>
               Cancel
             </button>
-            <button type="submit" form="md-edit-form" className="btn btn-primary">
+            <button type="submit" form="md-edit-form" className="btn btn-primary" data-testid="md-edit-save-btn">
               Save Changes
             </button>
           </>
@@ -2186,24 +3975,11 @@ export function MasterDataView() {
                   className={editJsonMode ? "active" : ""}
                   onClick={() => {
                     const base = editingRow.rawData ?? {};
-                    const mergedBase = currentSchema.applyEditPayload(
+                    const merged = buildStructuredEditPayload(
                       base,
                       editName.trim() || editingRow.name,
                       editValues,
-                      defaultPlant,
                     );
-                    const merged =
-                      kind === "sales-orders" || kind === "purchase-orders"
-                        ? {
-                            ...mergedBase,
-                            lines:
-                              buildOrderLinesPayload(editOrderLines, kind).length > 0
-                                ? buildOrderLinesPayload(editOrderLines, kind)
-                                : Array.isArray(base.lines)
-                                  ? base.lines
-                                  : [],
-                          }
-                        : mergedBase;
                     setEditJsonText(JSON.stringify(merged, null, 2));
                     setEditJsonMode(true);
                   }}
@@ -2221,6 +3997,7 @@ export function MasterDataView() {
                     id="md-edit-name"
                     className="input"
                     required
+                    list={isBomKind || isRoutingKind ? "md-catalog-item-options" : undefined}
                     value={editName}
                     onChange={(e) => setEditName(e.target.value)}
                   />
@@ -2235,6 +4012,10 @@ export function MasterDataView() {
                     setEditOrderLines,
                     "edit",
                   )}
+                {isBomKind && renderBomLinesEditor(editBomLines, setEditBomLines, "edit")}
+                {isRoutingKind && renderRoutingOpsEditor(editRoutingOps, setEditRoutingOps, "edit")}
+                {isCustomerKind &&
+                  renderCustomerExtraEditor(editCustomerExtra, setEditCustomerExtra, "edit")}
               </div>
             ) : (
               <div className="field">
@@ -2253,59 +4034,101 @@ export function MasterDataView() {
         )}
       </DrawerModal>
 
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Database size={14} />
-            <span>{currentKindMeta.label}</span>
-          </h2>
-          <span className="badge badge-neutral mono">{rows.length} rows</span>
+      {/* Main Records Card */}
+      {isAccountsTab ? (
+        <div className="card" data-testid="md-accounts-table-card">
+          <div className="card-header">
+            <h2 className="card-title">
+              <BookOpen size={14} />
+              <span>Chart of Accounts</span>
+            </h2>
+            <span className="badge badge-neutral mono">{accountRows.length} accounts</span>
+          </div>
+          <DataTable
+            data={accountRows}
+            columns={accountColumns}
+            getRowId={(r) => r.code}
+            selectedId={selectedId}
+            onSelectRow={(row) => {
+              setSelectedId(row.code);
+              inspect({
+                id: row.code,
+                kind: "Master · Account",
+                area: "operations",
+                title: `${row.code} · ${row.name}`,
+                status: { label: row.is_active ? "active" : "inactive", tone: row.is_active ? "green" : "neutral" },
+                deepLink: `bomcad://${activeTenant}/operations/master/accounts/${row.code}`,
+                sections: [
+                  {
+                    title: "Account Details",
+                    items: [
+                      { label: "Account Code", value: row.code, mono: true },
+                      { label: "Account Type", value: row.account_type },
+                      { label: "Role", value: row.role || "—" },
+                      { label: "Tax Line Hint", value: row.tax_line_hint || "—" },
+                    ],
+                  },
+                ],
+              });
+            }}
+            searchPlaceholder="Filter accounts by code, name, or tax line…"
+          />
         </div>
-        <DataTable
-          data={rows}
-          columns={columns}
-          getRowId={(r) => r.id}
-          selectedId={selectedId}
-          onSelectRow={(row) => {
-            setSelectedId(row.id);
-            const rawItems = row.rawData
-              ? Object.entries(row.rawData)
-                  .filter(([, val]) => val !== null && val !== undefined && typeof val !== "object")
-                  .slice(0, 8)
-                  .map(([k, val]) => ({ label: k, value: String(val), mono: true }))
-              : [];
-            inspect({
-              id: row.id,
-              kind: `Master · ${currentKindMeta.label}`,
-              area: "operations",
-              title: row.name,
-              status: { label: row.status, tone: row.status === "archived" ? "neutral" : "green" },
-              version: row.version,
-              deepLink: `bomcad://${activeTenant}/operations/master/${kind}/${row.id}`,
-              sections: [
-                {
-                  title: "Master Record",
-                  items: [
-                    { label: "Entity Kind", value: kind, mono: true },
-                    { label: "Code", value: row.code, mono: true },
-                    { label: "Version", value: `v${row.version}`, mono: true },
-                    { label: "Details", value: row.meta },
-                  ],
-                },
-                ...(rawItems.length > 0
-                  ? [
-                      {
-                        title: "Persisted Attributes",
-                        items: rawItems,
-                      },
-                    ]
-                  : []),
-              ],
-            });
-          }}
-          searchPlaceholder={`Filter ${currentKindMeta.label.toLowerCase()}…`}
-        />
-      </div>
+      ) : (
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">
+              <Database size={14} />
+              <span>{currentTabMeta.label}</span>
+            </h2>
+            <span className="badge badge-neutral mono">{rows.length} rows</span>
+          </div>
+          <DataTable
+            data={rows}
+            columns={columns}
+            getRowId={(r) => r.id}
+            selectedId={selectedId}
+            onSelectRow={(row) => {
+              setSelectedId(row.id);
+              const rawItems = row.rawData
+                ? Object.entries(row.rawData)
+                    .filter(([, val]) => val !== null && val !== undefined && typeof val !== "object")
+                    .slice(0, 8)
+                    .map(([k, val]) => ({ label: k, value: String(val), mono: true }))
+                : [];
+              inspect({
+                id: row.id,
+                kind: `Master · ${currentTabMeta.label}`,
+                area: "operations",
+                title: row.name,
+                status: { label: row.status, tone: row.status === "archived" ? "neutral" : "green" },
+                version: row.version,
+                deepLink: `bomcad://${activeTenant}/operations/master/${kind}/${row.id}`,
+                sections: [
+                  {
+                    title: "Master Record",
+                    items: [
+                      { label: "Entity Kind", value: kind, mono: true },
+                      { label: "Code", value: row.code, mono: true },
+                      { label: "Version", value: `v${row.version}`, mono: true },
+                      { label: "Details", value: row.meta },
+                    ],
+                  },
+                  ...(rawItems.length > 0
+                    ? [
+                        {
+                          title: "Persisted Attributes",
+                          items: rawItems,
+                        },
+                      ]
+                    : []),
+                ],
+              });
+            }}
+            searchPlaceholder={`Filter ${currentTabMeta.label.toLowerCase()}…`}
+          />
+        </div>
+      )}
     </>
   );
 }

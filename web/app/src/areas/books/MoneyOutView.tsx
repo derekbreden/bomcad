@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
+  AlertTriangle,
   Ban,
+  Building2,
   CreditCard,
   Download,
   FileUp,
@@ -12,6 +14,7 @@ import {
   Receipt,
   Truck,
   UserCheck,
+  Users,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { bomcadApi } from "../../api/client";
@@ -31,6 +34,12 @@ import type {
   LandedCostRequest,
   WriteCheckV2Request,
 } from "../../types/domain";
+import {
+  CompanyTaxInfoModal,
+  defaultTaxYear,
+  TaxYearSelect,
+} from "./components/CompanyTaxInfoModal";
+import { ContactsBookPanel } from "./components/ContactsBookPanel";
 import {
   ReceiptInboxPanel,
   type StagedPreviewReceipt,
@@ -199,6 +208,7 @@ export function MoneyOutView() {
     activeTenantObj,
     activeTenantProfile,
     hanaMeta,
+    showAllWorkspaces,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -215,10 +225,20 @@ export function MoneyOutView() {
       }),
     [activeTenantProfile, isLiveServerConnected, hanaMeta.active],
   );
+  const isAgFarm = profileCfg.profile === "ag_farm";
+  const showLandedCostTab = !(isAgFarm && !showAllWorkspaces);
 
-  const [subtab, setSubtab] = useState<"bills" | "checks" | "landed" | "1099">("bills");
+  const [subtab, setSubtab] = useState<"bills" | "checks" | "vendors" | "landed" | "1099">("bills");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [stagedReceipts, setStagedReceipts] = useState<StagedPreviewReceipt[]>([]);
+  const [taxYear1099, setTaxYear1099] = useState<number>(() => defaultTaxYear());
+  const [companyTaxModalOpen, setCompanyTaxModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!showLandedCostTab && subtab === "landed") {
+      setSubtab("bills");
+    }
+  }, [showLandedCostTab, subtab]);
 
   // Transactional drawers
   const [newBillOpen, setNewBillOpen] = useState(false);
@@ -269,14 +289,26 @@ export function MoneyOutView() {
   });
 
   const summary1099Query = useQuery({
-    queryKey: ["books-1099", activeTenant],
+    queryKey: ["books-1099", activeTenant, taxYear1099],
     queryFn: () =>
       bomcadApi.booksOp<unknown>(activeTenant, "books.1099.summary", {
-        year: new Date().getFullYear(),
+        year: taxYear1099,
       }),
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const brandingQuery = useQuery({
+    queryKey: ["company-branding", activeTenant, activeTenantObj?.companies?.[0]],
+    queryFn: () => bomcadApi.getCompanyBranding(activeTenant, activeTenantObj?.companies?.[0]),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const payerEinMissing =
+    liveAuthenticated &&
+    !brandingQuery.isLoading &&
+    (!brandingQuery.data?.tax_id || brandingQuery.data.tax_id.trim().length === 0);
 
   const checksQuery = useQuery({
     queryKey: ["books-checks", activeTenant],
@@ -371,25 +403,40 @@ export function MoneyOutView() {
     }));
   }, [summary1099Query.data, liveAuthenticated]);
 
-  // Proper binary receipt upload using ArrayBuffer -> base64 (NEVER file.text() on PDFs!)
-  const handleReceiptUpload = async (file: File | null) => {
-    if (!file) return;
-    const contentBase64 = await fileToBase64(file);
+  // Proper binary receipt upload using ArrayBuffer -> base64 (supports single or multi-file batch!)
+  const handleReceiptFilesUpload = async (fileList: FileList | File[] | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    let uploadedCount = 0;
 
-    if (isLiveServerConnected) {
-      try {
-        await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
-          filename: file.name,
-          mime_type: file.type || "application/pdf",
-          content_base64: contentBase64,
-        });
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
-        ]);
+    for (const file of files) {
+      const contentBase64 = await fileToBase64(file);
+      if (isLiveServerConnected) {
+        try {
+          await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
+            filename: file.name,
+            mime_type: file.type || "application/pdf",
+            content_base64: contentBase64,
+          });
+          uploadedCount += 1;
+          setStagedReceipts((prev) => [
+            {
+              id: `RCP-${Date.now().toString().slice(-5)}-${uploadedCount}`,
+              filename: file.name,
+              mimeType: file.type || "application/pdf",
+              sizeBytes: file.size,
+              base64Prefix: contentBase64.slice(0, 24),
+            },
+            ...prev,
+          ]);
+        } catch (err) {
+          reportApiError(`Upload receipt ${file.name}`, err);
+        }
+      } else {
+        uploadedCount += 1;
         setStagedReceipts((prev) => [
           {
-            id: `RCP-${Date.now().toString().slice(-5)}`,
+            id: `RCP-${Date.now().toString().slice(-5)}-${uploadedCount}`,
             filename: file.name,
             mimeType: file.type || "application/pdf",
             sizeBytes: file.size,
@@ -397,33 +444,27 @@ export function MoneyOutView() {
           },
           ...prev,
         ]);
-        pushToast({
-          tone: "ok",
-          title: `Uploaded binary receipt ${file.name}`,
-          detail: `${(file.size / 1024).toFixed(1)} KB ingested to persistent Receipt Inbox.`,
-        });
-      } catch (err) {
-        reportApiError(`Upload receipt ${file.name}`, err);
       }
-      return;
     }
 
-    setStagedReceipts((prev) => [
-      {
-        id: `RCP-${Date.now().toString().slice(-5)}`,
-        filename: file.name,
-        mimeType: file.type || "application/pdf",
-        sizeBytes: file.size,
-        base64Prefix: contentBase64.slice(0, 24),
-      },
-      ...prev,
-    ]);
-    const sizeLabel = file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`;
-    pushToast({
-      tone: "ok",
-      title: `Uploaded receipt ${file.name}`,
-      detail: `${sizeLabel} — staged in Receipt Inbox.`,
-    });
+    if (uploadedCount > 0) {
+      if (isLiveServerConnected) {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
+        ]);
+      }
+      pushToast({
+        tone: "ok",
+        title:
+          uploadedCount === 1
+            ? `Uploaded receipt ${files[0].name}`
+            : `Uploaded ${uploadedCount} receipts to Shoebox Inbox`,
+        detail: isLiveServerConnected
+          ? "Saved locally with side-by-side preview ready for review."
+          : "Staged in Shoebox Receipt Inbox (preview mode).",
+      });
+    }
   };
 
   const selectedBillsForCheck = useMemo(
@@ -687,7 +728,7 @@ export function MoneyOutView() {
   };
 
   const handleDownload1099Iris = async (format: "csv" | "xml") => {
-    const taxYear = new Date().getFullYear();
+    const taxYear = taxYear1099;
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
@@ -853,15 +894,18 @@ export function MoneyOutView() {
             data-testid="binary-receipt-upload"
           >
             <FileUp size={13} />
-            <span>Upload Binary Receipt (PDF/JPG/PNG)</span>
+            <span>Upload Receipts (PDF/JPG/PNG)</span>
             <input
               type="file"
               accept="application/pdf,image/*"
+              multiple
               hidden
               onChange={(e) => {
-                const f = e.target.files?.[0] ?? null;
+                const files = e.target.files;
+                if (files && files.length > 0) {
+                  void handleReceiptFilesUpload(files);
+                }
                 e.currentTarget.value = "";
-                void handleReceiptUpload(f);
               }}
             />
           </label>
@@ -887,12 +931,24 @@ export function MoneyOutView() {
         </button>
         <button
           type="button"
-          className={`subtab${subtab === "landed" ? " active" : ""}`}
-          onClick={() => setSubtab("landed")}
+          className={`subtab${subtab === "vendors" ? " active" : ""}`}
+          onClick={() => setSubtab("vendors")}
+          data-testid="tab-vendors-payees"
         >
-          <Truck size={13} />
-          <span>POs & Landed Cost</span>
+          <Users size={13} />
+          <span>Vendors &amp; Payees</span>
         </button>
+        {showLandedCostTab && (
+          <button
+            type="button"
+            className={`subtab${subtab === "landed" ? " active" : ""}`}
+            onClick={() => setSubtab("landed")}
+            data-testid="tab-pos-landed-cost"
+          >
+            <Truck size={13} />
+            <span>POs & Landed Cost</span>
+          </button>
+        )}
         <button
           type="button"
           className={`subtab${subtab === "1099" ? " active" : ""}`}
@@ -905,7 +961,11 @@ export function MoneyOutView() {
 
       {subtab === "bills" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <ReceiptInboxPanel stagedPreviewReceipts={stagedReceipts} coaAccounts={coaOptions} />
+          <ReceiptInboxPanel
+            stagedPreviewReceipts={stagedReceipts}
+            coaAccounts={coaOptions}
+            onUploadFiles={handleReceiptFilesUpload}
+          />
 
           <div className="card">
             <div className="card-header">
@@ -1218,7 +1278,11 @@ export function MoneyOutView() {
         </div>
       )}
 
-      {subtab === "landed" && (
+      {subtab === "vendors" && (
+        <ContactsBookPanel kind="vendors" title="Vendors & Payees" isFarm={isAgFarm} />
+      )}
+
+      {subtab === "landed" && showLandedCostTab && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <form className="card" onSubmit={(e) => void handleApplyLandedCost(e)}>
             <div className="card-header">
@@ -1399,74 +1463,118 @@ export function MoneyOutView() {
       )}
 
       {subtab === "1099" && (
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">IRS 1099-NEC / 1099-MISC Contractors (≥ $600 Threshold)</h2>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setW9ModalOpen(true)}
-                data-testid="add-vendor-w9-btn"
-              >
-                <UserCheck size={12} />
-                <span>Vendor W-9 Profile</span>
-              </button>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {payerEinMissing && (
+            <div
+              className="banner banner-warn"
+              data-testid="iris-missing-ein-warning"
+              style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <AlertTriangle size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+                <div>
+                  <strong>Payer Federal EIN is missing</strong> — add your{" "}
+                  {isAgFarm ? "farm" : "company"} EIN and mailing address before filing IRS 1099-IRIS returns.
+                </div>
+              </div>
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={exportingIris}
-                onClick={() => void handleDownload1099Iris("csv")}
-                data-testid="download-1099-iris-csv-btn"
+                onClick={() => setCompanyTaxModalOpen(true)}
+                data-testid="iris-open-company-tax-btn"
               >
-                <Download size={12} />
-                <span>Download 1099 IRIS CSV</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={exportingIris}
-                onClick={() => void handleDownload1099Iris("xml")}
-              >
-                <Download size={12} />
-                <span>IRIS XML</span>
+                <Building2 size={13} />
+                <span>Enter {isAgFarm ? "Farm" : "Company"} Tax Info</span>
               </button>
             </div>
-          </div>
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Vendor</th>
-                  <th>Category</th>
-                  <th className="align-right">YTD Reportable</th>
-                  <th>Filing Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {vendors1099.length === 0 ? (
+          )}
+
+          <div className="card">
+            <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+              <h2 className="card-title">
+                IRS 1099-NEC / 1099-MISC Contractors ({taxYear1099} · ≥ $600 Threshold)
+              </h2>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <TaxYearSelect
+                  value={taxYear1099}
+                  onChange={setTaxYear1099}
+                  ariaLabel="1099 Tax Year"
+                  testId="tax-year-1099-select"
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setCompanyTaxModalOpen(true)}
+                  data-testid="1099-company-tax-info-btn"
+                >
+                  <Building2 size={12} />
+                  <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setW9ModalOpen(true)}
+                  data-testid="add-vendor-w9-btn"
+                >
+                  <UserCheck size={12} />
+                  <span>Vendor W-9 Profile</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={exportingIris}
+                  onClick={() => void handleDownload1099Iris("csv")}
+                  data-testid="download-1099-iris-csv-btn"
+                >
+                  <Download size={12} />
+                  <span>Download 1099 IRIS CSV</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={exportingIris}
+                  onClick={() => void handleDownload1099Iris("xml")}
+                >
+                  <Download size={12} />
+                  <span>IRIS XML</span>
+                </button>
+              </div>
+            </div>
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
                   <tr>
-                    <td
-                      colSpan={4}
-                      style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}
-                    >
-                      No reportable 1099 contractors recorded for this tax year.
-                    </td>
+                    <th>Vendor</th>
+                    <th>Category</th>
+                    <th className="align-right">YTD Reportable</th>
+                    <th>Filing Status</th>
                   </tr>
-                ) : (
-                  vendors1099.map((v) => (
-                    <tr key={v.id}>
-                      <td style={{ fontWeight: 600 }}>{v.vendor}</td>
-                      <td className="mono">{v.category}</td>
-                      <td className="align-right money">{formatMoney(v.amount)}</td>
-                      <td>
-                        <span className="badge badge-amber">{v.boxLabel}</span>
+                </thead>
+                <tbody>
+                  {vendors1099.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={4}
+                        style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}
+                      >
+                        No reportable 1099 contractors recorded for tax year {taxYear1099}.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    vendors1099.map((v) => (
+                      <tr key={v.id}>
+                        <td style={{ fontWeight: 600 }}>{v.vendor}</td>
+                        <td className="mono">{v.category}</td>
+                        <td className="align-right money">{formatMoney(v.amount)}</td>
+                        <td>
+                          <span className="badge badge-amber">{v.boxLabel}</span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -1498,6 +1606,12 @@ export function MoneyOutView() {
       />
 
       <NachaAchModal open={nachaModalOpen} onClose={() => setNachaModalOpen(false)} />
+
+      <CompanyTaxInfoModal
+        open={companyTaxModalOpen}
+        onClose={() => setCompanyTaxModalOpen(false)}
+        isFarm={isAgFarm}
+      />
     </>
   );
 }

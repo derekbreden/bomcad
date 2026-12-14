@@ -10,8 +10,10 @@ import { MoneyOutView } from "./MoneyOutView";
 import { MoneyInView } from "./MoneyInView";
 import { AssetsLoansTaxView } from "./AssetsLoansTaxView";
 import { ReportsCpaView } from "./ReportsCpaView";
-import { AgDomainQuickPanel } from "./components/InvoiceModals";
+import { AgDomainQuickPanel, CustomerDepositModal } from "./components/InvoiceModals";
 import { DisposeAssetModal } from "./components/AssetLoanFuelModals";
+import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
+import { ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import type { BusinessProfile, TenantSummary } from "../../types/domain";
 
@@ -1156,5 +1158,587 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     await waitFor(() => {
       expect(document.body.textContent).toContain("V-LANDLORD-9");
     });
+  });
+
+  it("Round 2 Track 1: ag_farm Cash default, sessionStorage QB auto-open, PcMars 2-step migration, Company Tax Info & Opening Balances", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/migrations/pcmars")) {
+        const isCommit = Boolean((parsedBody as Record<string, unknown>)?.commit);
+        return jsonResp({
+          ok: true,
+          data: {
+            source_format: "pcmars_csv",
+            company: "US01",
+            commit_requested: isCommit,
+            committed: isCommit,
+            rows_parsed: 24,
+            rows_skipped: 0,
+            accounts_mapped: 12,
+            enterprises_discovered: ["Corn", "Soybeans"],
+            physical_quantity_rows: 8,
+            transactions: 24,
+            journal_lines: 48,
+            trial_balance_debits: "88000.00",
+            trial_balance_credits: "88000.00",
+            trial_balance_variance: "0.00",
+            balanced: true,
+            tied_out_to_source: true,
+            accounts_persisted: isCommit ? 12 : 0,
+            journals_persisted: isCommit ? 24 : 0,
+            schedule_f_summary: {},
+            trial_balance_lines: [],
+            preview_entries: [],
+            warnings: [],
+            errors: [],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.company.branding")) {
+        return jsonResp({ ok: true, data: { legal_name: "Callahan Farms LLC", tax_id: "" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.company.branding.set")) {
+        return jsonResp({ ok: true, data: parsedBody });
+      }
+      if (url.pathname.endsWith("/books/op/books.opening.record")) {
+        return jsonResp({ ok: true, data: { id: "OPEN-OB-1" } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    sessionStorage.setItem("bomcad.books.openQuickBooksImport", "1");
+    renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
+
+    // Auto-opens QuickBooks / PcMars modal and clears sessionStorage flag
+    const modal = await screen.findByTestId("books-qb-import-modal");
+    expect(sessionStorage.getItem("bomcad.books.openQuickBooksImport")).toBeNull();
+    // Defaults statements query to Cash basis on ag_farm
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) =>
+            r.path.endsWith("/finance/statements") &&
+            new URLSearchParams(r.search).get("basis") === "cash",
+        ),
+      ).toBe(true);
+    });
+    // Removes "multi-state sales tax tracking" copy on ag_farm
+    expect(document.body.textContent).not.toContain("multi-state sales tax tracking");
+
+    // PcMars CSV tab dry-run -> commit
+    fireEvent.click(within(modal).getByTestId("books-import-tab-pcmars"));
+    const pcInput = within(modal).getByTestId("books-pcmars-file-input") as HTMLInputElement;
+    const pcCsv = "Date,Account,Description,Amount,Enterprise\n2026-04-01,5110,Seed Corn,-5000.00,Corn\n";
+    const pcFile = new File([pcCsv], "callahan-pcmars.csv", { type: "text/csv" });
+    Object.defineProperty(pcFile, "text", { value: async () => pcCsv });
+    fireEvent.change(pcInput, { target: { files: [pcFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("books-qb-dry-run-summary")).toHaveTextContent("$0.00 Variance");
+    });
+    fireEvent.click(screen.getByTestId("books-qb-commit-btn"));
+    await waitFor(() => {
+      expect(requests.filter((r) => r.path.endsWith("/migrations/pcmars"))).toHaveLength(2);
+    });
+    expect((requests.filter((r) => r.path.endsWith("/migrations/pcmars"))[1].body as Record<string, unknown>).commit).toBe(true);
+
+    // Close modal, test Company Tax Info modal
+    fireEvent.click(within(modal).getByRole("button", { name: /Close/i }));
+    fireEvent.click(screen.getByTestId("books-overview-tax-info-btn"));
+    const taxModal = await screen.findByTestId("company-tax-info-modal");
+    fireEvent.change(within(taxModal).getByLabelText(/Legal Name/i), { target: { value: "Callahan Farms LLC" } });
+    fireEvent.change(within(taxModal).getByLabelText(/Federal EIN/i), { target: { value: "47-9876543" } });
+    fireEvent.click(within(taxModal).getByTestId("company-tax-info-save-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.company.branding.set"))).toBe(true);
+    });
+    expect(requests.find((r) => r.path.endsWith("/books/op/books.company.branding.set"))?.body).toMatchObject({
+      legal_name: "Callahan Farms LLC",
+      tax_id: "47-9876543",
+    });
+
+    // Opening Balances modal with Balance to Equity (3000) -> books.opening.record
+    fireEvent.click(screen.getByTestId("books-overview-opening-bal-btn"));
+    const obModal = await screen.findByTestId("opening-balances-modal");
+    const amtInputs = within(obModal).getAllByLabelText(/Amount/i);
+    fireEvent.change(amtInputs[0], { target: { value: "45000.00" } });
+    fireEvent.click(within(obModal).getByTestId("opening-auto-balance-btn"));
+    fireEvent.click(within(obModal).getByTestId("opening-balances-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.opening.record"))).toBe(true);
+    });
+    expect(requests.find((r) => r.path.endsWith("/books/op/books.opening.record"))?.body).toMatchObject({
+      lines: [
+        { account: "1100", amount: "45000.00", side: "debit" },
+        { account: "3000", amount: "45000.00", side: "credit" },
+      ],
+    });
+  });
+
+  it("Round 2 Track 1: Checkbook humanized description, Quick-Entry, Void/Reverse, Load More, Paper Reconcile & COA tax_line_hint", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.accounts.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            { code: "1100", name: "Operating Checking", role: "bank", account_type: "asset", balance: "50000.00", active: true },
+            { code: "6400", name: "Fuel & Oil", role: "fuel", account_type: "expense", balance: "1200.00", active: true },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.checks.list")) {
+        return jsonResp({
+          ok: true,
+          data: { checks: [{ check_id: "CHK-ID-10", journal_entry_id: "JE-CHK-10" }] },
+        });
+      }
+      if (url.pathname.endsWith("/finance/journal")) {
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        return jsonResp({
+          ok: true,
+          data: {
+            account: "1100",
+            opening_balance: "55000.00",
+            closing_balance: "50000.00",
+            total: 2,
+            entries:
+              offset === 0
+                ? [
+                    {
+                      id: "JE-CHK-10",
+                      date: "2026-05-01",
+                      description: "V-COOP::BILL-CRO-2000",
+                      display_description: "Frontier Co-op — Spring Seed Bill",
+                      reference: "CHK #1010",
+                      is_reversed: false,
+                      total_debit: "5000.00",
+                      total_credit: "5000.00",
+                      account_delta: "-5000.00",
+                      running_balance: "50000.00",
+                      lines: [
+                        { account: "6400", account_name: "Fuel & Oil", debit: "5000.00", credit: "0.00", memo: "Fuel" },
+                        { account: "1100", account_name: "Operating Checking", debit: "0.00", credit: "5000.00", memo: "Chk" },
+                      ],
+                    },
+                  ]
+                : [
+                    {
+                      id: "JE-DEP-09",
+                      date: "2026-04-28",
+                      description: "Grain Elevator Deposit",
+                      reference: "DEP-09",
+                      is_reversed: false,
+                      total_debit: "12000.00",
+                      total_credit: "12000.00",
+                      account_delta: "12000.00",
+                      running_balance: "55000.00",
+                      lines: [
+                        { account: "1100", account_name: "Operating Checking", debit: "12000.00", credit: "0.00", memo: "Grain" },
+                        { account: "4100", account_name: "Crop Sales", debit: "0.00", credit: "12000.00", memo: "Grain" },
+                      ],
+                    },
+                  ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.reconcile.paper_status")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            account_code: "1100",
+            account_name: "Operating Checking",
+            statement_date: "2026-05-31",
+            opening_cleared_balance: "55000.00",
+            ending_balance: "50000.00",
+            cleared_entries_total: "-5000.00",
+            cleared_balance: "50000.00",
+            difference: "0.00",
+            books_balance: "50000.00",
+            cleared_entry_ids: ["JE-CHK-10"],
+            uncleared_entries: [],
+            all_entries: [
+              {
+                journal_entry_id: "JE-CHK-10",
+                date: "2026-05-01",
+                reference: "CHK #1010",
+                description: "Frontier Co-op — Spring Seed Bill",
+                amount: "-5000.00",
+                cleared: true,
+              },
+            ],
+            is_balanced: true,
+            is_completed: false,
+            status: "ready",
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.reconcile.paper_toggle")) {
+        return jsonResp({ ok: true, data: { cleared: false } });
+      }
+      if (url.pathname.endsWith("/books/op/books.reconcile.paper_complete")) {
+        return jsonResp({ ok: true, data: { is_completed: true } });
+      }
+      if (url.pathname.endsWith("/books/op/books.checks.void")) {
+        return jsonResp({ ok: true, data: { status: "voided" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.checks.write")) {
+        return jsonResp({ ok: true, data: { check_number: "1011" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.accounts.update")) {
+        return jsonResp({ ok: true, data: parsedBody });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const bankView = renderLiveView("callahan-farm", "ag_farm", <BankingReconView />);
+    await waitFor(() => {
+      expect(screen.getByTestId("checkbook-register-table")).toHaveTextContent(
+        "Frontier Co-op — Spring Seed Bill",
+      );
+    });
+    expect(screen.getByTestId("checkbook-register-table")).not.toHaveTextContent("V-COOP::BILL-CRO-2000");
+
+    // Load More fetches offset=1
+    fireEvent.click(screen.getByTestId("checkbook-load-more-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("checkbook-register-table")).toHaveTextContent("Grain Elevator Deposit");
+    });
+
+    // Inline Void calls books.checks.void for check entry
+    fireEvent.click(screen.getByTestId("checkbook-void-btn-JE-CHK-10"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.void"))).toBe(true);
+    });
+
+    // Keyboard Quick-Entry Row posts check on Enter
+    fireEvent.change(screen.getByTestId("quick-entry-payee"), { target: { value: "County Tire" } });
+    fireEvent.change(screen.getByTestId("quick-entry-payment"), { target: { value: "275.00" } });
+    fireEvent.click(screen.getByTestId("quick-entry-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(true);
+    });
+
+    // Paper Statement Reconcile tab
+    fireEvent.click(screen.getByTestId("tab-paper-reconcile"));
+    await waitFor(() => {
+      expect(screen.getByTestId("paper-recon-difference")).toHaveTextContent("$0.00");
+    });
+    fireEvent.click(screen.getByTestId("paper-recon-toggle-JE-CHK-10"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.reconcile.paper_toggle"))).toBe(true);
+    });
+    fireEvent.click(screen.getByTestId("paper-reconcile-complete-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.reconcile.paper_complete"))).toBe(true);
+    });
+    bankView.unmount();
+
+    // ReportsCpaView: ag_farm Cash default, extendedZip=true, COA inline tax_line_hint -> updateBooksAccount
+    renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByTestId("tab-chart-of-accounts"));
+    const taxSelect = await screen.findByTestId("coa-tax-line-select-6400");
+    fireEvent.change(taxSelect, { target: { value: "Schedule F Line 19" } });
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.accounts.update"))).toBe(true);
+    });
+    expect(requests.find((r) => r.path.endsWith("/books/op/books.accounts.update"))?.body).toEqual({
+      code: "6400",
+      tax_line_hint: "Schedule F Line 19",
+    });
+  });
+
+  it("Round 2 Track 1: Deposit 422 fix, Estimate -> Sales Order, ag_farm de-clutter, Herd/Loan history, Physical Enterprise P&L & Receipt Preview", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.estimates.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            estimates: [
+              {
+                estimate_id: "EST-99",
+                date: "2026-05-01",
+                valid_until: "2026-06-01",
+                customer_id: "CUST-1",
+                customer_name: "Cargill Grain",
+                total: "4500.00",
+                estimated_tax: "0.00",
+                status: "open",
+                lines: [{ part_id: "CORN-NO2", description: "No. 2 Corn", quantity: "1000", unit_price: "4.50" }],
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.assets.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            assets: [
+              {
+                asset_id: "HERD-ANGUS",
+                name: "Black Angus Cow Herd",
+                in_service_date: "2023-03-01",
+                method: "macrs_5yr",
+                cost_basis: "120000.00",
+                accumulated_depreciation: "36000.00",
+                net_book_value: "84000.00",
+                head_count: 85,
+                remaining_head_count: 71,
+                status: "active",
+                partial_disposals: [
+                  {
+                    disposal_id: "DISP-CULL-1",
+                    disposal_date: "2026-02-15",
+                    culled_head_count: 14,
+                    sale_proceeds: "19600.00",
+                    total_gain_loss: "4200.00",
+                    is_long_term_1231: true,
+                  },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.loans.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            loans: [
+              {
+                loan_id: "LOC-2026",
+                lender_name: "Heartland Ag Bank",
+                liability_account: "2310",
+                loan_kind: "line_of_credit",
+                current_principal_balance: "35000.00",
+                apr_percent: "7.25",
+                maturity_date: "2027-03-01",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.loans.payments")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              payment_id: "PMT-1",
+              loan_id: "LOC-2026",
+              date: "2026-04-15",
+              total_payment: "5250.00",
+              principal_amount: "5000.00",
+              interest_amount: "250.00",
+              remaining_principal_balance: "35000.00",
+              memo: "Spring paydown",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.loans.draws")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              draw_id: "DRW-1",
+              loan_id: "LOC-2026",
+              date: "2026-03-10",
+              amount: "40000.00",
+              resulting_principal_balance: "40000.00",
+              memo: "Seed & fertilizer draw",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/finance/dimension-pnl")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            columns: [
+              {
+                dimension_value: "corn-2026",
+                total_revenue: "44500.00",
+                total_cogs: "18000.00",
+                gross_margin: "26500.00",
+                total_operating_expenses: "4000.00",
+                net_income: "22500.00",
+                physical_qty: "10000",
+                physical_unit: "bu",
+                avg_price_per_unit: "4.45",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.receipts.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              receipt_id: "RCP-101",
+              attachment_id: "ATT-101",
+              sha256: "abcdef1234567890",
+              filename: "tractor-parts.png",
+              mime_type: "image/png",
+              status: "needs_review",
+              extracted: { suggested_category: "6320" },
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.attachments.read")) {
+        return jsonResp({
+          ok: true,
+          data: { meta: { mime_type: "image/png" }, content_base64: "iVBORw0KGgo=" },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.company.branding")) {
+        return jsonResp({ ok: true, data: { legal_name: "Callahan Farms LLC", tax_id: "" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.ag.crop_share.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              lease_id: "CSL-1",
+              landlord_id: "LL-1",
+              landlord_name: "Olson Trust",
+              field_tract: "West Quarter",
+              acres: "160",
+              operator_share_pct: "50",
+              landlord_share_pct: "50",
+              share_input_expenses: true,
+              start_date: "2026-03-01",
+              form_1099_misc_exempt: true,
+              tax_reporting_form: "Form 4835",
+              notes: "",
+            },
+          ],
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    // 1. CustomerDepositModal sends deferred_revenue_account + description on record, recognition_id + apply_to_invoice_id on recognize
+    const depView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <CustomerDepositModal open={true} onClose={() => {}} />,
+    );
+    fireEvent.change(screen.getByLabelText(/Customer Name/i), { target: { value: "Cargill" } });
+    fireEvent.click(screen.getByRole("button", { name: /Record Deposit \(Cr 2400\)/i }));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.deposits.record"))).toBe(true);
+    });
+    expect(requests.find((r) => r.path.endsWith("/books/op/books.deposits.record"))?.body).toMatchObject({
+      deferred_revenue_account: "2400",
+      description: expect.any(String),
+    });
+    depView.unmount();
+
+    // 2. QuickBooksImportModal multi-file upload uses format: "auto"
+    const qbView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <QuickBooksImportModal open={true} onClose={() => {}} />,
+    );
+    const qbInput = screen.getByTestId("books-qb-file-input") as HTMLInputElement;
+    const f1 = new File(["a,b\n1,2"], "coa.csv", { type: "text/csv" });
+    const f2 = new File(["!TRNS"], "tx.iif", { type: "text/plain" });
+    Object.defineProperty(f1, "text", { value: async () => "a,b\n1,2" });
+    Object.defineProperty(f2, "text", { value: async () => "!TRNS" });
+    fireEvent.change(qbInput, { target: { files: [f1, f2] } });
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/migrations/quickbooks"))).toBe(true);
+    });
+    expect((requests.find((r) => r.path.endsWith("/migrations/quickbooks"))?.body as Record<string, unknown>).format).toBe("auto");
+    qbView.unmount();
+
+    // 3. MoneyInView: Estimate -> Sales Order + Farm Registers Crop-Share 1099-MISC exempt badge
+    const miView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <MoneyInView offlineSync={makeMockOfflineSync()} />,
+    );
+    const convertSoBtn = await screen.findByTestId("convert-est-so-EST-99");
+    fireEvent.click(convertSoBtn);
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/master/sales-orders") && r.method === "POST")).toBe(true);
+    });
+    fireEvent.click(screen.getByTestId("tab-farm-registers"));
+    fireEvent.click(screen.getByTestId("farm-tab-crop-share"));
+    await waitFor(() => {
+      expect(screen.getByTestId("crop-share-exempt-badge-CSL-1")).toHaveTextContent("1099-MISC Exempt");
+    });
+    miView.unmount();
+
+    // 4. MoneyOutView on ag_farm hides POs & Landed Cost and warns when payer EIN is missing on 1099 tab
+    const moView = renderLiveView("callahan-farm", "ag_farm", <MoneyOutView />);
+    expect(screen.queryByTestId("tab-pos-landed-cost")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /1099-NEC Summary/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("iris-missing-ein-warning")).toBeInTheDocument();
+    });
+    moView.unmount();
+
+    // 5. AssetsLoansTaxView on ag_farm hides 50-state Nexus, displays 71 / 85 head + cull history + loan history
+    const alView = renderLiveView("callahan-farm", "ag_farm", <AssetsLoansTaxView />);
+    expect(screen.queryByTestId("sales-tax-nexus-card")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("asset-head-count-HERD-ANGUS")).toHaveTextContent("71 / 85 head");
+    });
+    fireEvent.click(screen.getByTestId("asset-cull-history-btn-HERD-ANGUS"));
+    expect(screen.getByTestId("asset-cull-history-HERD-ANGUS")).toHaveTextContent("14 head");
+    fireEvent.click(screen.getByTestId("loan-history-btn-LOC-2026"));
+    await waitFor(() => {
+      expect(screen.getByTestId("loan-history-panel-LOC-2026")).toHaveTextContent("$5,250.00");
+      expect(screen.getByTestId("loan-history-panel-LOC-2026")).toHaveTextContent("Seed & fertilizer draw");
+    });
+    alView.unmount();
+
+    // 6. ReportsCpaView By Enterprise displays physical_qty, physical_unit & avg_price_per_unit
+    const repView = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByRole("tab", { name: /By Enterprise/i }));
+    await waitFor(() => {
+      const panel = screen.getByTestId("dimension-pnl-statement");
+      expect(panel).toHaveTextContent("10,000 bu");
+      expect(panel).toHaveTextContent("$4.45/bu");
+    });
+    repView.unmount();
+
+    // 7. ReceiptInboxPanel loads books.attachments.read side-by-side preview + Enterprise/Field label + honest OCR badge
+    renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <ReceiptInboxPanel stagedPreviewReceipts={[]} coaAccounts={[]} />,
+    );
+    const approveBtn = await screen.findByTestId("approve-receipt-btn-RCP-101");
+    fireEvent.click(approveBtn);
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.attachments.read"))).toBe(true);
+    });
+    expect(screen.getByTestId("receipt-preview-pane")).toBeInTheDocument();
+    expect(screen.getByTestId("receipt-ocr-status")).toHaveTextContent("Manual entry ready (local OCR optional)");
+    expect(screen.getByLabelText(/Enterprise \/ Field/i)).toBeInTheDocument();
   });
 });

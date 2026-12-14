@@ -107,16 +107,19 @@ test.describe("Marcus MRP — Planning (MD04/MD07/CM25/What-If), Pending Review,
     await page.locator("tr", { hasText: "PO-4418" }).click();
     await expect(page.getByTestId("inspector-record-id")).toHaveText("PO-4418");
 
-    // 4. Honest ⌘K Command Palette (zero ghost SAP T-codes, navigates to real destination)
+    // 4. Honest ⌘K Command Palette (verified SAP T-code shortcuts + clean miss for unknown codes)
     await page.keyboard.press("Meta+k");
     const cmdDialog = page.getByRole("dialog", { name: "Command Palette" });
     await expect(cmdDialog).toBeVisible();
 
     const cmdInput = cmdDialog.locator("input[type='text']");
     await cmdInput.fill("VA01");
-    await expect(cmdDialog).toContainText("No matching views or records.");
+    await expect(cmdDialog.locator(".cmd-item").first()).toContainText("Sales Orders");
 
-    await cmdInput.fill("MM01");
+    await cmdInput.fill("MD04");
+    await expect(cmdDialog.locator(".cmd-item").first()).toContainText("MRP Supply & Demand");
+
+    await cmdInput.fill("ZZ999");
     await expect(cmdDialog).toContainText("No matching views or records.");
 
     await cmdInput.fill("Parts & Inventory");

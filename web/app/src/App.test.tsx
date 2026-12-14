@@ -603,13 +603,14 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.queryByTestId("sidebar-hana-mandt")).not.toBeInTheDocument();
     expect(screen.queryByTestId("hana-finance-tab")).not.toBeInTheDocument();
 
-    // Calm Books-first sidebar hides empty Engineering tab on live ag_farm until expanded
+    // Calm Books-first sidebar hides both Engineering and Operations tabs on live ag_farm until expanded
     expect(screen.queryByRole("tab", { name: /Engineering/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Operations/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Books/i })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /Operations/i })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("sidebar-show-eng-ops-link"));
     expect(screen.getByRole("tab", { name: /Engineering/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Operations/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Books/i })).toBeInTheDocument();
 
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     expect(within(booksNav).getByText("Equipment, Loans & Tax")).toBeInTheDocument();

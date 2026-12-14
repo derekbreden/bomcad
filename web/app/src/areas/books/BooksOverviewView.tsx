@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
+  Building2,
   CheckCircle2,
   Download,
   FileBarChart2,
@@ -29,6 +30,7 @@ import {
 } from "../../lib/format";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
+import { CompanyTaxInfoModal, OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
 
 interface BooksOverviewViewProps {
@@ -51,12 +53,32 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
 
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [qbImportOpen, setQbImportOpen] = useState(false);
+  const [taxInfoOpen, setTaxInfoOpen] = useState(false);
+  const [openingBalOpen, setOpeningBalOpen] = useState(false);
 
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
   const profileConfig = getProfileConfig(activeTenantObj?.business_profile, {
     isLive: isLiveServerConnected,
     hasHanaSandbox: Boolean(activeTenantObj?.has_hana_sandbox),
   });
+  const isAgFarm = profileConfig.profile === "ag_farm";
+
+  const [basis, setBasis] = useState<"cash" | "accrual">(() => (isAgFarm ? "cash" : "accrual"));
+
+  useEffect(() => {
+    setBasis(isAgFarm ? "cash" : "accrual");
+  }, [activeTenant, isAgFarm]);
+
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem("bomcad.books.openQuickBooksImport") === "1") {
+        sessionStorage.removeItem("bomcad.books.openQuickBooksImport");
+        setQbImportOpen(true);
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
 
   const overviewQuery = useQuery({
     queryKey: ["overview", activeTenant, "books"],
@@ -66,10 +88,10 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   });
 
   const statementsQuery = useQuery({
-    queryKey: ["books-overview-statements", activeTenant],
+    queryKey: ["books-overview-statements", activeTenant, basis],
     queryFn: () =>
       bomcadApi.getStatements(activeTenant, {
-        basis: "accrual",
+        basis,
         from: yearStartIsoDate(),
         to: todayIsoDate(),
       }),
@@ -101,15 +123,15 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   );
   const demoCc = parseDecimal(DEMO_ACCOUNT_LINES.find((a) => a.code === "2050")?.accrual ?? "0");
   const demoRev = DEMO_ACCOUNT_LINES.filter((a) => a.section === "revenue").reduce(
-    (s, a) => s + parseDecimal(a.accrual),
+    (s, a) => s + parseDecimal(basis === "cash" ? a.cash : a.accrual),
     0,
   );
   const demoCogs = DEMO_ACCOUNT_LINES.filter((a) => a.section === "cogs").reduce(
-    (s, a) => s + parseDecimal(a.accrual),
+    (s, a) => s + parseDecimal(basis === "cash" ? a.cash : a.accrual),
     0,
   );
   const demoOpex = DEMO_ACCOUNT_LINES.filter((a) => a.section === "opex").reduce(
-    (s, a) => s + parseDecimal(a.accrual),
+    (s, a) => s + parseDecimal(basis === "cash" ? a.cash : a.accrual),
     0,
   );
 
@@ -163,9 +185,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     : demoOpex;
   const netIncome = isLiveServerConnected
     ? parseDecimal(
-        (liveBooks.ytd_net_income ??
+        (liveIs.net_income ??
+          liveBooks.ytd_net_income ??
           liveOverview?.net_income ??
-          liveIs.net_income ??
           "0") as string | number,
       )
     : demoRev - demoCogs - demoOpex;
@@ -274,6 +296,42 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           </p>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          <div className="segmented" role="group" aria-label="Accounting basis">
+            <button
+              type="button"
+              className={basis === "cash" ? "active" : ""}
+              onClick={() => setBasis("cash")}
+              data-testid="books-overview-basis-cash"
+            >
+              Cash
+            </button>
+            <button
+              type="button"
+              className={basis === "accrual" ? "active" : ""}
+              onClick={() => setBasis("accrual")}
+              data-testid="books-overview-basis-accrual"
+            >
+              Accrual
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setTaxInfoOpen(true)}
+            data-testid="books-overview-tax-info-btn"
+          >
+            <Building2 size={13} />
+            <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setOpeningBalOpen(true)}
+            data-testid="books-overview-opening-bal-btn"
+          >
+            <Scale size={13} />
+            <span>Opening Balances</span>
+          </button>
           <button
             type="button"
             className="btn"
@@ -291,7 +349,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
             data-testid="books-overview-qb-import-btn"
           >
             <FileSpreadsheet size={13} />
-            <span>Import from QuickBooks</span>
+            <span>{isAgFarm ? "Import QuickBooks / PcMars" : "Import from QuickBooks"}</span>
           </button>
           <button type="button" className="btn btn-primary" onClick={() => navigate("books.reports")}>
             <FileBarChart2 size={13} />
@@ -359,9 +417,13 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
             </div>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button type="button" className="btn" onClick={() => setOpeningBalOpen(true)}>
+              <Scale size={13} />
+              <span>Enter Opening Balances</span>
+            </button>
             <button type="button" className="btn" onClick={() => setQbImportOpen(true)}>
               <FileSpreadsheet size={13} />
-              <span>Import from QuickBooks</span>
+              <span>Import from QuickBooks or PcMars</span>
             </button>
             <button type="button" className="btn" onClick={() => navigate("books.banking")}>
               <Landmark size={13} />
@@ -415,7 +477,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
             <span className="kpi-sub">{openBills} open bills · CC {formatMoney(cc)}</span>
           </div>
           <div className="kpi-card" onClick={() => navigate("books.reports")}>
-            <span className="kpi-label">YTD Net Income (Accrual)</span>
+            <span className="kpi-label">
+              YTD Net Income ({basis === "cash" ? "Cash" : "Accrual"})
+            </span>
             <span className={`kpi-value ${netIncome >= 0 ? "money-pos" : "money-neg"}`}>
               {formatMoney(netIncome)}
             </span>
@@ -444,7 +508,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           className="card-body"
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+            gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
             gap: 10,
           }}
         >
@@ -457,15 +521,25 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               justifyContent: "flex-start",
               alignItems: "flex-start",
               textAlign: "left",
+              whiteSpace: "normal",
               gap: 10,
             }}
             onClick={() => navigate("books.banking")}
             data-testid="books-quick-checkbook"
           >
             <BookOpen size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div>
+            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
               <div style={{ fontWeight: 600 }}>Checkbook Register</div>
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
+              <div
+                style={{
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
+                  fontWeight: 400,
+                  whiteSpace: "normal",
+                  lineHeight: 1.35,
+                  marginTop: 2,
+                }}
+              >
                 Running balance, checks, deposits &amp; transfers
               </div>
             </div>
@@ -479,15 +553,25 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               justifyContent: "flex-start",
               alignItems: "flex-start",
               textAlign: "left",
+              whiteSpace: "normal",
               gap: 10,
             }}
             onClick={openChartOfAccounts}
             data-testid="books-quick-coa"
           >
             <ListTree size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div>
+            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
               <div style={{ fontWeight: 600 }}>Chart of Accounts</div>
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
+              <div
+                style={{
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
+                  fontWeight: 400,
+                  whiteSpace: "normal",
+                  lineHeight: 1.35,
+                  marginTop: 2,
+                }}
+              >
                 Manage categories, balances &amp; account registers
               </div>
             </div>
@@ -501,16 +585,30 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               justifyContent: "flex-start",
               alignItems: "flex-start",
               textAlign: "left",
+              whiteSpace: "normal",
               gap: 10,
             }}
             onClick={() => navigate("books.money-in")}
             data-testid="books-quick-invoice"
           >
             <ArrowDownLeft size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <div style={{ fontWeight: 600 }}>Send Invoice</div>
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
-                Bill customers, record payments &amp; receipts
+            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
+              <div style={{ fontWeight: 600 }}>
+                {isAgFarm ? "Grain Sales & Invoices" : "Send Invoice"}
+              </div>
+              <div
+                style={{
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
+                  fontWeight: 400,
+                  whiteSpace: "normal",
+                  lineHeight: 1.35,
+                  marginTop: 2,
+                }}
+              >
+                {isAgFarm
+                  ? "Scale tickets, grain contracts, invoices & payments"
+                  : "Bill customers, record payments & receipts"}
               </div>
             </div>
           </button>
@@ -523,15 +621,25 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               justifyContent: "flex-start",
               alignItems: "flex-start",
               textAlign: "left",
+              whiteSpace: "normal",
               gap: 10,
             }}
             onClick={() => navigate("books.money-out")}
             data-testid="books-quick-bill-check"
           >
             <Receipt size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div>
+            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
               <div style={{ fontWeight: 600 }}>Enter Bill / Write Check</div>
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 400 }}>
+              <div
+                style={{
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
+                  fontWeight: 400,
+                  whiteSpace: "normal",
+                  lineHeight: 1.35,
+                  marginTop: 2,
+                }}
+              >
                 Record supplier bills, pay checks &amp; track 1099s
               </div>
             </div>
@@ -579,7 +687,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           </div>
           <div className="card-body">
             <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              Equipment depreciation, loans &amp; lines of credit, payroll tax liabilities, and multi-state sales tax tracking.
+              {isAgFarm
+                ? "Machinery & breeding livestock depreciation, farm loans & operating LOC, Form 4136 off-road fuel tax credit, and Form 943 ag payroll."
+                : "Equipment depreciation, loans & lines of credit, payroll tax liabilities, and multi-state sales tax tracking."}
             </p>
             <button type="button" className="btn" onClick={() => navigate("books.assets-tax")}>
               <ArrowUpRight size={13} />
@@ -592,6 +702,17 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
       <QuickBooksImportModal
         open={qbImportOpen}
         onClose={() => setQbImportOpen(false)}
+      />
+
+      <CompanyTaxInfoModal
+        open={taxInfoOpen}
+        onClose={() => setTaxInfoOpen(false)}
+        isFarm={isAgFarm}
+      />
+
+      <OpeningBalancesModal
+        open={openingBalOpen}
+        onClose={() => setOpeningBalOpen(false)}
       />
     </>
   );
