@@ -17,22 +17,28 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_books::{
     InvoiceLineTraceMeta, InvoiceRenderOptions, PaperReconcileHistoryRequest,
     PaperReconcileStatusRequest, ReconcileStatusRequest, build_voucher_check_doc,
     company_branding_from_workspace, is_live_payment_url, list_accounts, list_checks,
-    list_statement_lines, paper_reconcile_history, paper_reconcile_status, reconciliation_status,
-    render_domestic_invoice_pdf_with_options,
+    list_receipts, list_statement_lines, list_vendor_bills, paper_reconcile_history,
+    paper_reconcile_status, reconciliation_status, render_domestic_invoice_pdf_with_options,
 };
 use bomcad_docs_pdf::{
     Align, As9102Characteristic, As9102FaiDoc, As9102Form1, As9102Form2, As9102MaterialRecord,
-    As9102SpecialProcessRecord, AsBuiltComponentLot, BadgeStyle, BankReconPdfDoc, CellContent,
-    CertificateOfConformanceData, CommercialInvoiceData, DocumentMeta, PackingSlipData, PageSize,
-    PartDimensionsMm, PartyAddress, PdfDocument, PurchaseOrderDocContext, QaSignOff, QuotePdfDoc,
-    ReconLineItem, TableColumn, TableRow, TravelerContext, VoucherCheckDoc, merge_pdf_bytes,
-    render_as9102_fai_pdf, render_bank_recon_pdf, render_coc_pdf, render_commercial_invoice_pdf,
-    render_packing_slip_pdf, render_purchase_order_pdf, render_quote_pdf,
-    render_shop_floor_traveler_pdf, render_voucher_check_pdf, validate_coc_doc,
+    As9102SpecialProcessRecord, AsBuiltComponentLot, BadgeStyle, BankReconPdfDoc,
+    Capa8dReportPdfDoc, CellContent, CertificateOfConformanceData, CommercialInvoiceData,
+    DocumentMeta, EcoApprovalSignoff, EcoBomDeltaLine, EcoChecklistEntry, EcoImpactSummary,
+    EcoReleasePacketDoc, EcoRoutingDeltaLine, NcrReportPdfDoc, PackingSlipData, PageSize,
+    PartDimensionsMm, PartyAddress, PdfDocument, PoLineExtraMeta, PurchaseOrderDocContext,
+    QaSignOff, QuotePdfDoc, ReconLineItem, SalesOrderAckDoc, SalesOrderAckLine, TableColumn,
+    TableRow, TravelerContext, VoucherCheckDoc, VoucherCheckRenderOptions, merge_pdf_bytes,
+    render_as9102_fai_pdf, render_bank_recon_pdf, render_capa_8d_pdf, render_coc_pdf,
+    render_commercial_invoice_pdf, render_eco_release_packet_pdf, render_ncr_report_pdf,
+    render_packing_slip_pdf, render_purchase_order_pdf_with_meta, render_quote_pdf,
+    render_sales_order_ack_pdf, render_shop_floor_traveler_pdf, render_voucher_check_batch_pdf,
+    render_voucher_check_pdf_with_options, validate_coc_doc,
 };
 use bomcad_erp_core::{
     AccountType, CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, LotId, PartId,
@@ -40,9 +46,9 @@ use bomcad_erp_core::{
 };
 use bomcad_ledger::{RemnantLedger, StockEventPayload, StockLedger};
 use bomcad_master::{
-    BomRecord, CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord,
-    PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord, SalesOrderRecord, VendorRecord,
-    WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
+    BomRecord, CompanyRecord, CustomerRecord, EcoRecord, ItemRecord, ListQuery, MasterStore,
+    PlantRecord, PostalAddress, PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord,
+    SalesOrderRecord, VendorRecord, WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::{
@@ -50,8 +56,10 @@ use bomcad_ops::{
     WorkOrderId, WorkOrderStatus,
 };
 use bomcad_platform_db::{DrawingBalloonRow, TenantDb, TenantFileRow};
-use bomcad_procure::{PoLine, PoStatus, PurchaseOrder};
-use bomcad_quality::{Characteristic, InspectionPlanId, InspectionRecord, QualityEngine};
+use bomcad_procure::{PoLine, PoStatus, PurchaseOrder, SourcingCatalog};
+use bomcad_quality::{
+    CapaId, Characteristic, InspectionPlanId, InspectionRecord, NcrId, QualityEngine,
+};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -330,9 +338,12 @@ pub async fn post_docs_quote(
 
 /// `POST /api/v2/tenants/{tenant}/docs/check`
 ///
-/// Streams a 3-part US Letter laser voucher check `application/pdf` via [`render_voucher_check_pdf`].
-/// Pass `{ "check_id": "..." }` to hydrate directly from the tenant's Books check register, OR
-/// supply a full [`VoucherCheckDoc`] JSON payload.
+/// Streams a 3-part US Letter laser voucher check `application/pdf` via
+/// [`render_voucher_check_pdf_with_options`]. Pass `{ "check_id": "..." }` to hydrate directly
+/// from the tenant's Books check register, OR supply a full [`VoucherCheckDoc`] JSON payload.
+/// Supports Pre-Printed Check Stock Mode (`preprinted_stock: true` / `draw_form_guides: false`),
+/// printer alignment offsets (`offset_x_mm`, `offset_y_mm`), `bank_address_lines`, and GL
+/// `account_names` enrichment on the Company File Copy stub.
 pub async fn post_docs_check(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -351,6 +362,31 @@ pub async fn post_docs_check(
     let company = resolve_company_code(&db, &principal, req_co.as_deref())?;
     enforce_tenant_read(&principal, &company)?;
 
+    let preprinted_opt = payload
+        .get("preprinted_stock")
+        .and_then(Value::as_bool);
+    let draw_guides_opt = payload
+        .get("draw_form_guides")
+        .and_then(Value::as_bool);
+    let mut opts = VoucherCheckRenderOptions {
+        offset_x_mm: payload
+            .get("offset_x_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        offset_y_mm: payload
+            .get("offset_y_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        bank_address_lines: payload
+            .get("bank_address_lines")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .unwrap_or_default(),
+        account_names: payload
+            .get("account_names")
+            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+            .unwrap_or_default(),
+    };
+
     if let Some(check_id) = payload
         .get("check_id")
         .and_then(Value::as_str)
@@ -366,19 +402,167 @@ pub async fn post_docs_check(
         } else if doc.branding.legal_name.trim().is_empty() {
             doc.branding = company_branding_from_master(&db, &company)?;
         }
-        let bytes = render_voucher_check_pdf(&doc).map_err(|e| {
+        if let Some(preprinted) = preprinted_opt {
+            doc.draw_form_guides = !preprinted;
+        }
+        if let Some(draw_guides) = draw_guides_opt {
+            doc.draw_form_guides = draw_guides;
+        }
+        enrich_voucher_check_account_names(&ws, doc.date, &mut opts.account_names);
+        let bytes = render_voucher_check_pdf_with_options(&doc, &opts).map_err(|e| {
             ApiV2Err::validation(format!("voucher check PDF rendering failed: {e}"))
         })?;
         return pdf_response(bytes, &format!("check-{}", doc.check_number));
     }
 
     inject_default_branding(&mut payload, &db, &company)?;
-    let doc: VoucherCheckDoc = serde_json::from_value(payload)
+    let mut doc: VoucherCheckDoc = serde_json::from_value(payload)
         .map_err(|e| ApiV2Err::validation(format!("invalid VoucherCheckDoc payload: {e}")))?;
+    if let Some(preprinted) = preprinted_opt {
+        doc.draw_form_guides = !preprinted;
+    }
+    if let Some(draw_guides) = draw_guides_opt {
+        doc.draw_form_guides = draw_guides;
+    }
+    if let Ok(ws) = open_synced_books_workspace(&state, &tenant, &db, &company) {
+        enrich_voucher_check_account_names(&ws, doc.date, &mut opts.account_names);
+    }
 
-    let bytes = render_voucher_check_pdf(&doc)
+    let bytes = render_voucher_check_pdf_with_options(&doc, &opts)
         .map_err(|e| ApiV2Err::validation(format!("voucher check PDF rendering failed: {e}")))?;
     pdf_response(bytes, &format!("check-{}", doc.check_number))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchVoucherCheckPdfRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub check_ids: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<VoucherCheckDoc>,
+    #[serde(default)]
+    pub branding: Option<CompanyBranding>,
+    #[serde(default)]
+    pub preprinted_stock: Option<bool>,
+    #[serde(default)]
+    pub draw_form_guides: Option<bool>,
+    #[serde(default)]
+    pub offset_x_mm: f64,
+    #[serde(default)]
+    pub offset_y_mm: f64,
+    #[serde(default)]
+    pub bank_address_lines: Vec<String>,
+    #[serde(default)]
+    pub account_names: BTreeMap<String, String>,
+}
+
+fn enrich_voucher_check_account_names(
+    ws: &bomcad_books::BooksWorkspace,
+    as_of: NaiveDate,
+    account_names: &mut BTreeMap<String, String>,
+) {
+    if let Ok(accounts) = list_accounts(ws, as_of) {
+        for acct in accounts {
+            account_names
+                .entry(acct.code.as_str().to_string())
+                .or_insert(acct.name);
+        }
+    }
+}
+
+/// `POST /api/v2/tenants/{tenant}/docs/checks/batch`
+///
+/// Renders multiple 3-part US Letter laser voucher checks (by `check_ids` hydrated from Books
+/// and/or inline `checks`) into a single multi-page batch PDF via [`render_voucher_check_batch_pdf`].
+pub async fn post_docs_checks_batch(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: BatchVoucherCheckPdfRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    if req.check_ids.is_empty() && req.checks.is_empty() {
+        return Err(ApiV2Err::validation(
+            "provide at least one check_id or inline check in batch check print request",
+        ));
+    }
+
+    let default_branding = req
+        .branding
+        .clone()
+        .unwrap_or(company_branding_from_master(&db, &company)?);
+    let mut opts = VoucherCheckRenderOptions {
+        offset_x_mm: req.offset_x_mm,
+        offset_y_mm: req.offset_y_mm,
+        bank_address_lines: req.bank_address_lines,
+        account_names: req.account_names,
+    };
+
+    let mut docs: Vec<VoucherCheckDoc> = Vec::with_capacity(req.check_ids.len() + req.checks.len());
+    let ws_opt = if !req.check_ids.is_empty() {
+        Some(open_synced_books_workspace(&state, &tenant, &db, &company)?)
+    } else {
+        open_synced_books_workspace(&state, &tenant, &db, &company).ok()
+    };
+
+    if let Some(ref ws) = ws_opt {
+        for raw_id in &req.check_ids {
+            let cid = raw_id.trim();
+            if cid.is_empty() {
+                continue;
+            }
+            let mut doc = build_voucher_check_doc(ws, cid).map_err(map_erp_err_v2)?;
+            if req.branding.is_some() || doc.branding.legal_name.trim().is_empty() {
+                doc.branding = default_branding.clone();
+            }
+            docs.push(doc);
+        }
+    }
+
+    for mut inline_doc in req.checks {
+        if req.branding.is_some() || inline_doc.branding.legal_name.trim().is_empty() {
+            inline_doc.branding = default_branding.clone();
+        }
+        docs.push(inline_doc);
+    }
+
+    if docs.is_empty() {
+        return Err(ApiV2Err::validation("no valid checks found to render"));
+    }
+
+    for doc in &mut docs {
+        if let Some(preprinted) = req.preprinted_stock {
+            doc.draw_form_guides = !preprinted;
+        }
+        if let Some(draw_guides) = req.draw_form_guides {
+            doc.draw_form_guides = draw_guides;
+        }
+    }
+    if let Some(ref ws) = ws_opt {
+        let as_of = docs
+            .iter()
+            .map(|d| d.date)
+            .max()
+            .unwrap_or_else(|| Utc::now().date_naive());
+        enrich_voucher_check_account_names(ws, as_of, &mut opts.account_names);
+    }
+
+    let batch_pairs: Vec<(VoucherCheckDoc, VoucherCheckRenderOptions)> = docs
+        .into_iter()
+        .map(|doc| (doc, opts.clone()))
+        .collect();
+    let count = batch_pairs.len();
+    let bytes = render_voucher_check_batch_pdf(&batch_pairs)
+        .map_err(|e| ApiV2Err::validation(format!("batch voucher check PDF rendering failed: {e}")))?;
+    pdf_response(bytes, &format!("checks-batch-{count}"))
 }
 
 /// `POST /api/v2/tenants/{tenant}/docs/fai`
@@ -1347,6 +1531,114 @@ pub struct HydratedPdfQuery {
     internal_draft_preview: bool,
     #[serde(default)]
     include_drawings: bool,
+    #[serde(default)]
+    preprinted_stock: Option<bool>,
+    #[serde(default)]
+    draw_form_guides: Option<bool>,
+    #[serde(default)]
+    offset_x_mm: Option<f64>,
+    #[serde(default)]
+    offset_y_mm: Option<f64>,
+}
+
+fn is_placeholder_owner(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    norm.is_empty()
+        || norm == "local-owner"
+        || norm == "local_owner"
+        || norm == "local owner"
+        || norm == "system"
+        || norm.starts_with("local-owner@")
+        || norm == "owner@local.bomcad"
+}
+
+fn resolve_department_display_name(
+    principal: &AuthenticatedPrincipal,
+    department: &str,
+) -> String {
+    if !is_placeholder_owner(&principal.display_name) {
+        return principal.display_name.trim().to_string();
+    }
+    if !is_placeholder_owner(&principal.email) {
+        return principal.email.trim().to_string();
+    }
+    department.to_string()
+}
+
+fn resolve_buyer_display_name(
+    principal: &AuthenticatedPrincipal,
+    _branding: &CompanyBranding,
+) -> String {
+    resolve_department_display_name(principal, "Purchasing Department")
+}
+
+fn resolve_buyer_contact_attention(
+    principal: &AuthenticatedPrincipal,
+    branding: &CompanyBranding,
+) -> String {
+    let name = resolve_buyer_display_name(principal, branding);
+    let mut extras = Vec::new();
+    let email = if !is_placeholder_owner(&principal.email) && principal.email.contains('@') {
+        Some(principal.email.trim())
+    } else if !branding.email.trim().is_empty() {
+        Some(branding.email.trim())
+    } else {
+        None
+    };
+    if let Some(e) = email
+        && !name.eq_ignore_ascii_case(e)
+    {
+        extras.push(e.to_string());
+    }
+    if !branding.phone.trim().is_empty() {
+        extras.push(branding.phone.trim().to_string());
+    }
+    if extras.is_empty() {
+        name
+    } else {
+        format!("{name} ({})", extras.join(" · "))
+    }
+}
+
+fn party_from_postal_address(
+    name: String,
+    attention: Option<String>,
+    addr: Option<&PostalAddress>,
+    email: Option<String>,
+    phone: Option<String>,
+    tax_id: Option<String>,
+) -> PartyAddress {
+    let street = addr.map(|a| a.street.trim().to_string()).unwrap_or_default();
+    let street_full = match addr.and_then(|a| a.street2.as_deref()).map(str::trim) {
+        Some(s2) if !s2.is_empty() && !street.is_empty() => format!("{street}, {s2}"),
+        Some(s2) if !s2.is_empty() => s2.to_string(),
+        _ => street,
+    };
+    let city = addr.map(|a| a.city.trim().to_string()).unwrap_or_default();
+    let state = addr.map(|a| a.state.trim().to_string()).unwrap_or_default();
+    let postal_code = addr
+        .map(|a| a.postal_code.trim().to_string())
+        .unwrap_or_default();
+    let has_loc = !city.is_empty() || !state.is_empty() || !postal_code.is_empty();
+    let country_iso2 = if has_loc {
+        addr.map(|a| a.country_iso2.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "US".to_string())
+    } else {
+        String::new()
+    };
+    PartyAddress {
+        name,
+        attention,
+        street: street_full,
+        city,
+        state,
+        postal_code,
+        country_iso2,
+        tax_id,
+        email,
+        phone,
+    }
 }
 
 struct HydratedWorkOrderContext {
@@ -2529,6 +2821,10 @@ pub struct StandalonePoLineInput {
     pub vendor_confirmed_date: Option<String>,
     #[serde(default)]
     pub require_mtr_cert: bool,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub vendor_part_number: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2648,12 +2944,12 @@ fn enrich_po_line_description(
     vendor_confirmed_date: Option<NaiveDate>,
     require_mtr_cert: bool,
 ) -> String {
-    let cat_label = match item_category.trim().to_ascii_lowercase().as_str() {
-        "non_stock" | "non-stock" | "nonstock" => "Non-Stock",
-        "service" => "Service",
-        _ => "Stock",
-    };
-    let mut tags = vec![format!("[{cat_label}]")];
+    let mut tags = Vec::new();
+    match item_category.trim().to_ascii_lowercase().as_str() {
+        "non_stock" | "non-stock" | "nonstock" => tags.push("[Non-Stock]".to_string()),
+        "service" => tags.push("[Service]".to_string()),
+        _ => {}
+    }
     if let Some(conf) = vendor_confirmed_date {
         tags.push(format!("Confirmed: {conf}"));
     }
@@ -2669,7 +2965,18 @@ fn enrich_po_line_description(
     if require_mtr_cert {
         tags.push("MTR Required".to_string());
     }
-    format!("{} {}", base_desc.trim(), tags.join(" · "))
+    let clean_base = base_desc
+        .trim()
+        .replace("[Stock] · ", "")
+        .replace(" · [Stock]", "")
+        .replace("[Stock] ", "")
+        .replace(" [Stock]", "")
+        .replace("[Stock]", "");
+    if tags.is_empty() {
+        clean_base.trim().to_string()
+    } else {
+        format!("{} · {}", clean_base.trim(), tags.join(" · "))
+    }
 }
 
 fn load_vendor_party(
@@ -2820,7 +3127,15 @@ pub async fn post_docs_purchase_order(
     enforce_tenant_read(&principal, &company)?;
 
     let branding = company_branding_from_master(&db, &company)?;
-    let buyer = party_from_branding(&branding);
+    let buyer_display = resolve_buyer_display_name(&principal, &branding);
+    let mut buyer = party_from_branding(&branding);
+    buyer.attention = Some(resolve_buyer_contact_attention(&principal, &branding));
+    if buyer.email.is_none()
+        && !is_placeholder_owner(&principal.email)
+        && principal.email.contains('@')
+    {
+        buyer.email = Some(principal.email.trim().to_string());
+    }
     let functional_ccy = db
         .with_reader(|conn| {
             Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
@@ -2831,6 +3146,7 @@ pub async fn post_docs_purchase_order(
 
     let mut linked_po_item_ids: Vec<String> = Vec::new();
     let mut hydrated_po_id: Option<String> = None;
+    let mut explicit_line_meta: BTreeMap<u32, PoLineExtraMeta> = BTreeMap::new();
 
     let (po, ctx) = if let Some(po_id_raw) = req
         .po_id
@@ -2975,7 +3291,7 @@ pub async fn post_docs_purchase_order(
             fx_rate_to_functional: Decimal::ONE,
             status: map_master_po_status(rec.status),
             rfq_id: None,
-            created_by: principal.actor.id.clone(),
+            created_by: buyer_display.clone(),
             approved_by: if matches!(
                 rec.status,
                 PurchaseOrderStatus::Issued
@@ -2983,7 +3299,7 @@ pub async fn post_docs_purchase_order(
                     | PurchaseOrderStatus::Received
                     | PurchaseOrderStatus::Closed
             ) {
-                Some(principal.display_name.clone())
+                Some(buyer_display.clone())
             } else {
                 None
             },
@@ -3143,6 +3459,15 @@ pub async fn post_docs_purchase_order(
                 conf_d,
                 inp.require_mtr_cert,
             );
+            if inp.revision.is_some() || inp.vendor_part_number.is_some() {
+                explicit_line_meta.insert(
+                    line_no,
+                    PoLineExtraMeta {
+                        revision: inp.revision.clone(),
+                        vendor_part_number: inp.vendor_part_number.clone(),
+                    },
+                );
+            }
             lines.push(PoLine {
                 line_no,
                 part_id: PartId::new(inp.part_id.trim()),
@@ -3194,9 +3519,9 @@ pub async fn post_docs_purchase_order(
             fx_rate_to_functional: Decimal::ONE,
             status,
             rfq_id: None,
-            created_by: principal.actor.id.clone(),
+            created_by: buyer_display.clone(),
             approved_by: if status != PoStatus::Draft {
-                Some(principal.display_name.clone())
+                Some(buyer_display.clone())
             } else {
                 None
             },
@@ -3270,7 +3595,44 @@ pub async fn post_docs_purchase_order(
         enforce_pdm_release_gate(&linked_refs, req.internal_draft_preview, false)?;
     }
 
-    let po_bytes = render_purchase_order_pdf(&po, &ctx)
+    // Hydrate per-line drawing revisions (from `ItemRecord`) and vendor part numbers (from
+    // `SourcingCatalog` Purchasing Info Records) without overwriting explicit caller metadata.
+    let sourcing_catalog = SourcingCatalog::rebuild_from_store(db.as_ref(), Some(&company)).ok();
+    let mut line_meta: BTreeMap<u32, PoLineExtraMeta> = explicit_line_meta;
+    for line in &po.lines {
+        let entry = line_meta.entry(line.line_no).or_default();
+        if entry.revision.is_none()
+            && let Ok(Some(item)) = db.with_reader(|conn| {
+                Ok(MasterStore::get::<ItemRecord>(conn, line.part_id.as_str())?
+                    .filter(|s| s.data.company == company)
+                    .map(|s| s.data))
+            })
+        {
+            entry.revision = item
+                .revision
+                .map(|r| r.as_str().trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if entry.vendor_part_number.is_none()
+            && let Some(ref cat) = sourcing_catalog
+        {
+            entry.vendor_part_number = cat
+                .pirs
+                .values()
+                .filter(|p| {
+                    p.active
+                        && p.vendor_id == po.vendor_id
+                        && p.part_id == line.part_id
+                        && p.vendor_part_number
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                })
+                .min_by_key(|p| p.preferred_rank)
+                .and_then(|p| p.vendor_part_number.clone());
+        }
+    }
+
+    let po_bytes = render_purchase_order_pdf_with_meta(&po, &ctx, &line_meta)
         .map_err(|e| ApiV2Err::validation(format!("Purchase Order PDF rendering failed: {e}")))?;
 
     let mut pdfs = vec![po_bytes];
@@ -3317,7 +3679,20 @@ async fn get_books_check_pdf(
     if doc.branding.legal_name.trim().is_empty() {
         doc.branding = company_branding_from_master(&db, &company)?;
     }
-    let bytes = render_voucher_check_pdf(&doc)
+    if let Some(preprinted) = query.preprinted_stock {
+        doc.draw_form_guides = !preprinted;
+    }
+    if let Some(draw_guides) = query.draw_form_guides {
+        doc.draw_form_guides = draw_guides;
+    }
+    let mut opts = VoucherCheckRenderOptions {
+        offset_x_mm: query.offset_x_mm.unwrap_or(0.0),
+        offset_y_mm: query.offset_y_mm.unwrap_or(0.0),
+        bank_address_lines: Vec::new(),
+        account_names: BTreeMap::new(),
+    };
+    enrich_voucher_check_account_names(&ws, doc.date, &mut opts.account_names);
+    let bytes = render_voucher_check_pdf_with_options(&doc, &opts)
         .map_err(|e| ApiV2Err::validation(format!("voucher check PDF rendering failed: {e}")))?;
     pdf_response(bytes, &format!("check-{}", doc.check_number))
 }
@@ -3808,11 +4183,88 @@ fn render_hydrated_work_order_pick_list_pdf(
         format!("{legal_name} · CO27 Pick List {wo_trimmed}"),
         &branding,
     );
+    meta.show_barcode = true;
     meta.subject = format!(
         "Work Order Pick List / Kitting Sheet for {} ({})",
         wo_trimmed,
         part_id.as_str()
     );
+
+    // Resolve component revisions & destination work center / staging area for shop-floor clarity.
+    let component_revs: BTreeMap<PartId, String> = db
+        .with_reader(|conn| {
+            let page = MasterStore::list::<ItemRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(company.as_str().to_string()),
+                    include_archived: true,
+                    limit: Some(2_000),
+                    ..Default::default()
+                },
+            )?;
+            let mut map = BTreeMap::new();
+            for snap in page.items {
+                if let Some(ref rev) = snap.data.revision
+                    && !rev.as_str().trim().is_empty()
+                {
+                    map.insert(snap.data.id, rev.as_str().trim().to_string());
+                }
+            }
+            Ok(map)
+        })
+        .unwrap_or_default();
+
+    let routing_id_hint = master_wo
+        .as_ref()
+        .and_then(|m| m.routing_id.as_deref())
+        .or_else(|| ops_wo.as_ref().map(|o| o.routing_id.as_str()));
+    let destination_wc: String = db
+        .with_reader(|conn| {
+            let routing_opt = if let Some(rid) = routing_id_hint
+                && !rid.trim().is_empty()
+            {
+                MasterStore::get::<RoutingRecord>(conn, rid)?
+                    .filter(|s| s.data.company == *company)
+                    .map(|s| s.data)
+            } else {
+                None
+            }
+            .or_else(|| {
+                MasterStore::list::<RoutingRecord>(
+                    conn,
+                    &ListQuery {
+                        company: Some(company.as_str().to_string()),
+                        include_archived: false,
+                        limit: Some(200),
+                        ..Default::default()
+                    },
+                )
+                .ok()
+                .and_then(|p| {
+                    p.items
+                        .into_iter()
+                        .map(|s| s.data)
+                        .find(|r| r.item_id == part_id)
+                })
+            });
+
+            if let Some(rt) = routing_opt
+                && let Some(first_op) = rt.ops.iter().min_by_key(|op| op.op_seq)
+            {
+                let wc_id = first_op.work_center_id.trim();
+                if !wc_id.is_empty() {
+                    if let Ok(Some(wc)) = MasterStore::get::<WorkCenterRecord>(conn, wc_id)
+                        && wc.data.company == *company
+                        && !wc.data.name.trim().is_empty()
+                    {
+                        return Ok(format!("{wc_id} — {}", wc.data.name.trim()));
+                    }
+                    return Ok(wc_id.to_string());
+                }
+            }
+            Ok(format!("Plant {} Staging", plant_id.as_str()))
+        })
+        .unwrap_or_else(|_| format!("Plant {} Staging", plant_id.as_str()));
 
     let mut kitted_count = 0usize;
     let mut ready_count = 0usize;
@@ -3844,7 +4296,7 @@ fn render_hydrated_work_order_pick_list_pdf(
             }
         }
         let bin_str = if bins.is_empty() {
-            plant_id.as_str().to_string()
+            format!("{}-MAIN", plant_id.as_str())
         } else {
             bins.into_iter().take(2).collect::<Vec<_>>().join(", ")
         };
@@ -3853,6 +4305,11 @@ fn render_hydrated_work_order_pick_list_pdf(
         } else {
             let lot_str = lots.into_iter().take(2).collect::<Vec<_>>().join(", ");
             format!("{bin_str}\nLot: {lot_str}")
+        };
+
+        let part_rev_cell = match component_revs.get(&comp.part_id) {
+            Some(rev) => format!("{}\nRev {rev}", comp.part_id.as_str()),
+            None => comp.part_id.as_str().to_string(),
         };
 
         let (st_text, st_style) = if remaining <= Decimal::ZERO {
@@ -3870,13 +4327,20 @@ fn render_hydrated_work_order_pick_list_pdf(
         };
 
         rows.push(TableRow::new(vec![
-            CellContent::Monospace(comp.part_id.as_str().to_string()),
+            CellContent::Monospace(part_rev_cell),
             CellContent::Text(comp.description.clone()),
             CellContent::Monospace(bin_lot_cell),
             CellContent::Monospace(format!("{} {}", comp.qty_required.normalize(), comp.unit)),
-            CellContent::Monospace(format!("{} {}", comp.qty_issued.normalize(), comp.unit)),
             CellContent::Bold(format!("{} {}", remaining.normalize(), comp.unit)),
             CellContent::Monospace(format!("{} {}", on_hand.normalize(), comp.unit)),
+            CellContent::WriteBox {
+                label: String::new(),
+                checkbox: false,
+            },
+            CellContent::WriteBox {
+                label: "OK".to_string(),
+                checkbox: true,
+            },
             CellContent::Badge(st_text.to_string(), st_style),
         ]));
     }
@@ -3889,7 +4353,8 @@ fn render_hydrated_work_order_pick_list_pdf(
             CellContent::Monospace("0".into()),
             CellContent::Monospace("0".into()),
             CellContent::Monospace("0".into()),
-            CellContent::Monospace("0".into()),
+            CellContent::Monospace("-".into()),
+            CellContent::Monospace("-".into()),
             CellContent::Badge("EMPTY".into(), BadgeStyle::Neutral),
         ]));
     }
@@ -3911,14 +4376,14 @@ fn render_hydrated_work_order_pick_list_pdf(
     }
 
     let subtitle = format!(
-        "Parent {} Rev {} ({}) · Plant {} · Due {}",
+        "Parent {} Rev {} ({}) · Dest: {} · Due {}",
         part_id.as_str(),
         revision.as_str(),
         parent_name,
-        plant_id.as_str(),
+        destination_wc,
         due_date
     );
-    let barcode_opt = branding.show_barcode.then_some(wo_trimmed);
+    let qr_payload = format!("bomcad://work-orders/{wo_trimmed}/pick-list");
 
     let mut pdf = PdfDocument::new(page_size, meta);
     pdf.draw_header_banner(
@@ -3926,8 +4391,8 @@ fn render_hydrated_work_order_pick_list_pdf(
         wo_trimmed,
         &subtitle,
         &badges,
-        None,
-        barcode_opt,
+        Some(&qr_payload),
+        Some(wo_trimmed),
     )
     .map_err(|e| ApiV2Err::validation(format!("pick list PDF header failed: {e}")))?;
 
@@ -3941,8 +4406,9 @@ fn render_hydrated_work_order_pick_list_pdf(
             "Order Quantity",
             format!("{} {}", qty_ordered.normalize(), parent_unit),
         ),
-        ("Plant / Warehouse", plant_id.as_str().to_string()),
+        ("Dest. Work Center / Staging", destination_wc),
         ("Start / Due Date", format!("{start_date} -> {due_date}")),
+        ("Plant / Warehouse", plant_id.as_str().to_string()),
         (
             "Priority",
             if is_rush {
@@ -3966,14 +4432,15 @@ fn render_hydrated_work_order_pick_list_pdf(
         if components.len() == 1 { "" } else { "s" }
     ));
     let columns = vec![
-        TableColumn::new("Part / SKU", 84.0, Align::Left),
-        TableColumn::new("Description", 118.0, Align::Left),
-        TableColumn::new("Bin / Lot", 84.0, Align::Left),
-        TableColumn::new("Req", 44.0, Align::Right),
-        TableColumn::new("Issued", 44.0, Align::Right),
-        TableColumn::new("To Pick", 46.0, Align::Right),
-        TableColumn::new("On Hand", 50.0, Align::Right),
-        TableColumn::new("Status", 50.0, Align::Center),
+        TableColumn::new("Part / Rev", 84.0, Align::Left),
+        TableColumn::new("Description", 108.0, Align::Left),
+        TableColumn::new("Bin / Lot", 76.0, Align::Left),
+        TableColumn::new("Req", 38.0, Align::Right),
+        TableColumn::new("To Pick", 44.0, Align::Right),
+        TableColumn::new("On Hand", 44.0, Align::Right),
+        TableColumn::new("Qty Picked", 52.0, Align::Center),
+        TableColumn::new("Verified", 46.0, Align::Center),
+        TableColumn::new("Status", 48.0, Align::Center),
     ];
     pdf.draw_table(&columns, &rows);
 
@@ -4169,11 +4636,60 @@ pub async fn post_docs_bank_reconciliation(
         .or(matched_date)
         .unwrap_or_else(|| Utc::now().date_naive());
 
-    let check_no_by_je: BTreeMap<String, String> = list_checks(&ws)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|chk| (chk.journal_entry_id, chk.check_number))
-        .collect();
+    let mut check_no_by_je: BTreeMap<String, String> = BTreeMap::new();
+    let mut payee_by_je: BTreeMap<String, String> = BTreeMap::new();
+    for chk in list_checks(&ws).unwrap_or_default() {
+        check_no_by_je.insert(chk.journal_entry_id.clone(), chk.check_number);
+        if !chk.payee_name.trim().is_empty() {
+            payee_by_je.insert(chk.journal_entry_id, chk.payee_name.trim().to_string());
+        }
+    }
+    if let Ok(bills_report) = list_vendor_bills(&ws, statement_date) {
+        for bill in bills_report.bills {
+            if !bill.vendor_name.trim().is_empty() {
+                payee_by_je
+                    .entry(bill.journal_entry_id)
+                    .or_insert_with(|| bill.vendor_name.trim().to_string());
+            }
+        }
+    }
+    if let Ok(receipts) = list_receipts(&ws) {
+        for rec in receipts {
+            if let (Some(je_id), Some(vendor)) = (rec.linked_journal_id, rec.extracted.vendor)
+                && !vendor.trim().is_empty()
+            {
+                payee_by_je
+                    .entry(je_id)
+                    .or_insert_with(|| vendor.trim().to_string());
+            }
+        }
+    }
+
+    let resolve_recon_payee = |je_id: &str, primary_desc: &str, fallback_ref: &str| -> String {
+        let desc = primary_desc.trim();
+        if let Some(payee) = payee_by_je.get(je_id) {
+            if desc.is_empty()
+                || desc.eq_ignore_ascii_case(je_id)
+                || desc.eq_ignore_ascii_case(fallback_ref.trim())
+            {
+                return payee.clone();
+            }
+            if !desc
+                .to_ascii_lowercase()
+                .contains(&payee.to_ascii_lowercase())
+            {
+                return format!("{payee} — {desc}");
+            }
+            return desc.to_string();
+        }
+        if !desc.is_empty() {
+            desc.to_string()
+        } else if !fallback_ref.trim().is_empty() {
+            fallback_ref.trim().to_string()
+        } else {
+            je_id.to_string()
+        }
+    };
 
     let mut branding = company_branding_from_master(&db, &company)?;
     if branding.legal_name.trim().is_empty() {
@@ -4183,14 +4699,7 @@ pub async fn post_docs_bank_reconciliation(
         branding.legal_name = company.as_str().to_string();
     }
 
-    let prepared_by = {
-        let name = principal.display_name.trim();
-        if !name.is_empty() {
-            Some(name.to_string())
-        } else {
-            Some(branding.legal_name.clone())
-        }
-    };
+    let prepared_by = Some(resolve_department_display_name(&principal, "Accounting & Finance"));
 
     let explicit_ending = req.statement_ending_balance.or(matched_ending);
     let explicit_opening = req.statement_beginning_balance.or(matched_opening);
@@ -4248,7 +4757,7 @@ pub async fn post_docs_bank_reconciliation(
             let item = ReconLineItem {
                 date: line.date,
                 reference: je_id.to_string(),
-                payee_or_description: line.description.clone(),
+                payee_or_description: resolve_recon_payee(je_id, &line.description, je_id),
                 amount: signed_amt,
                 check_number: check_no_by_je.get(je_id).cloned(),
             };
@@ -4267,11 +4776,11 @@ pub async fn post_docs_bank_reconciliation(
                 ReconLineItem {
                     date: o.posting_date,
                     reference: o.journal_entry_id.clone(),
-                    payee_or_description: if o.memo.trim().is_empty() {
-                        o.reference.clone()
-                    } else {
-                        o.memo.clone()
-                    },
+                    payee_or_description: resolve_recon_payee(
+                        &o.journal_entry_id,
+                        &o.memo,
+                        &o.reference,
+                    ),
                     amount: o.signed_impact,
                     check_number: check_no_by_je.get(&o.journal_entry_id).cloned(),
                 }
@@ -4332,25 +4841,25 @@ pub async fn post_docs_bank_reconciliation(
 
         for entry in &report.all_entries {
             earliest_date = Some(earliest_date.map_or(entry.date, |d| d.min(entry.date)));
-            let desc = entry
+            let raw_desc = entry
                 .display_description
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    let raw = entry.description.trim();
-                    (!raw.is_empty()).then_some(raw)
-                })
-                .unwrap_or(entry.journal_entry_id.as_str())
-                .to_string();
+                .unwrap_or(entry.description.trim());
+            let ref_str = if entry.reference.trim().is_empty() {
+                entry.journal_entry_id.clone()
+            } else {
+                entry.reference.clone()
+            };
             let item = ReconLineItem {
                 date: entry.date,
-                reference: if entry.reference.trim().is_empty() {
-                    entry.journal_entry_id.clone()
-                } else {
-                    entry.reference.clone()
-                },
-                payee_or_description: desc,
+                reference: ref_str.clone(),
+                payee_or_description: resolve_recon_payee(
+                    &entry.journal_entry_id,
+                    raw_desc,
+                    &ref_str,
+                ),
                 amount: entry.amount,
                 check_number: check_no_by_je.get(&entry.journal_entry_id).cloned(),
             };
@@ -4380,11 +4889,19 @@ pub async fn post_docs_bank_reconciliation(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or(report.reconciliation_id.clone())
-            .or(matched_recon_id)
+            .or(matched_recon_id.clone())
             .unwrap_or_else(|| format!("RECON-{}-{statement_date}", report.account_code.as_str()));
 
+        let missing_statement =
+            explicit_ending.is_none() && matched_recon_id.is_none() && !report.is_completed;
+
         let mut notes = Vec::new();
-        if report.is_completed {
+        if missing_statement {
+            notes.push(
+                "No bank statement ending balance entered or imported for this period (missing statement)."
+                    .to_string(),
+            );
+        } else if report.is_completed {
             notes.push(
                 "Paper-statement reconciliation completed and locked in Books ledger.".to_string(),
             );
@@ -4400,6 +4917,10 @@ pub async fn post_docs_bank_reconciliation(
                 ws.currency()
             ));
         }
+
+        let reconciled_date =
+            (!missing_statement && (report.is_completed || (explicit_ending.is_some() && report.is_balanced)))
+                .then_some(statement_date);
 
         BankReconPdfDoc {
             report_id,
@@ -4417,7 +4938,7 @@ pub async fn post_docs_bank_reconciliation(
             register_balance: report.books_balance,
             prepared_by,
             reviewed_by: None,
-            reconciled_date: (report.is_completed || report.is_balanced).then_some(statement_date),
+            reconciled_date,
             notes,
             page_size_a4: req.page_size_a4,
         }
@@ -4432,11 +4953,606 @@ pub async fn post_docs_bank_reconciliation(
     )
 }
 
-/// Extension router hook populated for hydrated PDF, Pick List (`CO27`), Bank Reconciliation & Purchase Order routes.
+// ============================================================================
+// Core Production PDFs: Sales Order Acknowledgement, ECO Release Package, NCR & 8D CAPA
+// ============================================================================
+
+/// `GET /api/v2/tenants/{tenant}/sales/orders/{id}/acknowledgement.pdf`
+///
+/// Hydrates a [`SalesOrderRecord`], customer billing/shipping addresses, and item drawing
+/// revisions to stream a formal Sales Order Acknowledgement / Confirmation PDF.
+async fn get_sales_order_acknowledgement_pdf(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, order_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HydratedPdfQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let so: SalesOrderRecord = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<SalesOrderRecord>(conn, order_id.trim())?.map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?
+        .filter(|s| s.company == company)
+        .ok_or_else(|| ApiV2Err::not_found(format!("sales order '{order_id}' not found")))?;
+
+    if !principal
+        .actor
+        .can_access_scope(&company, Some(&so.plant_id))
+    {
+        return Err(ApiV2Err::forbidden(
+            "sales order plant is outside caller scope",
+        ));
+    }
+
+    let customer_opt: Option<CustomerRecord> = db
+        .with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<CustomerRecord>(conn, so.customer_id.as_str())?
+                && s.data.company == company
+            {
+                return Ok(Some(s.data));
+            }
+            if let Some(s) = MasterStore::get_by_code::<CustomerRecord>(
+                conn,
+                company.as_str(),
+                so.customer_id.as_str(),
+            )? {
+                return Ok(Some(s.data));
+            }
+            Ok(None)
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let customer_name = customer_opt
+        .as_ref()
+        .map(|c| c.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| so.customer_id.as_str().to_string());
+
+    let bill_to_name = so
+        .partners
+        .as_ref()
+        .and_then(|p| p.bill_to_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| customer_name.clone());
+    let ship_to_name = so
+        .partners
+        .as_ref()
+        .and_then(|p| p.ship_to_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| customer_name.clone());
+
+    let bill_addr = so
+        .bill_to
+        .as_ref()
+        .or_else(|| customer_opt.as_ref().and_then(|c| c.billing_address.as_ref()));
+    let ship_addr = so
+        .ship_to
+        .as_ref()
+        .or_else(|| customer_opt.as_ref().and_then(|c| c.shipping_address.as_ref()))
+        .or(bill_addr);
+
+    let bill_to = party_from_postal_address(
+        bill_to_name,
+        None,
+        bill_addr,
+        customer_opt.as_ref().and_then(|c| c.email.clone()),
+        customer_opt.as_ref().and_then(|c| c.phone.clone()),
+        None,
+    );
+    let ship_to = party_from_postal_address(
+        ship_to_name,
+        None,
+        ship_addr,
+        None,
+        customer_opt.as_ref().and_then(|c| c.phone.clone()),
+        None,
+    );
+
+    let mut lines = Vec::with_capacity(so.lines.len());
+    for line in &so.lines {
+        let item_opt = db
+            .with_reader(|conn| {
+                Ok(MasterStore::get::<ItemRecord>(conn, line.item_id.as_str())?
+                    .filter(|s| s.data.company == company)
+                    .map(|s| s.data))
+            })
+            .ok()
+            .flatten();
+        let revision = item_opt
+            .as_ref()
+            .and_then(|i| i.revision.as_ref())
+            .map(|r| r.as_str().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let description = if !line.description.trim().is_empty() {
+            line.description.trim().to_string()
+        } else {
+            item_opt
+                .as_ref()
+                .map(|i| i.name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| line.item_id.as_str().to_string())
+        };
+        lines.push(SalesOrderAckLine {
+            line_no: line.line_no,
+            part_id: line
+                .configured_sku
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| line.item_id.as_str().to_string()),
+            revision,
+            description,
+            qty: line.qty_ordered,
+            unit: line.unit.code().to_string(),
+            unit_price: line.unit_price,
+            promised_date: line.requested_date.or(so.requested_date),
+        });
+    }
+
+    let terms_days = if so.payment_terms_days > 0 {
+        so.payment_terms_days
+    } else {
+        customer_opt
+            .as_ref()
+            .map(|c| c.payment_terms_days)
+            .unwrap_or(30)
+    };
+    let payment_terms = if terms_days == 0 {
+        "Due on Receipt".to_string()
+    } else {
+        format!("Net {terms_days}")
+    };
+
+    let branding = company_branding_from_master(&db, &company)?;
+    let authorized_by = Some(resolve_department_display_name(&principal, "Sales Operations"));
+    let notes: Vec<String> = so
+        .notes
+        .iter()
+        .filter(|n| !n.body.trim().is_empty())
+        .map(|n| n.body.trim().to_string())
+        .collect();
+
+    let credit_status = so.credit_status.clone().or_else(|| {
+        customer_opt
+            .as_ref()
+            .and_then(|c| c.credit_hold.then(|| "Credit Hold".to_string()))
+    });
+
+    let doc = SalesOrderAckDoc {
+        order_id: so.id.clone(),
+        branding,
+        order_date: so.order_date,
+        customer_po: so.customer_po.clone(),
+        requested_ship_date: so.requested_date,
+        promised_ship_date: so.requested_date,
+        currency: so.currency,
+        status: so.status.as_str().to_string(),
+        payment_terms,
+        bill_to,
+        ship_to,
+        lines,
+        tax_amount: Decimal::ZERO,
+        freight_amount: Decimal::ZERO,
+        credit_status,
+        delivery_block: so
+            .delivery_block
+            .clone()
+            .or_else(|| customer_opt.as_ref().and_then(|c| c.delivery_block.clone())),
+        billing_block: so
+            .billing_block
+            .clone()
+            .or_else(|| customer_opt.as_ref().and_then(|c| c.billing_block.clone())),
+        notes,
+        authorized_by,
+        page_size_a4: false,
+    };
+
+    let bytes = render_sales_order_ack_pdf(&doc).map_err(|e| {
+        ApiV2Err::validation(format!("sales order acknowledgement PDF failed: {e}"))
+    })?;
+    pdf_response(bytes, &format!("sales-order-ack-{}", so.id))
+}
+
+/// `GET /api/v2/tenants/{tenant}/ecm/ecos/{id}/packet.pdf`
+///
+/// Hydrates a persisted Engineering Change Order (`proj_ecos`), redline BOM/routing deltas,
+/// open WO/PO blast-radius impact analysis, CCB stage sign-offs, and release checklist items
+/// into a formal ECO / ECN Release Package PDF.
+async fn get_eco_packet_pdf(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HydratedPdfQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let eco_row = db
+        .get_eco(eco_id.trim())
+        .map_err(map_erp_err_v2)?
+        .filter(|r| r.company == company)
+        .ok_or_else(|| ApiV2Err::not_found(format!("ECO '{eco_id}' not found")))?;
+
+    let eco_rec: Option<EcoRecord> = serde_json::from_str(&eco_row.payload_json).ok();
+
+    let part_id = eco_rec
+        .as_ref()
+        .map(|e| e.part_id.as_str().to_string())
+        .unwrap_or_else(|| eco_row.part_id.clone());
+    let from_rev = eco_rec
+        .as_ref()
+        .map(|e| e.from_rev.as_str().to_string())
+        .unwrap_or_else(|| eco_row.from_rev.clone());
+    let to_rev = eco_rec
+        .as_ref()
+        .map(|e| e.to_rev.as_str().to_string())
+        .unwrap_or_else(|| eco_row.to_rev.clone());
+    let title = eco_rec
+        .as_ref()
+        .map(|e| e.title.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| eco_row.title.clone());
+    let status = eco_rec
+        .as_ref()
+        .map(|e| e.status.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| eco_row.status.clone());
+    let reason = eco_rec
+        .as_ref()
+        .and_then(|e| e.reason.clone())
+        .unwrap_or_default();
+    let priority = eco_rec
+        .as_ref()
+        .and_then(|e| e.priority.clone())
+        .unwrap_or_else(|| "normal".to_string());
+
+    let mut affected_set: BTreeSet<String> = BTreeSet::new();
+    affected_set.insert(part_id.clone());
+
+    let bom_deltas: Vec<EcoBomDeltaLine> = eco_rec
+        .as_ref()
+        .map(|e| {
+            e.bom_changes
+                .iter()
+                .map(|c| {
+                    affected_set.insert(c.part_id.as_str().to_string());
+                    if let Some(ref rep) = c.replacement_part_id {
+                        affected_set.insert(rep.as_str().to_string());
+                    }
+                    EcoBomDeltaLine {
+                        action: c.action.clone(),
+                        part_id: c.part_id.as_str().to_string(),
+                        replacement_part_id: c
+                            .replacement_part_id
+                            .as_ref()
+                            .map(|p| p.as_str().to_string()),
+                        qty_per: c.qty_per,
+                        unit: c.unit.map(|u| u.code().to_string()),
+                        note: c.note.clone(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let routing_deltas: Vec<EcoRoutingDeltaLine> = eco_rec
+        .as_ref()
+        .map(|e| {
+            e.routing_changes
+                .iter()
+                .map(|r| EcoRoutingDeltaLine {
+                    action: r.action.clone(),
+                    seq: r.seq,
+                    op_name: r.op_name.clone(),
+                    work_center: r.work_center.clone(),
+                    setup_min: r.setup_min,
+                    run_min_per_unit: r.run_min_per_unit,
+                    note: r.note.clone().or_else(|| r.instructions.clone()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Blast-radius impact analysis: open WOs & open POs touching any affected part.
+    let mut open_wo_set: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref e) = eco_rec {
+        for wo in &e.held_work_orders {
+            if !wo.trim().is_empty() {
+                open_wo_set.insert(wo.trim().to_string());
+            }
+        }
+    }
+    let mut open_po_set: BTreeSet<String> = BTreeSet::new();
+    let _ = db.with_reader(|conn| {
+        if let Ok(wo_page) = MasterStore::list::<WorkOrderRecord>(
+            conn,
+            &ListQuery {
+                company: Some(company.as_str().to_string()),
+                include_archived: false,
+                limit: Some(500),
+                ..Default::default()
+            },
+        ) {
+            for snap in wo_page.items {
+                let wo = snap.data;
+                if matches!(
+                    wo.status,
+                    MasterWorkOrderStatus::Completed
+                        | MasterWorkOrderStatus::Closed
+                        | MasterWorkOrderStatus::Cancelled
+                ) {
+                    continue;
+                }
+                let touches = affected_set.contains(wo.item_id.as_str())
+                    || wo
+                        .components
+                        .iter()
+                        .any(|c| affected_set.contains(c.part_id.as_str()));
+                if touches {
+                    open_wo_set.insert(wo.id);
+                }
+            }
+        }
+        if let Ok(po_page) = MasterStore::list::<PurchaseOrderRecord>(
+            conn,
+            &ListQuery {
+                company: Some(company.as_str().to_string()),
+                include_archived: false,
+                limit: Some(500),
+                ..Default::default()
+            },
+        ) {
+            for snap in po_page.items {
+                let po = snap.data;
+                if matches!(
+                    po.status,
+                    PurchaseOrderStatus::Received
+                        | PurchaseOrderStatus::Closed
+                        | PurchaseOrderStatus::Cancelled
+                ) {
+                    continue;
+                }
+                if po
+                    .lines
+                    .iter()
+                    .any(|l| affected_set.contains(l.item_id.as_str()))
+                {
+                    open_po_set.insert(po.id);
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let approvals: Vec<EcoApprovalSignoff> = db
+        .list_eco_signoffs(&company, &eco_row.eco_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            let reviewer = if !is_placeholder_owner(&s.actor_name) {
+                s.actor_name
+            } else if !is_placeholder_owner(&s.actor_id) {
+                s.actor_id
+            } else {
+                "CCB Reviewer".to_string()
+            };
+            EcoApprovalSignoff {
+                stage_name: s.stage_name,
+                role: s.role,
+                reviewer,
+                decision: s.decision,
+                timestamp: s.created_at,
+                comment: s.comment,
+            }
+        })
+        .collect();
+
+    let checklist: Vec<EcoChecklistEntry> = db
+        .list_eco_checklist_items(&company, &eco_row.eco_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| EcoChecklistEntry {
+            label: c.label,
+            required: c.required,
+            completed: c.completed,
+            completed_by: c.completed_by.filter(|s| !is_placeholder_owner(s)),
+            completed_at: c.completed_at,
+        })
+        .collect();
+
+    let branding = company_branding_from_master(&db, &company)?;
+    let drafted_by = eco_rec
+        .as_ref()
+        .and_then(|e| e.drafted_by.clone())
+        .filter(|s| !is_placeholder_owner(s))
+        .or_else(|| Some(resolve_department_display_name(&principal, "Engineering")));
+
+    let open_wos: Vec<String> = open_wo_set.into_iter().collect();
+    let open_pos: Vec<String> = open_po_set.into_iter().collect();
+    let stale_nc = eco_rec
+        .as_ref()
+        .map(|e| e.stale_nc_programs.clone())
+        .unwrap_or_default();
+
+    let doc = EcoReleasePacketDoc {
+        eco_id: eco_row.eco_id.clone(),
+        branding,
+        title,
+        reason,
+        priority,
+        status,
+        part_id,
+        from_rev,
+        to_rev,
+        effective_date: eco_rec.as_ref().and_then(|e| e.effective_date),
+        affected_parts: affected_set.into_iter().collect(),
+        bom_deltas,
+        routing_deltas,
+        impact: EcoImpactSummary {
+            open_work_orders: open_wos.clone(),
+            open_purchase_orders: open_pos.clone(),
+            stale_nc_programs: stale_nc.clone(),
+            cost_impact_summary: None,
+            schedule_impact_summary: Some(format!(
+                "{} open work order(s), {} open purchase order(s), {} NC program(s) flagged for review.",
+                open_wos.len(),
+                open_pos.len(),
+                stale_nc.len()
+            )),
+        },
+        approvals,
+        checklist,
+        drafted_by,
+        source_ncr_id: eco_rec.as_ref().and_then(|e| e.source_ncr_id.clone()),
+        source_capa_id: eco_rec.as_ref().and_then(|e| e.source_capa_id.clone()),
+        notes: Vec::new(),
+        page_size_a4: false,
+    };
+
+    let bytes = render_eco_release_packet_pdf(&doc)
+        .map_err(|e| ApiV2Err::validation(format!("ECO release packet PDF failed: {e}")))?;
+    pdf_response(bytes, &format!("eco-packet-{}", eco_row.eco_id))
+}
+
+/// `GET /api/v2/tenants/{tenant}/quality/ncrs/{id}/report.pdf`
+///
+/// Hydrates a persisted Non-Conformance Report (`Ncr`) from `QualityEngine` and streams a
+/// formal NCR / Material Review Board (MRB) Report PDF.
+async fn get_ncr_report_pdf(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, ncr_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HydratedPdfQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let qe = hydrate_quality_engine(&db, &company, "v2-docs-ncr")?;
+    let mut ncr = qe
+        .ncr(&NcrId::new(ncr_id.trim()))
+        .filter(|n| n.company == company)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("NCR '{ncr_id}' not found")))?;
+
+    if !principal
+        .actor
+        .can_access_scope(&company, Some(&ncr.plant))
+    {
+        return Err(ApiV2Err::forbidden("NCR plant is outside caller scope"));
+    }
+
+    if ncr.work_order_id.is_none()
+        && let Ok(meta_events) = db.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("ncr".to_string()),
+            event_type: Some("qm.ncr_meta".to_string()),
+            ..Default::default()
+        })
+    {
+        for ev in meta_events {
+            if ev.payload.get("ncr_id").and_then(Value::as_str) == Some(ncr.id.as_str())
+                && let Some(wo) = ev
+                    .payload
+                    .get("work_order_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                ncr.work_order_id = Some(wo.to_string());
+            }
+        }
+    }
+
+    let part_name = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<ItemRecord>(conn, ncr.part_id.as_str())?
+                .filter(|s| s.data.company == company)
+                .map(|s| s.data.name))
+        })
+        .ok()
+        .flatten();
+
+    let branding = company_branding_from_master(&db, &company)?;
+    let bytes = render_ncr_report_pdf(&NcrReportPdfDoc {
+        branding,
+        ncr,
+        part_name,
+        quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
+        notes: Vec::new(),
+        page_size_a4: false,
+    })
+    .map_err(|e| ApiV2Err::validation(format!("NCR report PDF failed: {e}")))?;
+    pdf_response(bytes, &format!("ncr-{}", ncr_id.trim()))
+}
+
+/// `GET /api/v2/tenants/{tenant}/quality/capas/{id}/8d.pdf`
+///
+/// Hydrates a persisted CAPA record from `QualityEngine` and streams a formal 8D CAPA Report PDF.
+async fn get_capa_8d_pdf(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, capa_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HydratedPdfQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let qe = hydrate_quality_engine(&db, &company, "v2-docs-capa")?;
+    let capa = qe
+        .capa(&CapaId::new(capa_id.trim()))
+        .filter(|c| c.company == company)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{capa_id}' not found")))?;
+
+    if !principal
+        .actor
+        .can_access_scope(&company, Some(&capa.plant))
+    {
+        return Err(ApiV2Err::forbidden("CAPA plant is outside caller scope"));
+    }
+
+    let branding = company_branding_from_master(&db, &company)?;
+    let bytes = render_capa_8d_pdf(&Capa8dReportPdfDoc {
+        branding,
+        capa,
+        notes: Vec::new(),
+        page_size_a4: false,
+    })
+    .map_err(|e| ApiV2Err::validation(format!("8D CAPA PDF failed: {e}")))?;
+    pdf_response(bytes, &format!("capa-8d-{}", capa_id.trim()))
+}
+
+/// Extension router hook populated for hydrated PDF, Pick List (`CO27`), Bank Reconciliation,
+/// Batch Voucher Checks, Purchase Order, Sales Order Acknowledgement, ECO Release Package,
+/// and NCR / 8D CAPA PDF routes.
 pub fn extra_router() -> axum::Router<Arc<V2State>> {
     axum::Router::new()
         .route("/tenants/{tenant}/docs/purchase-order", post(post_docs_purchase_order))
         .route("/tenants/{tenant}/docs/pick-list", post(post_docs_pick_list))
+        .route("/tenants/{tenant}/docs/checks/batch", post(post_docs_checks_batch))
         .route(
             "/tenants/{tenant}/docs/bank-reconciliation",
             post(post_docs_bank_reconciliation),
@@ -4457,6 +5573,22 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/ops/work-orders/{id}/cert-packet.pdf",
             get(get_work_order_cert_packet_pdf),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/acknowledgement.pdf",
+            get(get_sales_order_acknowledgement_pdf),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/packet.pdf",
+            get(get_eco_packet_pdf),
+        )
+        .route(
+            "/tenants/{tenant}/quality/ncrs/{id}/report.pdf",
+            get(get_ncr_report_pdf),
+        )
+        .route(
+            "/tenants/{tenant}/quality/capas/{id}/8d.pdf",
+            get(get_capa_8d_pdf),
         )
 }
 

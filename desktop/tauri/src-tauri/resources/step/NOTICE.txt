@@ -1,0 +1,25 @@
+Reading STEP, IGES and BREP files
+
+Bomcad reads these files with two pieces of free software that are not part of Bomcad. They
+are shipped beside this notice as separate, unmodified files and loaded when a file is read;
+nothing of them is compiled into Bomcad itself.
+
+  occt-import-js.js     occt-import-js 0.0.23, the loader
+  occt-import-js.wasm   occt-import-js 0.0.23: OpenCascade Technology compiled to WebAssembly
+
+Both are licensed under the GNU Lesser General Public License, version 2.1:
+license.occt-import-js.txt is occt-import-js's licence and license.occt.txt is OpenCascade
+Technology's, as the occt-import-js package ships them.
+
+Source code
+  occt-import-js:  https://github.com/kovacsv/occt-import-js (release 0.0.23, as published
+                   to npm as occt-import-js@0.0.23)
+  OpenCascade:     https://dev.opencascade.org, at the revision occt-import-js 0.0.23 records
+                   as its "occt" submodule (mirror: https://github.com/Open-Cascade-SAS/OCCT)
+
+You may replace occt-import-js.js and occt-import-js.wasm with your own build of these
+libraries. Bomcad loads them by these names from this folder; a build that keeps the same
+JavaScript interface (ReadStepFile, ReadIgesFile, ReadBrepFile) works in their place.
+
+convert.cjs and jsc.js, beside them, are Bomcad's own code (MIT licence) and run the
+conversion: https://github.com/derekbreden/bomcad/tree/main/step

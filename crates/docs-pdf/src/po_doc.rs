@@ -1,6 +1,6 @@
 //! Printable Purchase Order PDF generator (`render_purchase_order_pdf`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{Money, WbsId};
 use bomcad_procure::{PoStatus, PurchaseOrder};
@@ -13,6 +13,16 @@ use crate::pdf_writer::{
 use crate::{
     format_amount, format_money, format_qty, format_unit_price, PartyAddress, PdfError, PdfResult,
 };
+
+/// Optional per-line supplier & drawing metadata (drawing revision and vendor part number)
+/// keyed by `PoLine::line_no`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoLineExtraMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_part_number: Option<String>,
+}
 
 /// Contextual party, terms, and layout details for rendering a [`PurchaseOrder`] as PDF.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,12 +54,22 @@ fn default_letter() -> bool {
     false
 }
 
-/// Renders a production-ready Purchase Order PDF with industrial teal header, vendor & ship-to
-/// plant blocks, optional ETO WBS tag, itemized line table, currency totals, payment/delivery
-/// terms, scannable Code128 PO barcode, and QR code linking `bomcad://po/<id>`.
+/// Renders a production-ready Purchase Order PDF with industrial teal header, vendor, ship-to
+/// plant, and bill-to blocks, optional ETO WBS tag, itemized line table (including drawing revision
+/// and vendor part number when supplied), currency totals, Incoterms 2020 & payment terms,
+/// scannable Code128 PO barcode, and QR code linking `bomcad://po/<id>`.
 pub fn render_purchase_order_pdf(
     po: &PurchaseOrder,
     ctx: &PurchaseOrderDocContext,
+) -> PdfResult<Vec<u8>> {
+    render_purchase_order_pdf_with_meta(po, ctx, &BTreeMap::new())
+}
+
+/// Renders a Purchase Order PDF with per-line drawing revision and vendor part number metadata.
+pub fn render_purchase_order_pdf_with_meta(
+    po: &PurchaseOrder,
+    ctx: &PurchaseOrderDocContext,
+    line_meta: &BTreeMap<u32, PoLineExtraMeta>,
 ) -> PdfResult<Vec<u8>> {
     if po.id.trim().is_empty() {
         return Err(PdfError::InvalidInput("PO id cannot be empty".into()));
@@ -115,12 +135,19 @@ pub fn render_purchase_order_pdf(
         badges.push((wb.as_str(), BadgeStyle::Teal));
     }
 
+    let approved_str = po
+        .approved_at
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "Pending".into());
     let subtitle = match &po.rfq_id {
         Some(rfq) => format!(
-            "Company {} · Plant {} · Awarded from RFQ {}",
-            po.company, po.plant, rfq
+            "Company {} · Plant {} · Approved {} · Awarded from RFQ {}",
+            po.company, po.plant, approved_str, rfq
         ),
-        None => format!("Company {} · Plant {}", po.company, po.plant),
+        None => format!(
+            "Company {} · Plant {} · Approved {}",
+            po.company, po.plant, approved_str
+        ),
     };
     let qr_uri = ctx
         .qr_uri_override
@@ -136,26 +163,18 @@ pub fn render_purchase_order_pdf(
         Some(&po.id),
     )?;
 
-    // Metadata strip.
+    // Metadata strip (5 well-proportioned single-row cells).
     let order_date = po.created_at.format("%Y-%m-%d").to_string();
-    let approved_str = po
-        .approved_at
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "Pending".into());
-    let mut kv = vec![
+    let kv = vec![
         ("Order Date", order_date),
-        ("Approved", approved_str),
         ("Vendor ID", po.vendor_id.0.clone()),
         ("Currency", po.currency.to_string()),
         ("Payment Terms", ctx.payment_terms.clone()),
-        ("Delivery Terms", ctx.delivery_terms.clone()),
+        ("Incoterms 2020", ctx.delivery_terms.clone()),
     ];
-    if let Some(ref ship) = ctx.shipping_method {
-        kv.push(("Ship Via", ship.clone()));
-    }
     doc.draw_kv_strip(&kv);
 
-    // Vendor & Ship-To Plant address cards.
+    // Vendor, Ship-To Plant, and Bill-To address cards.
     let mut vendor_lines = ctx.vendor.display_lines();
     vendor_lines.push(format!("Vendor Code: {}", po.vendor_id));
     let mut ship_to_lines = ctx.ship_to.display_lines();
@@ -163,18 +182,27 @@ pub fn render_purchase_order_pdf(
     if let Some(ref w) = ctx.wbs_id {
         ship_to_lines.push(format!("Project / WBS (Q-Stock): {w}"));
     }
-    doc.draw_two_column_cards("Vendor / Supplier", &vendor_lines, "Ship To Plant", &ship_to_lines);
+    let bill_to_lines = ctx.buyer.display_lines();
+    doc.draw_three_column_cards(
+        "Vendor / Supplier",
+        &vendor_lines,
+        "Ship To Plant",
+        &ship_to_lines,
+        "Bill To",
+        &bill_to_lines,
+    );
 
-    // Itemized PO Line Table.
+    // Itemized PO Line Table (Part ID, Drawing Rev, Supplier-Facing Description & Vendor PN, Qty, UoM, Unit Price, Extended).
     doc.draw_section_heading("Order Line Items");
     let columns = vec![
-        TableColumn::new("Line", 32.0, Align::Center),
-        TableColumn::new("Part ID", 88.0, Align::Left),
-        TableColumn::new("Description / Delivery / WBS", 190.0, Align::Left),
-        TableColumn::new("Qty", 52.0, Align::Right),
-        TableColumn::new("UoM", 34.0, Align::Center),
+        TableColumn::new("Line", 28.0, Align::Center),
+        TableColumn::new("Part ID", 82.0, Align::Left),
+        TableColumn::new("Rev", 32.0, Align::Center),
+        TableColumn::new("Description / Vendor PN / Delivery", 172.0, Align::Left),
+        TableColumn::new("Qty", 48.0, Align::Right),
+        TableColumn::new("UoM", 32.0, Align::Center),
         TableColumn::new("Unit Price", 68.0, Align::Right),
-        TableColumn::new("Extended", 76.0, Align::Right),
+        TableColumn::new("Extended", 78.0, Align::Right),
     ];
 
     let mut subtotal = Decimal::ZERO;
@@ -183,8 +211,29 @@ pub fn render_purchase_order_pdf(
         let ext = line.extended_ordered(po.currency);
         subtotal += ext.amount;
 
-        let mut desc = line.description.clone();
+        let extra = line_meta.get(&line.line_no);
+        let rev_str = extra
+            .and_then(|m| m.revision.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| {
+                if r.to_ascii_lowercase().starts_with("rev") {
+                    r.to_string()
+                } else {
+                    format!("Rev {r}")
+                }
+            })
+            .unwrap_or_else(|| "-".to_string());
+
+        let mut desc = strip_internal_stock_tags(&line.description);
         let mut tags = Vec::new();
+        if let Some(vpn) = extra
+            .and_then(|m| m.vendor_part_number.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tags.push(format!("Vendor PN: {vpn}"));
+        }
         if let Some(exp) = line.expected_delivery {
             tags.push(format!("Req: {exp}"));
         }
@@ -199,6 +248,7 @@ pub fn render_purchase_order_pdf(
         rows.push(TableRow::new(vec![
             CellContent::Monospace(line.line_no.to_string()),
             CellContent::Monospace(line.part_id.0.clone()),
+            CellContent::Monospace(rev_str),
             CellContent::Text(desc),
             CellContent::Monospace(format_qty(line.ordered_qty)),
             CellContent::Text(line.unit.code().to_string()),
@@ -249,10 +299,15 @@ pub fn render_purchase_order_pdf(
     doc.draw_totals_box(&totals);
 
     // Payment / Delivery Terms & Notes.
+    let ship_via_segment = ctx
+        .shipping_method
+        .as_deref()
+        .map(|s| format!("   |   Ship Via: {s}"))
+        .unwrap_or_default();
     let mut term_lines = vec![
         format!(
-            "Payment Terms: {}   |   Delivery Terms: {}   |   Bill To: {}",
-            ctx.payment_terms, ctx.delivery_terms, ctx.buyer.name
+            "Payment Terms: {}   |   Incoterms 2020: {}{}",
+            ctx.payment_terms, ctx.delivery_terms, ship_via_segment
         ),
         format!(
             "Reference PO number {} on all packing slips, shipping labels, certificates of conformance, and vendor invoices.",
@@ -262,14 +317,45 @@ pub fn render_purchase_order_pdf(
     term_lines.extend(ctx.notes.iter().cloned());
     doc.draw_callout_box("Terms, Billing & Delivery Instructions", &term_lines);
 
-    // Approval signatures.
+    // Approval signatures (never emit internal system ID `local-owner`).
+    let buyer_fallback = ctx
+        .buyer
+        .attention
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ctx.buyer.name.as_str());
+    let prepared_by = sanitize_signer_name(&po.created_by, buyer_fallback);
+    let approved_by = po
+        .approved_by
+        .as_deref()
+        .map(|s| sanitize_signer_name(s, buyer_fallback));
     doc.draw_signature_block(&[
-        ("Prepared / Requested By", Some(po.created_by.clone())),
-        ("Authorized Buyer Approval", po.approved_by.clone()),
+        ("Prepared / Requested By", Some(prepared_by)),
+        ("Authorized Buyer Approval", approved_by),
         ("Vendor Acknowledgment & Date", None),
     ]);
 
     doc.finish()
+}
+
+fn strip_internal_stock_tags(raw: &str) -> String {
+    let cleaned = raw
+        .replace("[Stock] · ", "")
+        .replace(" · [Stock]", "")
+        .replace("[Stock] ", "")
+        .replace(" [Stock]", "")
+        .replace("[Stock]", "");
+    cleaned.trim().to_string()
+}
+
+fn sanitize_signer_name(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local-owner") {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn format_po_status(status: PoStatus) -> String {

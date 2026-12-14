@@ -238,19 +238,25 @@ fn require_human_sales_writer(
     enforce_tenant_write(principal, company, plant, Permission::WriteDraft)
 }
 
-/// Enforces human commercial write access (`Permission::WriteSales` or `Permission::ManageMasterData`)
-/// for VK11 price lists and commercial master controls (`SalesRep`, `Accountant`, `Buyer`, `Admin`).
+/// Enforces human commercial write access (`Permission::WriteSales`,
+/// `Permission::ManageFinanceMaster`, or `Permission::ManageMasterData`)
+/// for VK11 price lists and commercial master controls (`SalesRep`, `Accountant`, `Admin`).
 fn require_sales_or_master_writer(
     principal: &AuthenticatedPrincipal,
     company: &CompanyCode,
     plant: Option<&PlantId>,
 ) -> Result<(), ApiV2Err> {
     reject_agent_or_viewer_early(principal)?;
-    if principal.actor.has_permission(Permission::WriteSales) {
-        enforce_tenant_write(principal, company, plant, Permission::WriteSales)
-    } else {
-        enforce_tenant_write(principal, company, plant, Permission::ManageMasterData)
-    }
+    crate::v2::ops_routes::enforce_tenant_write_any(
+        principal,
+        company,
+        plant,
+        &[
+            Permission::WriteSales,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+    )
 }
 
 fn list_all_master_stored<T: MasterEntity>(
@@ -2970,9 +2976,10 @@ pub async fn post_sales_order_blocks(
     };
 
     // Direct release authority (VKM3):
-    // - Credit holds, billing blocks, and finance/commercial delivery blocks require Finance (`PostJournal` = Accountant | Admin), NEVER `PostInvoice`.
+    // - Credit holds, billing blocks, and finance/commercial delivery blocks require Finance (`PostJournal` or `ManageFinanceMaster` = Accountant | Admin), NEVER `PostInvoice`.
     // - Engineering delivery blocks (including SAP `"02"`) require Engineering (`ApproveEco` = Engineer | Admin).
-    let has_finance_release_perm = principal.actor.has_permission(Permission::PostJournal);
+    let has_finance_release_perm = principal.actor.has_permission(Permission::PostJournal)
+        || principal.actor.has_permission(Permission::ManageFinanceMaster);
     let has_eng_release_perm = principal.actor.has_permission(Permission::ApproveEco);
 
     // Prevent non-Finance callers from overwriting an active Finance delivery_block (e.g. "01" -> "02")
@@ -5446,34 +5453,17 @@ pub async fn post_sales_price_list(
         price_list.add_discount_rule(rule).map_err(map_erp_err_v2)?;
     }
 
-    if principal.actor.has_permission(Permission::ManageMasterData) {
-        let mut catalog = SalesMasterCatalog::rebuild_from_store(db.as_ref(), Some(&company))
-            .map_err(map_erp_err_v2)?;
-        catalog
-            .upsert_price_list(
-                price_list.clone(),
-                &company,
-                &principal.actor,
-                db.as_ref(),
-                SALES_WORKBENCH_WRITER_ID,
-            )
-            .map_err(map_erp_err_v2)?;
-    } else {
-        // Authorized via `Permission::WriteSales` (e.g. `Role::SalesRep`): append the canonical
-        // `master.price_list_upserted` event with the caller's real actor ID.
-        let env = EventEnvelope::new(
-            company.clone(),
-            None,
-            &principal.actor.id,
+    let mut catalog = SalesMasterCatalog::rebuild_from_store(db.as_ref(), Some(&company))
+        .map_err(map_erp_err_v2)?;
+    catalog
+        .upsert_price_list(
+            price_list.clone(),
+            &company,
+            &principal.actor,
+            db.as_ref(),
             SALES_WORKBENCH_WRITER_ID,
-            "master",
-            format!("price_list:{}", price_list.id),
-            "master.price_list_upserted",
-            serde_json::to_value(&price_list)
-                .map_err(|e| ApiV2Err::internal(format!("serializing price list: {e}")))?,
-        );
-        db.append(&[env]).map_err(map_erp_err_v2)?;
-    }
+        )
+        .map_err(map_erp_err_v2)?;
 
     state.publish_tenant_event(
         &tenant,

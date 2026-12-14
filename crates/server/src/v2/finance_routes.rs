@@ -23,18 +23,18 @@ use axum::routing::{get, post};
 use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_books::tax_payroll::payroll_tax_filing_summary;
 use bomcad_books::{
-    AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest, JournalListRequest,
-    PostManualJournalRequest, ReopenMonthRequest, ReverseJournalRequest,
+    AccountingBasis, ActionSignOff, BooksWorkspace, ChecksBatchRequest, CloseMonthRequest,
+    JournalListRequest, PostManualJournalRequest, ReopenMonthRequest, ReverseJournalRequest,
     build_1099_iris_export_with_branding, build_accountant_zip_bytes_extended,
-    build_finance_engine, close_month, compute_1099_summary, decode_base64_payload,
-    decode_safe_tar_gz_backup, default_books_accounts, dimension_profit_and_loss,
-    dispatch_json_with_workspace, financial_statements,
+    build_finance_engine, build_schedule_f_report, checks_batch, close_month,
+    compute_1099_summary, decode_base64_payload, decode_safe_tar_gz_backup, default_books_accounts,
+    dimension_profit_and_loss, dispatch_json_with_workspace, financial_statements,
     import_cpa_adjusting_entries_csv_with_options, is_read_only_books_op, list_journal_entries,
-    post_manual_journal, reopen_month, reverse_journal,
+    owner_dashboard, post_manual_journal, reopen_month, reverse_journal,
 };
 use bomcad_erp_core::{
-    AccountCode, AccountType, CompanyCode, Currency, ErpError, EventEnvelope, EventId, EventStore,
-    FiscalPeriod, FxTable, Permission, PlantId, Role, SqliteWalServerStore,
+    AccountCode, AccountType, Authorizer, CompanyCode, Currency, ErpError, EventEnvelope, EventId,
+    EventStore, FiscalPeriod, FxTable, Permission, PlantId, Role, SqliteWalServerStore,
 };
 use bomcad_finance::{
     AccountDef, BalanceSheet, ChartOfAccounts, FinanceEngine, combine_balance_sheets,
@@ -82,6 +82,38 @@ pub(crate) fn enforce_tenant_write(
     }
     principal
         .authorize_plant(company, plant, permission)
+        .map_err(map_erp_err_v2)
+}
+
+/// Enforces non-agent human RBAC requiring ANY of `permissions` on `company`/`plant`.
+pub(crate) fn enforce_tenant_write_any(
+    principal: &AuthenticatedPrincipal,
+    company: &CompanyCode,
+    plant: Option<&PlantId>,
+    permissions: &[Permission],
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+    Authorizer::check_any(&principal.actor, permissions, company, plant).map_err(map_erp_err_v2)
+}
+
+/// Enforces statutory financial export authorization (`Permission::ExportFinancials` + non-agent).
+/// Authorizes `Accountant`, `Admin`, and `Auditor`; blocks `SalesRep`, `WarehouseOperator`,
+/// `ShopFloorOperator`, and `Role::Agent` with `HTTP 403 FORBIDDEN`.
+pub(crate) fn enforce_export_financials(
+    principal: &AuthenticatedPrincipal,
+    company: &CompanyCode,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens cannot access statutory tax, payroll, or CPA financial exports",
+        ));
+    }
+    principal
+        .authorize(company, Permission::ExportFinancials)
         .map_err(map_erp_err_v2)
 }
 
@@ -251,6 +283,54 @@ fn today_utc() -> NaiveDate {
     Utc::now().date_naive()
 }
 
+fn resolve_date_range(
+    from_raw: Option<&str>,
+    to_raw: Option<&str>,
+    tax_year: Option<i32>,
+) -> Result<(NaiveDate, NaiveDate), ApiV2Err> {
+    let explicit_from = parse_optional_date(from_raw, "from")?;
+    let explicit_to = parse_optional_date(to_raw, "to")?;
+    if let Some(yr) = tax_year {
+        let jan1 = NaiveDate::from_ymd_opt(yr, 1, 1)
+            .ok_or_else(|| ApiV2Err::validation(format!("invalid tax_year '{yr}'")))?;
+        let dec31 = NaiveDate::from_ymd_opt(yr, 12, 31)
+            .ok_or_else(|| ApiV2Err::validation(format!("invalid tax_year '{yr}'")))?;
+        let from = explicit_from.unwrap_or(jan1);
+        let to = explicit_to.unwrap_or(dec31);
+        return Ok((from, to));
+    }
+    let to = explicit_to.unwrap_or_else(today_utc);
+    let from = explicit_from.unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), 1, 1).unwrap_or(to));
+    Ok((from, to))
+}
+
+fn de_opt_i32_query<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Int(i32),
+        Str(String),
+    }
+    match Option::<Raw>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Raw::Int(v)) => Ok(Some(v)),
+        Some(Raw::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<i32>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Query / Request DTOs
 // ============================================================================
@@ -273,6 +353,8 @@ pub struct StatementsQuery {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
+    #[serde(default, alias = "year", deserialize_with = "de_opt_i32_query")]
+    pub tax_year: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -291,6 +373,8 @@ pub struct DimensionPnlQuery {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
+    #[serde(default, alias = "year", deserialize_with = "de_opt_i32_query")]
+    pub tax_year: Option<i32>,
 }
 
 fn de_opt_usize_query<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
@@ -370,9 +454,16 @@ pub struct AccountantDownloadQuery {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
+    #[serde(default, alias = "year", deserialize_with = "de_opt_i32_query")]
+    pub tax_year: Option<i32>,
     #[serde(default)]
     pub profile: Option<String>,
-    #[serde(default, alias = "include_supplemental")]
+    #[serde(
+        default,
+        alias = "include_supplemental",
+        alias = "include_extended",
+        deserialize_with = "de_opt_bool_query"
+    )]
     pub extended: Option<bool>,
 }
 
@@ -448,7 +539,7 @@ pub async fn get_trial_balance(
     ok_v2(tb)
 }
 
-/// `GET /api/v2/tenants/{tenant}/finance/statements?basis=cash|accrual&from=&to=`
+/// `GET /api/v2/tenants/{tenant}/finance/statements?basis=cash|accrual&from=&to=&tax_year=`
 pub async fn get_financial_statements(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -463,16 +554,36 @@ pub async fn get_financial_statements(
     enforce_tenant_read(&principal, &company)?;
 
     let basis = parse_basis(query.basis.as_deref())?;
-    let to = parse_optional_date(query.to.as_deref(), "to")?.unwrap_or_else(today_utc);
-    let from = parse_optional_date(query.from.as_deref(), "from")?
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), 1, 1).unwrap_or(to));
+    let (from, to) = resolve_date_range(query.from.as_deref(), query.to.as_deref(), query.tax_year)?;
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
     let stmts = financial_statements(&ws, from, to, basis).map_err(map_erp_err_v2)?;
     ok_v2(stmts)
 }
 
-/// `GET /api/v2/tenants/{tenant}/finance/dimension-pnl?dimension=&basis=&from=&to=`
+/// `GET /api/v2/tenants/{tenant}/finance/schedule-f?basis=cash|accrual&from=&to=&tax_year=`
+pub async fn get_schedule_f(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<StatementsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let basis = parse_basis(query.basis.as_deref().or(Some("cash")))?;
+    let (from, to) = resolve_date_range(query.from.as_deref(), query.to.as_deref(), query.tax_year)?;
+
+    let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+    let report = build_schedule_f_report(&ws, from, to, basis).map_err(map_erp_err_v2)?;
+    ok_v2(report)
+}
+
+/// `GET /api/v2/tenants/{tenant}/finance/dimension-pnl?dimension=&basis=&from=&to=&tax_year=`
 pub async fn get_dimension_pnl(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -497,9 +608,7 @@ pub async fn get_dimension_pnl(
             ApiV2Err::validation("missing required query parameter 'dimension' (e.g. 'enterprise')")
         })?;
     let basis = parse_basis(query.basis.as_deref())?;
-    let to = parse_optional_date(query.to.as_deref(), "to")?.unwrap_or_else(today_utc);
-    let from = parse_optional_date(query.from.as_deref(), "from")?
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), 1, 1).unwrap_or(to));
+    let (from, to) = resolve_date_range(query.from.as_deref(), query.to.as_deref(), query.tax_year)?;
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
     let report = dimension_profit_and_loss(&ws, from, to, basis, dim_key).map_err(map_erp_err_v2)?;
@@ -731,7 +840,7 @@ pub async fn post_reopen_period(
     ok_v2(report)
 }
 
-/// `GET /api/v2/tenants/{tenant}/finance/1099-summary?year=`
+/// `GET /api/v2/tenants/{tenant}/finance/1099-summary?year=` (and `/finance/1099`)
 pub async fn get_1099_summary(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -743,7 +852,7 @@ pub async fn get_1099_summary(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
-    enforce_tenant_read(&principal, &company)?;
+    enforce_export_financials(&principal, &company)?;
 
     let tax_year = query
         .year
@@ -766,7 +875,7 @@ pub async fn get_payroll_filing_summary(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
-    enforce_tenant_read(&principal, &company)?;
+    enforce_export_financials(&principal, &company)?;
 
     let tax_year = query
         .year
@@ -878,29 +987,203 @@ pub async fn post_books_op(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, requested_co.as_deref())?;
 
-    let is_read = is_read_only_books_op(op_trimmed);
-    if is_read {
+    let is_extra_read_op = matches!(
+        op_trimmed,
+        "books.reports.schedule_f"
+            | "books.overview"
+            | "books.checks.batch"
+            | "books.checks.pdf_batch"
+    );
+    let is_sensitive_export_op = matches!(
+        op_trimmed,
+        "books.1099.summary"
+            | "books.1099.iris_export"
+            | "books.payroll.list"
+            | "books.payroll.filing_summary"
+            | "books.export.accountant_zip"
+    );
+    let is_read = is_read_only_books_op(op_trimmed) || is_extra_read_op;
+    if is_sensitive_export_op {
+        enforce_export_financials(&principal, &company)?;
+    } else if is_read {
         enforce_tenant_read(&principal, &company)?;
+    } else if matches!(
+        op_trimmed,
+        "books.period.close"
+            | "books.period.reopen"
+            | "books.periods.lock_year"
+            | "books.period.lock_year"
+    ) {
+        enforce_tenant_write(&principal, &company, None, Permission::ClosePeriod)?;
+    } else if matches!(
+        op_trimmed,
+        "books.invoices.create"
+            | "books.invoice.create"
+            | "books.invoices.send"
+            | "books.invoice.send"
+            | "books.invoices.credit"
+            | "books.payments.link"
+            | "books.service.batch_invoice"
+    ) {
+        enforce_tenant_write_any(
+            &principal,
+            &company,
+            None,
+            &[Permission::PostInvoice, Permission::PostJournal],
+        )?;
+    } else if matches!(
+        op_trimmed,
+        "books.estimates.create"
+            | "books.service.customers.upsert"
+            | "books.service.routes.upsert"
+    ) {
+        enforce_tenant_write_any(
+            &principal,
+            &company,
+            None,
+            &[
+                Permission::WriteSales,
+                Permission::PostInvoice,
+                Permission::PostJournal,
+            ],
+        )?;
+    } else if matches!(
+        op_trimmed,
+        "books.accounts.create"
+            | "books.accounts.rename"
+            | "books.accounts.update"
+            | "books.accounts.deactivate"
+            | "books.company.branding.set"
+            | "books.company.branding.update"
+            | "books.tax.profile.upsert"
+            | "books.assets.register"
+            | "books.loans.register"
+            | "books.vendors.tax_profile.upsert"
+            | "books.statements.rules.upsert"
+            | "books.ag.enterprise_acres.set"
+            | "books.ag.crop_share.lease.upsert"
+            | "books.ag.grain.contract.upsert"
+    ) {
+        enforce_tenant_write_any(
+            &principal,
+            &company,
+            None,
+            &[Permission::ManageFinanceMaster, Permission::PostJournal],
+        )?;
     } else {
-        let perm = if matches!(
-            op_trimmed,
-            "books.period.close"
-                | "books.period.reopen"
-                | "books.periods.lock_year"
-                | "books.period.lock_year"
-        ) {
-            Permission::ClosePeriod
-        } else {
-            Permission::PostJournal
-        };
-        enforce_tenant_write(&principal, &company, None, perm)?;
+        enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
     }
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
 
+    let param_tax_year = params
+        .get("tax_year")
+        .or_else(|| params.get("year"))
+        .and_then(|v| {
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
+        });
+
+    // Dedicated handlers for new read ops & tax-year aware Books views.
+    if op_trimmed == "books.reports.schedule_f" {
+        let basis_raw = params.get("basis").and_then(Value::as_str).or(Some("cash"));
+        let basis = parse_basis(basis_raw)?;
+        let (from, to) = resolve_date_range(
+            params.get("from").and_then(Value::as_str),
+            params.get("to").and_then(Value::as_str),
+            param_tax_year,
+        )?;
+        let report = build_schedule_f_report(&ws, from, to, basis).map_err(map_erp_err_v2)?;
+        return ok_v2(report);
+    }
+
+    if op_trimmed == "books.overview" {
+        let default_basis = if ws.business_profile() == Some(BusinessProfile::AgFarm) {
+            "cash"
+        } else {
+            "accrual"
+        };
+        let basis = parse_basis(
+            params
+                .get("basis")
+                .and_then(Value::as_str)
+                .or(Some(default_basis)),
+        )?;
+        let (from, to) = resolve_date_range(
+            params.get("from").and_then(Value::as_str),
+            params.get("to").and_then(Value::as_str),
+            param_tax_year,
+        )?;
+        let as_of = parse_optional_date(params.get("as_of").and_then(Value::as_str), "as_of")?
+            .unwrap_or(to);
+        let dash = owner_dashboard(&ws, as_of).map_err(map_erp_err_v2)?;
+        let stmts = financial_statements(&ws, from, to, basis).map_err(map_erp_err_v2)?;
+        let mut out = serde_json::to_value(&dash).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("tax_year".to_string(), json!(to.year()));
+            obj.insert("from".to_string(), json!(from.to_string()));
+            obj.insert("to".to_string(), json!(to.to_string()));
+            obj.insert("basis".to_string(), json!(basis));
+            obj.insert(
+                "statements".to_string(),
+                serde_json::to_value(&stmts).unwrap_or(Value::Null),
+            );
+            if let Some(ref sf) = stmts.schedule_f {
+                obj.insert(
+                    "schedule_f".to_string(),
+                    serde_json::to_value(sf).unwrap_or(Value::Null),
+                );
+            }
+        }
+        scrub_vault_paths(&mut out);
+        return ok_v2(out);
+    }
+
+    if matches!(op_trimmed, "books.checks.batch" | "books.checks.pdf_batch") {
+        let mut req: ChecksBatchRequest = serde_json::from_value(params)
+            .map_err(|e| ApiV2Err::validation(format!("invalid batch check request: {e}")))?;
+        if op_trimmed == "books.checks.pdf_batch" {
+            req.include_pdf = true;
+        }
+        let resp = checks_batch(&ws, req).map_err(map_erp_err_v2)?;
+        return ok_v2(resp);
+    }
+
     if let Some(obj) = params.as_object_mut() {
         // Hard tenant-isolation invariant: never trust caller-supplied `vault_path`.
         obj.remove("vault_path");
+        if let Some(yr) = param_tax_year {
+            let (from, to) = resolve_date_range(
+                obj.get("from").and_then(Value::as_str),
+                obj.get("to").and_then(Value::as_str),
+                Some(yr),
+            )?;
+            if matches!(
+                op_trimmed,
+                "books.reports.statements"
+                    | "books.reports.dimension_pnl"
+                    | "books.export.accountant_zip"
+            ) {
+                obj.entry("from".to_string())
+                    .or_insert_with(|| Value::String(from.to_string()));
+                obj.entry("to".to_string())
+                    .or_insert_with(|| Value::String(to.to_string()));
+            }
+            if op_trimmed == "books.dashboard" && !obj.contains_key("as_of") {
+                let today = today_utc();
+                let target_as_of = if yr == today.year() { today } else { to };
+                obj.insert("as_of".to_string(), Value::String(target_as_of.to_string()));
+            }
+        }
+        if op_trimmed == "books.export.accountant_zip"
+            && !obj.contains_key("extended")
+            && !obj.contains_key("include_supplemental")
+            && !obj.contains_key("include_extended")
+            && ws.business_profile() == Some(BusinessProfile::AgFarm)
+        {
+            obj.insert("extended".to_string(), Value::Bool(true));
+        }
         if !is_read && !obj.contains_key("sign_off") && !obj.contains_key("confirmed") {
             obj.insert(
                 "sign_off".to_string(),
@@ -909,8 +1192,13 @@ pub async fn post_books_op(
         }
     }
 
+    let dispatch_op = match op_trimmed {
+        "books.invoice.create" => "books.invoices.create",
+        other => other,
+    };
+
     let mut result =
-        dispatch_json_with_workspace(&ws, op_trimmed, params).map_err(map_erp_err_v2)?;
+        dispatch_json_with_workspace(&ws, dispatch_op, params).map_err(map_erp_err_v2)?;
     scrub_vault_paths(&mut result);
 
     if !is_read {
@@ -932,13 +1220,14 @@ pub async fn post_books_op(
 // CPA Accountant Package Download & Adjusting Entry Round-Trip
 // ============================================================================
 
-/// `GET /api/v2/tenants/{tenant}/exports/accountant/download?from=&to=&profile=&extended=`
+/// `GET /api/v2/tenants/{tenant}/exports/accountant/download?from=&to=&tax_year=&profile=&extended=`
 /// (and alias `GET /api/v2/tenants/{tenant}/finance/cpa-zip`)
 ///
 /// Streams real `application/zip` bytes with `Content-Disposition: attachment` and
-/// `X-Bomcad-Sha256` integrity checksum. Auto-resolves `profile` from the tenant's real
-/// `business_profile` (`ag_farm` -> Schedule F) when omitted or `"auto"`, preserving the
-/// 11-file baseline by default and appending supplemental CPA schedules when `?extended=true`.
+/// `X-Bomcad-Sha256` integrity checksum. Requires `Permission::ExportFinancials` (human only).
+/// Auto-resolves `profile` from the tenant's real `business_profile` (`ag_farm` -> Schedule F),
+/// expands `tax_year=YYYY` to `YYYY-01-01..YYYY-12-31`, and defaults `extended=true` on `ag_farm`
+/// (bundling all 19 farm CPA schedules unless explicitly passed `extended=false`).
 pub async fn download_accountant_zip(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -950,20 +1239,23 @@ pub async fn download_accountant_zip(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
-    enforce_tenant_read(&principal, &company)?;
+    enforce_export_financials(&principal, &company)?;
 
-    let to = parse_optional_date(query.to.as_deref(), "to")?.unwrap_or_else(today_utc);
-    let from = parse_optional_date(query.from.as_deref(), "from")?
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), 1, 1).unwrap_or(to));
+    let (from, to) = resolve_date_range(query.from.as_deref(), query.to.as_deref(), query.tax_year)?;
     let profile = query
         .profile
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
-    let include_supplemental = query.extended.unwrap_or(false);
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+    let is_ag_farm_export = matches!(
+        profile.to_ascii_lowercase().as_str(),
+        "ag_farm" | "farm" | "schedule_f"
+    ) || (profile.eq_ignore_ascii_case("auto")
+        && ws.business_profile() == Some(BusinessProfile::AgFarm));
+    let include_supplemental = query.extended.unwrap_or(is_ag_farm_export);
     let artifact =
         build_accountant_zip_bytes_extended(&ws, from, to, profile, include_supplemental)
             .map_err(map_erp_err_v2)?;
@@ -1455,7 +1747,7 @@ pub async fn post_finance_1099_iris(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
-    enforce_tenant_read(&principal, &company)?;
+    enforce_export_financials(&principal, &company)?;
 
     let tax_year = req.tax_year.unwrap_or_else(|| today_utc().year());
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
@@ -1839,6 +2131,14 @@ pub async fn post_restore_tenant_backup(
 pub fn extra_router() -> axum::Router<Arc<V2State>> {
     axum::Router::new()
         .route(
+            "/tenants/{tenant}/finance/schedule-f",
+            get(get_schedule_f),
+        )
+        .route(
+            "/tenants/{tenant}/finance/1099",
+            get(get_1099_summary),
+        )
+        .route(
             "/tenants/{tenant}/finance/payroll-filing-summary",
             get(get_payroll_filing_summary),
         )
@@ -1969,29 +2269,45 @@ mod tests {
         assert_eq!(fs_json["data"]["form_943_batch_count"], 1);
         assert_eq!(fs_json["data"]["total_h2a_exempt_wages"], "2000.00");
 
-        // Default GET /finance/cpa-zip -> auto-resolves `ag_farm` AND preserves exact 11 files (T2)!
+        // Default GET /finance/cpa-zip on `ag_farm` -> auto-resolves `ag_farm` AND defaults
+        // `extended=true` (all 19 farm CPA schedules, supporting `tax_year=2026`)!
         let (st_zip, zip_bytes) = call_raw(
             &app,
             Method::GET,
-            "/api/v2/tenants/callahan-farm/finance/cpa-zip?from=2026-01-01&to=2026-12-31&company=FARM",
+            "/api/v2/tenants/callahan-farm/finance/cpa-zip?tax_year=2026&company=FARM",
             &owner_tok,
             None,
         )
         .await;
         assert_eq!(st_zip, StatusCode::OK);
-        let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).expect("valid 11-file zip");
-        assert_eq!(archive.len(), 11, "default CPA zip must remain exactly 11 files (T2)");
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).expect("valid 19-file ag_farm zip");
+        assert_eq!(archive.len(), 19, "ag_farm default CPA zip must include all 19 schedules");
         let mut manifest_str = String::new();
         std::io::Read::read_to_string(&mut archive.by_name("manifest.json").unwrap(), &mut manifest_str)
             .unwrap();
         let manifest: Value = serde_json::from_str(&manifest_str).unwrap();
         assert_eq!(manifest["profile"], "ag_farm");
+        assert_eq!(manifest["from"], "2026-01-01");
+        assert_eq!(manifest["to"], "2026-12-31");
 
-        // Extended GET /exports/accountant/download?extended=true -> 19 files (11 + 4 supplemental + 4 ag_farm)!
+        // Explicit `extended=false` (or `include_extended=false`) returns the 11-file baseline!
+        let (st_base, base_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/callahan-farm/exports/accountant/download?from=2026-01-01&to=2026-12-31&company=FARM&extended=false",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_base, StatusCode::OK);
+        let base_archive = zip::ZipArchive::new(Cursor::new(&base_bytes)).expect("valid 11-file zip");
+        assert_eq!(base_archive.len(), 11);
+
+        // `include_extended=true` alias also returns all 19 schedules!
         let (st_ext, ext_bytes) = call_raw(
             &app,
             Method::GET,
-            "/api/v2/tenants/callahan-farm/exports/accountant/download?from=2026-01-01&to=2026-12-31&company=FARM&extended=true",
+            "/api/v2/tenants/callahan-farm/exports/accountant/download?tax_year=2026&company=FARM&include_extended=true",
             &owner_tok,
             None,
         )
@@ -1999,6 +2315,20 @@ mod tests {
         assert_eq!(st_ext, StatusCode::OK);
         let ext_archive = zip::ZipArchive::new(Cursor::new(&ext_bytes)).expect("valid extended zip");
         assert_eq!(ext_archive.len(), 19);
+
+        // GET /finance/schedule-f?tax_year=2026 returns structured IRS Schedule F Part I & Part II!
+        let (st_sf, sf_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/callahan-farm/finance/schedule-f?tax_year=2026&company=FARM",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_sf, StatusCode::OK);
+        let sf_json: Value = serde_json::from_slice(&sf_bytes).unwrap();
+        assert!(sf_json["data"]["part_i_income"].is_array());
+        assert!(sf_json["data"]["part_ii_expenses"].is_array());
 
         // Verify ZERO shadow `books_vaults/` directory was ever created!
         let tenant_dir = state.tenants.tenant_dir("callahan-farm").unwrap();
@@ -2168,5 +2498,193 @@ mod tests {
             .iter()
             .any(|e| e["id"] == "JE-POST-BACKUP");
         assert!(!has_post_backup, "restored backup must not contain post-backup journal");
+    }
+
+    #[tokio::test]
+    async fn finance_rbac_enforces_export_financials_and_allows_sales_rep_invoice_creation() {
+        use bomcad_auth::{AuthMode, SESSION_COOKIE_NAME};
+
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3483).expect("v2 state"),
+        );
+        let app = v2_router(Arc::clone(&state));
+
+        let admin = state
+            .auth
+            .register_user("admin@rbac.example", "Admin", "AdminPass!2026")
+            .unwrap();
+        let accountant = state
+            .auth
+            .register_user("cpa@rbac.example", "Accountant", "AcctPass!2026")
+            .unwrap();
+        let auditor = state
+            .auth
+            .register_user("auditor@rbac.example", "Auditor", "AuditPass!2026")
+            .unwrap();
+        let sales = state
+            .auth
+            .register_user("sales@rbac.example", "SalesRep", "SalesPass!2026")
+            .unwrap();
+        let shop = state
+            .auth
+            .register_user("shop@rbac.example", "ShopOp", "ShopPass!2026")
+            .unwrap();
+        let warehouse = state
+            .auth
+            .register_user("wh@rbac.example", "WhOp", "WhPass!2026")
+            .unwrap();
+
+        let admin_sess = state
+            .auth
+            .authenticate_password("admin@rbac.example", "AdminPass!2026")
+            .unwrap();
+        let admin_cookie = format!("{SESSION_COOKIE_NAME}={}", admin_sess.raw_token);
+
+        // Create tenant as Admin.
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "slug": "rbac-farm",
+                            "company_code": "RF26",
+                            "legal_name": "RBAC Farm LLC",
+                            "industry": "farm"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+        for (uid, role) in [
+            (&accountant.user_id, Role::Accountant),
+            (&auditor.user_id, Role::Auditor),
+            (&sales.user_id, Role::SalesRep),
+            (&shop.user_id, Role::ShopFloorOperator),
+            (&warehouse.user_id, Role::WarehouseOperator),
+        ] {
+            state
+                .auth
+                .grant_membership(uid, "rbac-farm", vec![role], vec![], vec![])
+                .unwrap();
+        }
+        let agent_tok = state
+            .auth
+            .mint_agent_token(
+                &admin.user_id,
+                "rbac-farm",
+                "readonly-agent",
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()
+            .raw_token;
+
+        let login_cookie = |email: &str, pw: &str| {
+            let sess = state.auth.authenticate_password(email, pw).unwrap();
+            format!("{SESSION_COOKIE_NAME}={}", sess.raw_token)
+        };
+        let acct_cookie = login_cookie("cpa@rbac.example", "AcctPass!2026");
+        let audit_cookie = login_cookie("auditor@rbac.example", "AuditPass!2026");
+        let sales_cookie = login_cookie("sales@rbac.example", "SalesPass!2026");
+        let shop_cookie = login_cookie("shop@rbac.example", "ShopPass!2026");
+        let wh_cookie = login_cookie("wh@rbac.example", "WhPass!2026");
+
+        // 1. SalesRep CAN create invoices via books.invoice.create without 403!
+        let sales_inv = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/rbac-farm/books/op/books.invoice.create")
+                    .header(header::COOKIE, &sales_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "company": "RF26",
+                            "invoice_id": "INV-SALES-1",
+                            "customer_id": "CUST-01",
+                            "customer_name": "ADM Grain",
+                            "date": "2026-06-01",
+                            "due_date": "2026-07-01",
+                            "lines": [
+                                {
+                                    "description": "Corn bushels",
+                                    "revenue_account": "4120",
+                                    "quantity": "100",
+                                    "unit_price": "5.00"
+                                }
+                            ]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sales_inv.status(), StatusCode::OK);
+
+        // 2. Statutory exports (1099, cpa-zip, payroll-filing-summary) MUST return 403 for
+        //    SalesRep, ShopFloorOperator, WarehouseOperator, and Agent, and 200 for Admin/Accountant/Auditor!
+        let protected_urls = [
+            "/api/v2/tenants/rbac-farm/finance/1099?year=2026&company=RF26",
+            "/api/v2/tenants/rbac-farm/finance/cpa-zip?tax_year=2026&company=RF26",
+            "/api/v2/tenants/rbac-farm/finance/payroll-filing-summary?year=2026&company=RF26",
+        ];
+        for url in protected_urls {
+            for denied_cookie in [&sales_cookie, &shop_cookie, &wh_cookie] {
+                let r = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(url)
+                            .header(header::COOKIE, denied_cookie)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 for {url}");
+            }
+            let r_agent = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(url)
+                        .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_agent.status(), StatusCode::FORBIDDEN, "agent must get 403 for {url}");
+
+            for allowed_cookie in [&admin_cookie, &acct_cookie, &audit_cookie] {
+                let r = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(url)
+                            .header(header::COOKIE, allowed_cookie)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK, "expected 200 for {url}");
+            }
+        }
     }
 }

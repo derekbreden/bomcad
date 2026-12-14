@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::Engine as _;
 use bomcad_docs_pdf::{
-    CheckStubLine, MicrLine, VoucherCheckDoc, render_voucher_check_pdf,
+    CheckStubLine, MicrLine, VoucherCheckDoc, amount_to_check_words, merge_pdf_bytes,
+    render_voucher_check_pdf,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -168,6 +170,10 @@ pub struct CheckRecord {
     pub lines: Vec<CheckSplitLine>,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_amount: Decimal,
+    /// Legal US check amount in words (e.g. `"One Thousand Two Hundred Fifty and 50/100 Dollars"`),
+    /// guaranteed never to repeat `"Dollars"` / `"DOLLARS"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_in_words: Option<String>,
     pub status: CheckStatus,
     pub journal_entry_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -603,6 +609,7 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
         memo: check_memo,
         lines: normalized_lines,
         total_amount,
+        amount_in_words: format_check_amount_words(total_amount).ok(),
         status: CheckStatus::Issued,
         journal_entry_id: posted.entry.id,
         applied_bill_ids,
@@ -695,6 +702,7 @@ pub(crate) fn record_linked_bill_payment_check(
         memo,
         lines,
         total_amount: amount,
+        amount_in_words: format_check_amount_words(amount).ok(),
         status: CheckStatus::Issued,
         journal_entry_id,
         applied_bill_ids: vec![internal_bill_id],
@@ -758,6 +766,86 @@ fn voucher_doc_from_record(
     }
 }
 
+/// Normalizes a spelled-out check words string so `"Dollars"` / `"DOLLARS"` is never repeated
+/// (e.g. `"One Thousand Two Hundred Fifty and 50/100 Dollars"`).
+pub fn normalize_check_amount_words(raw: &str) -> String {
+    let mut cleaned = raw.trim().to_string();
+    // Strip any decorative asterisk padding and trailing repeated "DOLLARS" / "Dollars" tokens.
+    loop {
+        let trimmed = cleaned.trim_end_matches([' ', '*']);
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(prefix) = lower.strip_suffix("dollars") {
+            let cut = prefix.len();
+            cleaned = trimmed[..cut].trim_end_matches([' ', '*']).to_string();
+        } else {
+            cleaned = trimmed.to_string();
+            break;
+        }
+    }
+    if cleaned.is_empty() {
+        "Zero and 00/100 Dollars".to_string()
+    } else {
+        format!("{cleaned} Dollars")
+    }
+}
+
+/// Converts a non-negative monetary amount into clean legal US check words with a single
+/// `"Dollars"` suffix (e.g. `1250.50` -> `"One Thousand Two Hundred Fifty and 50/100 Dollars"`),
+/// never emitting duplicate `"Dollars ... DOLLARS"`.
+pub fn format_check_amount_words(amount: Decimal) -> ErpResult<String> {
+    let raw = amount_to_check_words(amount)
+        .map_err(|e| ErpError::Validation(format!("invalid check amount: {e}")))?;
+    Ok(normalize_check_amount_words(&raw))
+}
+
+/// Converts a non-negative monetary amount into check words omitting the trailing `"Dollars"` word
+/// for pre-printed check stock that already carries `"DOLLARS"` on the right edge.
+pub fn check_words_without_dollars_suffix(amount: Decimal) -> ErpResult<String> {
+    let full = format_check_amount_words(amount)?;
+    Ok(full
+        .strip_suffix(" Dollars")
+        .unwrap_or(full.as_str())
+        .to_string())
+}
+
+fn default_true_batch() -> bool {
+    true
+}
+
+/// Request for batch check lookup and multi-check PDF generation (`books.checks.batch`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChecksBatchRequest {
+    /// List of `check_id` or `check_number` references. When empty, selects all non-voided checks
+    /// matching optional `bank_account_code` / `status`.
+    #[serde(default, alias = "check_numbers", alias = "checks")]
+    pub check_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_account_code: Option<String>,
+    #[serde(default = "default_true_batch")]
+    pub include_pdf: bool,
+}
+
+/// Single check entry inside a [`ChecksBatchResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksBatchItem {
+    pub check: CheckRecord,
+    pub voucher_doc: VoucherCheckDoc,
+    pub amount_in_words: String,
+}
+
+/// Multi-check lookup & merged printable PDF response (`books.checks.batch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksBatchResponse {
+    pub checks: Vec<ChecksBatchItem>,
+    pub count: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_amount: Decimal,
+    pub filename: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_base64: Option<String>,
+}
+
 /// Builds a printable 3-part laser [`VoucherCheckDoc`] for any check in the register.
 pub fn build_voucher_check_doc(
     ws: &BooksWorkspace,
@@ -783,6 +871,130 @@ pub fn render_check_pdf(ws: &BooksWorkspace, check_id_or_number: &str) -> ErpRes
     let doc = build_voucher_check_doc(ws, check_id_or_number)?;
     render_voucher_check_pdf(&doc)
         .map_err(|e| ErpError::Storage(format!("voucher check PDF render error: {e}")))
+}
+
+/// Renders a single merged multi-page PDF containing all checks referenced by `check_refs`.
+pub fn render_checks_batch_pdf(ws: &BooksWorkspace, check_refs: &[String]) -> ErpResult<Vec<u8>> {
+    if check_refs.is_empty() {
+        return Err(ErpError::Validation(
+            "at least one check_id or check_number is required for batch check PDF rendering"
+                .into(),
+        ));
+    }
+    let mut pdfs: Vec<Vec<u8>> = Vec::with_capacity(check_refs.len());
+    for check_ref in check_refs {
+        pdfs.push(render_check_pdf(ws, check_ref)?);
+    }
+    let slices: Vec<&[u8]> = pdfs.iter().map(Vec::as_slice).collect();
+    merge_pdf_bytes(&slices)
+        .map_err(|e| ErpError::Storage(format!("batch voucher check PDF merge error: {e}")))
+}
+
+/// Looks up multiple checks in deterministic order and optionally renders one merged batch PDF.
+pub fn checks_batch(
+    ws: &BooksWorkspace,
+    req: ChecksBatchRequest,
+) -> ErpResult<ChecksBatchResponse> {
+    let all_checks = list_checks(ws)?;
+    let catalog = load_accounts_catalog(ws)?;
+
+    let selected: Vec<CheckRecord> = if !req.check_ids.is_empty() {
+        let mut out = Vec::with_capacity(req.check_ids.len());
+        let mut seen = BTreeSet::new();
+        for raw_ref in &req.check_ids {
+            let target = raw_ref.trim();
+            if target.is_empty() {
+                continue;
+            }
+            let rec = all_checks
+                .iter()
+                .find(|c| c.check_id == target)
+                .or_else(|| all_checks.iter().find(|c| c.check_number == target))
+                .ok_or_else(|| ErpError::NotFound(format!("check '{target}' not found")))?;
+            if seen.insert(rec.check_id.clone()) {
+                out.push(rec.clone());
+            }
+        }
+        out
+    } else {
+        let bank_filter = req
+            .bank_account_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        all_checks
+            .into_iter()
+            .filter(|c| {
+                c.status != CheckStatus::Voided
+                    && bank_filter.is_none_or(|b| c.bank_account_code.as_str() == b)
+            })
+            .collect()
+    };
+
+    if selected.is_empty() {
+        return Err(ErpError::Validation(
+            "no matching checks found for batch check print".into(),
+        ));
+    }
+
+    let ccy = ws.currency();
+    let mut items = Vec::with_capacity(selected.len());
+    let mut pdf_buffers: Vec<Vec<u8>> = Vec::new();
+    let mut total_amount = Decimal::ZERO;
+
+    for mut rec in selected {
+        let bank_label = catalog
+            .get(&rec.bank_account_code)
+            .map(|a| a.name.as_str())
+            .unwrap_or("Checking");
+        let doc = voucher_doc_from_record(ws, &rec, bank_label);
+        let words = format_check_amount_words(rec.total_amount)?;
+        rec.amount_in_words = Some(words.clone());
+        rec.voucher_doc = Some(doc.clone());
+        total_amount = round_ccy(total_amount + rec.total_amount, ccy);
+        if req.include_pdf {
+            let pdf = render_voucher_check_pdf(&doc)
+                .map_err(|e| ErpError::Storage(format!("voucher check PDF render error: {e}")))?;
+            pdf_buffers.push(pdf);
+        }
+        items.push(ChecksBatchItem {
+            check: rec,
+            voucher_doc: doc,
+            amount_in_words: words,
+        });
+    }
+
+    let pdf_base64 = if req.include_pdf {
+        let slices: Vec<&[u8]> = pdf_buffers.iter().map(Vec::as_slice).collect();
+        let merged = merge_pdf_bytes(&slices)
+            .map_err(|e| ErpError::Storage(format!("batch voucher check PDF merge error: {e}")))?;
+        Some(base64::engine::general_purpose::STANDARD.encode(&merged))
+    } else {
+        None
+    };
+
+    let first_no = items
+        .first()
+        .map(|i| i.check.check_number.as_str())
+        .unwrap_or("batch");
+    let last_no = items
+        .last()
+        .map(|i| i.check.check_number.as_str())
+        .unwrap_or("batch");
+    let filename = if items.len() == 1 {
+        format!("check-{first_no}.pdf")
+    } else {
+        format!("checks-{first_no}-to-{last_no}.pdf")
+    };
+
+    Ok(ChecksBatchResponse {
+        count: items.len(),
+        checks: items,
+        total_amount,
+        filename,
+        mime_type: "application/pdf".to_string(),
+        pdf_base64,
+    })
 }
 
 /// Voids an issued (uncleared) check by posting an append-only balanced journal reversal and
@@ -907,6 +1119,7 @@ pub fn list_checks(ws: &BooksWorkspace) -> ErpResult<Vec<CheckRecord>> {
                         memo: p.memo,
                         lines: p.lines,
                         total_amount: p.total_amount,
+                        amount_in_words: format_check_amount_words(p.total_amount).ok(),
                         status,
                         journal_entry_id: p.journal_entry_id,
                         applied_bill_ids: p.applied_bill_ids,
@@ -1378,5 +1591,95 @@ mod tests {
         assert_eq!(all_checks.len(), 2);
         assert_eq!(all_checks[1].check_number, "1002");
         assert_eq!(all_checks[1].total_amount, dec("350.00"));
+    }
+
+    #[test]
+    fn check_amount_in_words_has_zero_duplicate_dollars_and_supports_batch_print() {
+        let words = format_check_amount_words(dec("1250.50")).unwrap();
+        assert_eq!(words, "One Thousand Two Hundred Fifty and 50/100 Dollars");
+        assert_eq!(
+            words.to_ascii_lowercase().matches("dollars").count(),
+            1,
+            "must never repeat Dollars twice: {words}"
+        );
+
+        let no_suffix = check_words_without_dollars_suffix(dec("1250.50")).unwrap();
+        assert_eq!(no_suffix, "One Thousand Two Hundred Fifty and 50/100");
+        assert!(!no_suffix.to_ascii_lowercase().contains("dollars"));
+
+        let deduped = normalize_check_amount_words(
+            "One Thousand Two Hundred Fifty and 50/100 Dollars **** DOLLARS",
+        );
+        assert_eq!(deduped, "One Thousand Two Hundred Fifty and 50/100 Dollars");
+        assert_eq!(deduped.to_ascii_lowercase().matches("dollars").count(), 1);
+
+        let tmp = TempDir::new().unwrap();
+        let ws = make_vault(&tmp);
+        let c1 = write_check(
+            &ws,
+            WriteCheckRequest {
+                check_id: None,
+                check_number: None,
+                bank_account_code: "1100".into(),
+                date: d(2026, 6, 15),
+                payee_vendor_id: None,
+                payee_name: "Prairie Vet Clinic".into(),
+                memo: "Spring herd work".into(),
+                lines: vec![CheckSplitLine {
+                    account_code: "6320".into(),
+                    amount: dec("1250.50"),
+                    memo: "Vaccinations".into(),
+                    dimensions: None,
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            c1.amount_in_words.as_deref(),
+            Some("One Thousand Two Hundred Fifty and 50/100 Dollars")
+        );
+
+        let c2 = write_check(
+            &ws,
+            WriteCheckRequest {
+                check_id: None,
+                check_number: None,
+                bank_account_code: "1100".into(),
+                date: d(2026, 6, 16),
+                payee_vendor_id: None,
+                payee_name: "Central Valley Co-op".into(),
+                memo: "Supplies".into(),
+                lines: vec![CheckSplitLine {
+                    account_code: "6300".into(),
+                    amount: dec("400.00"),
+                    memo: "Storage".into(),
+                    dimensions: None,
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let batch = checks_batch(
+            &ws,
+            ChecksBatchRequest {
+                check_ids: vec![c1.check_id.clone(), c2.check_number.clone()],
+                bank_account_code: None,
+                include_pdf: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.count, 2);
+        assert_eq!(batch.total_amount, dec("1650.50"));
+        assert_eq!(batch.filename, "checks-1001-to-1002.pdf");
+        assert_eq!(
+            batch.checks[0].amount_in_words,
+            "One Thousand Two Hundred Fifty and 50/100 Dollars"
+        );
+        let pdf_bytes = base64::engine::general_purpose::STANDARD
+            .decode(batch.pdf_base64.as_deref().expect("batch pdf"))
+            .unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.7"));
     }
 }

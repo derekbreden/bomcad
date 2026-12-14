@@ -2193,8 +2193,26 @@ impl MesEngine {
                     input.work_order_id
                 ))
             })?;
-        require_mes_permission(actor, &order.company, &order.plant)?;
-        require_mes_permission(actor, &station.company, &station.plant)?;
+        bomcad_erp_core::Authorizer::check_any(
+            actor,
+            &[
+                bomcad_erp_core::Permission::ManageQuality,
+                bomcad_erp_core::Permission::ReleaseProduction,
+                bomcad_erp_core::Permission::PostStock,
+            ],
+            &order.company,
+            Some(&order.plant),
+        )?;
+        bomcad_erp_core::Authorizer::check_any(
+            actor,
+            &[
+                bomcad_erp_core::Permission::ManageQuality,
+                bomcad_erp_core::Permission::ReleaseProduction,
+                bomcad_erp_core::Permission::PostStock,
+            ],
+            &station.company,
+            Some(&station.plant),
+        )?;
         if order.company != station.company || order.plant != station.plant {
             return Err(ErpError::Validation(format!(
                 "work order '{}' ({}/{}) does not match MES station '{}' ({}/{})",
@@ -2436,7 +2454,16 @@ impl MesEngine {
         let order = self.work_orders.get(work_order_id).cloned().ok_or_else(|| {
             ErpError::NotFound(format!("work order '{work_order_id}' not registered in MES"))
         })?;
-        require_mes_permission(actor, &order.company, &order.plant)?;
+        bomcad_erp_core::Authorizer::check_any(
+            actor,
+            &[
+                bomcad_erp_core::Permission::ManageQuality,
+                bomcad_erp_core::Permission::ApproveEco,
+                bomcad_erp_core::Permission::Admin,
+            ],
+            &order.company,
+            Some(&order.plant),
+        )?;
 
         let key = ExecutionKey::new(
             work_order_id.clone(),

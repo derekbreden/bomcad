@@ -18,7 +18,9 @@ use bomcad_erp_core::{
     EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
     accounts,
 };
-use bomcad_master::{MasterStore, UpsertAccountInput};
+use bomcad_master::{
+    MasterStore, UpsertAccountInput, ag_farm_schedule_f_line_hint, ag_farm_template_account,
+};
 use bomcad_platform_db::TenantDb;
 use chrono::{NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
@@ -1171,23 +1173,26 @@ fn resolve_pcmars_account(
             .any(|tok| tok == needle)
     };
 
-    let canonical: Option<(&str, &str, AccountType, &str, Option<&str>)> =
+    // Keyword classification resolves ONLY to a canonical `ag_farm` GL code; all account names,
+    // types, semantic roles, and IRS Schedule F / Form 4797 line hints come exclusively from the
+    // tenant's live `master_accounts` or `bomcad_master::ag_farm_template_account(code)`.
+    let canonical_code: Option<&'static str> =
         if combined.contains("checking") || combined.contains("bank") || (combined.contains("cash") && !combined.contains("cash rent")) {
-            Some(("1100", "Farm Checking", AccountType::Asset, "bank", None))
+            Some("1100")
         } else if combined.contains("saving") {
-            Some(("1110", "Farm Savings", AccountType::Asset, "bank", None))
+            Some("1110")
         } else if (combined.contains("credit card") || combined.contains("visa") || combined.contains("mastercard"))
             && !combined.contains("interest")
         {
-            Some(("2050", "Farm Credit Card", AccountType::Liability, "credit_card", None))
+            Some("2050")
         } else if (combined.contains("line of credit") || combined.contains("operating loc") || has_word("loc"))
             && !combined.contains("interest")
         {
-            Some(("2510", "Farm Credit Operating LOC", AccountType::Liability, "operating_loc", Some("Balance Sheet Operating LOC")))
+            Some("2510")
         } else if ((combined.contains("loan") && !has_word("ccc")) || combined.contains("note payable") || combined.contains("mortgage payable"))
             && !combined.contains("interest")
         {
-            Some(("2500", "Farm Loans & Credit Lines", AccountType::Liability, "term_loan", Some("Balance Sheet Term Debt")))
+            Some("2500")
         } else if (combined.contains("equipment")
             || combined.contains("tractor")
             || combined.contains("combine")
@@ -1203,17 +1208,17 @@ fn resolve_pcmars_account(
             && !combined.contains("insurance")
             && !combined.contains("interest")
         {
-            Some(("1500", "Farm Machinery & Equipment", AccountType::Asset, "fixed_asset", Some("Form 4562 Fixed Asset")))
+            Some("1500")
         } else if combined.contains("owner draw") || combined.contains("owner's draw") || combined.contains("family living") || combined.contains("personal draw") {
-            Some(("3300", "Owner's Draw / Family Living", AccountType::Equity, "equity", None))
+            Some("3300")
         } else if combined.contains("opening balance") || combined.contains("equity") {
-            Some(("3000", "Owner's Farm Capital", AccountType::Equity, "equity", None))
+            Some("3000")
         } else if combined.contains("breeding")
             && (combined.contains("sale") || combined.contains("sold") || combined.contains("disposal"))
             && !combined.contains("vet")
             && !combined.contains("medicine")
         {
-            Some(("4900", "Breeding Livestock Sales", AccountType::Revenue, "revenue", Some("Form 4797 Part I")))
+            Some("4900")
         } else if (combined.contains("corn")
             || combined.contains("soybean")
             || combined.contains("bean")
@@ -1248,7 +1253,7 @@ fn resolve_pcmars_account(
             && !combined.contains("lease")
             && !combined.contains("feed")
         {
-            Some(("4120", "Grain & Crop Sales", AccountType::Revenue, "revenue", Some("Schedule F Line 2")))
+            Some("4120")
         } else if (combined.contains("cattle")
             || combined.contains("livestock")
             || combined.contains("calf")
@@ -1263,20 +1268,20 @@ fn resolve_pcmars_account(
             && !combined.contains("pasture")
         {
             if combined.contains("veterin") || has_word("vet") || combined.contains("medicine") || combined.contains("vaccine") {
-                Some(("6310", "Veterinary, Breeding & Medicine", AccountType::Expense, "contractors_1099", Some("Schedule F Line 31")))
+                Some("6310")
             } else if combined.contains("feed") || has_word("hay") || combined.contains("mineral") || combined.contains("silage") {
-                Some(("6160", "Feed Purchased", AccountType::Expense, "expense", Some("Schedule F Line 16")))
+                Some("6160")
             } else if (combined.contains("resale") && (combined.contains("cost") || combined.contains("purchase") || combined.contains("bought")) && !combined.contains("sale"))
                 || (combined.contains("purchase") && !combined.contains("sale"))
             {
-                Some(("5000", "Cost of Livestock Bought for Resale", AccountType::Expense, "cogs", Some("Schedule F Line 1b")))
+                Some("5000")
             } else if combined.contains("resale") {
-                Some(("4110", "Livestock & Produce Bought for Resale", AccountType::Revenue, "revenue", Some("Schedule F Line 1a")))
+                Some("4110")
             } else {
-                Some(("4125", "Raised Market Cattle & Livestock Sales", AccountType::Revenue, "revenue", Some("Schedule F Line 2")))
+                Some("4125")
             }
         } else if combined.contains("patronage") || combined.contains("1099-patr") || combined.contains("coop dist") || combined.contains("cooperative dist") {
-            Some(("4130", "Cooperative Distributions", AccountType::Revenue, "revenue", Some("Schedule F Line 3a")))
+            Some("4130")
         } else if combined.contains("usda")
             || has_word("fsa")
             || has_word("arc")
@@ -1286,9 +1291,9 @@ fn resolve_pcmars_account(
             || combined.contains("program payment")
             || combined.contains("ag program")
         {
-            Some(("4140", "Agricultural Program Payments (USDA/ARC/PLC)", AccountType::Revenue, "revenue", Some("Schedule F Line 4a")))
+            Some("4140")
         } else if has_word("ccc") {
-            Some(("4150", "CCC Commodity Loans (IRC Sec. 77)", AccountType::Revenue, "revenue", Some("Schedule F Line 5a")))
+            Some("4150")
         } else if combined.contains("crop insurance")
             && (combined.contains("proceed")
                 || combined.contains("indemnity")
@@ -1297,9 +1302,9 @@ fn resolve_pcmars_account(
                 || combined.contains("claim")
                 || combined.contains("income"))
         {
-            Some(("4160", "Crop Insurance & Disaster Proceeds", AccountType::Revenue, "revenue", Some("Schedule F Line 6a")))
+            Some("4160")
         } else if combined.contains("custom hire") && (combined.contains("income") || combined.contains("revenue")) {
-            Some(("4170", "Custom Hire (Machine Work) Income", AccountType::Revenue, "revenue", Some("Schedule F Line 7")))
+            Some("4170")
         } else if (combined.contains("car & truck")
             || combined.contains("car and truck")
             || combined.contains("truck expense")
@@ -1309,96 +1314,111 @@ fn resolve_pcmars_account(
             && !combined.contains("repair")
             && !combined.contains("fuel")
         {
-            Some(("6100", "Car & Truck Expenses", AccountType::Expense, "expense", Some("Schedule F Line 10")))
+            Some("6100")
         } else if combined.contains("chemical") || combined.contains("herbicide") || combined.contains("pesticide") || combined.contains("fungicide") || combined.contains("insecticide") || combined.contains("spray") {
-            Some(("6110", "Chemicals & Crop Protection", AccountType::Expense, "expense", Some("Schedule F Line 11")))
+            Some("6110")
         } else if combined.contains("conservation") {
-            Some(("6120", "Conservation Expenses", AccountType::Expense, "expense", Some("Schedule F Line 12")))
+            Some("6120")
         } else if combined.contains("custom hire") || combined.contains("machine hire") || combined.contains("combining") || combined.contains("contractor") {
-            Some(("6130", "Custom Hire (Machine Work)", AccountType::Expense, "contractors_1099", Some("Schedule F Line 13")))
+            Some("6130")
         } else if combined.contains("depreciation") || combined.contains("sec 179") || combined.contains("section 179") {
-            Some(("6140", "Depreciation & Section 179", AccountType::Expense, "depreciation", Some("Schedule F Line 14")))
+            Some("6140")
         } else if combined.contains("employee benefit") || combined.contains("benefit program") || combined.contains("health insurance") {
-            Some(("6150", "Employee Benefit Programs", AccountType::Expense, "expense", Some("Schedule F Line 15")))
+            Some("6150")
         } else if combined.contains("feed") || has_word("hay") || combined.contains("mineral") || combined.contains("silage") {
-            Some(("6160", "Feed Purchased", AccountType::Expense, "expense", Some("Schedule F Line 16")))
+            Some("6160")
         } else if combined.contains("fertilizer") || combined.contains("lime") || combined.contains("anhydrous") || combined.contains("nitrogen") || combined.contains("potash") || combined.contains("phosphate") || combined.contains("urea") {
-            Some(("6170", "Fertilizers & Lime", AccountType::Expense, "expense", Some("Schedule F Line 17")))
+            Some("6170")
         } else if combined.contains("freight") || combined.contains("trucking") || combined.contains("hauling") {
-            Some(("6180", "Freight & Trucking", AccountType::Expense, "expense", Some("Schedule F Line 18")))
+            Some("6180")
         } else if combined.contains("fuel") || combined.contains("diesel") || combined.contains("gasoline") || has_word("oil") || combined.contains("propane") {
-            Some(("6190", "Gasoline, Diesel & Oil", AccountType::Expense, "fuel", Some("Schedule F Line 19")))
+            Some("6190")
         } else if combined.contains("insurance") {
-            Some(("6200", "Farm & Crop Insurance", AccountType::Expense, "expense", Some("Schedule F Line 20")))
+            Some("6200")
         } else if combined.contains("mortgage") && combined.contains("interest") {
-            Some(("6210", "Interest — Farm Mortgage", AccountType::Expense, "interest_mortgage", Some("Schedule F Line 21a")))
+            Some("6210")
         } else if combined.contains("interest") {
-            Some(("6215", "Interest — Operating LOC & Machinery Loans", AccountType::Expense, "interest_operating", Some("Schedule F Line 21b")))
+            Some("6215")
         } else if combined.contains("labor") || combined.contains("wage") || combined.contains("payroll") {
-            Some(("6220", "Labor Hired", AccountType::Expense, "payroll", Some("Schedule F Line 22")))
+            Some("6220")
         } else if combined.contains("pension") || combined.contains("profit-sharing") || combined.contains("profit sharing") || combined.contains("401k") || combined.contains("sep ira") {
-            Some(("6230", "Pension & Profit-Sharing Plans", AccountType::Expense, "expense", Some("Schedule F Line 23")))
+            Some("6230")
         } else if combined.contains("rent") || combined.contains("lease") || combined.contains("pasture") {
             if combined.contains("machine") || combined.contains("equip") || combined.contains("vehicle") || combined.contains("tractor") || combined.contains("combine") {
-                Some(("6240", "Rent — Vehicles, Machinery & Equipment", AccountType::Expense, "expense", Some("Schedule F Line 24a")))
+                Some("6240")
             } else {
-                Some(("6245", "Cash Rent — Farmland & Pasture", AccountType::Expense, "contractors_1099", Some("Schedule F Line 24b")))
+                Some("6245")
             }
         } else if combined.contains("repair") || combined.contains("maint") || combined.contains("parts") || combined.contains("weld") {
-            Some(("6250", "Repairs & Maintenance", AccountType::Expense, "expense", Some("Schedule F Line 25")))
+            Some("6250")
         } else if combined.contains("seed") || combined.contains("plant") {
-            Some(("6260", "Seeds & Plants", AccountType::Expense, "expense", Some("Schedule F Line 26")))
+            Some("6260")
         } else if combined.contains("storage") || combined.contains("warehous") {
-            Some(("6270", "Storage & Warehousing", AccountType::Expense, "expense", Some("Schedule F Line 27")))
+            Some("6270")
         } else if combined.contains("suppl") || combined.contains("twine") || combined.contains("fence") || combined.contains("fencing") || combined.contains("shop") {
-            Some(("6280", "Farm Supplies", AccountType::Expense, "expense", Some("Schedule F Line 28")))
+            Some("6280")
         } else if combined.contains("tax") {
-            Some(("6290", "Property & Farm Taxes", AccountType::Expense, "expense", Some("Schedule F Line 29")))
+            Some("6290")
         } else if combined.contains("utilit") || combined.contains("electric") || combined.contains("water") || combined.contains("irrigation") {
-            Some(("6300", "Farm Utilities", AccountType::Expense, "expense", Some("Schedule F Line 30")))
+            Some("6300")
         } else if combined.contains("veterin") || has_word("vet") || combined.contains("breeding") || combined.contains("medicine") || combined.contains("vaccine") {
-            Some(("6310", "Veterinary, Breeding & Medicine", AccountType::Expense, "contractors_1099", Some("Schedule F Line 31")))
+            Some("6310")
         } else if combined.contains("checkoff") {
-            Some(("6320", "Commodity Checkoff Fees", AccountType::Expense, "expense", Some("Schedule F Line 32")))
+            Some("6320")
         } else if combined.contains("drying") || combined.contains("conditioning") {
-            Some(("6325", "Grain Drying & Conditioning", AccountType::Expense, "expense", Some("Schedule F Line 32")))
+            Some("6325")
         } else if combined.contains("income") || combined.contains("sale") || combined.contains("revenue") {
-            Some(("4180", "Other Farm Income", AccountType::Revenue, "revenue", Some("Schedule F Line 8")))
+            Some("4180")
         } else {
             None
         };
 
-    if let Some((canon_code, canon_name, acct_type, role, hint)) = canonical {
+    if let Some(canon_code) = canonical_code {
         if let Some(existing) = existing_by_code.get(canon_code) {
             return existing.clone();
         }
-        return MappedFarmAccount {
-            code: canon_code.to_string(),
-            name: canon_name.to_string(),
-            account_type: acct_type,
-            role: role.to_string(),
-            tax_line_hint: hint.map(ToOwned::to_owned),
-            is_control: canon_code == accounts::CASH,
-        };
+        if let Some(tmpl) = ag_farm_template_account(canon_code) {
+            return MappedFarmAccount {
+                code: tmpl.code.to_string(),
+                name: tmpl.name.to_string(),
+                account_type: tmpl.account_type,
+                role: tmpl
+                    .role
+                    .unwrap_or_else(|| default_role_for_type(tmpl.account_type))
+                    .to_string(),
+                tax_line_hint: tmpl.tax_line_hint.map(ToOwned::to_owned),
+                is_control: tmpl.is_control,
+            };
+        }
     }
 
     // 4. Fallback for explicit 4-digit numeric codes or uncategorized custom farm categories.
     if let Some(code) = maybe_code {
-        let (acct_type, role, hint) = match code.chars().next() {
+        if let Some(tmpl) = ag_farm_template_account(code) {
+            return MappedFarmAccount {
+                code: tmpl.code.to_string(),
+                name: if label_part.is_empty() {
+                    tmpl.name.to_string()
+                } else {
+                    label_part.to_string()
+                },
+                account_type: tmpl.account_type,
+                role: tmpl
+                    .role
+                    .unwrap_or_else(|| default_role_for_type(tmpl.account_type))
+                    .to_string(),
+                tax_line_hint: ag_farm_schedule_f_line_hint(code).map(ToOwned::to_owned),
+                is_control: tmpl.is_control,
+            };
+        }
+        let (acct_type, role, default_hint) = match code.chars().next() {
             Some('1') => (AccountType::Asset, "other", None),
             Some('2') => (AccountType::Liability, "other", None),
             Some('3') => (AccountType::Equity, "equity", None),
-            Some('4') => (
-                AccountType::Revenue,
-                "revenue",
-                Some("Schedule F Line 8 (Other Farm Income)"),
-            ),
-            _ => (
-                AccountType::Expense,
-                "expense",
-                Some("Schedule F Line 32 (Other Farm Expenses)"),
-            ),
+            Some('4') => (AccountType::Revenue, "revenue", Some("Schedule F Line 8")),
+            _ => (AccountType::Expense, "expense", Some("Schedule F Line 32")),
         };
+        let hint = ag_farm_schedule_f_line_hint(code).or(default_hint);
         return MappedFarmAccount {
             code: code.to_string(),
             name: if label_part.is_empty() {
@@ -1413,16 +1433,28 @@ fn resolve_pcmars_account(
         };
     }
 
-    // Default custom Schedule F Line 32 Other Farm Expense (reusing 6329 if present).
+    // Default custom Schedule F Line 32 Other Farm Expense (reusing live 6329 or SSOT template 6329).
     if let Some(existing) = existing_by_code.get("6329") {
         return existing.clone();
+    }
+    if let Some(tmpl) = ag_farm_template_account("6329") {
+        return MappedFarmAccount {
+            code: tmpl.code.to_string(),
+            name: tmpl.name.to_string(),
+            account_type: tmpl.account_type,
+            role: tmpl.role.unwrap_or("expense").to_string(),
+            tax_line_hint: tmpl.tax_line_hint.map(ToOwned::to_owned),
+            is_control: tmpl.is_control,
+        };
     }
     MappedFarmAccount {
         code: "6329".to_string(),
         name: "Other Farm Expenses".to_string(),
         account_type: AccountType::Expense,
         role: "expense".to_string(),
-        tax_line_hint: Some("Schedule F Line 32".to_string()),
+        tax_line_hint: ag_farm_schedule_f_line_hint("6329")
+            .or(Some("Schedule F Line 32"))
+            .map(ToOwned::to_owned),
         is_control: false,
     }
 }

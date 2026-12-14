@@ -22,6 +22,23 @@ pub enum Role {
     Agent,
 }
 
+impl Role {
+    /// Exhaustive list of every built-in RBAC role (used by authorization matrices and tests).
+    pub const ALL: &'static [Role] = &[
+        Role::Admin,
+        Role::Engineer,
+        Role::Buyer,
+        Role::Planner,
+        Role::WarehouseOperator,
+        Role::ShopFloorOperator,
+        Role::SalesRep,
+        Role::Accountant,
+        Role::QualityInspector,
+        Role::Auditor,
+        Role::Agent,
+    ];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
@@ -36,6 +53,21 @@ pub enum Permission {
     PostInvoice,
     ConfigureQuote,
     WriteSales,
+    /// Engineering master data: Parts/Items, BOMs, Routings, Revisions, CAD/PDM.
+    EditEngineeringMaster,
+    /// Planning & scheduling master data: MM02 MRP 1–4 fields, Work Centers, Requisitions, WOs.
+    EditPlanningParams,
+    /// Procurement master data: Vendors, PIRs, Purchase Orders.
+    ManageProcurementMaster,
+    /// Finance master data: Chart of Accounts, Tax settings, Fixed Assets, Loans.
+    ManageFinanceMaster,
+    /// Quality Management: Inspections, Gauges, NCRs, MRB Dispositions, CAPAs, Quality Holds.
+    /// Explicitly decoupled from `PostStock` so QA cannot ship/receive inventory and
+    /// Warehouse/ShopFloor cannot issue MRB concessions or close CAPAs.
+    ManageQuality,
+    /// Sensitive financial & statutory exports: CPA ZIP, 1099-IRIS/TINs, Payroll summaries.
+    ExportFinancials,
+    /// Legacy broad master-data permission reserved exclusively for `Role::Admin`.
     ManageMasterData,
     RunSimulation,
     Admin,
@@ -55,6 +87,12 @@ impl fmt::Display for Permission {
             Self::PostInvoice => "post_invoice",
             Self::ConfigureQuote => "configure_quote",
             Self::WriteSales => "write_sales",
+            Self::EditEngineeringMaster => "edit_engineering_master",
+            Self::EditPlanningParams => "edit_planning_params",
+            Self::ManageProcurementMaster => "manage_procurement_master",
+            Self::ManageFinanceMaster => "manage_finance_master",
+            Self::ManageQuality => "manage_quality",
+            Self::ExportFinancials => "export_financials",
             Self::ManageMasterData => "manage_master_data",
             Self::RunSimulation => "run_simulation",
             Self::Admin => "admin",
@@ -68,24 +106,73 @@ impl Role {
         use Permission::*;
         match self {
             Role::Admin => &[
-                ReadAll, WriteDraft, PostStock, ApprovePo, PostJournal, ClosePeriod, ApproveEco,
-                ReleaseProduction, PostInvoice, ConfigureQuote, WriteSales, ManageMasterData,
-                RunSimulation, Admin,
+                ReadAll,
+                WriteDraft,
+                PostStock,
+                ApprovePo,
+                PostJournal,
+                ClosePeriod,
+                ApproveEco,
+                ReleaseProduction,
+                PostInvoice,
+                ConfigureQuote,
+                WriteSales,
+                EditEngineeringMaster,
+                EditPlanningParams,
+                ManageProcurementMaster,
+                ManageFinanceMaster,
+                ManageQuality,
+                ExportFinancials,
+                ManageMasterData,
+                RunSimulation,
+                Admin,
             ],
-            Role::Engineer => &[ReadAll, WriteDraft, ApproveEco, ConfigureQuote, RunSimulation],
-            Role::Buyer => &[ReadAll, WriteDraft, ApprovePo, ManageMasterData, RunSimulation],
-            Role::Planner => &[ReadAll, WriteDraft, ReleaseProduction, RunSimulation],
+            Role::Engineer => &[
+                ReadAll,
+                WriteDraft,
+                ApproveEco,
+                ConfigureQuote,
+                EditEngineeringMaster,
+                ManageQuality,
+                RunSimulation,
+            ],
+            Role::Buyer => &[
+                ReadAll,
+                WriteDraft,
+                ApprovePo,
+                ManageProcurementMaster,
+                RunSimulation,
+            ],
+            Role::Planner => &[
+                ReadAll,
+                WriteDraft,
+                ReleaseProduction,
+                EditPlanningParams,
+                RunSimulation,
+            ],
             Role::WarehouseOperator => &[ReadAll, WriteDraft, PostStock],
             Role::ShopFloorOperator => &[ReadAll, WriteDraft, PostStock, ReleaseProduction],
-            Role::SalesRep => &[ReadAll, WriteDraft, ConfigureQuote, WriteSales, PostInvoice],
-            Role::Accountant => &[
-                ReadAll, WriteDraft, PostJournal, ClosePeriod, PostInvoice, WriteSales,
-                ManageMasterData,
+            Role::SalesRep => &[
+                ReadAll,
+                WriteDraft,
+                ConfigureQuote,
+                WriteSales,
+                PostInvoice,
             ],
-            Role::QualityInspector => &[ReadAll, WriteDraft, PostStock],
-            Role::Auditor => &[ReadAll, RunSimulation],
-            // Agents can inspect, draft, configure, and simulate freely; posting requires an
-            // explicit elevated role or human approval.
+            Role::Accountant => &[
+                ReadAll,
+                WriteDraft,
+                PostJournal,
+                ClosePeriod,
+                PostInvoice,
+                WriteSales,
+                ManageFinanceMaster,
+                ExportFinancials,
+            ],
+            Role::QualityInspector => &[ReadAll, WriteDraft, ManageQuality],
+            Role::Auditor => &[ReadAll, ExportFinancials, RunSimulation],
+            // Agents can inspect, draft, configure, and simulate freely; posting, financial
+            // exports, quality disposition, and approvals require a human actor.
             Role::Agent => &[ReadAll, WriteDraft, ConfigureQuote, RunSimulation],
         }
     }
@@ -161,21 +248,148 @@ impl Authorizer {
         }
         Ok(())
     }
+
+    pub fn check_any(
+        actor: &Actor,
+        perms: &[Permission],
+        company: &CompanyCode,
+        plant: Option<&PlantId>,
+    ) -> ErpResult<()> {
+        let has_perm = perms.iter().any(|p| actor.has_permission(*p));
+        if !has_perm || !actor.can_access_scope(company, plant) {
+            let joined = perms
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("|");
+            return Err(ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: joined,
+                company: company.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Server-computed UI & API capability flags derived directly from [`Actor`] roles and `is_agent`.
+/// Emitted per-tenant in `GET /api/v2/auth/me` so frontend views and backend routes share a single
+/// source of truth and never drift into role-specific `403` traps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityMap {
+    pub is_admin: bool,
+    pub is_agent: bool,
+    pub can_read_all: bool,
+    pub can_write_draft: bool,
+    pub can_edit_engineering_master: bool,
+    pub can_edit_planning_params: bool,
+    pub can_manage_procurement: bool,
+    pub can_manage_finance_master: bool,
+    pub can_manage_quality: bool,
+    pub can_post_stock: bool,
+    pub can_release_production: bool,
+    pub can_approve_po: bool,
+    pub can_approve_eco: bool,
+    /// Can review, comment, reject, or request changes on an ECO CCB stage
+    /// (`Engineer`, `QualityInspector`, `Planner`, `Buyer`, `Admin`).
+    pub can_review_eco: bool,
+    pub can_write_sales: bool,
+    pub can_configure_quote: bool,
+    pub can_post_invoice: bool,
+    pub can_post_journal: bool,
+    pub can_close_period: bool,
+    pub can_export_financials: bool,
+    pub can_download_backup: bool,
+    pub can_restore_backup: bool,
+    pub can_manage_members: bool,
+    pub can_manage_agents: bool,
+    /// Can edit customer credit limits, delivery blocks, and billing blocks (`Accountant`, `Admin`).
+    pub can_manage_credit_and_blocks: bool,
+    /// Can create Draft POs (`Planner`, `Buyer`, `Admin`).
+    pub can_create_draft_po: bool,
+    /// Can create Stock or Non-Stock Purchase Requisitions (`Planner`, `Buyer`, `Engineer`, `Admin`).
+    pub can_create_requisition: bool,
+}
+
+/// Computes the canonical [`CapabilityMap`] for `actor` given whether the caller authenticated as
+/// an AI agent token (`is_agent = true`). Agents are strictly limited to read/draft/configure/sim
+/// and never receive human commit, approval, financial export, or quality disposition capabilities.
+pub fn capabilities_for_actor(actor: &Actor, is_agent: bool) -> CapabilityMap {
+    let perms = actor.effective_permissions();
+    let human = !is_agent && !actor.roles.iter().all(|r| *r == Role::Agent);
+    let has = |p: Permission| perms.contains(&p);
+    let human_has = |p: Permission| human && has(p);
+
+    let is_admin = human_has(Permission::Admin);
+    let can_edit_engineering_master =
+        human_has(Permission::EditEngineeringMaster) || human_has(Permission::ManageMasterData);
+    let can_edit_planning_params =
+        human_has(Permission::EditPlanningParams) || human_has(Permission::ManageMasterData);
+    let can_manage_procurement =
+        human_has(Permission::ManageProcurementMaster) || human_has(Permission::ManageMasterData);
+    let can_manage_finance_master =
+        human_has(Permission::ManageFinanceMaster) || human_has(Permission::ManageMasterData);
+    let can_manage_quality = human_has(Permission::ManageQuality);
+    let can_approve_po = human_has(Permission::ApprovePo);
+    let can_approve_eco = human_has(Permission::ApproveEco);
+    let can_post_journal = human_has(Permission::PostJournal);
+
+    CapabilityMap {
+        is_admin,
+        is_agent,
+        can_read_all: has(Permission::ReadAll),
+        can_write_draft: has(Permission::WriteDraft),
+        can_edit_engineering_master,
+        can_edit_planning_params,
+        can_manage_procurement,
+        can_manage_finance_master,
+        can_manage_quality,
+        can_post_stock: human_has(Permission::PostStock),
+        can_release_production: human_has(Permission::ReleaseProduction),
+        can_approve_po,
+        can_approve_eco,
+        can_review_eco: human
+            && (can_approve_eco
+                || can_manage_quality
+                || can_edit_planning_params
+                || can_manage_procurement
+                || is_admin),
+        can_write_sales: human_has(Permission::WriteSales),
+        can_configure_quote: has(Permission::ConfigureQuote),
+        can_post_invoice: human_has(Permission::PostInvoice),
+        can_post_journal,
+        can_close_period: human_has(Permission::ClosePeriod),
+        can_export_financials: human_has(Permission::ExportFinancials),
+        can_download_backup: is_admin || can_manage_finance_master || can_post_journal,
+        can_restore_backup: is_admin,
+        can_manage_members: is_admin,
+        can_manage_agents: is_admin,
+        can_manage_credit_and_blocks: is_admin || can_post_journal || can_manage_finance_master,
+        can_create_draft_po: is_admin || can_approve_po || can_manage_procurement || can_edit_planning_params,
+        can_create_requisition: is_admin
+            || can_edit_planning_params
+            || can_manage_procurement
+            || can_edit_engineering_master,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn sales_rep_has_sales_write_without_finance_or_eng_or_admin_privileges() {
-        let rep = Actor {
-            id: "shari-sales".into(),
-            display_name: "Shari Sales".into(),
-            roles: vec![Role::SalesRep],
+    fn actor_with(role: Role) -> Actor {
+        Actor {
+            id: format!("user-{role:?}").to_lowercase(),
+            display_name: format!("{role:?}"),
+            roles: vec![role],
             allowed_companies: vec![CompanyCode::from("US01")],
             allowed_plants: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn sales_rep_has_sales_write_without_finance_or_eng_or_admin_privileges() {
+        let rep = actor_with(Role::SalesRep);
         let co = CompanyCode::from("US01");
         assert!(Authorizer::check(&rep, Permission::ReadAll, &co, None).is_ok());
         assert!(Authorizer::check(&rep, Permission::WriteDraft, &co, None).is_ok());
@@ -190,6 +404,12 @@ mod tests {
             Permission::PostStock,
             Permission::ClosePeriod,
             Permission::ReleaseProduction,
+            Permission::EditEngineeringMaster,
+            Permission::EditPlanningParams,
+            Permission::ManageProcurementMaster,
+            Permission::ManageFinanceMaster,
+            Permission::ManageQuality,
+            Permission::ExportFinancials,
             Permission::ManageMasterData,
             Permission::Admin,
         ] {
@@ -199,16 +419,65 @@ mod tests {
             );
         }
 
-        // Agent must remain strictly draft-only and must NOT receive WriteSales.
-        let agent = Actor {
-            id: "agent-1".into(),
-            display_name: "Agent".into(),
-            roles: vec![Role::Agent],
-            allowed_companies: vec![],
-            allowed_plants: vec![],
-        };
+        let caps = capabilities_for_actor(&rep, false);
+        assert!(caps.can_write_sales && caps.can_post_invoice && caps.can_configure_quote);
+        assert!(!caps.can_manage_credit_and_blocks);
+        assert!(!caps.can_post_stock);
+        assert!(!caps.can_export_financials);
+        assert!(!caps.can_manage_agents);
+
+        let agent = actor_with(Role::Agent);
+        let agent_caps = capabilities_for_actor(&agent, true);
         assert!(!agent.has_permission(Permission::WriteSales));
-        assert!(Role::Admin.permissions().contains(&Permission::WriteSales));
-        assert!(Role::Accountant.permissions().contains(&Permission::WriteSales));
+        assert!(!agent_caps.can_export_financials);
+        assert!(!agent_caps.can_manage_quality);
+        assert!(!agent_caps.can_post_stock);
+        assert!(!agent_caps.can_post_journal);
+    }
+
+    #[test]
+    fn domain_permissions_and_quality_decoupling_hold_for_every_role() {
+        let eng = capabilities_for_actor(&actor_with(Role::Engineer), false);
+        assert!(eng.can_edit_engineering_master && eng.can_approve_eco && eng.can_manage_quality);
+        assert!(!eng.can_post_stock && !eng.can_post_journal && !eng.can_export_financials);
+
+        let planner = capabilities_for_actor(&actor_with(Role::Planner), false);
+        assert!(
+            planner.can_edit_planning_params
+                && planner.can_release_production
+                && planner.can_create_draft_po
+                && planner.can_create_requisition
+                && planner.can_review_eco
+        );
+        assert!(!planner.can_approve_po && !planner.can_post_journal && !planner.can_export_financials);
+
+        let qa = capabilities_for_actor(&actor_with(Role::QualityInspector), false);
+        assert!(qa.can_manage_quality && qa.can_review_eco);
+        assert!(!qa.can_post_stock, "QualityInspector must NOT be able to ship/receive stock");
+        assert!(!qa.can_export_financials);
+
+        let wh = capabilities_for_actor(&actor_with(Role::WarehouseOperator), false);
+        assert!(wh.can_post_stock);
+        assert!(!wh.can_manage_quality, "WarehouseOperator must NOT disposition MRB or close CAPAs");
+        assert!(!wh.can_export_financials);
+
+        let shop = capabilities_for_actor(&actor_with(Role::ShopFloorOperator), false);
+        assert!(shop.can_post_stock && shop.can_release_production);
+        assert!(!shop.can_manage_quality, "ShopFloorOperator must NOT disposition MRB or close CAPAs");
+        assert!(!shop.can_export_financials);
+
+        let acct = capabilities_for_actor(&actor_with(Role::Accountant), false);
+        assert!(
+            acct.can_post_journal
+                && acct.can_manage_finance_master
+                && acct.can_export_financials
+                && acct.can_download_backup
+                && acct.can_manage_credit_and_blocks
+        );
+        assert!(!acct.can_manage_agents && !acct.can_restore_backup);
+
+        let auditor = capabilities_for_actor(&actor_with(Role::Auditor), false);
+        assert!(auditor.can_read_all && auditor.can_export_financials);
+        assert!(!auditor.can_write_draft && !auditor.can_post_journal && !auditor.can_post_stock);
     }
 }

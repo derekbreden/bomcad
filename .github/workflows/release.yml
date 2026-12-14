@@ -60,7 +60,7 @@ jobs:
       - name: Build bomcad release binary
         run: cargo build --release -p bomcad --bin bomcad
 
-      - name: Stage bomcad sidecar for Tauri externalBin
+      - name: Stage bomcad sidecar and zero-Node STEP assets for Tauri
         shell: bash
         run: |
           set -euo pipefail
@@ -72,6 +72,15 @@ jobs:
             chmod +x "$dst"
           fi
           ls -lh "$dst"
+          npm --prefix step ci
+          mkdir -p desktop/tauri/src-tauri/resources/step
+          cp -f step/convert.cjs step/jsc.js step/NOTICE.txt desktop/tauri/src-tauri/resources/step/
+          cp -f step/node_modules/occt-import-js/dist/occt-import-js.js \
+                step/node_modules/occt-import-js/dist/occt-import-js.wasm \
+                step/node_modules/occt-import-js/dist/license.occt.txt \
+                step/node_modules/occt-import-js/dist/license.occt-import-js.txt \
+                desktop/tauri/src-tauri/resources/step/
+          ls -lh desktop/tauri/src-tauri/resources/step/
 
       - name: Install Tauri desktop dependencies
         working-directory: desktop/tauri

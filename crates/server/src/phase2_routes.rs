@@ -1539,7 +1539,14 @@ async fn api_mes_operation(
             .iter()
             .find(|r| r.id == wo.routing_id)
             .cloned();
-        mes.register_work_order(&*store, &actor, wo, rtg)
+        let mes_reg_actor = bomcad_erp_core::Actor {
+            id: actor.id.clone(),
+            display_name: actor.display_name.clone(),
+            roles: vec![bomcad_erp_core::Role::ShopFloorOperator],
+            allowed_companies: actor.allowed_companies.clone(),
+            allowed_plants: actor.allowed_plants.clone(),
+        };
+        mes.register_work_order(&*store, &mes_reg_actor, wo, rtg)
             .map_err(map_erp_err)?;
     }
 
@@ -1792,7 +1799,14 @@ async fn api_mes_genealogy(
             .iter()
             .find(|r| r.id == wo.routing_id)
             .cloned();
-        mes.register_work_order(&*store, &actor, wo, rtg)
+        let mes_reg_actor = bomcad_erp_core::Actor {
+            id: actor.id.clone(),
+            display_name: actor.display_name.clone(),
+            roles: vec![bomcad_erp_core::Role::ShopFloorOperator],
+            allowed_companies: actor.allowed_companies.clone(),
+            allowed_plants: actor.allowed_plants.clone(),
+        };
+        mes.register_work_order(&*store, &mes_reg_actor, wo, rtg)
             .map_err(map_erp_err)?;
     }
 
@@ -1908,11 +1922,12 @@ async fn api_mes_qa(
             snap_wo.part_id.clone(),
         )
     } else {
-        // Still enforce base PostStock permission before leaking whether WO exists.
+        // Still enforce base MES QA permission before leaking whether WO exists.
         let known = state.inner.snapshot.known_companies(&*store);
         let default_co = state.inner.snapshot.default_company(&*store);
-        authorize_any_company(&actor, Permission::PostStock, &known, &default_co)
-            .map_err(map_rbac_err)?;
+        let qa_ok = authorize_any_company(&actor, Permission::ManageQuality, &known, &default_co)
+            .or_else(|_| authorize_any_company(&actor, Permission::PostStock, &known, &default_co));
+        qa_ok.map_err(map_rbac_err)?;
         return Err(err_json(
             StatusCode::NOT_FOUND,
             format!("work order '{wo_id}' not found in MES"),
@@ -1920,8 +1935,17 @@ async fn api_mes_qa(
     };
 
     // Strict RBAC check on work order BEFORE mutating MES or QualityEngine!
-    authorize(&actor, Permission::PostStock, &wo_company, Some(&wo_plant))
-        .map_err(map_rbac_err)?;
+    bomcad_erp_core::Authorizer::check_any(
+        &actor,
+        &[
+            Permission::ManageQuality,
+            Permission::PostStock,
+            Permission::ReleaseProduction,
+        ],
+        &wo_company,
+        Some(&wo_plant),
+    )
+    .map_err(map_erp_err)?;
 
     // Resolve station_id and routing_step_seq BEFORE registering snapshot WO or mutating anything!
     let active_exec = mes
@@ -1989,13 +2013,17 @@ async fn api_mes_qa(
             format!("MES station '{station_id}' not found"),
         )
     })?;
-    authorize(
+    bomcad_erp_core::Authorizer::check_any(
         &actor,
-        Permission::PostStock,
+        &[
+            Permission::ManageQuality,
+            Permission::PostStock,
+            Permission::ReleaseProduction,
+        ],
         &station.company,
         Some(&station.plant),
     )
-    .map_err(map_rbac_err)?;
+    .map_err(map_erp_err)?;
     if station.company != wo_company || station.plant != wo_plant {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -2084,7 +2112,14 @@ async fn api_mes_qa(
             .iter()
             .find(|r| r.id == wo.routing_id)
             .cloned();
-        mes.register_work_order(&*store, &actor, wo, rtg)
+        let mes_reg_actor = bomcad_erp_core::Actor {
+            id: actor.id.clone(),
+            display_name: actor.display_name.clone(),
+            roles: vec![bomcad_erp_core::Role::ShopFloorOperator],
+            allowed_companies: actor.allowed_companies.clone(),
+            allowed_plants: actor.allowed_plants.clone(),
+        };
+        mes.register_work_order(&*store, &mes_reg_actor, wo, rtg)
             .map_err(map_erp_err)?;
     }
 

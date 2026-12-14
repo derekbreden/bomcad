@@ -15,3 +15,5 @@ result.json
 app/build/
 app/DerivedData/
 app/*.xcodeproj/
+desktop/tauri/src-tauri/resources/step/occt-import-js.*
+desktop/tauri/src-tauri/resources/step/license.*.txt

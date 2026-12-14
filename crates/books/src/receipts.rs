@@ -2,16 +2,17 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use base64::Engine as _;
-use chrono::NaiveDate;
+use chrono::{Duration, NaiveDate};
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    AccountCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, FiscalPeriod,
-    JournalEntry, JournalLine, WbsId,
+    AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter,
+    EventStore, FiscalPeriod, JournalEntry, JournalLine, WbsId, accounts,
 };
+use bomcad_master::{ListQuery, MasterStore, VendorRecord};
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, load_accounts_catalog, require_active_account,
@@ -20,10 +21,102 @@ use crate::accounts::{
 use crate::banking::{
     MatchLineRequest, StatementSignConvention, list_statement_lines, prepare_statement_match,
 };
+use crate::purchasing::{BillLineInput, RecordBillV2Request, record_vendor_bill};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy,
 };
 use crate::vault::BooksWorkspace;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn bomcad_macos_ocr_image_bytes(
+        data: *const u8,
+        len: usize,
+    ) -> *mut std::ffi::c_char;
+    fn bomcad_macos_extract_pdf_bytes(
+        data: *const u8,
+        len: usize,
+    ) -> *mut std::ffi::c_char;
+    fn bomcad_macos_ocr_free(ptr: *mut std::ffi::c_char);
+}
+
+/// Runs native offline Apple Vision OCR on image bytes (`PNG`, `JPEG`, `HEIC`, `WEBP`, `TIFF`, `BMP`)
+/// on macOS, honoring EXIF orientation and skewed phone photos. Returns `None` on other platforms
+/// or if the bytes are not a valid decodable image.
+#[cfg(target_os = "macos")]
+pub fn ocr_image_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let ptr = unsafe { bomcad_macos_ocr_image_bytes(bytes.as_ptr(), bytes.len()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { bomcad_macos_ocr_free(ptr) };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Returns `None` on non-macOS platforms where Apple Vision is unavailable.
+#[cfg(not(target_os = "macos"))]
+pub fn ocr_image_bytes(_bytes: &[u8]) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_extract_pdf_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let ptr = unsafe { bomcad_macos_extract_pdf_bytes(bytes.as_ptr(), bytes.len()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { bomcad_macos_ocr_free(ptr) };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_extract_pdf_bytes(_bytes: &[u8]) -> Option<String> {
+    None
+}
+
+fn looks_like_image_upload(filename: &str, mime_type: &str, bytes: &[u8]) -> bool {
+    let mime = mime_type.trim().to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        return true;
+    }
+    let lower = filename.trim().to_ascii_lowercase();
+    if [
+        ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".bmp",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return true;
+    }
+    bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"II*\0")
+        || bytes.starts_with(b"MM\0*")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"BM")
+}
 
 /// Local OCR/text extraction result produced alongside the stored original receipt file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +234,7 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
         .sign_off
         .require_confirmed(ws.company(), "books.receipts.ingest")?;
 
-    let (bytes, text_for_ocr, extracted_from_pdf) = match (&req.content_base64, &req.raw_text) {
+    let (bytes, text_for_ocr, mode_override) = match (&req.content_base64, &req.raw_text) {
         (Some(b64), opt_txt) => {
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
@@ -149,19 +242,33 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
             let is_pdf = req.mime_type.eq_ignore_ascii_case("application/pdf")
                 || req.filename.to_ascii_lowercase().ends_with(".pdf")
                 || decoded.starts_with(b"%PDF");
+            let is_image = !is_pdf && looks_like_image_upload(&req.filename, &req.mime_type, &decoded);
             if let Some(txt) = opt_txt {
-                (decoded, txt.clone(), false)
+                (decoded, txt.clone(), None)
             } else if req.mime_type.starts_with("text/") || req.mime_type == "application/json" {
                 let s = std::str::from_utf8(&decoded).unwrap_or_default().to_owned();
-                (decoded, s, false)
+                (decoded, s, None)
             } else if is_pdf {
-                let pdf_txt = extract_text_from_pdf_bytes(&decoded);
-                (decoded, pdf_txt, true)
+                let pdf_txt = macos_extract_pdf_bytes(&decoded)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| extract_text_from_pdf_bytes(&decoded));
+                let mode = if pdf_txt.trim().is_empty() {
+                    None
+                } else {
+                    Some("local_pdf_text")
+                };
+                (decoded, pdf_txt, mode)
+            } else if is_image {
+                if let Some(ocr_txt) = ocr_image_bytes(&decoded) {
+                    (decoded, ocr_txt, Some("local_vision_ocr"))
+                } else {
+                    (decoded, String::new(), None)
+                }
             } else {
-                (decoded, String::new(), false)
+                (decoded, String::new(), None)
             }
         }
-        (None, Some(txt)) => (txt.as_bytes().to_vec(), txt.clone(), false),
+        (None, Some(txt)) => (txt.as_bytes().to_vec(), txt.clone(), None),
         (None, None) => {
             return Err(ErpError::Validation(
                 "receipt ingest requires `content_base64` or `raw_text`".into(),
@@ -181,8 +288,10 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
 
     let catalog = load_accounts_catalog(ws).ok();
     let mut extracted = extract_receipt_fields_for_catalog(&text_for_ocr, catalog.as_ref());
-    if extracted_from_pdf && !text_for_ocr.trim().is_empty() {
-        extracted.extractor_mode = "local_pdf_text".to_string();
+    if let Some(mode) = mode_override
+        && !text_for_ocr.trim().is_empty()
+    {
+        extracted.extractor_mode = mode.to_string();
     }
     if let Some(total) = extracted.total {
         let search_accts: Vec<String> = match &req.search_statement_account {
@@ -273,7 +382,17 @@ pub fn approve_receipt(
             ));
         }
         let catalog = load_accounts_catalog(ws)?;
-        let pay_acct = require_active_account(&catalog, &req.paid_from_account)?;
+        let pay_acct = resolve_receipt_payment_account(&catalog, &req.paid_from_account)?;
+        if matches!(
+            pay_acct.account_type,
+            AccountType::Revenue | AccountType::Expense
+        ) {
+            return Err(ErpError::Validation(format!(
+                "receipt payment account '{}' ({}) must be a Bank, Credit Card, Operating LOC, AP, or Owner Equity account",
+                pay_acct.code.as_str(),
+                pay_acct.name
+            )));
+        }
         let ccy = ws.currency();
         let vendor = if req.vendor.trim().is_empty() {
             rec.extracted
@@ -284,8 +403,8 @@ pub fn approve_receipt(
             req.vendor.trim().to_string()
         };
 
-        let mut lines = Vec::with_capacity(req.splits.len() + 1);
         let mut total = Decimal::ZERO;
+        let mut validated_splits = Vec::with_capacity(req.splits.len());
         for sp in &req.splits {
             let cat = require_active_account(&catalog, &sp.category_account)?;
             let amt = round_ccy(sp.amount, ccy);
@@ -300,37 +419,91 @@ pub fn approve_receipt(
             } else {
                 sp.memo.trim().to_string()
             };
-            let mut jl = JournalLine::debit(cat.code, amt, ccy, memo);
-            if let Some(ref wbs) = sp.job_or_wbs
-                && !wbs.trim().is_empty()
-            {
-                jl = jl.with_wbs(Some(WbsId::new(wbs.trim())));
-            }
-            lines.push(jl);
+            validated_splits.push((cat, amt, sp.job_or_wbs.clone(), memo));
         }
-        lines.push(JournalLine::credit(
-            pay_acct.code,
-            total,
-            ccy,
-            format!("Paid receipt {} ({})", rec.receipt_id, vendor),
-        ));
 
-        let je_id = format!("RCPT-JE-{}", rec.receipt_id);
-        let entry = JournalEntry {
-            id: je_id.clone(),
-            company: ws.company().clone(),
-            posting_date: req.date,
-            document_date: req.date,
-            period: FiscalPeriod::from_date(req.date),
-            reference: rec.receipt_id.clone(),
-            source_event_id: None,
-            reverses_entry_id: None,
-            lines,
-            posted_by: actor.id.clone(),
-        };
-        let engine = build_finance_engine(ws)?;
-        let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
-        (je_id, req.splits.len(), Some((posted.entry, je_ev)))
+        // Paying via 2100 Accounts Payable (`AccountRole::Payable`) creates a real AP subledger bill
+        // (`books.bill_recorded` + `ap.invoice_posted`) so AP aging ties 1:1 with GL 2100.
+        if pay_acct.role == AccountRole::Payable
+            || pay_acct.code.as_str() == accounts::ACCOUNTS_PAYABLE
+        {
+            let vendor_id = resolve_receipt_vendor_id(ws, &vendor);
+            let bill_lines: Vec<BillLineInput> = validated_splits
+                .iter()
+                .map(|(cat, amt, wbs_opt, memo)| {
+                    let dimensions = wbs_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|w| DimensionTags::new().with_job_id(w));
+                    BillLineInput {
+                        account_code: cat.code.as_str().to_string(),
+                        amount: *amt,
+                        memo: memo.clone(),
+                        dimensions,
+                    }
+                })
+                .collect();
+            let bill = record_vendor_bill(
+                ws,
+                RecordBillV2Request {
+                    bill_id: format!("RCPT-BILL-{}", rec.receipt_id),
+                    date: req.date,
+                    due_date: Some(req.date + Duration::days(30)),
+                    vendor_id,
+                    vendor_name: vendor.clone(),
+                    printed_reference: rec.receipt_id.clone(),
+                    receipt_id: None,
+                    offset_account: None,
+                    description: format!("Receipt {} — {}", rec.receipt_id, vendor),
+                    amount: Some(total),
+                    lines: bill_lines,
+                    dimensions: None,
+                    final_receipt_match: false,
+                    attachment_id: Some(rec.attachment_id.clone()),
+                    sign_off: req.sign_off.clone(),
+                },
+            )?;
+            (bill.journal_entry_id, req.splits.len(), None)
+        } else {
+            let mut lines = Vec::with_capacity(validated_splits.len() + 1);
+            for (cat, amt, wbs_opt, memo) in validated_splits {
+                let mut jl = JournalLine::debit(cat.code, amt, ccy, memo);
+                if let Some(ref wbs) = wbs_opt
+                    && !wbs.trim().is_empty()
+                {
+                    jl = jl.with_wbs(Some(WbsId::new(wbs.trim())));
+                }
+                lines.push(jl);
+            }
+            let credit_memo = match pay_acct.role {
+                AccountRole::OperatingLoc => {
+                    format!("Operating LOC draw for receipt {} ({})", rec.receipt_id, vendor)
+                }
+                AccountRole::Equity => {
+                    format!("Owner contribution for receipt {} ({})", rec.receipt_id, vendor)
+                }
+                _ => format!("Paid receipt {} ({})", rec.receipt_id, vendor),
+            };
+            lines.push(JournalLine::credit(pay_acct.code, total, ccy, credit_memo));
+
+            let je_id = format!("RCPT-JE-{}", rec.receipt_id);
+            let entry = JournalEntry {
+                id: je_id.clone(),
+                company: ws.company().clone(),
+                posting_date: req.date,
+                document_date: req.date,
+                period: FiscalPeriod::from_date(req.date),
+                reference: rec.receipt_id.clone(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines,
+                posted_by: actor.id.clone(),
+            };
+            let engine = build_finance_engine(ws)?;
+            let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
+            (je_id, req.splits.len(), Some((posted.entry, je_ev)))
+        }
     };
 
     rec.status = "approved".to_string();
@@ -382,6 +555,88 @@ pub fn approve_receipt(
     })
 }
 
+fn resolve_receipt_payment_account(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    raw_code: &str,
+) -> ErpResult<BooksAccount> {
+    let trimmed = raw_code.trim();
+    if let Ok(exact) = require_active_account(catalog, trimmed) {
+        return Ok(exact);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "2510" | "2310" | "operating_loc" | "loc")
+        && let Some(acct) = catalog
+            .values()
+            .find(|a| a.active && a.role == AccountRole::OperatingLoc)
+    {
+        return Ok(acct.clone());
+    }
+    if matches!(
+        lower.as_str(),
+        "3000" | "3100" | "owner_contribution" | "owner_equity"
+    ) && let Some(acct) = catalog
+        .values()
+        .find(|a| {
+            a.active
+                && a.role == AccountRole::Equity
+                && !a.name.to_ascii_lowercase().contains("draw")
+                && !a.name.to_ascii_lowercase().contains("retained")
+        })
+        .or_else(|| {
+            catalog
+                .values()
+                .find(|a| a.active && a.role == AccountRole::Equity)
+        })
+    {
+        return Ok(acct.clone());
+    }
+    require_active_account(catalog, trimmed)
+}
+
+fn resolve_receipt_vendor_id(ws: &BooksWorkspace, vendor_name: &str) -> String {
+    let trimmed = vendor_name.trim();
+    if let Some(db) = ws.tenant_db()
+        && let Ok(page) = db.with_reader(|conn| {
+            MasterStore::list::<VendorRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(ws.company().as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(500),
+                    ..Default::default()
+                },
+            )
+        })
+        && let Some(matched) = page
+            .items
+            .into_iter()
+            .map(|s| s.data)
+            .find(|v| v.name.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return matched.id.as_str().to_string();
+    }
+    let slug: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        "V-RECEIPT".to_string()
+    } else {
+        let short = &slug[..slug.len().min(28)];
+        format!("V-{short}")
+    }
+}
+
 pub fn list_receipts(ws: &BooksWorkspace) -> ErpResult<Vec<ReceiptRecord>> {
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -398,13 +653,283 @@ pub fn list_receipts(ws: &BooksWorkspace) -> ErpResult<Vec<ReceiptRecord>> {
     Ok(map.into_values().collect())
 }
 
+/// Parsed `/ToUnicode` CMap lookup table (`beginbfchar` / `beginbfrange`) for decoding
+/// CIDFont / Identity-H hex strings inside PDF content streams without external binaries.
+#[derive(Debug, Default)]
+struct ToUnicodeCmap {
+    map_1byte: BTreeMap<u8, String>,
+    map_2byte: BTreeMap<u16, String>,
+}
+
+impl ToUnicodeCmap {
+    fn is_empty(&self) -> bool {
+        self.map_1byte.is_empty() && self.map_2byte.is_empty()
+    }
+
+    fn decode_hex_bytes(&self, raw: &[u8]) -> Option<String> {
+        if self.is_empty() || raw.is_empty() {
+            return None;
+        }
+        if !self.map_2byte.is_empty() && raw.len() >= 2 && raw.len().is_multiple_of(2) {
+            let mut out = String::new();
+            let mut hits = 0usize;
+            for pair in raw.chunks_exact(2) {
+                let code = u16::from_be_bytes([pair[0], pair[1]]);
+                if let Some(mapped) = self.map_2byte.get(&code) {
+                    out.push_str(mapped);
+                    hits += 1;
+                } else if (0x20..=0x7E).contains(&code) {
+                    out.push((code as u8) as char);
+                }
+            }
+            if hits > 0 {
+                return Some(out);
+            }
+        }
+        if !self.map_1byte.is_empty() {
+            let mut out = String::new();
+            let mut hits = 0usize;
+            for &b in raw {
+                if let Some(mapped) = self.map_1byte.get(&b) {
+                    out.push_str(mapped);
+                    hits += 1;
+                } else if (0x20..=0x7E).contains(&b) {
+                    out.push(b as char);
+                }
+            }
+            if hits > 0 {
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+
+fn parse_hex_token_bytes(token: &str) -> Vec<u8> {
+    let mut hex: Vec<u8> = token
+        .bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .collect();
+    if hex.len() % 2 == 1 {
+        hex.push(b'0');
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.chunks_exact(2) {
+        if let Ok(s) = std::str::from_utf8(pair)
+            && let Ok(v) = u8::from_str_radix(s, 16)
+        {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn decode_utf16be_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let slice = if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        &bytes[2..]
+    } else {
+        bytes
+    };
+    if slice.len() == 1 {
+        return (slice[0] as char).to_string();
+    }
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+        .collect();
+    char::decode_utf16(units)
+        .filter_map(Result::ok)
+        .collect()
+}
+
+fn increment_be_bytes(bytes: &[u8], delta: u32) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let mut carry = delta;
+    for b in out.iter_mut().rev() {
+        let sum = (*b as u32) + (carry & 0xFF);
+        *b = (sum & 0xFF) as u8;
+        carry = (carry >> 8) + (sum >> 8);
+        if carry == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_angle_hex_tokens(section: &str) -> Vec<String> {
+    let bytes = section.as_bytes();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] != b'<' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i <= bytes.len() {
+                tokens.push(section[start..i].to_string());
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn parse_tounicode_cmap_into(stream: &[u8], cmap: &mut ToUnicodeCmap) -> bool {
+    let text = String::from_utf8_lossy(stream);
+    if !text.contains("beginbfchar") && !text.contains("beginbfrange") {
+        return false;
+    }
+
+    // Parse `beginbfchar ... endbfchar`
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("beginbfchar") {
+        let body_start = pos + rel + "beginbfchar".len();
+        let Some(end_rel) = text[body_start..].find("endbfchar") else {
+            break;
+        };
+        let body = &text[body_start..body_start + end_rel];
+        let hexes = extract_angle_hex_tokens(body);
+        for pair in hexes.chunks_exact(2) {
+            let src = parse_hex_token_bytes(&pair[0]);
+            let dst = parse_hex_token_bytes(&pair[1]);
+            let decoded = decode_utf16be_bytes(&dst);
+            if decoded.is_empty() {
+                continue;
+            }
+            if src.len() == 2 {
+                cmap.map_2byte
+                    .insert(u16::from_be_bytes([src[0], src[1]]), decoded);
+            } else if src.len() == 1 {
+                cmap.map_1byte.insert(src[0], decoded);
+            }
+        }
+        pos = body_start + end_rel + "endbfchar".len();
+    }
+
+    // Parse `beginbfrange ... endbfrange`
+    pos = 0;
+    while let Some(rel) = text[pos..].find("beginbfrange") {
+        let body_start = pos + rel + "beginbfrange".len();
+        let Some(end_rel) = text[body_start..].find("endbfrange") else {
+            break;
+        };
+        let body = &text[body_start..body_start + end_rel];
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        let read_hex = |idx: &mut usize| -> Option<Vec<u8>> {
+            while *idx < bytes.len() && bytes[*idx] != b'<' {
+                *idx += 1;
+            }
+            if *idx >= bytes.len() || (*idx + 1 < bytes.len() && bytes[*idx + 1] == b'<') {
+                return None;
+            }
+            let start = *idx + 1;
+            *idx += 1;
+            while *idx < bytes.len() && bytes[*idx] != b'>' {
+                *idx += 1;
+            }
+            let tok = &body[start..(*idx).min(bytes.len())];
+            if *idx < bytes.len() {
+                *idx += 1;
+            }
+            Some(parse_hex_token_bytes(tok))
+        };
+
+        while i < bytes.len() {
+            let Some(start_src) = read_hex(&mut i) else {
+                break;
+            };
+            let Some(end_src) = read_hex(&mut i) else {
+                break;
+            };
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+
+            let (start_code, end_code, is_two_byte) = if start_src.len() == 2 && end_src.len() == 2 {
+                (
+                    u16::from_be_bytes([start_src[0], start_src[1]]) as u32,
+                    u16::from_be_bytes([end_src[0], end_src[1]]) as u32,
+                    true,
+                )
+            } else if start_src.len() == 1 && end_src.len() == 1 {
+                (start_src[0] as u32, end_src[0] as u32, false)
+            } else {
+                continue;
+            };
+            if end_code < start_code || (end_code - start_code) > 4096 {
+                continue;
+            }
+
+            if bytes[i] == b'[' {
+                let arr_start = i + 1;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                let arr_body = &body[arr_start..i.min(bytes.len())];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                let dsts = extract_angle_hex_tokens(arr_body);
+                for (offset, dst_tok) in dsts.iter().enumerate() {
+                    let code = start_code + offset as u32;
+                    if code > end_code {
+                        break;
+                    }
+                    let decoded = decode_utf16be_bytes(&parse_hex_token_bytes(dst_tok));
+                    if decoded.is_empty() {
+                        continue;
+                    }
+                    if is_two_byte {
+                        cmap.map_2byte.insert(code as u16, decoded);
+                    } else {
+                        cmap.map_1byte.insert(code as u8, decoded);
+                    }
+                }
+            } else if let Some(dst_base) = read_hex(&mut i) {
+                for code in start_code..=end_code {
+                    let delta = code - start_code;
+                    let dst_bytes = increment_be_bytes(&dst_base, delta);
+                    let decoded = decode_utf16be_bytes(&dst_bytes);
+                    if decoded.is_empty() {
+                        continue;
+                    }
+                    if is_two_byte {
+                        cmap.map_2byte.insert(code as u16, decoded);
+                    } else {
+                        cmap.map_1byte.insert(code as u8, decoded);
+                    }
+                }
+            }
+        }
+        pos = body_start + end_rel + "endbfrange".len();
+    }
+
+    true
+}
+
 /// Pure-Rust PDF text-stream extractor supporting uncompressed & `/FlateDecode` zlib content
-/// streams (`BT ... ET`, `Tj`, `TJ`, `Td`, `TD`, `T*`, `'` operators) with zero external binaries.
+/// streams, `/ToUnicode` CMap `beginbfchar`/`beginbfrange` tables, UTF-16BE / Identity-H hex
+/// strings, and `BT ... ET` (`Tj`, `TJ`, `Td`, `TD`, `T*`, `'`) operators. On macOS, falls back
+/// to Apple PDFKit + Vision OCR when a PDF is scanned or yields fewer than 20 non-whitespace chars.
 pub fn extract_text_from_pdf_bytes(bytes: &[u8]) -> String {
-    let mut chunks: Vec<String> = Vec::new();
     let needle_start = b"stream";
     let needle_end = b"endstream";
     let mut cursor = 0usize;
+    let mut streams: Vec<Vec<u8>> = Vec::new();
+    let mut cmap = ToUnicodeCmap::default();
 
     while let Some(rel) = find_subslice(&bytes[cursor..], needle_start) {
         let pos = cursor + rel;
@@ -437,23 +962,38 @@ pub fn extract_text_from_pdf_bytes(bytes: &[u8]) -> String {
 
         // Try zlib decompression first (standard `/FlateDecode`), fall back to raw stream bytes.
         let mut decompressed = Vec::new();
-        let stream_bytes: &[u8] = if ZlibDecoder::new(raw_stream)
+        let stream_vec: Vec<u8> = if ZlibDecoder::new(raw_stream)
             .read_to_end(&mut decompressed)
             .is_ok()
             && !decompressed.is_empty()
         {
-            &decompressed
+            decompressed
         } else {
-            raw_stream
+            raw_stream.to_vec()
         };
 
-        let extracted = parse_pdf_content_stream_text(stream_bytes);
+        if !parse_tounicode_cmap_into(&stream_vec, &mut cmap) {
+            streams.push(stream_vec);
+        }
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    for stream_bytes in &streams {
+        let extracted = parse_pdf_content_stream_text(stream_bytes, &cmap);
         if !extracted.trim().is_empty() {
             chunks.push(extracted);
         }
     }
 
-    chunks.join("\n")
+    let pure_rust = chunks.join("\n");
+    let non_ws = pure_rust.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws < 20
+        && let Some(macos_txt) = macos_extract_pdf_bytes(bytes)
+        && !macos_txt.trim().is_empty()
+    {
+        return macos_txt;
+    }
+    pure_rust
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -463,7 +1003,26 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_pdf_content_stream_text(stream: &[u8]) -> String {
+fn decode_pdf_hex_bytes(raw: &[u8], cmap: &ToUnicodeCmap) -> String {
+    if let Some(mapped) = cmap.decode_hex_bytes(raw) {
+        return mapped;
+    }
+    if raw.len() >= 2 && raw.len().is_multiple_of(2) {
+        if raw[0] == 0xFE && raw[1] == 0xFF {
+            return decode_utf16be_bytes(raw);
+        }
+        // Identity-H / UTF-16BE ASCII pairs like <00480065006C006C006F> ("Hello").
+        if raw
+            .chunks_exact(2)
+            .all(|p| p[0] == 0x00 && (p[1] >= 0x20 || matches!(p[1], b'\t' | b'\n' | b'\r')))
+        {
+            return decode_utf16be_bytes(raw);
+        }
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn parse_pdf_content_stream_text(stream: &[u8], cmap: &ToUnicodeCmap) -> String {
     let text = String::from_utf8_lossy(stream);
     let mut out = String::new();
     let bytes = text.as_bytes();
@@ -544,7 +1103,7 @@ fn parse_pdf_content_stream_text(stream: &[u8]) -> String {
                 decoded.push(val);
             }
         }
-        String::from_utf8_lossy(&decoded).into_owned()
+        decode_pdf_hex_bytes(&decoded, cmap)
     };
 
     let mut pending_strings: Vec<String> = Vec::new();
@@ -748,14 +1307,79 @@ fn month_name_to_num(raw: &str) -> Option<u32> {
     }
 }
 
+/// Finds an active non-header expense account in `catalog` whose name or tax hint matches any
+/// needle in `any_needles` while excluding `exclude_needles`.
+fn find_expense_account_by_name(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    any_needles: &[&str],
+    exclude_needles: &[&str],
+) -> Option<AccountCode> {
+    catalog
+        .values()
+        .filter(|a| a.active && a.account_type == AccountType::Expense && a.code.as_str() != "6000")
+        .find(|a| {
+            let hay = format!(
+                "{} {}",
+                a.name.to_ascii_lowercase(),
+                a.tax_line_hint
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            );
+            any_needles.iter().any(|n| hay.contains(n))
+                && !exclude_needles.iter().any(|ex| hay.contains(ex))
+        })
+        .map(|a| a.code.clone())
+}
+
+/// Resolves the best generic supplies / operating fallback account in `catalog` without ever
+/// selecting `6320 Commodity Checkoff Fees` on an `ag_farm` CoA.
+fn resolve_generic_supplies_fallback(
+    catalog: Option<&BTreeMap<AccountCode, BooksAccount>>,
+) -> AccountCode {
+    if let Some(cat) = catalog {
+        if let Some(ac) = find_expense_account_by_name(
+            cat,
+            &[
+                "farm supplies",
+                "office & shop supplies",
+                "small tools & supplies",
+                "shop supplies",
+                "supplies",
+            ],
+            &["checkoff", "prepaid"],
+        ) {
+            return ac;
+        }
+        if let Some(ac) = find_expense_account_by_name(
+            cat,
+            &["other farm expenses", "other operating", "miscellaneous"],
+            &["checkoff"],
+        ) {
+            return ac;
+        }
+        if let Some(a) = cat.values().find(|a| {
+            a.active
+                && a.account_type == AccountType::Expense
+                && a.code.as_str() != "6000"
+                && !a.name.to_ascii_lowercase().contains("checkoff")
+        }) {
+            return a.code.clone();
+        }
+    }
+    AccountCode::from(small_biz_accounts::OFFICE_SHOP_SUPPLIES)
+}
+
 /// Parses supplied text for vendor, ISO/US date, subtotal, tax, and total,
-/// and suggests a category mapped against the active Chart of Accounts (zero external network calls).
+/// and suggests a category mapped semantically against the active Chart of Accounts
+/// (zero external network calls, zero cross-industry GL code collisions).
 pub fn extract_receipt_fields_locally(text: &str) -> ExtractedReceiptFields {
     extract_receipt_fields_for_catalog(text, None)
 }
 
-/// Catalog-aware receipt extraction resolving semantic roles (e.g. `Fuel` -> `6190` on `ag_farm`
-/// or `6400` on `local_service`).
+/// Catalog-aware receipt extraction resolving semantic roles & active CoA account names
+/// (e.g., on `ag_farm`: seed -> `6260`, fertilizer -> `6170`, chemical -> `6110`, fuel -> `6190`,
+/// equipment repairs -> `6250`, utilities -> `6300`, insurance -> `6200`, fallback -> `6280`).
 pub fn extract_receipt_fields_for_catalog(
     text: &str,
     catalog: Option<&BTreeMap<AccountCode, BooksAccount>>,
@@ -780,7 +1404,13 @@ pub fn extract_receipt_fields_for_catalog(
             }
             None
         })
-        .or_else(|| lines.first().map(|s| (*s).to_string()));
+        .or_else(|| {
+            lines
+                .iter()
+                .find(|l| l.chars().filter(|c| c.is_alphanumeric()).count() >= 2)
+                .or_else(|| lines.first())
+                .map(|s| (*s).to_string())
+        });
 
     let date = parse_receipt_date_from_text(text);
 
@@ -788,19 +1418,24 @@ pub fn extract_receipt_fields_for_catalog(
     let tax = extract_labeled_amount(text, &["sales tax", "tax", "vat"]);
     let total = extract_labeled_amount(
         text,
-        &["grand total", "total due", "balance due", "amount due", "total", "amount"],
+        &[
+            "grand total",
+            "total due",
+            "balance due",
+            "amount due",
+            "total",
+            "amount",
+        ],
     );
 
-    let pick_existing = |candidates: &[&str], fallback: &str| -> AccountCode {
+    let pick_semantic = |needles: &[&str], excludes: &[&str], no_catalog_fallback: &str| -> AccountCode {
         if let Some(cat) = catalog {
-            for c in candidates {
-                let ac = AccountCode::from(*c);
-                if cat.get(&ac).is_some_and(|a| a.active) {
-                    return ac;
-                }
+            if let Some(found) = find_expense_account_by_name(cat, needles, excludes) {
+                return found;
             }
+            return resolve_generic_supplies_fallback(Some(cat));
         }
-        AccountCode::from(fallback)
+        AccountCode::from(no_catalog_fallback)
     };
     let pick_role = |role: AccountRole, fallback: &str| -> AccountCode {
         if let Some(cat) = catalog {
@@ -811,18 +1446,67 @@ pub fn extract_receipt_fields_for_catalog(
     };
 
     let low = text.to_ascii_lowercase();
-    let (suggested_category, suggested_category_reason) = if low.contains("aws")
-        || low.contains("github")
-        || low.contains("software")
-        || low.contains("saas")
-        || low.contains("subscription")
-        || low.contains("jobber")
-        || low.contains("gusto")
-        || low.contains("adobe")
+    let has_word = |needle: &str| -> bool {
+        low.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == needle)
+    };
+    let (suggested_category, suggested_category_reason) = if low.contains("anhydrous")
+        || low.contains("fertilizer")
+        || has_word("urea")
+        || low.contains("potash")
+        || low.contains("phosphate")
+        || low.contains("ag lime")
+        || has_word("lime")
+        || low.contains("liquid nitrogen")
+        || low.contains("co-op fertilizer")
     {
         (
-            pick_existing(&[small_biz_accounts::SOFTWARE_EXPENSE, "6310"], small_biz_accounts::SOFTWARE_EXPENSE),
-            "Matched software/subscription keywords".to_string(),
+            pick_semantic(
+                &["fertilizer", "lime"],
+                &["checkoff"],
+                small_biz_accounts::OFFICE_SHOP_SUPPLIES,
+            ),
+            "Matched fertilizer & lime keywords".to_string(),
+        )
+    } else if low.contains("herbicide")
+        || low.contains("pesticide")
+        || low.contains("fungicide")
+        || low.contains("insecticide")
+        || low.contains("roundup")
+        || low.contains("glyphosate")
+        || low.contains("atrazine")
+        || low.contains("dicamba")
+        || low.contains("syngenta")
+        || low.contains("crop protection")
+        || low.contains("chemical")
+    {
+        (
+            pick_semantic(
+                &["chemical", "crop protection", "herbicide", "pesticide"],
+                &["checkoff"],
+                small_biz_accounts::OFFICE_SHOP_SUPPLIES,
+            ),
+            "Matched chemical & crop protection keywords".to_string(),
+        )
+    } else if low.contains("seed corn")
+        || low.contains("soybean seed")
+        || low.contains("wheat seed")
+        || low.contains("pioneer")
+        || low.contains("dekalb")
+        || low.contains("asgrow")
+        || low.contains("brevant")
+        || low.contains("nutrien")
+        || low.contains("seeds")
+        || low.contains("seed ")
+        || low.contains("plants")
+    {
+        (
+            pick_semantic(
+                &["seeds & plants", "seed", "plants"],
+                &["checkoff", "prepaid"],
+                small_biz_accounts::OFFICE_SHOP_SUPPLIES,
+            ),
+            "Matched seed & plant input keywords".to_string(),
         )
     } else if low.contains("diesel")
         || low.contains("gasoline")
@@ -839,64 +1523,169 @@ pub fn extract_receipt_fields_for_catalog(
             pick_role(AccountRole::Fuel, small_biz_accounts::FUEL_OIL_EXPENSE),
             "Matched fuel/diesel/gasoline keywords".to_string(),
         )
-    } else if low.contains("nutrien")
-        || low.contains("pioneer")
-        || low.contains("dekalb")
-        || low.contains("syngenta")
-        || low.contains("seed corn")
-        || low.contains("soybean seed")
-        || low.contains("anhydrous")
-        || low.contains("fertilizer")
-        || low.contains("herbicide")
-        || low.contains("fungicide")
+    } else if low.contains("veterinary")
+        || low.contains("vet clinic")
+        || low.contains("animal health")
+        || low.contains("livestock medicine")
+        || low.contains("vaccine")
+        || low.contains("breeding")
+        || low.contains(" vet ")
+        || low.starts_with("vet ")
     {
         (
-            pick_existing(&["6150", "6160", "6120", small_biz_accounts::OFFICE_SHOP_SUPPLIES], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
-            "Matched agricultural seed/fertilizer/chemical input keywords".to_string(),
+            pick_semantic(
+                &["veterinary", "breeding", "medicine", "vet"],
+                &["software"],
+                small_biz_accounts::OFFICE_SHOP_SUPPLIES,
+            ),
+            "Matched veterinary & animal health keywords".to_string(),
         )
-    } else if low.contains("scag")
+    } else if low.contains("cattle feed")
+        || low.contains("livestock feed")
+        || low.contains("feed ")
+        || low.contains("purina")
+        || low.contains("mineral block")
+        || low.contains("alfalfa")
+        || low.contains("silage")
+        || low.contains("hay bale")
+    {
+        (
+            pick_semantic(
+                &["feed purchased", "feed"],
+                &["checkoff"],
+                small_biz_accounts::OFFICE_SHOP_SUPPLIES,
+            ),
+            "Matched livestock feed keywords".to_string(),
+        )
+    } else if low.contains("custom hire")
+        || low.contains("custom harvest")
+        || low.contains("custom combine")
+        || low.contains("custom spray")
+        || low.contains("custom baling")
+        || low.contains("machine work")
+        || low.contains("aerial application")
+    {
+        (
+            pick_semantic(
+                &["custom hire", "machine work"],
+                &["checkoff"],
+                small_biz_accounts::CONTRACTORS_EXPENSE,
+            ),
+            "Matched custom hire & machine work keywords".to_string(),
+        )
+    } else if low.contains("john deere")
+        || low.contains("case ih")
+        || low.contains("new holland")
+        || low.contains("kubota")
+        || low.contains("implement")
+        || low.contains("equipment repair")
+        || low.contains("tractor repair")
+        || low.contains("combine repair")
+        || low.contains("repair")
+        || low.contains("hydraulic hose")
+        || low.contains("scag")
         || low.contains("toro")
         || low.contains("exmark")
-        || low.contains("john deere")
         || low.contains("stihl")
         || low.contains("mower")
-        || low.contains("siteone")
-        || low.contains("lesco")
-        || low.contains("mulch")
         || low.contains("trimmer")
     {
         (
-            pick_existing(&["6110", "6250", "6410", small_biz_accounts::OFFICE_SHOP_SUPPLIES], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
-            "Matched turf/lawn equipment & supplies keywords".to_string(),
+            pick_semantic(
+                &["repairs & maintenance", "repairs", "repair", "maintenance"],
+                &["chemical"],
+                small_biz_accounts::OFFICE_SHOP_SUPPLIES,
+            ),
+            "Matched equipment repair & maintenance keywords".to_string(),
         )
+    } else if low.contains("insurance")
+        || low.contains("farm bureau")
+        || low.contains("crop hail")
+        || low.contains("multi-peril")
+        || low.contains("liability policy")
+    {
+        (
+            pick_semantic(
+                &["insurance"],
+                &["checkoff"],
+                small_biz_accounts::UTILITIES_INSURANCE,
+            ),
+            "Matched insurance keywords".to_string(),
+        )
+    } else if low.contains("electric")
+        || low.contains("oppd")
+        || low.contains("nppd")
+        || low.contains("evergy")
+        || low.contains("propane")
+        || low.contains("natural gas")
+        || low.contains("utility")
+        || low.contains("utilities")
+        || low.contains("power district")
+        || low.contains("verizon")
+    {
+        let acct = if let Some(cat) = catalog {
+            find_expense_account_by_name(cat, &["utilit"], &["insurance", "checkoff"])
+                .or_else(|| find_expense_account_by_name(cat, &["utilit"], &["checkoff"]))
+                .unwrap_or_else(|| resolve_generic_supplies_fallback(Some(cat)))
+        } else {
+            AccountCode::from(small_biz_accounts::UTILITIES_INSURANCE)
+        };
+        (acct, "Matched electric/propane/utilities keywords".to_string())
     } else if low.contains("ups")
         || low.contains("fedex")
         || low.contains("usps")
         || low.contains("dhl")
         || low.contains("freight")
+        || low.contains("trucking")
+        || low.contains("hauling")
         || low.contains("shipping")
         || low.contains("pirate ship")
     {
         (
-            pick_existing(&[small_biz_accounts::SHIPPING_FREIGHT, "6180"], small_biz_accounts::SHIPPING_FREIGHT),
-            "Matched carrier/shipping keywords".to_string(),
+            pick_semantic(
+                &["freight", "trucking", "shipping"],
+                &["checkoff"],
+                small_biz_accounts::SHIPPING_FREIGHT,
+            ),
+            "Matched freight/trucking/shipping keywords".to_string(),
+        )
+    } else if low.contains("aws")
+        || low.contains("github")
+        || low.contains("software")
+        || low.contains("saas")
+        || low.contains("subscription")
+        || low.contains("jobber")
+        || low.contains("gusto")
+        || low.contains("adobe")
+    {
+        (
+            pick_semantic(
+                &["software", "subscription", "dispatch"],
+                &["veterinary", "breeding"],
+                small_biz_accounts::SOFTWARE_EXPENSE,
+            ),
+            "Matched software/subscription keywords".to_string(),
+        )
+    } else if low.contains("cash rent")
+        || low.contains("farmland")
+        || low.contains("pasture rent")
+    {
+        (
+            pick_semantic(
+                &["farmland", "cash rent", "pasture", "rent"],
+                &["checkoff"],
+                small_biz_accounts::RENT_EXPENSE,
+            ),
+            "Matched farmland/pasture rent keywords".to_string(),
         )
     } else if low.contains("rent") || low.contains("lease") {
         (
-            pick_existing(&["6245", small_biz_accounts::RENT_EXPENSE], small_biz_accounts::RENT_EXPENSE),
+            pick_semantic(
+                &["rent", "lease", "facilities"],
+                &["checkoff"],
+                small_biz_accounts::RENT_EXPENSE,
+            ),
             "Matched rent/lease keywords".to_string(),
-        )
-    } else if low.contains("electric")
-        || low.contains("oppd")
-        || low.contains("evergy")
-        || low.contains("insurance")
-        || low.contains("farm bureau")
-        || low.contains("verizon")
-        || low.contains("utility")
-    {
-        (
-            pick_existing(&[small_biz_accounts::UTILITIES_INSURANCE, "6200", "6290"], small_biz_accounts::UTILITIES_INSURANCE),
-            "Matched utilities/insurance keywords".to_string(),
         )
     } else if low.contains("hotel")
         || low.contains("marriott")
@@ -906,12 +1695,20 @@ pub fn extract_receipt_fields_for_catalog(
         || low.contains("travel")
     {
         (
-            pick_existing(&[small_biz_accounts::MEALS_TRAVEL], small_biz_accounts::MEALS_TRAVEL),
+            pick_semantic(
+                &["meals", "travel"],
+                &["checkoff"],
+                small_biz_accounts::MEALS_TRAVEL,
+            ),
             "Matched meals/travel keywords".to_string(),
         )
     } else if low.contains("bank fee") || low.contains("service charge") {
         (
-            pick_existing(&[small_biz_accounts::BANK_FEES], small_biz_accounts::BANK_FEES),
+            pick_semantic(
+                &["bank service", "bank fee"],
+                &["interest", "mortgage"],
+                small_biz_accounts::BANK_FEES,
+            ),
             "Matched bank fee keywords".to_string(),
         )
     } else if low.contains("mcmaster")
@@ -924,15 +1721,20 @@ pub fn extract_receipt_fields_for_catalog(
         || low.contains("valve")
         || low.contains("hardware")
         || low.contains("carbide")
+        || low.contains("siteone")
+        || low.contains("lesco")
+        || low.contains("mulch")
     {
         (
-            pick_existing(&[small_biz_accounts::OFFICE_SHOP_SUPPLIES, "5010"], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
-            "Check for an existing purchase order or stock receipt before expensing shop supplies".to_string(),
+            resolve_generic_supplies_fallback(catalog),
+            "Check for an existing purchase order or stock receipt before expensing shop/farm supplies"
+                .to_string(),
         )
     } else {
         (
-            pick_existing(&[small_biz_accounts::OFFICE_SHOP_SUPPLIES], small_biz_accounts::OFFICE_SHOP_SUPPLIES),
-            "Default small-business shop/office supplies category (review before approving)".to_string(),
+            resolve_generic_supplies_fallback(catalog),
+            "Default supplies/operating category from active Chart of Accounts (review before approving)"
+                .to_string(),
         )
     };
 
@@ -968,7 +1770,8 @@ pub fn extract_receipt_fields_for_catalog(
 
 fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
     let amt_re = Regex::new(r"\$?\s*([0-9][0-9,]*\.[0-9]{2})").expect("valid amt regex");
-    for line in text.lines() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
         let low = line.to_ascii_lowercase();
         for label in labels {
             if let Some(pos) = low.find(label) {
@@ -977,6 +1780,12 @@ fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
                 }
                 let tail = &line[pos + label.len()..];
                 if let Some(caps) = amt_re.captures(tail)
+                    && let Ok(d) = caps[1].replace(',', "").parse::<Decimal>()
+                {
+                    return Some(d);
+                }
+                if let Some(next_line) = lines.get(idx + 1)
+                    && let Some(caps) = amt_re.captures(next_line)
                     && let Ok(d) = caps[1].replace(',', "").parse::<Decimal>()
                 {
                     return Some(d);
@@ -990,9 +1799,14 @@ fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::purchasing::list_vendor_bills;
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_master::BusinessProfile;
+    use bomcad_platform_db::TenantDb;
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
+    use std::sync::Arc;
 
     #[test]
     fn parses_us_dates_and_extracts_flate_compressed_pdf_receipt_text() {
@@ -1033,5 +1847,501 @@ mod tests {
         assert_eq!(fields.date, NaiveDate::from_ymd_opt(2026, 7, 4));
         assert_eq!(fields.total, Some("128.40".parse::<Decimal>().unwrap()));
         assert_eq!(fields.suggested_category.as_str(), "6400");
+    }
+
+    #[test]
+    fn decodes_cidfont_tounicode_cmap_and_hex_string_pdf_receipts() {
+        // Real /ToUnicode CMap with both beginbfchar and beginbfrange mapping arbitrary CIDs
+        // to Unicode text, simulating Quartz / Chrome / QuickBooks CIDFont PDF exports!
+        let cmap_stream = concat!(
+            "/CIDInit /ProcSet findresource begin\n",
+            "12 dict begin\n",
+            "begincmap\n",
+            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+            "4 beginbfchar\n",
+            "<0001> <0020>\n", // space
+            "<0002> <0024>\n", // $
+            "<0003> <002D>\n", // -
+            "<0004> <002E>\n", // .
+            "endbfchar\n",
+            "3 beginbfrange\n",
+            "<0010> <0029> <0041>\n", // 0x0010..=0x0029 -> 'A'..'Z'
+            "<0030> <0039> <0030>\n", // 0x0030..=0x0039 -> '0'..'9'
+            "<0040> <0041> [<003A> <002C>]\n", // 0x0040 -> ':', 0x0041 -> ','
+            "endbfrange\n",
+            "endcmap\n",
+            "end\n",
+        );
+
+        let encode_cid = |s: &str| -> String {
+            let mut hex = String::new();
+            for ch in s.chars() {
+                let code: u16 = match ch {
+                    ' ' => 0x0001,
+                    '$' => 0x0002,
+                    '-' => 0x0003,
+                    '.' => 0x0004,
+                    ':' => 0x0040,
+                    ',' => 0x0041,
+                    'A'..='Z' => 0x0010 + (ch as u16 - 'A' as u16),
+                    '0'..='9' => 0x0030 + (ch as u16 - '0' as u16),
+                    _ => 0x0001,
+                };
+                hex.push_str(&format!("{code:04X}"));
+            }
+            hex
+        };
+
+        let line1 = encode_cid("HEARTLAND COOP");
+        let line2 = encode_cid("DATE: 2025-04-12");
+        let line3 = encode_cid("FERTILIZER");
+        let line4 = encode_cid("TOTAL $24,274.00");
+
+        let content_stream = format!(
+            "BT\n/F1 12 Tf\n<{line1}> Tj\n0 -14 Td\n<{line2}> Tj\n0 -14 Td\n[<{line3}>] TJ\n0 -14 Td\n<{line4}> Tj\nET\n"
+        );
+
+        let mut enc_cmap = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc_cmap.write_all(cmap_stream.as_bytes()).unwrap();
+        let comp_cmap = enc_cmap.finish().unwrap();
+
+        let mut enc_content = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc_content.write_all(content_stream.as_bytes()).unwrap();
+        let comp_content = enc_content.finish().unwrap();
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length ");
+        pdf.extend_from_slice(comp_cmap.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(&comp_cmap);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n2 0 obj\n<< /Filter /FlateDecode /Length ");
+        pdf.extend_from_slice(comp_content.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(&comp_content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let extracted = extract_text_from_pdf_bytes(&pdf);
+        assert!(
+            extracted.contains("HEARTLAND COOP"),
+            "ToUnicode CMap must decode CIDFont vendor: '{extracted}'"
+        );
+        assert!(
+            extracted.contains("2025-04-12") && extracted.contains("$24,274.00"),
+            "ToUnicode CMap must decode date & total: '{extracted}'"
+        );
+        let fields = extract_receipt_fields_locally(&extracted);
+        assert_eq!(fields.vendor.as_deref(), Some("HEARTLAND COOP"));
+        assert_eq!(fields.date, NaiveDate::from_ymd_opt(2025, 4, 12));
+        assert_eq!(fields.total, Some("24274.00".parse::<Decimal>().unwrap()));
+    }
+
+    fn open_ag_farm_workspace() -> (tempfile::TempDir, BooksWorkspace) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            db,
+            CompanyCode::new("FARM1"),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        (dir, ws)
+    }
+
+    #[test]
+    fn semantic_coa_resolution_maps_ag_farm_categories_without_smb_collisions() {
+        let (_dir, ws) = open_ag_farm_workspace();
+        let catalog = load_accounts_catalog(&ws).unwrap();
+
+        let cases: &[(&str, &str)] = &[
+            ("Pioneer Seed Corn P1197\nDate: 2025-04-02\nTotal: $18,400.00", "6260"),
+            ("Heartland Farmers Co-op\nAnhydrous Ammonia & Fertilizer\nTotal: $24,274.00", "6170"),
+            ("Syngenta Herbicide & Crop Protection\nTotal: $9,150.00", "6110"),
+            ("Cenex Off-Road Diesel Fuel\nTotal: $4,320.00", "6190"),
+            ("John Deere Implement Parts & Combine Repair\nTotal: $3,810.00", "6250"),
+            ("Purina Cattle Feed & Mineral Blocks\nTotal: $2,640.00", "6160"),
+            ("Platte Valley Veterinary Clinic Animal Health\nTotal: $780.00", "6310"),
+            ("OPPD Rural Electric & Barn Propane Utility\nTotal: $615.00", "6300"),
+            ("Farm Bureau Multi-Peril Crop Insurance\nTotal: $5,400.00", "6200"),
+            ("Prairie Grain Hauling & Freight Trucking\nTotal: $1,950.00", "6180"),
+            ("Midwest Custom Combine Harvest Machine Work\nTotal: $6,200.00", "6130"),
+            ("Country Store Miscellaneous Barn Items\nTotal: $142.50", "6280"),
+        ];
+
+        for &(receipt_text, expected_code) in cases {
+            let fields = extract_receipt_fields_for_catalog(receipt_text, Some(&catalog));
+            assert_eq!(
+                fields.suggested_category.as_str(),
+                expected_code,
+                "Expected {expected_code} for receipt:\n{receipt_text}\nGot {} ({})",
+                fields.suggested_category.as_str(),
+                fields.suggested_category_reason
+            );
+            assert_ne!(
+                fields.suggested_category.as_str(),
+                "6320",
+                "NEVER suggest 6320 Commodity Checkoff Fees for generic/farm input receipts"
+            );
+            assert_ne!(
+                fields.suggested_category.as_str(),
+                "6150",
+                "NEVER suggest 6150 Employee Benefit Programs for seed/fertilizer receipts"
+            );
+        }
+    }
+
+    #[test]
+    fn approve_receipt_creates_real_ap_bill_and_supports_loc_and_owner_contribution() {
+        let (_dir, ws) = open_ag_farm_workspace();
+        let owner = ActionSignOff::owner_confirmed("harlan");
+
+        // 1. 2100 AP approval creates a real AP subledger bill tying 1:1 with GL 2100.
+        let r_ap = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "coop-fert.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Heartland Farmers Co-op\nDate: 2025-04-12\nAnhydrous Ammonia & Fertilizer\nTOTAL $24,274.00"
+                        .into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(r_ap.extracted.suggested_category.as_str(), "6170");
+
+        let ap_res = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: r_ap.receipt_id.clone(),
+                date: NaiveDate::from_ymd_opt(2025, 4, 12).unwrap(),
+                vendor: "Heartland Farmers Co-op".into(),
+                paid_from_account: "2100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6170".into(),
+                    amount: "24274.00".parse().unwrap(),
+                    job_or_wbs: Some("CORN-2025".into()),
+                    memo: "Spring anhydrous".into(),
+                }],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(ap_res.status, "approved");
+
+        let ap_report =
+            list_vendor_bills(&ws, NaiveDate::from_ymd_opt(2025, 4, 30).unwrap()).unwrap();
+        assert_eq!(
+            ap_report.bills.len(),
+            1,
+            "Approving receipt to 2100 AP must record a real AP subledger bill"
+        );
+        assert_eq!(
+            ap_report.bills[0].open_amount,
+            "24274.00".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(
+            ap_res.journal_entry_id.as_deref(),
+            Some(ap_report.bills[0].journal_entry_id.as_str())
+        );
+
+        // 2. 2510 Operating LOC payment source posts cleanly.
+        let r_loc = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "seed-loc.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Pioneer Seed\nDate: 2025-04-15\nSeed Corn P1197\nTOTAL $12,000.00".into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let loc_res = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: r_loc.receipt_id,
+                date: NaiveDate::from_ymd_opt(2025, 4, 15).unwrap(),
+                vendor: "Pioneer Seed".into(),
+                paid_from_account: "2510".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6260".into(),
+                    amount: "12000.00".parse().unwrap(),
+                    job_or_wbs: None,
+                    memo: "Seed corn on operating LOC".into(),
+                }],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(loc_res.status, "approved");
+
+        // 3. 3000 Owner Contribution payment source posts cleanly.
+        let r_own = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "parts-owner.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "John Deere Parts\nDate: 2025-04-18\nHydraulic Hose Repair\nTOTAL $485.00".into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let own_res = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: r_own.receipt_id,
+                date: NaiveDate::from_ymd_opt(2025, 4, 18).unwrap(),
+                vendor: "John Deere Parts".into(),
+                paid_from_account: "3000".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6250".into(),
+                    amount: "485.00".parse().unwrap(),
+                    job_or_wbs: None,
+                    memo: "Paid personally by owner".into(),
+                }],
+                sign_off: owner,
+            },
+        )
+        .unwrap();
+        assert_eq!(own_res.status, "approved");
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(
+                ws.store(),
+                ws.company(),
+                NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            tb.account_debit_minus_credit("2100"),
+            "-24274.00".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(
+            tb.account_debit_minus_credit("2510"),
+            "-12000.00".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(
+            tb.account_debit_minus_credit("3000"),
+            "-485.00".parse::<Decimal>().unwrap()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn glyph_5x7(ch: char) -> [u8; 7] {
+        match ch.to_ascii_uppercase() {
+            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+            'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+            'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+            'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+            'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+            'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+            'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+            'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+            'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+            'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+            'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+            'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+            'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+            '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+            '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+            '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+            '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+            '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+            '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+            '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+            '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+            ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+            ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+            _ => [0x00; 7],
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_grayscale_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut raw = Vec::with_capacity((width as usize + 1) * height as usize);
+        for y in 0..height as usize {
+            raw.push(0u8); // filter type None
+            raw.extend_from_slice(&pixels[y * width as usize..(y + 1) * width as usize]);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(0); // color type 0 = grayscale
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &compressed);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_synthetic_skewed_receipt_png(lines: &[&str]) -> Vec<u8> {
+        let width: usize = 1040;
+        let height: usize = 340;
+        let scale: usize = 4;
+        let mut canvas = vec![255u8; width * height];
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            let y0 = 48 + line_idx * 64;
+            let mut x0 = 56usize;
+            for ch in line.chars() {
+                let rows = glyph_5x7(ch);
+                for (gy, bits) in rows.iter().enumerate() {
+                    for gx in 0..5usize {
+                        if (bits >> (4 - gx)) & 1 == 1 {
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    let px = x0 + gx * scale + dx;
+                                    let py = y0 + gy * scale + dy;
+                                    if px < width && py < height {
+                                        canvas[py * width + px] = 16;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                x0 += 6 * scale + 2;
+            }
+        }
+
+        // Apply slight ~1.6 degree rotation to simulate a real phone receipt photo.
+        let angle = 0.028_f64;
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        let cx = width as f64 * 0.5;
+        let cy = height as f64 * 0.5;
+        let mut rotated = vec![255u8; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                let sx = (dx * cos_a + dy * sin_a + cx).round() as isize;
+                let sy = (-dx * sin_a + dy * cos_a + cy).round() as isize;
+                if sx >= 0 && sx < width as isize && sy >= 0 && sy < height as isize {
+                    rotated[y * width + x] = canvas[sy as usize * width + sx as usize];
+                }
+            }
+        }
+
+        encode_grayscale_png(width as u32, height as u32, &rotated)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_vision_ocr_reads_skewed_png_receipt_and_suggests_ag_farm_6170() {
+        let (_dir, ws) = open_ag_farm_workspace();
+        let png_bytes = render_synthetic_skewed_receipt_png(&[
+            "HEARTLAND FARMERS CO-OP",
+            "DATE: 2025-04-12",
+            "ANHYDROUS AMMONIA & FERTILIZER",
+            "TOTAL $24,274.00",
+        ]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+        let rec = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "coop-receipt-photo.png".into(),
+                mime_type: "image/png".into(),
+                content_base64: Some(b64),
+                raw_text: None,
+                search_statement_account: None,
+                sign_off: ActionSignOff::owner_confirmed("harlan"),
+            },
+        )
+        .expect("ingest receipt PNG via native Apple Vision OCR");
+
+        assert_eq!(rec.extracted.extractor_mode, "local_vision_ocr");
+        let vendor = rec.extracted.vendor.as_deref().unwrap_or("");
+        assert!(
+            vendor.to_ascii_lowercase().contains("heartland"),
+            "Apple Vision OCR must extract vendor 'Heartland Farmers Co-op', got: '{vendor}'"
+        );
+        assert_eq!(
+            rec.extracted.date,
+            NaiveDate::from_ymd_opt(2025, 4, 12),
+            "Apple Vision OCR must extract receipt date 2025-04-12"
+        );
+        assert_eq!(
+            rec.extracted.total,
+            Some("24274.00".parse::<Decimal>().unwrap()),
+            "Apple Vision OCR must extract receipt total $24,274.00"
+        );
+        assert_eq!(
+            rec.extracted.suggested_category.as_str(),
+            "6170",
+            "ag_farm CoA must suggest 6170 Fertilizers & Lime (never 6150 or 6320)"
+        );
     }
 }

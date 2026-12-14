@@ -5,9 +5,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    AccountCode, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
-    FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId, PartyTaxInfo, PlantId,
-    Qty, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, UnitCost, VendorId, accounts,
+    AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter,
+    EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId, PartyTaxInfo,
+    PlantId, Qty, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, UnitCost, VendorId, accounts,
 };
 use bomcad_finance::{
     AgingBucket, ApPaymentRequest, SubledgerDistributionLine, SubledgerKind,
@@ -22,7 +22,10 @@ use bomcad_master::{
     PurchaseOrderStatus, VendorRecord,
 };
 
-use crate::accounts::{build_finance_engine, load_accounts_catalog, require_active_account};
+use crate::accounts::{
+    AccountRole, BooksAccount, build_finance_engine, load_accounts_catalog, require_active_account,
+    resolve_account_in_catalog,
+};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, DEFAULT_PLANT, DEFAULT_STORAGE_LOCATION, date_to_utc,
     de_decimal_flex, de_opt_decimal_flex, de_opt_unit_flex, de_unit_flex, round_ccy,
@@ -401,7 +404,9 @@ pub struct RecordBillRequest {
     /// When provided, matches the bill to a prior goods receipt and clears `2110` GR/IR Clearing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_id: Option<String>,
-    /// Optional offset account (defaults to `2110` GR/IR when `receipt_id` is set, else `6320` Supplies).
+    /// Optional offset account (defaults to `2110` GR/IR when `receipt_id` is set, else resolved
+    /// semantically from the active tenant's CoA by profile/role — e.g. `6280` Farm Supplies on
+    /// `ag_farm`, never SMB code `6320` Commodity Checkoff Fees).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset_account: Option<String>,
     #[serde(default)]
@@ -1649,6 +1654,71 @@ pub fn scoped_internal_bill_id(vendor_id: &str, bill_id: &str) -> String {
     }
 }
 
+/// Resolves the default vendor-bill expense category semantically from the active tenant's CoA
+/// and [`bomcad_master::BusinessProfile`] so `ag_farm` defaults to `6280` Farm Supplies (or `6329`
+/// Other Farm Expenses) and never falls back to SMB code `6320` (Commodity Checkoff Fees on farms).
+pub(crate) fn resolve_default_bill_expense_account(
+    ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+) -> AccountCode {
+    let is_active_expense = |code: &str| -> Option<AccountCode> {
+        let ac = AccountCode::from(code);
+        catalog
+            .get(&ac)
+            .filter(|a| a.active && a.account_type == AccountType::Expense)
+            .map(|a| a.code.clone())
+    };
+
+    let is_ag_farm = ws.business_profile() == Some(bomcad_master::BusinessProfile::AgFarm)
+        || catalog
+            .get(&AccountCode::from("6320"))
+            .is_some_and(|a| a.name.to_ascii_lowercase().contains("checkoff"));
+
+    if is_ag_farm {
+        for preferred in ["6280", "6329"] {
+            if let Some(code) = is_active_expense(preferred) {
+                return code;
+            }
+        }
+        if let Some(a) = catalog.values().find(|a| {
+            a.active
+                && a.account_type == AccountType::Expense
+                && a.role == AccountRole::Expense
+                && a.code.as_str() != "6000"
+                && a.code.as_str() != "6320"
+        }) {
+            return a.code.clone();
+        }
+        return AccountCode::from("6280");
+    }
+
+    if let Some(a) = catalog.values().find(|a| {
+        a.active
+            && a.account_type == AccountType::Expense
+            && a.role == AccountRole::Expense
+            && a.name.to_ascii_lowercase().contains("suppl")
+    }) {
+        return a.code.clone();
+    }
+    if let Some(code) = is_active_expense(crate::accounts::small_biz_accounts::OFFICE_SHOP_SUPPLIES)
+    {
+        return code;
+    }
+    if let Some(a) = catalog.values().find(|a| {
+        a.active
+            && a.account_type == AccountType::Expense
+            && a.role == AccountRole::Expense
+            && a.code.as_str() != "6000"
+    }) {
+        return a.code.clone();
+    }
+    resolve_account_in_catalog(
+        catalog,
+        AccountRole::Expense,
+        crate::accounts::small_biz_accounts::OFFICE_SHOP_SUPPLIES,
+    )
+}
+
 /// Posts a single-line or multi-line vendor bill into canonical `bomcad-finance` AP subledger +
 /// GL (`2100`), clearing `2110` GR/IR (and sweeping any price/rounding variance to `5100` PPV so
 /// `2110 == 0.00`) or debiting multiple expense/asset lines with optional `DimensionTags` under
@@ -1777,7 +1847,7 @@ pub fn record_vendor_bill(
         match req.offset_account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(c) => require_active_account(&catalog, c)?.code,
             None if req.receipt_id.is_some() => AccountCode::from(accounts::GR_IR_CLEARING),
-            None => AccountCode::from(crate::accounts::small_biz_accounts::OFFICE_SHOP_SUPPLIES),
+            None => resolve_default_bill_expense_account(ws, &catalog),
         }
     };
 
@@ -3003,5 +3073,41 @@ mod tests {
             matches!(closed_err, ErpError::Validation(_)),
             "expected validation error after full receipt, got: {closed_err}"
         );
+    }
+
+    #[test]
+    fn ag_farm_default_bill_expense_resolves_to_farm_supplies_never_6320_checkoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(
+            bomcad_platform_db::TenantDb::open(dir.path().join("workspace.sqlite")).unwrap(),
+        );
+        let ws = BooksWorkspace::open_on_tenant_db(
+            db,
+            bomcad_erp_core::CompanyCode::new("FARM01"),
+            dir.path().join("attachments"),
+            Some(bomcad_master::BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        let bill = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "BILL-SUPPLIES-01".into(),
+                date: d(2026, 4, 10),
+                due_date: Some(d(2026, 5, 10)),
+                vendor_id: "V-TRACTOR-SUPPLY".into(),
+                vendor_name: "Tractor Supply Co.".into(),
+                printed_reference: "TSC-9901".into(),
+                receipt_id: None,
+                offset_account: None,
+                description: "Baling twine & fencing staples".into(),
+                amount: dec("415.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(bill.offset_account.as_str(), "6280");
+        assert_ne!(bill.offset_account.as_str(), "6320");
     }
 }

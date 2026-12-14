@@ -766,7 +766,11 @@ fn rt5_p4_p0_01_capa_blocks_cross_company_ncr_hijack_and_persists_before_mutatin
         allowed_plants: vec![plant_b.clone()],
     };
     assert!(matches!(
-        Authorizer::check(&actor_b, Permission::PostStock, &comp_a, Some(&plant_a)),
+        Authorizer::check(&actor_b, Permission::ManageQuality, &comp_a, Some(&plant_a)),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        Authorizer::check(&actor_a, Permission::PostStock, &comp_a, Some(&plant_a)),
         Err(ErpError::Unauthorized { .. })
     ));
 
@@ -867,6 +871,7 @@ fn rt5_p4_p0_01_capa_blocks_cross_company_ncr_hijack_and_persists_before_mutatin
         opened_by: actor_b.id.clone(),
         opened_at: d(2026, 6, 3),
         verification: None,
+        disciplines_8d: None,
     };
     let legacy_ev = EventEnvelope::new(
         comp_b.clone(),

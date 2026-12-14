@@ -42,7 +42,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::v2::finance_routes::{
-    enforce_tenant_write, open_synced_books_workspace, principal_sign_off, resolve_company_code,
+    open_synced_books_workspace, principal_sign_off, resolve_company_code,
 };
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, map_erp_err_v2, ok_v2, parse_json_body,
@@ -198,8 +198,16 @@ pub async fn post_quickbooks_migration(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
-    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
-    enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
+    crate::v2::ops_routes::enforce_tenant_write_any(
+        &principal,
+        &company,
+        None,
+        &[
+            Permission::ManageFinanceMaster,
+            Permission::PostJournal,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let raw_fmt = req.format.trim().to_ascii_lowercase();
     let format = if raw_fmt == "zip" || raw_fmt == "archive" {
@@ -364,8 +372,16 @@ pub async fn post_pcmars_migration(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
-    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
-    enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
+    crate::v2::ops_routes::enforce_tenant_write_any(
+        &principal,
+        &company,
+        None,
+        &[
+            Permission::ManageFinanceMaster,
+            Permission::PostJournal,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let csv_text = if let Some(ref raw) = req.payload
         && !raw.trim().is_empty()
@@ -465,11 +481,15 @@ pub async fn post_sap_migration(
         .to_string();
     let plant_id = PlantId::new(&plant_str);
 
-    enforce_tenant_write(
+    crate::v2::ops_routes::enforce_tenant_write_any(
         &principal,
         &company,
         Some(&plant_id),
-        Permission::ManageMasterData,
+        &[
+            Permission::ManageFinanceMaster,
+            Permission::PostJournal,
+            Permission::ManageMasterData,
+        ],
     )?;
 
     let s4_map = normalize_sap_table_map(&req.tables, "tables")?;

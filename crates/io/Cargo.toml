@@ -20,3 +20,6 @@ zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2
 default = ["threemf"]
 # 3MF files, read through the zip reader, whose browser build needs JavaScript glue.
 threemf = ["dep:zip"]
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

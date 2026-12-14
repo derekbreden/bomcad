@@ -20,7 +20,6 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::execution::require_mes_permission;
 use crate::station::StationId;
 
 /// Downstream progression gate attached to a work-order step (and parent serial when serialized).
@@ -277,7 +276,26 @@ pub(crate) fn evaluate_station_measurement(
     resolved_next_step_seq: Option<u32>,
     generated_ncr_id: NcrId,
 ) -> ErpResult<StationQaOutcome> {
-    require_mes_permission(actor, &order.company, &order.plant)?;
+    bomcad_erp_core::Authorizer::check_any(
+        actor,
+        &[
+            bomcad_erp_core::Permission::ManageQuality,
+            bomcad_erp_core::Permission::ReleaseProduction,
+            bomcad_erp_core::Permission::PostStock,
+        ],
+        &order.company,
+        Some(&order.plant),
+    )?;
+    // Once authorized as QA or a shop-floor station operator in this company/plant, delegate the
+    // kiosk inspection & automatic out-of-spec quarantine hold NCR under a scoped QA actor
+    // preserving actor identity and company/plant bounds (never granting MRB/CAPA permissions).
+    let qa_actor = Actor {
+        id: actor.id.clone(),
+        display_name: actor.display_name.clone(),
+        roles: vec![bomcad_erp_core::Role::QualityInspector],
+        allowed_companies: actor.allowed_companies.clone(),
+        allowed_plants: actor.allowed_plants.clone(),
+    };
 
     if input.affected_qty.value <= Decimal::ZERO {
         return Err(ErpError::Validation(
@@ -297,7 +315,7 @@ pub(crate) fn evaluate_station_measurement(
     let inspected_date = input.measured_at.date_naive();
     let insp_outcome = quality.record_inspection(
         store,
-        actor,
+        &qa_actor,
         RecordInspectionInput {
             id: input.inspection_id.clone(),
             company: order.company.clone(),
@@ -392,7 +410,7 @@ pub(crate) fn evaluate_station_measurement(
 
             let ncr_outcome = quality.open_ncr(
                 store,
-                actor,
+                &qa_actor,
                 OpenNcrInput {
                     id: ncr_id.clone(),
                     company: order.company.clone(),

@@ -11,7 +11,8 @@ use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_writer::{
-    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
+    Align, BadgeStyle, CellContent, Color, DocumentMeta, Font, PageSize, PdfDocument, TableColumn,
+    TableRow,
 };
 use crate::{format_amount, PdfError, PdfResult};
 
@@ -150,15 +151,24 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     let cleared_bal = data.cleared_balance();
     let diff = data.reconciliation_difference();
     let uncleared_net = data.uncleared_net_total();
-    let is_reconciled = diff.is_zero();
+    let missing_statement = data.notes.iter().any(|n| {
+        let low = n.to_ascii_lowercase();
+        low.contains("no bank statement")
+            || low.contains("missing statement")
+            || low.contains("missing_statement")
+            || low.contains("not imported")
+    });
+    let is_reconciled = data.reconciled_date.is_some() && !missing_statement && diff.is_zero();
 
     let fmt_ccy = |val: Decimal| format_recon_money(val, data.currency);
     let diff_text = format!("Difference: {}", fmt_ccy(diff));
 
     let (status_badge, status_style) = if is_reconciled {
         ("RECONCILED", BadgeStyle::Pass)
-    } else {
+    } else if missing_statement || !diff.is_zero() {
         ("UNRECONCILED", BadgeStyle::Fail)
+    } else {
+        ("DRAFT — UNRECONCILED", BadgeStyle::Warn)
     };
     let subtitle = format!(
         "Account {} ({}) · Statement Period {} to {}",
@@ -186,6 +196,53 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         None,
         Some(&data.report_id),
     )?;
+
+    // Prominent Page 1 UNRECONCILED / DRAFT alert banner whenever the reconciliation is not finalized to $0.00.
+    if !is_reconciled {
+        let banner_h = 32.0;
+        let cw = doc.content_width();
+        let x = doc.margin_left();
+        let y_top = doc.cursor_y();
+        let y_bottom = y_top - banner_h;
+        let (bg, border, heading) = if missing_statement {
+            (
+                Color::from_rgb8(0xFE, 0xE2, 0xE2),
+                Color::from_rgb8(0x99, 0x1B, 0x1B),
+                "DRAFT — UNRECONCILED (NO BANK STATEMENT IMPORTED OR FINALIZED)",
+            )
+        } else if !diff.is_zero() {
+            (
+                Color::from_rgb8(0xFE, 0xE2, 0xE2),
+                Color::from_rgb8(0x99, 0x1B, 0x1B),
+                "UNRECONCILED — STATEMENT DIFFERENCE MUST BE RESOLVED BEFORE PERIOD CLOSE",
+            )
+        } else {
+            (
+                Color::from_rgb8(0xFE, 0xF3, 0xC7),
+                Color::from_rgb8(0x92, 0x40, 0x0E),
+                "DRAFT — UNRECONCILED (PENDING FINAL RECONCILIATION SIGN-OFF)",
+            )
+        };
+        let detail = if missing_statement {
+            "Import a bank statement or enter and finalize the statement ending balance to mark this period reconciled."
+                .to_string()
+        } else if !diff.is_zero() {
+            format!(
+                "Cleared balance {} differs from statement ending balance {} by {}.",
+                fmt_ccy(cleared_bal),
+                fmt_ccy(data.statement_ending_balance),
+                fmt_ccy(diff)
+            )
+        } else {
+            "Cleared balance equals the statement ending balance ($0.00 difference), but this reconciliation has not yet been finalized."
+                .to_string()
+        };
+        doc.draw_rect(x, y_bottom, cw, banner_h, Some(bg), Some((border, 1.0)));
+        doc.draw_rect(x, y_bottom, 4.0, banner_h, Some(border), None);
+        doc.draw_text(x + 10.0, y_top - 12.5, heading, Font::HelveticaBold, 8.2, border);
+        doc.draw_text(x + 10.0, y_top - 24.0, &detail, Font::Helvetica, 7.6, border);
+        doc.set_cursor_y(y_bottom - 8.0);
+    }
 
     doc.draw_kv_strip(&[
         (
@@ -347,6 +404,13 @@ fn draw_recon_items_table(
         items
             .iter()
             .map(|item| {
+                let payee_label = if !item.payee_or_description.trim().is_empty() {
+                    item.payee_or_description.trim().to_string()
+                } else if !item.reference.trim().is_empty() {
+                    item.reference.trim().to_string()
+                } else {
+                    "Unlabeled Transaction".to_string()
+                };
                 TableRow::new(vec![
                     CellContent::Monospace(item.date.to_string()),
                     CellContent::Monospace(item.reference.clone()),
@@ -357,7 +421,7 @@ fn draw_recon_items_table(
                             .unwrap_or("-")
                             .to_string(),
                     ),
-                    CellContent::Text(item.payee_or_description.clone()),
+                    CellContent::Text(payee_label),
                     CellContent::Monospace(format_recon_money(item.amount, currency)),
                 ])
             })
@@ -367,8 +431,12 @@ fn draw_recon_items_table(
 }
 
 fn format_recon_money(amount: Decimal, currency: Currency) -> String {
-    let neg = amount.is_sign_negative() && !amount.is_zero();
-    let abs_fmt = format_amount(amount.abs(), currency);
+    let rounded = amount.round_dp_with_strategy(
+        currency.minor_units(),
+        RoundingStrategy::MidpointNearestEven,
+    );
+    let neg = rounded.is_sign_negative() && !rounded.is_zero();
+    let abs_fmt = format_amount(rounded.abs(), currency);
     if currency == Currency::USD {
         if neg {
             format!("-${abs_fmt}")

@@ -491,6 +491,7 @@ dependencies = [
  "bomcad-ledger",
  "bomcad-master",
  "bomcad-platform-db",
+ "cc",
  "chrono",
  "csv",
  "flate2",
@@ -819,6 +820,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bomcad-scene",
+ "cc",
  "roxmltree",
  "serde",
  "serde_json",

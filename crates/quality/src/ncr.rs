@@ -148,6 +148,8 @@ pub struct Ncr {
     pub capa_id: Option<CapaId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_order_id: Option<String>,
 }
 
 impl Ncr {
@@ -207,6 +209,27 @@ pub struct EffectivenessVerification {
     pub notes: String,
 }
 
+/// Structured 8D problem-solving fields captured on a [`Capa`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capa8dDisciplines {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d1_team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d2_problem_statement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d3_containment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d4_root_cause_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d5_chosen_corrective_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d6_implementation_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d7_preventive_measures: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d8_team_recognition: Option<String>,
+}
+
 /// Corrective and Preventive Action record linking root cause, corrective actions, and verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capa {
@@ -225,4 +248,6 @@ pub struct Capa {
     pub opened_at: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<EffectivenessVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disciplines_8d: Option<Capa8dDisciplines>,
 }

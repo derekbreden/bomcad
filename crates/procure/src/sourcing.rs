@@ -487,7 +487,7 @@ impl SourcingCatalog {
         store: &dyn EventStore,
         writer_id: &str,
     ) -> ErpResult<EventEnvelope> {
-        Authorizer::check(actor, Permission::ManageMasterData, company, plant.as_ref())?;
+        Authorizer::check(actor, Permission::ManageProcurementMaster, company, plant.as_ref())?;
         vendor.validate()?;
         let payload = serde_json::to_value(&vendor)?;
         let env = EventEnvelope::new(
@@ -518,7 +518,7 @@ impl SourcingCatalog {
         store: &dyn EventStore,
         writer_id: &str,
     ) -> ErpResult<EventEnvelope> {
-        Authorizer::check(actor, Permission::ManageMasterData, company, plant.as_ref())?;
+        Authorizer::check(actor, Permission::ManageProcurementMaster, company, plant.as_ref())?;
         pir.validate()?;
         if !self.vendors.contains_key(&pir.vendor_id) {
             return Err(ErpError::NotFound(format!(

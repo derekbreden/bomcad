@@ -950,7 +950,16 @@ async fn post_hana_import(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, None)?;
-    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
+    crate::v2::ops_routes::enforce_tenant_write_any(
+        &principal,
+        &company,
+        None,
+        &[
+            Permission::ManageFinanceMaster,
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let req: HanaImportBody = if body.is_empty() {
         HanaImportBody {
@@ -5781,7 +5790,16 @@ async fn post_hana_reset_snapshot(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, None)?;
-    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
+    crate::v2::ops_routes::enforce_tenant_write_any(
+        &principal,
+        &company,
+        None,
+        &[
+            Permission::ManageFinanceMaster,
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let _run = load_latest_run_or_404(&db)?;
     let reset_report =

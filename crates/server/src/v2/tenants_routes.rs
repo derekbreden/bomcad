@@ -88,16 +88,72 @@ fn default_company_code() -> String {
     "US01".to_string()
 }
 
-fn default_business_profile() -> BusinessProfile {
-    BusinessProfile::SmbGeneral
-}
-
 fn default_currency() -> Currency {
     Currency::USD
 }
 
 fn default_fiscal_year_start_month() -> u8 {
     1
+}
+
+fn parse_business_profile_flex(raw: &str) -> Result<BusinessProfile, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ag_farm" | "farm" | "agriculture" | "farming" | "ranch" | "orchard" | "schedule_f" => {
+            Ok(BusinessProfile::AgFarm)
+        }
+        "local_service" | "service" | "trades" | "field_service" | "lawn_care" | "schedule_c" => {
+            Ok(BusinessProfile::LocalService)
+        }
+        "smb_general" | "smb" | "general" | "general_smb" => Ok(BusinessProfile::SmbGeneral),
+        "hardware_d2c" | "hardware" | "d2c" | "electronics" => Ok(BusinessProfile::HardwareD2c),
+        "cnc_job_shop" | "cnc" | "job_shop" | "machine_shop" => Ok(BusinessProfile::CncJobShop),
+        "enterprise_mfg" | "manufacturing" | "enterprise" | "mfg" => {
+            Ok(BusinessProfile::EnterpriseMfg)
+        }
+        other => other.parse::<BusinessProfile>().map_err(|_| {
+            ApiV2Err::validation(format!(
+                "unsupported business_profile / industry '{other}'; expected one of ag_farm, local_service, smb_general, hardware_d2c, cnc_job_shop, enterprise_mfg"
+            ))
+        }),
+    }
+}
+
+fn default_accounting_basis_for_profile(profile: BusinessProfile) -> AccountingBasis {
+    match profile {
+        BusinessProfile::AgFarm => AccountingBasis::Cash,
+        _ => AccountingBasis::Accrual,
+    }
+}
+
+fn accounting_basis_label(basis: AccountingBasis) -> &'static str {
+    match basis {
+        AccountingBasis::Cash => "cash",
+        AccountingBasis::Accrual => "accrual",
+    }
+}
+
+fn default_area_for_profile(profile: BusinessProfile) -> &'static str {
+    match profile {
+        BusinessProfile::AgFarm
+        | BusinessProfile::LocalService
+        | BusinessProfile::SmbGeneral => "books",
+        BusinessProfile::HardwareD2c
+        | BusinessProfile::CncJobShop
+        | BusinessProfile::EnterpriseMfg => "engineering",
+    }
+}
+
+fn parse_optional_basis(raw: Option<&str>) -> Result<Option<AccountingBasis>, ApiV2Err> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "cash" => Ok(Some(AccountingBasis::Cash)),
+            "accrual" => Ok(Some(AccountingBasis::Accrual)),
+            other => Err(ApiV2Err::validation(format!(
+                "invalid accounting_basis '{other}'; expected 'cash' or 'accrual'"
+            ))),
+        },
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,8 +163,12 @@ struct CreateTenantRequest {
     legal_name: String,
     #[serde(default = "default_company_code")]
     company_code: String,
-    #[serde(default = "default_business_profile", alias = "coa_template")]
-    business_profile: BusinessProfile,
+    #[serde(default, alias = "coa_template", alias = "profile")]
+    business_profile: Option<String>,
+    #[serde(default)]
+    industry: Option<String>,
+    #[serde(default)]
+    accounting_basis: Option<String>,
     #[serde(default = "default_currency", alias = "functional_currency")]
     currency: Currency,
     #[serde(default = "default_fiscal_year_start_month")]
@@ -122,6 +182,8 @@ struct TenantSummaryView {
     slug: String,
     legal_name: Option<String>,
     business_profile: Option<String>,
+    accounting_basis: String,
+    default_area: String,
     has_hana_sandbox: bool,
     schema_version: u32,
     last_seq: u64,
@@ -223,11 +285,20 @@ pub async fn list_tenants(
             .business_profile
             .filter(|s| !s.trim().is_empty())
             .or(company_profile);
+        let parsed_profile = business_profile
+            .as_deref()
+            .and_then(|raw| parse_business_profile_flex(raw).ok())
+            .unwrap_or(BusinessProfile::SmbGeneral);
 
         items.push(TenantSummaryView {
             slug,
             legal_name,
             business_profile,
+            accounting_basis: accounting_basis_label(default_accounting_basis_for_profile(
+                parsed_profile,
+            ))
+            .to_string(),
+            default_area: default_area_for_profile(parsed_profile).to_string(),
             has_hana_sandbox,
             schema_version: stats.schema_version,
             last_seq: stats.last_seq,
@@ -276,15 +347,33 @@ pub async fn create_tenant(
         ));
     }
 
+    let resolved_profile = match req
+        .business_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.industry
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }) {
+        Some(raw) => parse_business_profile_flex(raw)?,
+        None => BusinessProfile::SmbGeneral,
+    };
+    let resolved_basis = parse_optional_basis(req.accounting_basis.as_deref())?
+        .unwrap_or_else(|| default_accounting_basis_for_profile(resolved_profile));
+    let default_area = default_area_for_profile(resolved_profile);
+
     let db = state
         .tenants
-        .create_tenant(&slug, Some(req.business_profile.as_str()))
+        .create_tenant(&slug, Some(resolved_profile.as_str()))
         .map_err(map_erp_err_v2)?;
 
     let company_record = CompanyRecord {
         company_code: CompanyCode::new(&company_code),
         legal_name: legal_name.clone(),
-        business_profile: req.business_profile,
+        business_profile: resolved_profile,
         base_currency: req.currency,
         fiscal_year_start_month: req.fiscal_year_start_month,
         tax_id: String::new(),
@@ -306,7 +395,7 @@ pub async fn create_tenant(
         .with_writer_tx(|tx| {
             MasterStore::init_schema(tx)?;
             let accounts =
-                MasterStore::seed_coa_for_profile(tx, &company_code, req.business_profile)?;
+                MasterStore::seed_coa_for_profile(tx, &company_code, resolved_profile)?;
             let company = MasterStore::create(tx, &company_record)?;
             Ok((company, accounts))
         })
@@ -329,7 +418,9 @@ pub async fn create_tenant(
             "company_code": company_code,
             "legal_name": legal_name,
             "functional_currency": req.currency.as_str(),
-            "business_profile": req.business_profile.as_str(),
+            "business_profile": resolved_profile.as_str(),
+            "accounting_basis": accounting_basis_label(resolved_basis),
+            "default_area": default_area,
         }),
     );
     let _ = db.append(&[company_ev]).map_err(map_erp_err_v2)?;
@@ -349,6 +440,10 @@ pub async fn create_tenant(
 
     created_v2(json!({
         "slug": slug,
+        "business_profile": resolved_profile.as_str(),
+        "coa_template": resolved_profile.as_str(),
+        "accounting_basis": accounting_basis_label(resolved_basis),
+        "default_area": default_area,
         "company": stored_company,
         "coa_accounts_seeded": seeded_accounts.len(),
         "health": health,
@@ -1455,6 +1550,8 @@ fn seed_ag_farm_workspace(
             funding_account: None,
             enterprise_tag: Some("Honeycrisp Orchard".to_string()),
             serial_or_vin: Some("1LV5100MPHH410822".to_string()),
+            declining_balance_pct: Some(150),
+            tax_regime: None,
             notes: "100 HP narrow-cab orchard tractor for spraying & bin hauling".to_string(),
             sign_off: sign_off.clone(),
         },
@@ -1482,6 +1579,8 @@ fn seed_ag_farm_workspace(
             funding_account: None,
             enterprise_tag: Some("Row Crops — Corn".to_string()),
             serial_or_vin: Some("EAR-TAG-24-ANGUS".to_string()),
+            declining_balance_pct: Some(150),
+            tax_regime: None,
             notes: "24-head registered Black Angus breeding herd ($2,250/head purchased basis)"
                 .to_string(),
             sign_off: sign_off.clone(),
@@ -3997,7 +4096,8 @@ pub async fn seed_sample_tenant(
     }))
 }
 
-/// `GET /api/v2/tenants/{tenant}` — returns O(1) `TenantHealthStats` with `db_path` scrubbed to `None`.
+/// `GET /api/v2/tenants/{tenant}` — returns O(1) `TenantHealthStats` with `db_path` scrubbed to `None`
+/// plus profile-derived `accounting_basis` and `default_area`.
 pub async fn get_tenant(
     State(state): State<Arc<V2State>>,
     headers: HeaderMap,
@@ -4006,7 +4106,25 @@ pub async fn get_tenant(
     let _principal = authenticate_for_tenant(&state, &headers, &tenant)?;
     let db = state.open_tenant(&tenant).map_err(map_erp_err_v2)?;
     let stats = scrub_health_stats(db.health_stats().map_err(map_erp_err_v2)?);
-    ok_v2(stats)
+    let parsed_profile = stats
+        .business_profile
+        .as_deref()
+        .and_then(|raw| parse_business_profile_flex(raw).ok())
+        .unwrap_or(BusinessProfile::SmbGeneral);
+    let mut val = serde_json::to_value(&stats).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "accounting_basis".to_string(),
+            json!(accounting_basis_label(default_accounting_basis_for_profile(
+                parsed_profile
+            ))),
+        );
+        obj.insert(
+            "default_area".to_string(),
+            json!(default_area_for_profile(parsed_profile)),
+        );
+    }
+    ok_v2(val)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4015,6 +4133,10 @@ pub struct TenantOverviewQuery {
     pub company: Option<String>,
     #[serde(default)]
     pub as_of: Option<String>,
+    #[serde(default, alias = "year")]
+    pub tax_year: Option<i32>,
+    #[serde(default)]
+    pub basis: Option<String>,
 }
 
 /// `GET /api/v2/tenants/{tenant}/overview` — single-call live executive overview combining
@@ -4042,9 +4164,15 @@ pub async fn get_tenant_overview(
         Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
             ApiV2Err::validation(format!("invalid as_of date '{raw}'; expected YYYY-MM-DD"))
         })?,
-        None => Utc::now().date_naive(),
+        None => match query.tax_year {
+            Some(yr) => NaiveDate::from_ymd_opt(yr, 12, 31).ok_or_else(|| {
+                ApiV2Err::validation(format!("invalid tax_year '{yr}'"))
+            })?,
+            None => Utc::now().date_naive(),
+        },
     };
-    let ytd_start = NaiveDate::from_ymd_opt(as_of.year(), 1, 1).unwrap_or(as_of);
+    let ytd_start = NaiveDate::from_ymd_opt(query.tax_year.unwrap_or(as_of.year()), 1, 1)
+        .unwrap_or(as_of);
 
     let health = scrub_health_stats(db.health_stats().map_err(map_erp_err_v2)?);
 
@@ -4252,7 +4380,18 @@ pub async fn get_tenant_overview(
         .sum();
     let ar_report = list_customer_invoices(&ws, as_of).map_err(map_erp_err_v2)?;
     let ap_report = list_vendor_bills(&ws, as_of).map_err(map_erp_err_v2)?;
-    let statements = financial_statements(&ws, ytd_start, as_of, AccountingBasis::Accrual)
+    let tenant_profile = ws
+        .business_profile()
+        .or_else(|| {
+            health
+                .business_profile
+                .as_deref()
+                .and_then(|raw| parse_business_profile_flex(raw).ok())
+        })
+        .unwrap_or(BusinessProfile::SmbGeneral);
+    let overview_basis = parse_optional_basis(query.basis.as_deref())?
+        .unwrap_or_else(|| default_accounting_basis_for_profile(tenant_profile));
+    let statements = financial_statements(&ws, ytd_start, as_of, overview_basis)
         .map_err(map_erp_err_v2)?;
 
     let open_invoice_count = ar_report
@@ -4268,10 +4407,13 @@ pub async fn get_tenant_overview(
 
     let books_json = json!({
         "currency": ws.currency().as_str(),
+        "accounting_basis": accounting_basis_label(overview_basis),
+        "tax_year": as_of.year(),
         "cash_balance": cash_balance.to_string(),
         "checking_balance": statements.checking_balance.to_string(),
         "processor_balance": statements.processor_balance.to_string(),
         "credit_card_balance": credit_card_balance.to_string(),
+        "operating_loc_balance": statements.operating_loc_balance.to_string(),
         "ar_open_total": ar_report.total_open_invoices.to_string(),
         "ar_balance": ar_report.total_open_invoices.to_string(),
         "ar_overdue_total": ar_report.total_overdue_invoices.to_string(),
@@ -4287,12 +4429,22 @@ pub async fn get_tenant_overview(
         "total_equity": statements.balance_sheet.total_equity.to_string(),
         "ytd_net_income": statements.income_statement.net_income.to_string(),
         "ledger_balanced": statements.ledger_imbalance.is_zero(),
+        "schedule_f": statements.schedule_f,
     });
 
     let mut overview = serde_json::Map::new();
     overview.insert("tenant".to_string(), json!(tenant));
     overview.insert("company".to_string(), json!(company.as_str()));
     overview.insert("as_of".to_string(), json!(as_of.to_string()));
+    overview.insert("tax_year".to_string(), json!(as_of.year()));
+    overview.insert(
+        "accounting_basis".to_string(),
+        json!(accounting_basis_label(overview_basis)),
+    );
+    overview.insert(
+        "default_area".to_string(),
+        json!(default_area_for_profile(tenant_profile)),
+    );
     overview.insert("health".to_string(), json!(health));
     overview.insert("master_counts".to_string(), json!(master_counts));
     overview.insert("coa_accounts_count".to_string(), json!(accounts_count));
@@ -4358,19 +4510,25 @@ pub async fn get_tenant_overview(
 
 /// `GET /api/v2/tenants/{tenant}/backup` — streams a SHA-256 verified portable `.tar.gz` backup
 /// of ONLY the authorized tenant.
+///
+/// Authorizes unrestricted tenant `Admin` and `Accountant` (`Permission::Admin`,
+/// `Permission::ManageFinanceMaster`, or `Permission::PostJournal`, strictly rejecting agents),
+/// matching `capabilities.can_download_backup`. Restore remains strictly `Admin`-only.
 pub async fn download_tenant_backup(
     State(state): State<Arc<V2State>>,
     headers: HeaderMap,
     AxumPath(tenant): AxumPath<String>,
 ) -> Result<Response, ApiV2Err> {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    if principal.is_agent
-        || !principal.actor.roles.contains(&Role::Admin)
-        || !principal.actor.allowed_companies.is_empty()
-        || !principal.actor.allowed_plants.is_empty()
-    {
+    let can_download = !principal.is_agent
+        && principal.actor.allowed_companies.is_empty()
+        && principal.actor.allowed_plants.is_empty()
+        && (principal.actor.has_permission(Permission::Admin)
+            || principal.actor.has_permission(Permission::ManageFinanceMaster)
+            || principal.actor.has_permission(Permission::PostJournal));
+    if !can_download {
         return Err(ApiV2Err::forbidden(
-            "downloading a full tenant backup requires unrestricted tenant Admin privileges",
+            "downloading a full tenant backup requires unrestricted Admin or Accountant privileges",
         ));
     }
 
@@ -4867,5 +5025,158 @@ mod tests {
         )
         .await;
         assert_eq!(st_bad, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn blank_slate_farm_industry_alias_boots_cash_ag_farm_and_accountant_can_download_backup() {
+        use bomcad_auth::{AuthMode, SESSION_COOKIE_NAME};
+
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3484).expect("v2 state"),
+        );
+        let app = v2_router(Arc::clone(&state));
+
+        let admin = state
+            .auth
+            .register_user("owner@prairie.example", "Owner", "OwnerPass!2026")
+            .unwrap();
+        let accountant = state
+            .auth
+            .register_user("cpa@prairie.example", "Delbert CPA", "AcctPass!2026")
+            .unwrap();
+        let sales = state
+            .auth
+            .register_user("sales@prairie.example", "Sales", "SalesPass!2026")
+            .unwrap();
+
+        let admin_sess = state
+            .auth
+            .authenticate_password("owner@prairie.example", "OwnerPass!2026")
+            .unwrap();
+        let admin_cookie = format!("{SESSION_COOKIE_NAME}={}", admin_sess.raw_token);
+
+        // 1. Create blank-slate tenant using `industry: "farm"` (NOT `business_profile`)!
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "slug": "prairie-acres",
+                            "company_code": "PA01",
+                            "legal_name": "Prairie Acres Family Farm LLC",
+                            "industry": "farm"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(
+            &to_bytes(create_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["data"]["business_profile"], "ag_farm");
+        assert_eq!(created["data"]["accounting_basis"], "cash");
+        assert_eq!(created["data"]["default_area"], "books");
+        assert_eq!(
+            created["data"]["company"]["data"]["business_profile"],
+            "ag_farm"
+        );
+
+        // Verify `ag_farm` CoA was seeded (6200 = Farm & Crop Insurance, 6310 = Vet, 2510 = Operating LOC)!
+        let db = state.open_tenant_for_master("prairie-acres").unwrap();
+        let ws = open_synced_books_workspace(&state, "prairie-acres", &db, &CompanyCode::new("PA01"))
+            .unwrap();
+        let accts = list_accounts(&ws, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()).unwrap();
+        assert!(accts.iter().any(|a| a.code.as_str() == "6200" && a.name.contains("Insurance")));
+        assert!(accts.iter().any(|a| a.code.as_str() == "6310" && a.role == AccountRole::Contractors1099));
+        assert!(accts.iter().any(|a| a.code.as_str() == "2510" && a.role == AccountRole::OperatingLoc));
+
+        // 2. Grant Accountant & SalesRep memberships and verify backup download vs restore RBAC!
+        state
+            .auth
+            .grant_membership(&accountant.user_id, "prairie-acres", vec![Role::Accountant], vec![], vec![])
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&sales.user_id, "prairie-acres", vec![Role::SalesRep], vec![], vec![])
+            .unwrap();
+        let agent_tok = state
+            .auth
+            .mint_agent_token(&admin.user_id, "prairie-acres", "bot", vec![], vec![], None)
+            .unwrap()
+            .raw_token;
+
+        let acct_sess = state
+            .auth
+            .authenticate_password("cpa@prairie.example", "AcctPass!2026")
+            .unwrap();
+        let acct_cookie = format!("{SESSION_COOKIE_NAME}={}", acct_sess.raw_token);
+        let sales_sess = state
+            .auth
+            .authenticate_password("sales@prairie.example", "SalesPass!2026")
+            .unwrap();
+        let sales_cookie = format!("{SESSION_COOKIE_NAME}={}", sales_sess.raw_token);
+
+        // Accountant CAN download local tenant backup (200 OK).
+        let acct_bak = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v2/tenants/prairie-acres/backup")
+                    .header(header::COOKIE, &acct_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acct_bak.status(), StatusCode::OK);
+        let bak_bytes = to_bytes(acct_bak.into_body(), usize::MAX).await.unwrap();
+        assert!(!bak_bytes.is_empty());
+
+        // Accountant CANNOT restore backup (Admin-only -> 403 FORBIDDEN).
+        let acct_restore = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/prairie-acres/backups/restore")
+                    .header(header::COOKIE, &acct_cookie)
+                    .header(header::CONTENT_TYPE, "application/gzip")
+                    .body(Body::from(bak_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acct_restore.status(), StatusCode::FORBIDDEN);
+
+        // SalesRep and Agent CANNOT download backup (403 FORBIDDEN).
+        let agent_auth = format!("Bearer {agent_tok}");
+        for (hdr_name, hdr_val) in [
+            (header::COOKIE, sales_cookie.as_str()),
+            (header::AUTHORIZATION, agent_auth.as_str()),
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/v2/tenants/prairie-acres/backup")
+                        .header(hdr_name, hdr_val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
     }
 }

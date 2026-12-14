@@ -122,7 +122,7 @@ struct AppServerState {
 }
 
 impl AppServerState {
-    fn start(workspace_dir: PathBuf) -> Result<Self, String> {
+    fn start(workspace_dir: PathBuf, step_dir: Option<PathBuf>) -> Result<Self, String> {
         ensure_private_workspace_dir(&workspace_dir)?;
         let port = reserve_ephemeral_loopback_port()?;
         let loopback_token = generate_ephemeral_loopback_token()?;
@@ -151,6 +151,10 @@ impl AppServerState {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+        if let Some(dir) = step_dir {
+            cmd.env("BOMCAD_STEP_DIR", dir);
+        }
 
         #[cfg(windows)]
         {
@@ -509,6 +513,176 @@ async fn open_project_folder(
     Ok(Some(rendered))
 }
 
+/// Resolves the bundled replaceable `resources/step` directory so `bomcad serve` can convert
+/// STEP files in-process without requiring Node.js.
+fn resolve_bundled_step_dir(app: &AppHandle) -> Option<PathBuf> {
+    let has_assets = |dir: &Path| {
+        dir.join("occt-import-js.wasm").is_file() && dir.join("convert.cjs").is_file()
+    };
+
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        for cand in [
+            resource_dir.join("resources").join("step"),
+            resource_dir.join("step"),
+        ] {
+            if has_assets(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for ancestor in parent.ancestors().take(6) {
+                for cand in [
+                    ancestor.join("resources").join("step"),
+                    ancestor.join("step"),
+                ] {
+                    if has_assets(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Runs local offline OCR on an image or PDF file using Apple Vision + PDFKit on macOS.
+#[tauri::command]
+fn ocr_image_or_pdf(path: String) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Please select an image or PDF file to read.".to_owned());
+    }
+    let canonical = fs::canonicalize(trimmed)
+        .map_err(|_| "The selected file could not be opened.".to_owned())?;
+    if !canonical.is_file() {
+        return Err("The selected path is not a readable file.".to_owned());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const JXA_OCR_SCRIPT: &str = r#"
+ObjC.import('Foundation');
+ObjC.import('Vision');
+ObjC.import('PDFKit');
+ObjC.import('AppKit');
+
+function recognizeData(nsData) {
+  var req = $.VNRecognizeTextRequest.alloc.init;
+  req.recognitionLevel = $.VNRequestTextRecognitionLevelAccurate;
+  req.usesLanguageCorrection = true;
+  var handler = $.VNImageRequestHandler.alloc.initWithDataOptions(nsData, $({}));
+  var err = Ref();
+  var ok = handler.performRequestsError($([req]), err);
+  if (!ok) {
+    return '';
+  }
+  var obs = req.results;
+  var count = obs ? obs.count : 0;
+  var lines = [];
+  for (var i = 0; i < count; i++) {
+    var top = obs.objectAtIndex(i).topCandidates(1);
+    if (top && top.count > 0) {
+      lines.push(ObjC.unwrap(top.objectAtIndex(0).string));
+    }
+  }
+  return lines.join('\n');
+}
+
+function run() {
+  var env = $.NSProcessInfo.processInfo.environment;
+  var rawPath = ObjC.unwrap(env.objectForKey('BOMCAD_OCR_PATH'));
+  if (!rawPath) {
+    throw new Error('Missing OCR file path');
+  }
+  var lower = rawPath.toLowerCase();
+  var nsData = $.NSData.dataWithContentsOfFile(rawPath);
+  if (!nsData) {
+    throw new Error('Could not read file contents');
+  }
+  var isPdf = lower.endsWith('.pdf');
+  if (!isPdf && nsData.length >= 4) {
+    var head = $.NSString.alloc.initWithDataEncoding(
+      nsData.subdataWithRange($.NSMakeRange(0, 4)),
+      $.NSASCIIStringEncoding
+    );
+    if (head && ObjC.unwrap(head) === '%PDF') {
+      isPdf = true;
+    }
+  }
+
+  if (isPdf) {
+    var pdf = $.PDFDocument.alloc.initWithData(nsData);
+    if (!pdf) {
+      throw new Error('Could not open PDF document');
+    }
+    var pageCount = Math.min(pdf.pageCount, 12);
+    var pages = [];
+    for (var p = 0; p < pageCount; p++) {
+      var page = pdf.pageAtIndex(p);
+      if (!page) continue;
+      var text = page.string ? ObjC.unwrap(page.string) : '';
+      var compact = text.replace(/\s+/g, '');
+      if (compact.length >= 20) {
+        pages.push(text.trim());
+      } else {
+        var bounds = page.boundsForBox($.kPDFDisplayBoxMediaBox);
+        var scale = 200.0 / 72.0;
+        var w = Math.max(1, Math.round(bounds.size.width * scale));
+        var h = Math.max(1, Math.round(bounds.size.height * scale));
+        var img = page.thumbnailOfSizeForBox($.NSMakeSize(w, h), $.kPDFDisplayBoxMediaBox);
+        if (img) {
+          var tiff = img.TIFFRepresentation;
+          if (tiff) {
+            var ocrText = recognizeData(tiff);
+            if (ocrText.trim().length > 0) {
+              pages.push(ocrText.trim());
+            }
+          }
+        }
+      }
+    }
+    return pages.join('\n\n');
+  }
+  return recognizeData(nsData);
+}
+run();
+"#;
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", JXA_OCR_SCRIPT])
+            .env("BOMCAD_OCR_PATH", &canonical)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| "Local macOS text recognition could not be started.".to_owned())?;
+
+        if !output.status.success() {
+            return Err("Text recognition could not read text from this file.".to_owned());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Err(
+            "Local desktop image OCR on Windows uses the Windows OCR language pack (WinRT); \
+             text-based PDFs are extracted automatically by Bomcad, or you can enter receipt details directly."
+                .to_owned(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err(
+            "Local desktop image OCR is not available on this operating system; \
+             text-based PDFs are extracted automatically by Bomcad, or you can enter receipt details directly."
+                .to_owned(),
+        )
+    }
+}
+
 /// Returns and clears any cold-start `bomcad://...` deep link captured before the WebView mounted.
 #[tauri::command]
 fn get_pending_deep_link(state: tauri::State<'_, AppServerState>) -> Option<String> {
@@ -525,8 +699,9 @@ fn main() {
                 .app_data_dir()
                 .map_err(|err| format!("unable to resolve app_data_dir: {err}"))?;
             let workspace_dir = app_data_dir.join("workspace");
+            let step_dir = resolve_bundled_step_dir(app.handle());
 
-            let server = AppServerState::start(workspace_dir)?;
+            let server = AppServerState::start(workspace_dir, step_dir)?;
             app.manage(server);
 
             // Capture any cold-start `bomcad://...` URL passed at launch.
@@ -549,7 +724,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_local_server_info,
             open_project_folder,
-            get_pending_deep_link
+            get_pending_deep_link,
+            ocr_image_or_pdf
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Bomcad Tauri application");

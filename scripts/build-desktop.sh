@@ -59,7 +59,7 @@ if [ ! -f "$SIDECAR_SRC" ]; then
     exit 1
 fi
 
-echo "==> [3/4] Staging Tauri externalBin sidecar"
+echo "==> [3/4] Staging Tauri externalBin sidecar and zero-Node STEP assets"
 BINARIES_DIR="$ROOT/desktop/tauri/src-tauri/binaries"
 SIDECAR_DST="$BINARIES_DIR/bomcad-${TARGET_TRIPLE}${EXE_EXT}"
 mkdir -p "$BINARIES_DIR"
@@ -68,6 +68,19 @@ if [ -z "$EXE_EXT" ]; then
     chmod +x "$SIDECAR_DST"
 fi
 echo "    staged: $SIDECAR_DST"
+
+if [ ! -f "$ROOT/step/node_modules/occt-import-js/dist/occt-import-js.wasm" ]; then
+    npm --prefix "$ROOT/step" ci
+fi
+STEP_RES_DIR="$ROOT/desktop/tauri/src-tauri/resources/step"
+mkdir -p "$STEP_RES_DIR"
+cp -f "$ROOT/step/convert.cjs" "$ROOT/step/jsc.js" "$ROOT/step/NOTICE.txt" "$STEP_RES_DIR/"
+cp -f "$ROOT/step/node_modules/occt-import-js/dist/occt-import-js.js" \
+      "$ROOT/step/node_modules/occt-import-js/dist/occt-import-js.wasm" \
+      "$ROOT/step/node_modules/occt-import-js/dist/license.occt.txt" \
+      "$ROOT/step/node_modules/occt-import-js/dist/license.occt-import-js.txt" \
+      "$STEP_RES_DIR/"
+echo "    staged STEP resources: $STEP_RES_DIR"
 
 echo "==> [4/4] Building Tauri desktop bundle"
 if [ ! -d "$ROOT/desktop/tauri/node_modules" ]; then

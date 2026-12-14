@@ -109,6 +109,7 @@ pub struct AppState {
 
 pub struct ServerState {
     pub workspace: PathBuf,
+    pub serve_assets: bool,
     pub web_erp_dir: Option<PathBuf>,
     pub web_viewer_dir: Option<PathBuf>,
     pub cpq_cache_dir: PathBuf,
@@ -145,6 +146,12 @@ impl AppState {
     }
 
     fn open_with_assets(config: ServerConfig, serve_assets: bool) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(jsc) = bomcad_io::JscStepConverter::discover() {
+            let step_cache = bomcad_io::default_step_cache_dir();
+            let _ = bomcad_io::set_step_converter_if_unset(Arc::new(jsc), Some(&step_cache));
+        }
+
         let workspace = config
             .workspace
             .canonicalize()
@@ -293,6 +300,7 @@ impl AppState {
         let app = Self {
             inner: Arc::new(ServerState {
                 workspace,
+                serve_assets,
                 web_erp_dir,
                 web_viewer_dir,
                 cpq_cache_dir,

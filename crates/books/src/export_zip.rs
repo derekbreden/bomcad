@@ -57,11 +57,13 @@ use crate::pdf::company_branding_from_workspace;
 use crate::purchasing::list_vendor_bills;
 use crate::receipts::list_receipts;
 use crate::reports::{
-    JournalHumanizer, collect_cash_basis_pnl_lines, compute_cash_basis_income_statement,
-    financial_statements,
+    JournalHumanizer, classify_asset_class, classify_liability_class,
+    collect_cash_basis_pnl_lines, compute_cash_basis_income_statement, financial_statements,
+    is_ag_farm_workspace, is_form_4797_account,
 };
 use crate::tax_payroll::{
-    fuel_tax_credit_summary, list_fuel_purchases, list_payroll_imports, payroll_tax_filing_summary,
+    FuelKind, fuel_tax_credit_summary, list_fuel_purchases, list_payroll_imports,
+    payroll_tax_filing_summary,
 };
 use crate::types::{AccountingBasis, ActionSignOff, fmt_money_2, round_ccy};
 use crate::vault::{BooksWorkspace, sha256_hex};
@@ -159,10 +161,9 @@ pub fn build_accountant_zip_bytes_extended(
     let pl_cash = build_cash_basis_pl_csv(ws, &catalog, from, to, &profile_norm)?;
     ordered_files.push(("01_profit_and_loss_cash.csv".into(), pl_cash.into_bytes()));
 
-    // 02. Accrual P&L grouped by tax_line_hint.
+    // 02. Accrual P&L grouped by tax_line_hint (per-line parity with Cash P&L).
     let pl_accrual = build_accrual_pl_csv(
         &catalog,
-        &stmts.income_statement,
         &all_entries,
         from,
         to,
@@ -201,7 +202,7 @@ pub fn build_accountant_zip_bytes_extended(
     ));
 
     // 07. 1099-NEC / 1099-MISC Summary.
-    let f1099_csv = build_1099_summary_csv(ws, &catalog, &all_entries, from, to)?;
+    let f1099_csv = build_1099_summary_csv(ws, &catalog, &all_entries, &enrich, from, to)?;
     ordered_files.push(("07_1099_summary.csv".into(), f1099_csv.into_bytes()));
 
     // 08. Fixed Assets & Depreciation Schedule (with Form 4797 Part I/III columns).
@@ -626,6 +627,7 @@ enum PlSection {
     Revenue,
     Cogs,
     OperatingExpense,
+    Form4797Dispositions,
 }
 
 impl PlSection {
@@ -634,11 +636,21 @@ impl PlSection {
             Self::Revenue => "Revenue",
             Self::Cogs => "Cost of Goods Sold",
             Self::OperatingExpense => "Operating Expense",
+            Self::Form4797Dispositions => {
+                "Form 4797 Asset & Breeding Livestock Dispositions (Not Subject to Self-Employment Tax)"
+            }
         }
     }
 }
 
-fn classify_pl_section(acct: &BooksAccount) -> Option<PlSection> {
+fn classify_pl_section(
+    acct: &BooksAccount,
+    line_hint: Option<&str>,
+    is_ag_farm: bool,
+) -> Option<PlSection> {
+    if is_form_4797_account(Some(acct), acct.code.as_str(), line_hint, is_ag_farm) {
+        return Some(PlSection::Form4797Dispositions);
+    }
     match acct.account_type {
         AccountType::Revenue => Some(PlSection::Revenue),
         AccountType::Expense => {
@@ -663,6 +675,7 @@ fn build_cash_basis_pl_csv(
     to: NaiveDate,
     profile: &str,
 ) -> ErpResult<String> {
+    let is_ag_farm = matches!(profile, "ag_farm" | "farm" | "schedule_f");
     let cash_lines = collect_cash_basis_pnl_lines(ws, from, to)?;
     let mut buckets: BTreeMap<(PlSection, String, AccountCode), Decimal> = BTreeMap::new();
 
@@ -673,73 +686,93 @@ fn build_cash_basis_pl_csv(
         let Some(acct) = catalog.get(&line.account) else {
             continue;
         };
-        let Some(sec) = classify_pl_section(acct) else {
-            continue;
-        };
-        let signed = match sec {
-            PlSection::Revenue => line.signed_amount,
-            PlSection::Cogs | PlSection::OperatingExpense => -line.signed_amount,
-        };
         let line_hint = line
             .dimensions
             .as_ref()
             .and_then(|d| d.tax_line_hint.as_deref());
         let hint = resolve_tax_line_hint(acct, line_hint, profile);
+        let Some(sec) = classify_pl_section(acct, Some(hint.as_str()), is_ag_farm) else {
+            continue;
+        };
+        let signed = match sec {
+            PlSection::Revenue => line.signed_amount,
+            PlSection::Cogs | PlSection::OperatingExpense => -line.signed_amount,
+            PlSection::Form4797Dispositions => match acct.account_type {
+                AccountType::Revenue => line.signed_amount,
+                AccountType::Expense => -line.signed_amount,
+                _ => line.signed_amount,
+            },
+        };
         *buckets
             .entry((sec, hint, acct.code.clone()))
             .or_insert(Decimal::ZERO) += signed;
     }
 
-    render_pl_csv(catalog, &buckets, "Net Cash Income")
+    let net_label = if is_ag_farm {
+        "Schedule F Net Farm Profit (Cash — Subject to SE Tax)"
+    } else {
+        "Net Cash Income"
+    };
+    render_pl_csv(catalog, &buckets, net_label)
 }
 
+/// Builds `02_profit_and_loss_accrual.csv` with per-line `tax_line_hint` bucketing matching
+/// `build_cash_basis_pl_csv` 1:1 (including Form 4797 SE-tax separation).
 fn build_accrual_pl_csv(
     catalog: &BTreeMap<AccountCode, BooksAccount>,
-    is: &bomcad_finance::IncomeStatement,
     entries: &[JournalEntry],
     from: NaiveDate,
     to: NaiveDate,
     profile: &str,
 ) -> ErpResult<String> {
-    // Capture any line-level `dimensions.tax_line_hint` overrides posted during `[from, to]`.
-    let mut line_hint_by_acct: BTreeMap<AccountCode, String> = BTreeMap::new();
+    let is_ag_farm = matches!(profile, "ag_farm" | "farm" | "schedule_f");
+    let mut buckets: BTreeMap<(PlSection, String, AccountCode), Decimal> = BTreeMap::new();
+
     for e in entries {
         if e.posting_date < from || e.posting_date > to {
             continue;
         }
         for l in &e.lines {
-            if let Some(ref hint) = l.dimensions.as_ref().and_then(|d| d.tax_line_hint.as_ref())
-                && !hint.trim().is_empty()
-            {
-                line_hint_by_acct.insert(l.account.clone(), hint.trim().to_string());
+            let Some(acct) = catalog.get(&l.account) else {
+                continue;
+            };
+            let raw_signed = match acct.account_type {
+                AccountType::Revenue => l.functional_credit - l.functional_debit,
+                AccountType::Expense => l.functional_debit - l.functional_credit,
+                _ => continue,
+            };
+            if raw_signed.is_zero() {
+                continue;
             }
+            let line_hint = l
+                .dimensions
+                .as_ref()
+                .and_then(|d| d.tax_line_hint.as_deref());
+            let hint = resolve_tax_line_hint(acct, line_hint, profile);
+            let Some(sec) = classify_pl_section(acct, Some(hint.as_str()), is_ag_farm) else {
+                continue;
+            };
+            let signed = match sec {
+                PlSection::Revenue => raw_signed,
+                PlSection::Cogs | PlSection::OperatingExpense => -raw_signed,
+                PlSection::Form4797Dispositions => match acct.account_type {
+                    AccountType::Revenue => raw_signed,
+                    AccountType::Expense => -raw_signed,
+                    _ => raw_signed,
+                },
+            };
+            *buckets
+                .entry((sec, hint, acct.code.clone()))
+                .or_insert(Decimal::ZERO) += signed;
         }
     }
 
-    let mut buckets: BTreeMap<(PlSection, String, AccountCode), Decimal> = BTreeMap::new();
-    for (acct_code, &bal) in &is.account_balances {
-        if bal.is_zero() {
-            continue;
-        }
-        let Some(acct) = catalog.get(acct_code) else {
-            continue;
-        };
-        let Some(sec) = classify_pl_section(acct) else {
-            continue;
-        };
-        // In `IncomeStatement::account_balances`, Revenue is `Cr - Dr` (+), Expense is `Dr - Cr` (+).
-        // Convert to signed P&L convention (Revenue +, COGS/Expense -) so column sums directly to Net Income.
-        let signed = match sec {
-            PlSection::Revenue => bal,
-            PlSection::Cogs | PlSection::OperatingExpense => -bal,
-        };
-        let hint = resolve_tax_line_hint(acct, line_hint_by_acct.get(acct_code).map(String::as_str), profile);
-        *buckets
-            .entry((sec, hint, acct_code.clone()))
-            .or_insert(Decimal::ZERO) += signed;
-    }
-
-    render_pl_csv(catalog, &buckets, "Net Accrual Income")
+    let net_label = if is_ag_farm {
+        "Schedule F Net Farm Profit (Accrual — Subject to SE Tax)"
+    } else {
+        "Net Accrual Income"
+    };
+    render_pl_csv(catalog, &buckets, net_label)
 }
 
 fn render_pl_csv(
@@ -845,6 +878,7 @@ fn render_pl_csv(
                 ])
                 .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
             }
+            PlSection::Form4797Dispositions => {}
         }
     }
 
@@ -857,6 +891,63 @@ fn render_pl_csv(
         &fmt_money_2(net_income),
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    // Below-the-line Form 4797 Asset & Breeding Livestock Dispositions (excluded from SE-taxable farm profit).
+    let mut by_4797_hint: BTreeMap<&str, Vec<(&AccountCode, Decimal)>> = BTreeMap::new();
+    for ((sec, hint, code), &amt) in buckets {
+        if *sec == PlSection::Form4797Dispositions && !amt.is_zero() {
+            by_4797_hint
+                .entry(hint.as_str())
+                .or_default()
+                .push((code, amt));
+        }
+    }
+    if !by_4797_hint.is_empty() {
+        let mut total_4797 = Decimal::ZERO;
+        for (hint, items) in by_4797_hint {
+            let mut hint_sub = Decimal::ZERO;
+            for (code, amt) in &items {
+                let name = catalog
+                    .get(*code)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or(code.as_str());
+                wtr.write_record([
+                    PlSection::Form4797Dispositions.label(),
+                    code.as_str(),
+                    name,
+                    hint,
+                    &fmt_money_2(*amt),
+                ])
+                .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+                hint_sub += *amt;
+            }
+            wtr.write_record([
+                "Subtotal_TaxLine",
+                "",
+                &format!("Subtotal: {hint}"),
+                hint,
+                &fmt_money_2(hint_sub),
+            ])
+            .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+            total_4797 += hint_sub;
+        }
+        wtr.write_record([
+            "Section_Total",
+            "TOTAL_FORM_4797",
+            "Total Form 4797 Dispositions (Not Subject to Self-Employment Tax)",
+            "Form 4797",
+            &fmt_money_2(total_4797),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+        wtr.write_record([
+            "Summary",
+            "TOTAL_COMPREHENSIVE_NET_INCOME",
+            "Total Comprehensive Net Income (Reconciles to Balance Sheet)",
+            "",
+            &fmt_money_2(net_income + total_4797),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
 
     csv_into_string(wtr)
 }
@@ -876,27 +967,33 @@ fn resolve_tax_line_hint(acct: &BooksAccount, line_hint: Option<&str>, profile: 
 
     let code = acct.code.as_str();
     match profile {
-        "ag_farm" | "farm" | "schedule_f" => match code {
-            "4000" | "4100" | "4200" => "Schedule F Line 2 (Sales of Raised Products)".into(),
-            "4300" => "Schedule F Line 7 (Custom Hire / Machine Work Income)".into(),
-            "5000" | "5020" => "Schedule F Line 1b (Cost of Resale Items)".into(),
-            "5200" | "5300" => "Schedule F Line 22 (Labor Hired)".into(),
-            "6200" | "6210" => "Schedule F Line 32 (Bank & Processing Fees)".into(),
-            "6300" => "Schedule F Line 24b (Rent — Land/Other)".into(),
-            "6310" | "6320" => "Schedule F Line 28 (Supplies)".into(),
-            "6330" => "Schedule F Line 18 (Freight & Trucking)".into(),
-            "6340" => "Schedule F Line 20 (Insurance)".into(),
-            "6350" => "Schedule F Line 30 (Utilities)".into(),
-            "6360" => "Schedule F Line 13 (Custom Hire / Contractors)".into(),
-            "6370" => "Schedule F Line 25 (Repairs & Maintenance)".into(),
-            "6400" => "Schedule F Line 19 (Gasoline, Fuel & Oil)".into(),
-            "6520" => "Schedule F Line 14 (Depreciation & Sec 179)".into(),
-            "6550" => "Schedule F Line 21b (Interest — Other)".into(),
-            _ => match acct.account_type {
-                AccountType::Revenue => "Schedule F Line 8 (Other Farm Income)".into(),
-                _ => "Schedule F Line 32 (Other Farm Expenses)".into(),
-            },
-        },
+        "ag_farm" | "farm" | "schedule_f" => {
+            // Delegate strictly to the SSOT in `bomcad_master::ag_farm_schedule_f_line_hint`.
+            if let Some(ssot_hint) = bomcad_master::ag_farm_schedule_f_line_hint(code) {
+                return ssot_hint.to_string();
+            }
+            match acct.role {
+                AccountRole::Form4797Sec1231 => "Form 4797 Part I".into(),
+                AccountRole::Form4797Sec1245 => "Form 4797 Part III".into(),
+                AccountRole::PatronageIncome => "Schedule F Line 3a".into(),
+                AccountRole::Cogs => "Schedule F Line 1b".into(),
+                AccountRole::Depreciation => "Schedule F Line 14".into(),
+                AccountRole::Fuel => "Schedule F Line 19".into(),
+                AccountRole::MortgageInterest => "Schedule F Line 21a".into(),
+                AccountRole::LoanInterest => "Schedule F Line 21b".into(),
+                AccountRole::Payroll => "Schedule F Line 22".into(),
+                AccountRole::Contractors1099 => "Schedule F Line 13".into(),
+                _ => match code {
+                    "4000" | "4100" | "4200" => "Schedule F Line 2".into(),
+                    "4300" => "Schedule F Line 7".into(),
+                    "6590" => "Form 4797 Part I / Part II".into(),
+                    _ => match acct.account_type {
+                        AccountType::Revenue => "Schedule F Line 8".into(),
+                        _ => "Schedule F Line 32".into(),
+                    },
+                },
+            }
+        }
         "cnc_job_shop" | "enterprise_mfg" | "1120s" | "1120-s" => match code {
             "4000" | "4100" | "4200" | "4300" => "Form 1120-S Line 1a (Gross Receipts)".into(),
             "5000" | "5020" | "5050" | "5100" | "5110" | "5120" | "5200" | "5210" => {
@@ -948,8 +1045,15 @@ fn build_balance_sheet_csv(
     bs: &bomcad_finance::BalanceSheet,
 ) -> ErpResult<String> {
     let mut wtr = csv::Writer::from_writer(Vec::new());
-    wtr.write_record(["section", "account_code", "account_name", "account_type", "balance"])
-        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    wtr.write_record([
+        "section",
+        "account_code",
+        "account_name",
+        "account_type",
+        "balance",
+        "classification",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
     for (code, &bal) in &bs.assets {
         if bal.is_zero() {
@@ -961,8 +1065,16 @@ fn build_balance_sheet_csv(
             Some(AccountType::ContraAsset) => ("Contra-Asset", "ContraAsset"),
             _ => ("Asset", "Asset"),
         };
-        wtr.write_record([section, code.as_str(), name, acct_type, &fmt_money_2(bal)])
-            .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+        let cls = classify_asset_class(acct, code.as_str());
+        wtr.write_record([
+            section,
+            code.as_str(),
+            name,
+            acct_type,
+            &fmt_money_2(bal),
+            cls,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
     wtr.write_record([
         "Section_Total",
@@ -970,6 +1082,7 @@ fn build_balance_sheet_csv(
         "Total Assets",
         "Asset",
         &fmt_money_2(bs.total_assets),
+        "",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
@@ -983,8 +1096,16 @@ fn build_balance_sheet_csv(
             Some(AccountType::Clearing) => "Clearing",
             _ => "Liability",
         };
-        wtr.write_record(["Liability", code.as_str(), name, acct_type, &fmt_money_2(bal)])
-            .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+        let cls = classify_liability_class(acct, code.as_str());
+        wtr.write_record([
+            "Liability",
+            code.as_str(),
+            name,
+            acct_type,
+            &fmt_money_2(bal),
+            cls,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
     wtr.write_record([
         "Section_Total",
@@ -992,6 +1113,7 @@ fn build_balance_sheet_csv(
         "Total Liabilities",
         "Liability",
         &fmt_money_2(bs.total_liabilities),
+        "",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
@@ -1003,8 +1125,15 @@ fn build_balance_sheet_csv(
             .get(code)
             .map(|a| a.name.as_str())
             .unwrap_or(code.as_str());
-        wtr.write_record(["Equity", code.as_str(), name, "Equity", &fmt_money_2(bal)])
-            .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+        wtr.write_record([
+            "Equity",
+            code.as_str(),
+            name,
+            "Equity",
+            &fmt_money_2(bal),
+            "",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
     wtr.write_record([
         "Equity",
@@ -1012,6 +1141,7 @@ fn build_balance_sheet_csv(
         "Current Period Net Income",
         "Equity",
         &fmt_money_2(bs.current_period_net_income),
+        "",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     wtr.write_record([
@@ -1020,6 +1150,7 @@ fn build_balance_sheet_csv(
         "Total Equity",
         "Equity",
         &fmt_money_2(bs.total_equity),
+        "",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
@@ -1030,6 +1161,7 @@ fn build_balance_sheet_csv(
         "Total Liabilities & Equity",
         "Summary",
         &fmt_money_2(total_l_e),
+        "",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     wtr.write_record([
@@ -1038,6 +1170,7 @@ fn build_balance_sheet_csv(
         "Balance Check (Assets - L&E)",
         "Summary",
         &fmt_money_2(bs.total_assets - total_l_e),
+        "",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
@@ -1519,6 +1652,7 @@ fn build_1099_summary_csv(
     ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
     entries: &[JournalEntry],
+    enrich: &GlEnrichment,
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<String> {
@@ -1532,6 +1666,37 @@ fn build_1099_summary_csv(
         filing_required_override: Option<bool>,
         notes: Vec<String>,
     }
+
+    let is_ag_farm = is_ag_farm_workspace(ws, catalog);
+    let is_1099_account = |code: &AccountCode| -> bool {
+        if let Some(acct) = catalog.get(code)
+            && acct.role == AccountRole::Contractors1099
+        {
+            return true;
+        }
+        if is_ag_farm
+            && bomcad_master::ag_farm_template_account(code.as_str())
+                .and_then(|t| t.role)
+                == Some("contractors_1099")
+        {
+            return true;
+        }
+        catalog.get(code).is_none() && code.as_str() == small_biz_accounts::CONTRACTORS_EXPENSE
+    };
+    let form_type_for_account = |code: &AccountCode| -> &'static str {
+        let is_rent = code.as_str() == "6245"
+            || catalog.get(code).is_some_and(|a| {
+                a.tax_line_hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("24b") || h.contains("Rent"))
+                    || a.name.to_ascii_lowercase().contains("cash rent")
+            });
+        if is_rent {
+            "1099-MISC (Box 1 Rent)"
+        } else {
+            "1099-NEC"
+        }
+    };
 
     let threshold = Decimal::from(600);
     let mut aggs: BTreeMap<String, Vendor1099Agg> = BTreeMap::new();
@@ -1630,23 +1795,29 @@ fn build_1099_summary_csv(
                 continue;
             }
 
-            let is_contractor_acct = matches!(
-                bill.offset_account.as_str(),
-                small_biz_accounts::CONTRACTORS_EXPENSE | "6130" | "6245"
-            ) || catalog
-                .get(&bill.offset_account)
-                .is_some_and(|a| a.role == AccountRole::Contractors1099);
-            if !is_contractor_acct {
+            // Determine 1099-eligible accounts purely from live CoA `AccountRole::Contractors1099`
+            // (which on `ag_farm` includes 6130 Custom Hire, 6245 Cash Rent, AND 6310 Veterinary!).
+            let matched_1099_acct = if !bill.lines.is_empty() {
+                bill.lines
+                    .iter()
+                    .map(|l| AccountCode::from(l.account_code.as_str()))
+                    .find(|c| is_1099_account(c))
+            } else if is_1099_account(&bill.offset_account) {
+                Some(bill.offset_account.clone())
+            } else {
+                None
+            };
+            let Some(matched_acct) = matched_1099_acct else {
                 continue;
-            }
+            };
 
             let paid_amt: Decimal = je
                 .lines
                 .iter()
                 .filter(|l| {
-                    catalog
-                        .get(&l.account)
-                        .is_some_and(|a| a.role == AccountRole::Bank)
+                    catalog.get(&l.account).is_some_and(|a| {
+                        matches!(a.role, AccountRole::Bank | AccountRole::OperatingLoc)
+                    })
                 })
                 .map(|l| l.functional_credit - l.functional_debit)
                 .sum();
@@ -1654,13 +1825,14 @@ fn build_1099_summary_csv(
                 continue;
             }
 
+            let ftype = form_type_for_account(&matched_acct).to_string();
             let entry = aggs
                 .entry(bill.vendor_id.clone())
                 .or_insert_with(|| Vendor1099Agg {
                     vendor_id: bill.vendor_id.clone(),
                     vendor_name: bill.vendor_name.clone(),
                     tin_masked: "W-9 REQUIRED".into(),
-                    form_type: "1099-NEC".into(),
+                    form_type: ftype,
                     total_paid: Decimal::ZERO,
                     payment_count: 0,
                     filing_required_override: None,
@@ -1671,33 +1843,39 @@ fn build_1099_summary_csv(
         }
     }
 
-    // 3. Also detect direct check/bank postings to `6360` Contractors / Outside Services.
+    // 3. Also detect direct check/bank/LOC postings to any live `AccountRole::Contractors1099` account
+    // (including 6130 Custom Hire, 6245 Cash Rent, 6310 Vet on ag_farm, and 6360 Contractors on SMB).
     for e in entries {
         if e.posting_date < from || e.posting_date > to || e.id.starts_with("AP-PAY-") {
             continue;
         }
-        let paid_from_bank = e.lines.iter().any(|l| {
-            catalog
-                .get(&l.account)
-                .is_some_and(|a| a.role == AccountRole::Bank)
-                && l.functional_credit > Decimal::ZERO
+        let paid_non_card = e.lines.iter().any(|l| {
+            catalog.get(&l.account).is_some_and(|a| {
+                matches!(a.role, AccountRole::Bank | AccountRole::OperatingLoc)
+            }) && l.functional_credit > Decimal::ZERO
         });
-        if !paid_from_bank {
+        if !paid_non_card {
             continue;
         }
         for l in &e.lines {
-            let is_1099_exp = matches!(
-                l.account.as_str(),
-                small_biz_accounts::CONTRACTORS_EXPENSE | "6130" | "6245"
-            ) || catalog
-                .get(&l.account)
-                .is_some_and(|a| a.role == AccountRole::Contractors1099);
-            if is_1099_exp && l.functional_debit > Decimal::ZERO {
+            if is_1099_account(&l.account) && l.functional_debit > Decimal::ZERO {
                 let payee = l
                     .dimensions
                     .as_ref()
-                    .and_then(|d| d.custom.get("payee").cloned())
+                    .and_then(|d| {
+                        d.custom
+                            .get("payee")
+                            .or_else(|| d.custom.get("vendor_name"))
+                            .cloned()
+                    })
                     .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        enrich
+                            .payee_by_je
+                            .get(&e.id)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                    })
                     .unwrap_or_else(|| {
                         if e.reference.trim().is_empty() {
                             l.memo.clone()
@@ -1706,15 +1884,16 @@ fn build_1099_summary_csv(
                         }
                     });
                 let key = format!("DIRECT-{}", sanitize_slug(&payee));
+                let ftype = form_type_for_account(&l.account).to_string();
                 let entry = aggs.entry(key.clone()).or_insert_with(|| Vendor1099Agg {
                     vendor_id: key,
                     vendor_name: payee,
                     tin_masked: "W-9 REQUIRED".into(),
-                    form_type: "1099-NEC".into(),
+                    form_type: ftype,
                     total_paid: Decimal::ZERO,
                     payment_count: 0,
                     filing_required_override: None,
-                    notes: vec!["Direct contractor disbursement (non-card)".into()],
+                    notes: vec!["Direct contractor / 1099 disbursement (non-card)".into()],
                 });
                 entry.total_paid += l.functional_debit;
                 entry.payment_count += 1;
@@ -1944,11 +2123,12 @@ fn build_cash_to_accrual_bridge_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
+    let is_ag_farm = is_ag_farm_workspace(ws, catalog);
     for code in all_codes {
         let Some(acct) = catalog.get(&code) else {
             continue;
         };
-        let Some(sec) = classify_pl_section(acct) else {
+        let Some(sec) = classify_pl_section(acct, acct.tax_line_hint.as_deref(), is_ag_farm) else {
             continue;
         };
         let accr_raw = accrual_is
@@ -1967,6 +2147,13 @@ fn build_cash_to_accrual_bridge_csv(
         let (accr_signed, cash_signed) = match sec {
             PlSection::Revenue => (accr_raw, cash_raw),
             PlSection::Cogs | PlSection::OperatingExpense => (-accr_raw, -cash_raw),
+            PlSection::Form4797Dispositions => {
+                if acct.account_type == AccountType::Expense {
+                    (-accr_raw, -cash_raw)
+                } else {
+                    (accr_raw, cash_raw)
+                }
+            }
         };
         let diff = cash_signed - accr_signed;
         wtr.write_record([
@@ -1993,6 +2180,16 @@ fn build_cash_to_accrual_bridge_csv(
     csv_into_string(wtr)
 }
 
+fn canonical_fuel_kind_label(kind: FuelKind) -> &'static str {
+    match kind {
+        FuelKind::DyedOffRoadDiesel => "Dyed Off-Highway Diesel",
+        FuelKind::UndyedOffRoadDiesel => "Undyed Off-Highway Diesel",
+        FuelKind::OffRoadGasoline => "Off-Highway Gasoline",
+        FuelKind::HighwayDiesel => "Highway Diesel",
+        FuelKind::HighwayGasoline => "Highway Gasoline",
+    }
+}
+
 fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<String> {
     let summary = fuel_tax_credit_summary(ws, tax_year)?;
     let purchases = list_fuel_purchases(ws, Some(tax_year))?;
@@ -2016,7 +2213,7 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
             &p.date.to_string(),
             &p.purchase_id,
             &p.vendor_name,
-            &format!("{:?}", p.fuel_kind),
+            canonical_fuel_kind_label(p.fuel_kind),
             &p.gallons.to_string(),
             &fmt_money_2(p.total_cost),
             "",
@@ -2036,21 +2233,24 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
     let summary_rows = [
         (
             "dyed_off_road_diesel",
-            "Dyed Off-Road Diesel (Tax-Free at Rack)",
+            "Dyed Off-Highway Diesel (Tax-Free at Rack)",
+            FuelKind::DyedOffRoadDiesel,
             summary.dyed_off_road_diesel_gallons,
             Decimal::ZERO,
             Decimal::ZERO,
         ),
         (
             "undyed_off_road_diesel",
-            "Undyed Off-Road Diesel (Form 4136 Creditable)",
+            "Undyed Off-Highway Diesel (Form 4136 Creditable)",
+            FuelKind::UndyedOffRoadDiesel,
             summary.undyed_off_road_diesel_gallons,
             summary.undyed_diesel_credit_rate,
             undyed_credit,
         ),
         (
             "off_road_gasoline",
-            "Off-Road Gasoline (Form 4136 Creditable)",
+            "Off-Highway Gasoline (Form 4136 Creditable)",
+            FuelKind::OffRoadGasoline,
             summary.off_road_gasoline_gallons,
             summary.gasoline_credit_rate,
             gas_credit,
@@ -2058,6 +2258,7 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
         (
             "highway_diesel",
             "Highway Diesel (Ineligible)",
+            FuelKind::HighwayDiesel,
             summary.highway_diesel_gallons,
             Decimal::ZERO,
             Decimal::ZERO,
@@ -2065,18 +2266,19 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
         (
             "highway_gasoline",
             "Highway Gasoline (Ineligible)",
+            FuelKind::HighwayGasoline,
             summary.highway_gasoline_gallons,
             Decimal::ZERO,
             Decimal::ZERO,
         ),
     ];
-    for (bucket, label, gal, rate, cred) in summary_rows {
+    for (bucket, label, kind, gal, rate, cred) in summary_rows {
         wtr.write_record([
             "summary",
             &format!("{tax_year}-12-31"),
             bucket,
             label,
-            bucket,
+            canonical_fuel_kind_label(kind),
             &gal.to_string(),
             "",
             &rate.to_string(),
@@ -3912,5 +4114,219 @@ mod tests {
         assert!(exported.csv_content.contains("PayerAddressLine1,PayerCity,PayerState,PayerPostalCode"));
         assert!(exported.xml_content.contains("<PayerTIN>38-4455667</PayerTIN>"));
         assert!(exported.xml_content.contains("<AddressLine1Txt>1840 Peninsula Orchard Rd</AddressLine1Txt>"));
+    }
+
+    #[test]
+    fn ag_farm_schedule_f_ssot_tie_out_1099_vet_form_4797_loc_and_zero_neg_zero() {
+        use std::sync::Arc;
+        use bomcad_erp_core::{CompanyCode, Currency};
+        use bomcad_master::MasterStore;
+        use bomcad_platform_db::TenantDb;
+        use crate::tax_payroll::{RecordFuelPurchaseRequest, record_fuel_purchase};
+        use zip::ZipArchive;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("SSOT-FARM");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        let owner = ActionSignOff::owner_confirmed("farmer");
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner.require_confirmed(&company, "test.ssot").unwrap();
+
+        // Opening bank + term loans + equity
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "OPEN-SSOT".into(),
+                    company: company.clone(),
+                    posting_date: nd(2026, 1, 1),
+                    document_date: nd(2026, 1, 1),
+                    period: FiscalPeriod::from_date(nd(2026, 1, 1)),
+                    reference: "OPEN:SSOT".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("100000.00"), Currency::USD, "Checking"),
+                        JournalLine::debit("1500", dec("150000.00"), Currency::USD, "Equipment"),
+                        JournalLine::credit("2520", dec("50000.00"), Currency::USD, "Machinery loan"),
+                        JournalLine::credit("3000", dec("200000.00"), Currency::USD, "Owner capital"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // Grain sales (4120 = $50,000 -> Schedule F Line 2) + Form 4797 sales (4900=$8,000, 4910=$4,000, 4920=$2,000 -> EXCLUDED from Schedule F!)
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-FARM-REV".into(),
+                    company: company.clone(),
+                    posting_date: nd(2026, 4, 15),
+                    document_date: nd(2026, 4, 15),
+                    period: FiscalPeriod::from_date(nd(2026, 4, 15)),
+                    reference: "DEP-01".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("64000.00"), Currency::USD, "Deposits"),
+                        JournalLine::credit("4120", dec("50000.00"), Currency::USD, "Corn sale"),
+                        JournalLine::credit("4900", dec("8000.00"), Currency::USD, "Breeding cows"),
+                        JournalLine::credit("4910", dec("4000.00"), Currency::USD, "Sec 1231 gain"),
+                        JournalLine::credit("4920", dec("2000.00"), Currency::USD, "Sec 1245 recapture"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // Schedule F SSOT lines: 6200 Insurance (Line 20), 6210 Mortgage Interest (Line 21a),
+        // 6300 Utilities (Line 30), 6310 Vet (Line 31 + 1099-eligible!).
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-FARM-EXP".into(),
+                    company: company.clone(),
+                    posting_date: nd(2026, 5, 10),
+                    document_date: nd(2026, 5, 10),
+                    period: FiscalPeriod::from_date(nd(2026, 5, 10)),
+                    reference: "CHK-2001".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6200", dec("2000.00"), Currency::USD, "Crop insurance"),
+                        JournalLine::debit("6210", dec("3000.00"), Currency::USD, "Mortgage interest"),
+                        JournalLine::debit("6300", dec("1000.00"), Currency::USD, "Barn electric"),
+                        JournalLine::debit("6310", dec("1500.00"), Currency::USD, "Herd vaccinations")
+                            .with_dimensions(
+                                DimensionTags::new().with_custom("payee", "Prairie Vet Clinic"),
+                            ),
+                        JournalLine::credit("1100", dec("7500.00"), Currency::USD, "Checking"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // Expense paid via 2510 Operating LOC ($5,000) -> MUST count on Cash P&L and classify as current on BS!
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-LOC-EXP".into(),
+                    company: company.clone(),
+                    posting_date: nd(2026, 6, 1),
+                    document_date: nd(2026, 6, 1),
+                    period: FiscalPeriod::from_date(nd(2026, 6, 1)),
+                    reference: "LOC-DRAW-1".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6260", dec("5000.00"), Currency::USD, "Soybean seed"),
+                        JournalLine::credit("2510", dec("5000.00"), Currency::USD, "Operating LOC"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // Off-highway diesel fuel purchase for Form 4136 canonical label parity check.
+        record_fuel_purchase(
+            &ws,
+            RecordFuelPurchaseRequest {
+                purchase_id: "FUEL-SSOT-1".into(),
+                date: nd(2026, 6, 15),
+                vendor_name: "Heartland Co-op".into(),
+                fuel_kind: FuelKind::UndyedOffRoadDiesel,
+                gallons: dec("500.000"),
+                total_cost: dec("1750.00"),
+                farming_use: true,
+                post_to_ledger: true,
+                paid_from_account: "1100".into(),
+                linked_journal_id: None,
+                enterprise_tag: Some("CORN".into()),
+                notes: "Clear off-road diesel".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        let ext = build_accountant_zip_bytes_extended(
+            &ws,
+            nd(2026, 1, 1),
+            nd(2026, 12, 31),
+            "ag_farm",
+            true,
+        )
+        .expect("build extended ag_farm CPA zip");
+        assert_eq!(ext.files.len(), 19);
+
+        let mut archive = ZipArchive::new(Cursor::new(ext.zip_bytes.as_slice())).unwrap();
+
+        // Verify ZERO "-0.00" / "-$0.00" across EVERY CSV file in the entire ZIP!
+        for fname in &ext.files {
+            if fname.ends_with(".csv") {
+                let text = String::from_utf8(read_zip_entry(&mut archive, fname)).unwrap();
+                assert!(
+                    !text.contains("-0.00") && !text.contains("-$0.00"),
+                    "CSV {fname} must never contain -0.00: {text}"
+                );
+            }
+        }
+
+        // Verify Cash & Accrual P&L SSOT Schedule F hints + Form 4797 SE-tax separation + Operating LOC inclusion!
+        for pl_name in ["01_profit_and_loss_cash.csv", "02_profit_and_loss_accrual.csv"] {
+            let pl = String::from_utf8(read_zip_entry(&mut archive, pl_name)).unwrap();
+            assert!(pl.contains("6200,Farm & Crop Insurance,Schedule F Line 20,-2000.00"), "{pl_name}: {pl}");
+            assert!(pl.contains("6210,Interest — Farm Mortgage,Schedule F Line 21a,-3000.00"), "{pl_name}: {pl}");
+            assert!(pl.contains("6300,Farm Utilities,Schedule F Line 30,-1000.00"), "{pl_name}: {pl}");
+            assert!(pl.contains("6310,\"Veterinary, Breeding & Medicine\",Schedule F Line 31,-1500.00"), "{pl_name}: {pl}");
+            assert!(pl.contains("6260,Seeds & Plants,Schedule F Line 26,-5000.00"), "{pl_name}: {pl}");
+            // Schedule F Net Farm Profit = 50,000 - (2,000 + 3,000 + 1,000 + 1,500 + 5,000 + 1,750) = 35,750.00 (excludes 4900/4910/4920!)
+            assert!(pl.contains("TOTAL_REVENUE,Total Revenue,,50000.00"), "{pl_name}: {pl}");
+            assert!(pl.contains("NET_INCOME,"), "{pl_name}: {pl}");
+            assert!(pl.contains(",35750.00"), "{pl_name}: {pl}");
+            // Form 4797 below the line = 8,000 + 4,000 + 2,000 = 14,000.00; Total Comprehensive = 49,750.00!
+            assert!(pl.contains("Form 4797 Asset & Breeding Livestock Dispositions (Not Subject to Self-Employment Tax)"), "{pl_name}: {pl}");
+            assert!(pl.contains("TOTAL_FORM_4797,Total Form 4797 Dispositions (Not Subject to Self-Employment Tax),Form 4797,14000.00"), "{pl_name}: {pl}");
+            assert!(pl.contains("TOTAL_COMPREHENSIVE_NET_INCOME,Total Comprehensive Net Income (Reconciles to Balance Sheet),,49750.00"), "{pl_name}: {pl}");
+        }
+
+        // Verify 03_balance_sheet.csv classifies 2510 Operating LOC as current and 2520 Term Loan as long_term!
+        let bs_csv = String::from_utf8(read_zip_entry(&mut archive, "03_balance_sheet.csv")).unwrap();
+        assert!(bs_csv.contains("Liability,2510,Farm Credit Operating LOC,Liability,5000.00,current"), "{bs_csv}");
+        assert!(bs_csv.contains("Liability,2520,Combine & Machinery Term Loan,Liability,50000.00,long_term"), "{bs_csv}");
+
+        // Verify 07_1099_summary.csv includes 6310 Vet ("Prairie Vet Clinic", $1,500 >= $600 -> filing_required=true)!
+        let f1099_csv = String::from_utf8(read_zip_entry(&mut archive, "07_1099_summary.csv")).unwrap();
+        assert!(f1099_csv.contains("Prairie Vet Clinic"), "{f1099_csv}");
+        assert!(f1099_csv.contains("1500.00,600.00,true"), "{f1099_csv}");
+
+        // Verify 12_form_4136_fuel_credit.csv emits identical canonical fuel_kind labels on purchase & summary rows!
+        let fuel_csv = String::from_utf8(read_zip_entry(&mut archive, "12_form_4136_fuel_credit.csv")).unwrap();
+        assert!(fuel_csv.contains("purchase,2026-06-15,FUEL-SSOT-1,Heartland Co-op,Undyed Off-Highway Diesel"), "{fuel_csv}");
+        assert!(fuel_csv.contains("summary,2026-12-31,undyed_off_road_diesel,Undyed Off-Highway Diesel (Form 4136 Creditable),Undyed Off-Highway Diesel"), "{fuel_csv}");
+        assert!(!fuel_csv.contains("UndyedOffRoadDiesel"), "{fuel_csv}");
     }
 }

@@ -17,7 +17,10 @@ use bomcad_finance::{
     BalanceSheet, IncomeStatement, PostedJournal, TrialBalance,
     build_income_statement_from_accounts,
 };
-use bomcad_master::{CustomerRecord, ListQuery, MasterStore, VendorRecord};
+use bomcad_master::{
+    BusinessProfile, CustomerRecord, ListQuery, MasterStore, VendorRecord,
+    ag_farm_schedule_f_line_hint,
+};
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
@@ -87,6 +90,99 @@ pub struct CashBasisProfitAndLoss {
     pub note: String,
 }
 
+/// Single IRS Form 4797 disposition line excluded from Schedule F SE-taxable farm profit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form4797DispositionLine {
+    pub account_code: AccountCode,
+    pub account_name: String,
+    pub form_part: String,
+    pub tax_line_hint: String,
+    /// Signed net impact on comprehensive income (`+gain` / `-loss`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_amount: Decimal,
+}
+
+/// Account-level detail contributing to an IRS Schedule F line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleFAccountDetail {
+    pub account_code: AccountCode,
+    pub account_name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+}
+
+/// Single IRS Schedule F (Form 1040) line item (Part I Lines 1a–9 or Part II Lines 10–34).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleFLineItem {
+    pub line: String,
+    pub label: String,
+    pub irs_reference: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<ScheduleFAccountDetail>,
+}
+
+/// On-screen IRS Schedule F (Form 1040) Profit or Loss From Farming report.
+///
+/// Groups farm income into Part I (Lines 1a–9) and farm expenses into Part II (Lines 10–34),
+/// strictly excluding Form 4797 asset & breeding livestock dispositions from Self-Employment
+/// taxable Net Farm Profit (Line 34) while displaying them below the line so Total Comprehensive
+/// Net Income ties penny-for-penny to the Balance Sheet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleFReport {
+    pub company: String,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub basis: AccountingBasis,
+    pub currency: Currency,
+    pub part_i_income: Vec<ScheduleFLineItem>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gross_farm_income_line_9: Decimal,
+    pub part_ii_expenses: Vec<ScheduleFLineItem>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_farm_expenses_line_33: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_farm_profit_line_34: Decimal,
+    pub form_4797_part_i_iii: Vec<Form4797DispositionLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub form_4797_net_total: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_comprehensive_net_income: Decimal,
+}
+
+/// Balance sheet line annotated with Current vs. Long-Term classification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifiedBalanceSheetLine {
+    pub account_code: AccountCode,
+    pub account_name: String,
+    pub account_role: AccountRole,
+    /// `"current"` or `"long_term"`.
+    pub classification: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub balance: Decimal,
+}
+
+/// Balance sheet grouped into Current vs. Long-Term Assets and Liabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifiedBalanceSheet {
+    pub as_of: NaiveDate,
+    pub current_assets: Vec<ClassifiedBalanceSheetLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_current_assets: Decimal,
+    pub long_term_assets: Vec<ClassifiedBalanceSheetLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_long_term_assets: Decimal,
+    pub current_liabilities: Vec<ClassifiedBalanceSheetLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_current_liabilities: Decimal,
+    pub long_term_liabilities: Vec<ClassifiedBalanceSheetLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_long_term_liabilities: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub working_capital: Decimal,
+}
+
 /// Complete financial statement bundle derived live from `bomcad-finance`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BooksFinancialStatements {
@@ -116,6 +212,20 @@ pub struct BooksFinancialStatements {
     pub tax_payable_balance: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub opening_equity_balance: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub operating_loc_balance: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub depreciation_expense: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub fuel_expense: Decimal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_4797_dispositions: Vec<Form4797DispositionLine>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub form_4797_net_total: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_f: Option<ScheduleFReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_sheet_classification: Option<ClassifiedBalanceSheet>,
 }
 
 /// End-to-end hardware margin trace linking part, lot, work order, revision, serials, shipment & invoice.
@@ -605,8 +715,551 @@ pub struct DimensionProfitAndLossReport {
     pub total: IncomeStatement,
 }
 
+#[inline]
+fn norm_zero(amount: Decimal, currency: Currency) -> Decimal {
+    let rounded = round_ccy(amount, currency);
+    if rounded.is_zero() {
+        Decimal::new(0, currency.minor_units())
+    } else {
+        rounded
+    }
+}
+
+/// Returns `true` when the workspace is configured for an `ag_farm` (IRS Schedule F) tenant.
+pub fn is_ag_farm_workspace(
+    ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+) -> bool {
+    ws.business_profile() == Some(BusinessProfile::AgFarm)
+        || catalog.values().any(|a| {
+            a.tax_line_hint
+                .as_deref()
+                .is_some_and(|h| h.starts_with("Schedule F"))
+        })
+}
+
+/// Returns `true` when an account represents an IRS Form 4797 asset or breeding livestock
+/// disposition (excluded from Schedule F Gross Farm Income & Net Farm Profit / SE tax).
+pub fn is_form_4797_account(
+    acct: Option<&BooksAccount>,
+    code: &str,
+    line_hint: Option<&str>,
+    is_ag_farm: bool,
+) -> bool {
+    if matches!(
+        code,
+        small_biz_accounts::FORM_4797_SEC_1231_GAIN_LOSS
+            | small_biz_accounts::FORM_4797_SEC_1245_RECAPTURE
+            | "6590"
+    ) {
+        return true;
+    }
+    if let Some(a) = acct {
+        if matches!(
+            a.role,
+            AccountRole::Form4797Sec1231 | AccountRole::Form4797Sec1245
+        ) {
+            return true;
+        }
+        if a.tax_line_hint
+            .as_deref()
+            .is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("form 4797"))
+        {
+            return true;
+        }
+    }
+    if line_hint.is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("form 4797")) {
+        return true;
+    }
+    if code == "4900" {
+        if is_ag_farm {
+            return true;
+        }
+        return match acct {
+            None => true,
+            Some(a) => {
+                let lower = a.name.to_ascii_lowercase();
+                lower.contains("breeding")
+                    || lower.contains("disposal")
+                    || lower.contains("4797")
+            }
+        };
+    }
+    false
+}
+
+/// Classifies an asset or contra-asset account into `"current"` or `"long_term"` by [`AccountRole`].
+pub fn classify_asset_class(acct: Option<&BooksAccount>, code: &str) -> &'static str {
+    if let Some(a) = acct {
+        match a.role {
+            AccountRole::FixedAsset | AccountRole::ContraAsset => return "long_term",
+            AccountRole::Bank
+            | AccountRole::UndepositedFunds
+            | AccountRole::ProcessorClearing
+            | AccountRole::Receivable
+            | AccountRole::Inventory
+            | AccountRole::SubcontractorInventory => return "current",
+            _ => {
+                let lower = a.name.to_ascii_lowercase();
+                if lower.contains("retained equity")
+                    || lower.contains("equity investment")
+                    || lower.contains("farmland")
+                    || lower.contains("machinery")
+                    || lower.contains("accumulated depreciation")
+                    || lower.contains("fixed asset")
+                {
+                    return "long_term";
+                }
+            }
+        }
+    }
+    if code == accounts::FIXED_ASSETS
+        || code == accounts::ACCUMULATED_DEPRECIATION
+        || code == accounts::COOP_RETAINED_EQUITY
+        || code.starts_with("15")
+        || code.starts_with("16")
+        || code.starts_with("17")
+        || code.starts_with("18")
+    {
+        "long_term"
+    } else {
+        "current"
+    }
+}
+
+/// Classifies a liability or clearing account into `"current"` or `"long_term"` by [`AccountRole`].
+///
+/// `AccountRole::OperatingLoc` (`2510`), `CreditCard` (`2050`), `Payable` (`2100`),
+/// `TaxPayable` (`2200`/`2220`/`2230`), `PayrollLiability` (`2250`), `DeferredRevenue` (`2300`),
+/// and `ReceiptClearing` (`2110`) classify as `"current"`; `AccountRole::LoanPayable`
+/// (`2500`/`2520`/`2530`) classifies as `"long_term"`.
+pub fn classify_liability_class(acct: Option<&BooksAccount>, code: &str) -> &'static str {
+    if let Some(a) = acct {
+        match a.role {
+            AccountRole::OperatingLoc
+            | AccountRole::CreditCard
+            | AccountRole::Payable
+            | AccountRole::TaxPayable
+            | AccountRole::PayrollLiability
+            | AccountRole::DeferredRevenue
+            | AccountRole::ReceiptClearing => return "current",
+            AccountRole::LoanPayable => return "long_term",
+            _ => {}
+        }
+    }
+    if code == accounts::OPERATING_LOC
+        || matches!(
+            code,
+            accounts::CREDIT_CARD
+                | accounts::ACCOUNTS_PAYABLE
+                | accounts::GR_IR_CLEARING
+                | accounts::TAX_PAYABLE
+                | accounts::WITHHOLDING_TAX_PAYABLE
+                | accounts::EMPLOYER_PAYROLL_TAX_PAYABLE
+                | accounts::CREW_TIPS_PAYABLE
+                | accounts::DEFERRED_REVENUE
+                | accounts::INTERCOMPANY_PAYABLE
+        )
+    {
+        "current"
+    } else if code == accounts::LOANS_PAYABLE
+        || code.starts_with("25")
+        || code.starts_with("26")
+        || code.starts_with("27")
+        || code.starts_with("28")
+    {
+        "long_term"
+    } else {
+        "current"
+    }
+}
+
+/// Builds a Current vs. Long-Term classified Balance Sheet from a [`BalanceSheet`] and CoA catalog.
+pub fn build_classified_balance_sheet(
+    bs: &BalanceSheet,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    is_ag_farm: bool,
+) -> ClassifiedBalanceSheet {
+    let ccy = bs.functional_currency;
+    let mut current_assets = Vec::new();
+    let mut long_term_assets = Vec::new();
+    let mut total_current_assets = Decimal::ZERO;
+    let mut total_long_term_assets = Decimal::ZERO;
+
+    for (code, amt) in &bs.assets {
+        let acct = catalog.get(code);
+        let cls = classify_asset_class(acct, code.as_str());
+        let bal = norm_zero(*amt, ccy);
+        let row = ClassifiedBalanceSheetLine {
+            account_code: code.clone(),
+            account_name: acct
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| code.as_str().to_string()),
+            account_role: acct.map(|a| a.role).unwrap_or(AccountRole::Other),
+            classification: cls.to_string(),
+            balance: bal,
+        };
+        if cls == "long_term" {
+            total_long_term_assets += bal;
+            long_term_assets.push(row);
+        } else {
+            total_current_assets += bal;
+            current_assets.push(row);
+        }
+    }
+
+    let mut current_liabilities = Vec::new();
+    let mut long_term_liabilities = Vec::new();
+    let mut total_current_liabilities = Decimal::ZERO;
+    let mut total_long_term_liabilities = Decimal::ZERO;
+
+    for (code, amt) in &bs.liabilities {
+        // Never surface zero-balance SMB Crew Tips Payable (2250) on ag_farm tenants.
+        if is_ag_farm && code.as_str() == accounts::CREW_TIPS_PAYABLE && amt.is_zero() {
+            continue;
+        }
+        let acct = catalog.get(code);
+        let cls = classify_liability_class(acct, code.as_str());
+        let bal = norm_zero(*amt, ccy);
+        let row = ClassifiedBalanceSheetLine {
+            account_code: code.clone(),
+            account_name: acct
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| code.as_str().to_string()),
+            account_role: acct.map(|a| a.role).unwrap_or(AccountRole::Other),
+            classification: cls.to_string(),
+            balance: bal,
+        };
+        if cls == "long_term" {
+            total_long_term_liabilities += bal;
+            long_term_liabilities.push(row);
+        } else {
+            total_current_liabilities += bal;
+            current_liabilities.push(row);
+        }
+    }
+
+    let tca = norm_zero(total_current_assets, ccy);
+    let tlta = norm_zero(total_long_term_assets, ccy);
+    let tcl = norm_zero(total_current_liabilities, ccy);
+    let tltl = norm_zero(total_long_term_liabilities, ccy);
+    ClassifiedBalanceSheet {
+        as_of: bs.as_of,
+        current_assets,
+        total_current_assets: tca,
+        long_term_assets,
+        total_long_term_assets: tlta,
+        current_liabilities,
+        total_current_liabilities: tcl,
+        long_term_liabilities,
+        total_long_term_liabilities: tltl,
+        working_capital: norm_zero(tca - tcl, ccy),
+    }
+}
+
+fn extract_schedule_f_line_key(hint: &str) -> Option<String> {
+    let lower = hint.trim().to_ascii_lowercase();
+    let pos = lower.find("schedule f")?;
+    let after = &lower[pos + "schedule f".len()..];
+    let line_pos = after.find("line ")?;
+    let rest = after[line_pos + "line ".len()..].trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn form_4797_part_label(acct: Option<&BooksAccount>, code: &str, hint: Option<&str>) -> String {
+    if let Some(h) = hint {
+        let lower = h.to_ascii_lowercase();
+        if lower.contains("part iii") || lower.contains("1245") {
+            return "Form 4797 Part III".to_string();
+        }
+        if lower.contains("part ii") {
+            return "Form 4797 Part II".to_string();
+        }
+        if lower.contains("part i") || lower.contains("1231") {
+            return "Form 4797 Part I".to_string();
+        }
+    }
+    if let Some(a) = acct {
+        match a.role {
+            AccountRole::Form4797Sec1245 => return "Form 4797 Part III".to_string(),
+            AccountRole::Form4797Sec1231 => return "Form 4797 Part I".to_string(),
+            _ => {}
+        }
+    }
+    if code == small_biz_accounts::FORM_4797_SEC_1245_RECAPTURE {
+        "Form 4797 Part III".to_string()
+    } else if code == "6590" {
+        "Form 4797 Part I / Part II".to_string()
+    } else {
+        "Form 4797 Part I".to_string()
+    }
+}
+
+/// Extracts all Form 4797 disposition lines from an [`IncomeStatement`].
+pub fn extract_form_4797_dispositions(
+    is: &IncomeStatement,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    coa: &bomcad_finance::ChartOfAccounts,
+    is_ag_farm: bool,
+) -> (Vec<Form4797DispositionLine>, Decimal) {
+    let ccy = is.functional_currency;
+    let mut rows = Vec::new();
+    let mut net_total = Decimal::ZERO;
+    for (code, amt) in &is.account_balances {
+        if amt.is_zero() {
+            continue;
+        }
+        let acct = catalog.get(code);
+        let hint = acct
+            .and_then(|a| a.tax_line_hint.as_deref())
+            .or_else(|| is_ag_farm.then(|| ag_farm_schedule_f_line_hint(code.as_str())).flatten());
+        if !is_form_4797_account(acct, code.as_str(), hint, is_ag_farm) {
+            continue;
+        }
+        let acct_type = acct
+            .map(|a| a.account_type)
+            .unwrap_or_else(|| coa.classify(code));
+        // On IncomeStatement, revenue balances are positive credits and expense balances are positive debits.
+        let signed = match acct_type {
+            AccountType::Revenue => *amt,
+            AccountType::Expense => -*amt,
+            _ => *amt,
+        };
+        let norm = norm_zero(signed, ccy);
+        net_total += norm;
+        let part = form_4797_part_label(acct, code.as_str(), hint);
+        rows.push(Form4797DispositionLine {
+            account_code: code.clone(),
+            account_name: acct
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| code.as_str().to_string()),
+            tax_line_hint: hint.unwrap_or(&part).to_string(),
+            form_part: part,
+            net_amount: norm,
+        });
+    }
+    (rows, norm_zero(net_total, ccy))
+}
+
+/// Builds an on-screen IRS Schedule F (Form 1040) report from an already-computed [`IncomeStatement`].
+pub fn build_schedule_f_report_from_is(
+    is: &IncomeStatement,
+    basis: AccountingBasis,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    coa: &bomcad_finance::ChartOfAccounts,
+) -> ScheduleFReport {
+    let ccy = is.functional_currency;
+    const PART_I_SPECS: &[(&str, &str, &str)] = &[
+        ("1a", "Sales of livestock and other resale items", "Schedule F Line 1a"),
+        ("1b", "Cost or other basis of livestock or other items reported on line 1a", "Schedule F Line 1b"),
+        ("2", "Sales of livestock, produce, grains, and other products you raised", "Schedule F Line 2"),
+        ("3a", "Cooperative distributions (Form(s) 1099-PATR)", "Schedule F Line 3a"),
+        ("4a", "Agricultural program payments (USDA / ARC / PLC)", "Schedule F Line 4a"),
+        ("5a", "Commodity Credit Corporation (CCC) loans reported under election", "Schedule F Line 5a"),
+        ("6a", "Crop insurance proceeds and federal crop disaster payments", "Schedule F Line 6a"),
+        ("7", "Custom hire (machine work) income", "Schedule F Line 7"),
+        ("8", "Other farm income", "Schedule F Line 8"),
+    ];
+    const PART_II_SPECS: &[(&str, &str, &str)] = &[
+        ("10", "Car and truck expenses", "Schedule F Line 10"),
+        ("11", "Chemicals", "Schedule F Line 11"),
+        ("12", "Conservation expenses", "Schedule F Line 12"),
+        ("13", "Custom hire (machine work)", "Schedule F Line 13"),
+        ("14", "Depreciation and section 179 expense", "Schedule F Line 14"),
+        ("15", "Employee benefit programs", "Schedule F Line 15"),
+        ("16", "Feed", "Schedule F Line 16"),
+        ("17", "Fertilizers and lime", "Schedule F Line 17"),
+        ("18", "Freight and trucking", "Schedule F Line 18"),
+        ("19", "Gasoline, fuel, and oil", "Schedule F Line 19"),
+        ("20", "Insurance (other than health)", "Schedule F Line 20"),
+        ("21a", "Interest — Mortgage (paid to banks, etc.)", "Schedule F Line 21a"),
+        ("21b", "Interest — Other (operating LOC & machinery loans)", "Schedule F Line 21b"),
+        ("22", "Labor hired", "Schedule F Line 22"),
+        ("23", "Pension and profit-sharing plans", "Schedule F Line 23"),
+        ("24a", "Rent or lease — Vehicles, machinery, and equipment", "Schedule F Line 24a"),
+        ("24b", "Rent or lease — Other (land, animals, etc.)", "Schedule F Line 24b"),
+        ("25", "Repairs and maintenance", "Schedule F Line 25"),
+        ("26", "Seeds and plants", "Schedule F Line 26"),
+        ("27", "Storage and warehousing", "Schedule F Line 27"),
+        ("28", "Supplies", "Schedule F Line 28"),
+        ("29", "Taxes", "Schedule F Line 29"),
+        ("30", "Utilities", "Schedule F Line 30"),
+        ("31", "Veterinary, breeding, and medicine", "Schedule F Line 31"),
+        ("32", "Other farm expenses", "Schedule F Line 32"),
+    ];
+
+    let mut buckets: BTreeMap<String, Vec<ScheduleFAccountDetail>> = BTreeMap::new();
+    let (form_4797_part_i_iii, form_4797_net_total) =
+        extract_form_4797_dispositions(is, catalog, coa, true);
+
+    for (code, amt) in &is.account_balances {
+        if amt.is_zero() {
+            continue;
+        }
+        let acct = catalog.get(code);
+        let ssot_hint = ag_farm_schedule_f_line_hint(code.as_str());
+        let live_hint = acct.and_then(|a| a.tax_line_hint.as_deref());
+        let effective_hint = live_hint.or(ssot_hint);
+        if is_form_4797_account(acct, code.as_str(), effective_hint, true) {
+            continue;
+        }
+        let acct_type = acct
+            .map(|a| a.account_type)
+            .unwrap_or_else(|| coa.classify(code));
+        let line_key = effective_hint
+            .and_then(extract_schedule_f_line_key)
+            .or_else(|| ssot_hint.and_then(extract_schedule_f_line_key))
+            .unwrap_or_else(|| match acct.map(|a| a.role) {
+                Some(AccountRole::PatronageIncome) => "3a".to_string(),
+                Some(AccountRole::Cogs) => "1b".to_string(),
+                Some(AccountRole::Depreciation) => "14".to_string(),
+                Some(AccountRole::Fuel) => "19".to_string(),
+                Some(AccountRole::MortgageInterest) => "21a".to_string(),
+                Some(AccountRole::LoanInterest) => "21b".to_string(),
+                Some(AccountRole::Payroll) => "22".to_string(),
+                _ if acct_type == AccountType::Revenue => "8".to_string(),
+                _ => "32".to_string(),
+            });
+
+        // Normalize bare numeric aliases like "1" -> "1a", "3" -> "3a", "4" -> "4a", "5" -> "5a", "6" -> "6a", "21" -> "21b", "24" -> "24b"
+        let normalized_key = match line_key.as_str() {
+            "1" => if acct_type == AccountType::Expense { "1b" } else { "1a" },
+            "3" | "3b" => "3a",
+            "4" | "4b" => "4a",
+            "5" | "5b" | "5c" => "5a",
+            "6" | "6b" | "6d" => "6a",
+            "21" => "21b",
+            "24" => "24b",
+            other if PART_I_SPECS.iter().any(|(k, _, _)| *k == other)
+                || PART_II_SPECS.iter().any(|(k, _, _)| *k == other) =>
+            {
+                other
+            }
+            _ => if acct_type == AccountType::Revenue { "8" } else { "32" },
+        };
+
+        buckets
+            .entry(normalized_key.to_string())
+            .or_default()
+            .push(ScheduleFAccountDetail {
+                account_code: code.clone(),
+                account_name: acct
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| code.as_str().to_string()),
+                amount: norm_zero(*amt, ccy),
+            });
+    }
+
+    let mut part_i_income = Vec::new();
+    let mut line_1a_amt = Decimal::ZERO;
+    let mut line_1b_amt = Decimal::ZERO;
+    let mut gross_income = Decimal::ZERO;
+
+    for &(key, label, irs_ref) in PART_I_SPECS {
+        let accounts_list = buckets.remove(key).unwrap_or_default();
+        let sum: Decimal = norm_zero(accounts_list.iter().map(|a| a.amount).sum(), ccy);
+        if key == "1a" {
+            line_1a_amt = sum;
+        } else if key == "1b" {
+            line_1b_amt = sum;
+        } else {
+            gross_income += sum;
+        }
+        part_i_income.push(ScheduleFLineItem {
+            line: key.to_string(),
+            label: label.to_string(),
+            irs_reference: irs_ref.to_string(),
+            amount: sum,
+            accounts: accounts_list,
+        });
+        if key == "1b" {
+            let line_1c = norm_zero(line_1a_amt - line_1b_amt, ccy);
+            gross_income += line_1c;
+            part_i_income.push(ScheduleFLineItem {
+                line: "1c".to_string(),
+                label: "Subtract line 1b from line 1a (net resale livestock)".to_string(),
+                irs_reference: "Schedule F Line 1c".to_string(),
+                amount: line_1c,
+                accounts: Vec::new(),
+            });
+        }
+    }
+    let gross_farm_income_line_9 = norm_zero(gross_income, ccy);
+
+    let mut part_ii_expenses = Vec::new();
+    let mut total_expenses = Decimal::ZERO;
+    for &(key, label, irs_ref) in PART_II_SPECS {
+        let accounts_list = buckets.remove(key).unwrap_or_default();
+        let sum: Decimal = norm_zero(accounts_list.iter().map(|a| a.amount).sum(), ccy);
+        total_expenses += sum;
+        part_ii_expenses.push(ScheduleFLineItem {
+            line: key.to_string(),
+            label: label.to_string(),
+            irs_reference: irs_ref.to_string(),
+            amount: sum,
+            accounts: accounts_list,
+        });
+    }
+    let total_farm_expenses_line_33 = norm_zero(total_expenses, ccy);
+    let net_farm_profit_line_34 =
+        norm_zero(gross_farm_income_line_9 - total_farm_expenses_line_33, ccy);
+    let total_comprehensive_net_income =
+        norm_zero(net_farm_profit_line_34 + form_4797_net_total, ccy);
+
+    ScheduleFReport {
+        company: is.company.to_string(),
+        from: is.from,
+        to: is.to,
+        basis,
+        currency: ccy,
+        part_i_income,
+        gross_farm_income_line_9,
+        part_ii_expenses,
+        total_farm_expenses_line_33,
+        net_farm_profit_line_34,
+        form_4797_part_i_iii,
+        form_4797_net_total,
+        total_comprehensive_net_income,
+    }
+}
+
+/// Computes an on-screen IRS Schedule F (Form 1040) report for `[from, to]` under `basis`.
+pub fn build_schedule_f_report(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+    basis: AccountingBasis,
+) -> ErpResult<ScheduleFReport> {
+    if to < from {
+        return Err(ErpError::Validation(format!(
+            "Schedule F end date {to} precedes start date {from}"
+        )));
+    }
+    let engine = build_finance_engine(ws)?;
+    let catalog = load_accounts_catalog(ws)?;
+    let is = match basis {
+        AccountingBasis::Accrual => engine.income_statement(ws.store(), ws.company(), from, to)?,
+        AccountingBasis::Cash => compute_cash_basis_income_statement(ws, from, to)?,
+    };
+    Ok(build_schedule_f_report_from_is(
+        &is,
+        basis,
+        &catalog,
+        engine.coa(),
+    ))
+}
+
 /// Computes complete financial statements (Trial Balance, true Accrual OR Cash-Basis P&L, Balance
-/// Sheet, Multi-Bank Cash Flow, and Cash-Basis summary) live from `bomcad-finance`.
+/// Sheet, Multi-Bank Cash Flow, Cash-Basis summary, and Schedule F on `ag_farm`) live from
+/// `bomcad-finance`.
 pub fn financial_statements(
     ws: &BooksWorkspace,
     from: NaiveDate,
@@ -619,10 +1272,18 @@ pub fn financial_statements(
         )));
     }
     let engine = build_finance_engine(ws)?;
+    let catalog = load_accounts_catalog(ws)?;
+    let is_ag_farm = is_ag_farm_workspace(ws, &catalog);
     let tb = engine.trial_balance(ws.store(), ws.company(), to)?;
     let accrual_is = engine.income_statement(ws.store(), ws.company(), from, to)?;
     let cash_is = compute_cash_basis_income_statement(ws, from, to)?;
-    let bs = engine.balance_sheet(ws.store(), ws.company(), to)?;
+    let mut bs = engine.balance_sheet(ws.store(), ws.company(), to)?;
+    if is_ag_farm {
+        let tips_code = AccountCode::from(accounts::CREW_TIPS_PAYABLE);
+        if bs.liabilities.get(&tips_code).is_some_and(Decimal::is_zero) {
+            bs.liabilities.remove(&tips_code);
+        }
+    }
     let cf = compute_multi_bank_cash_flow(ws, from, to)?;
 
     let cash_expenses = cash_is.total_cogs
@@ -635,7 +1296,7 @@ pub fn financial_statements(
         cash_receipts_revenue: cash_is.total_revenue,
         cash_disbursements_expense: cash_expenses,
         net_cash_income: cash_is.net_income,
-        note: "IRS Cash-Basis P&L: revenue on cash/bank/card/processor/Undeposited Funds settlement (with grain settlement gross-up), expenses on payment or credit-card charge date (Rev. Rul. 78-38), non-cash depreciation (6520) preserved, and financing/investing/tax/equity transfers excluded.".to_string(),
+        note: "IRS Cash-Basis P&L: revenue on cash/bank/card/processor/Undeposited Funds settlement (with grain settlement gross-up), expenses on payment, credit-card, or operating LOC draw date (Rev. Rul. 78-38), non-cash depreciation preserved, and financing/investing/tax/equity transfers excluded.".to_string(),
     };
 
     let is = match basis {
@@ -643,24 +1304,113 @@ pub fn financial_statements(
         AccountingBasis::Cash => cash_is,
     };
 
-    let ledger_imbalance = (tb.total_debits - tb.total_credits).abs();
-    let processor_fees = is
-        .account_balances
-        .get(&AccountCode::from(small_biz_accounts::PROCESSOR_FEES))
-        .copied()
-        .unwrap_or(Decimal::ZERO);
-    let bank_fees = is
-        .account_balances
-        .get(&AccountCode::from(small_biz_accounts::BANK_FEES))
-        .copied()
-        .unwrap_or(Decimal::ZERO);
+    let ccy = ws.currency();
+    let ledger_imbalance = norm_zero((tb.total_debits - tb.total_credits).abs(), ccy);
 
-    let checking_balance = tb.account_debit_minus_credit(small_biz_accounts::CHECKING);
-    let card_balance = -tb.account_debit_minus_credit(small_biz_accounts::CREDIT_CARD);
-    let processor_balance = tb.account_debit_minus_credit(small_biz_accounts::PROCESSOR_CLEARING);
-    let receipt_clearing_balance = -tb.account_debit_minus_credit(accounts::GR_IR_CLEARING);
-    let tax_payable_balance = -tb.account_debit_minus_credit(accounts::TAX_PAYABLE);
-    let opening_equity_balance = -tb.account_debit_minus_credit(small_biz_accounts::OPENING_EQUITY);
+    // Semantic AccountRole-driven balance & expense aggregation — NEVER hardcode 6200/6210 on ag_farm
+    // (where 6200 is Farm & Crop Insurance and 6210 is Farm Mortgage Interest) or 1100 as the sole bank!
+    let mut processor_fees = Decimal::ZERO;
+    let mut bank_fees = Decimal::ZERO;
+    let mut depreciation_expense = Decimal::ZERO;
+    let mut fuel_expense = Decimal::ZERO;
+
+    for (code, amt) in &is.account_balances {
+        let acct = catalog.get(code);
+        let role = acct.map(|a| a.role).unwrap_or(AccountRole::Other);
+        let lower_name = acct
+            .map(|a| a.name.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if role == AccountRole::Depreciation || is_depreciation_expense_account(&catalog, code) {
+            depreciation_expense += *amt;
+        }
+        if role == AccountRole::Fuel {
+            fuel_expense += *amt;
+        }
+
+        let is_processor_fee_acct = lower_name.contains("processor fee")
+            || lower_name.contains("processing fee")
+            || lower_name.contains("merchant fee")
+            || (lower_name.contains("stripe") && lower_name.contains("fee"))
+            || (!is_ag_farm
+                && code.as_str() == small_biz_accounts::PROCESSOR_FEES
+                && !lower_name.contains("insurance"));
+        if is_processor_fee_acct {
+            processor_fees += *amt;
+        }
+
+        let is_bank_fee_acct = lower_name.contains("bank fee")
+            || lower_name.contains("bank & wire")
+            || lower_name.contains("wire fee")
+            || lower_name.contains("bank service")
+            || (!is_ag_farm
+                && code.as_str() == small_biz_accounts::BANK_FEES
+                && !lower_name.contains("interest")
+                && !lower_name.contains("mortgage"));
+        if is_bank_fee_acct {
+            bank_fees += *amt;
+        }
+    }
+
+    let sum_role_dr_minus_cr = |target: AccountRole, fallback: &str| -> Decimal {
+        let matching: Vec<&AccountCode> = catalog
+            .values()
+            .filter(|a| a.role == target)
+            .map(|a| &a.code)
+            .collect();
+        if matching.is_empty() {
+            tb.account_debit_minus_credit(fallback)
+        } else {
+            matching
+                .into_iter()
+                .map(|c| tb.account_debit_minus_credit(c.as_str()))
+                .sum()
+        }
+    };
+
+    let checking_balance = norm_zero(
+        sum_role_dr_minus_cr(AccountRole::Bank, small_biz_accounts::CHECKING),
+        ccy,
+    );
+    let card_balance = norm_zero(
+        -sum_role_dr_minus_cr(AccountRole::CreditCard, small_biz_accounts::CREDIT_CARD),
+        ccy,
+    );
+    let operating_loc_balance = norm_zero(
+        -sum_role_dr_minus_cr(AccountRole::OperatingLoc, accounts::OPERATING_LOC),
+        ccy,
+    );
+    let processor_balance = norm_zero(
+        sum_role_dr_minus_cr(
+            AccountRole::ProcessorClearing,
+            small_biz_accounts::PROCESSOR_CLEARING,
+        ),
+        ccy,
+    );
+    let receipt_clearing_balance = norm_zero(
+        -sum_role_dr_minus_cr(AccountRole::ReceiptClearing, accounts::GR_IR_CLEARING),
+        ccy,
+    );
+    let tax_payable_balance = norm_zero(-tb.account_debit_minus_credit(accounts::TAX_PAYABLE), ccy);
+    let opening_equity_balance = norm_zero(
+        -tb.account_debit_minus_credit(small_biz_accounts::OPENING_EQUITY),
+        ccy,
+    );
+
+    let (form_4797_dispositions, form_4797_net_total) =
+        extract_form_4797_dispositions(&is, &catalog, engine.coa(), is_ag_farm);
+    let schedule_f = if is_ag_farm {
+        Some(build_schedule_f_report_from_is(
+            &is,
+            basis,
+            &catalog,
+            engine.coa(),
+        ))
+    } else {
+        None
+    };
+    let balance_sheet_classification =
+        Some(build_classified_balance_sheet(&bs, &catalog, is_ag_farm));
 
     Ok(BooksFinancialStatements {
         from,
@@ -672,14 +1422,21 @@ pub fn financial_statements(
         cash_flow: cf,
         cash_basis_summary,
         ledger_imbalance,
-        processor_fees,
-        bank_fees,
+        processor_fees: norm_zero(processor_fees, ccy),
+        bank_fees: norm_zero(bank_fees, ccy),
         checking_balance,
         card_balance,
         processor_balance,
         receipt_clearing_balance,
         tax_payable_balance,
         opening_equity_balance,
+        operating_loc_balance,
+        depreciation_expense: norm_zero(depreciation_expense, ccy),
+        fuel_expense: norm_zero(fuel_expense, ccy),
+        form_4797_dispositions,
+        form_4797_net_total,
+        schedule_f,
+        balance_sheet_classification,
     })
 }
 
@@ -1087,7 +1844,7 @@ pub(crate) fn collect_cash_basis_pnl_lines(
     }
 
     // Constructive-receipt / constructive-payment settlement accounts (Bank, Undeposited Funds
-    // 1120, Processor Clearing 1150, Credit Cards 2050 per IRS Rev. Rul. 78-38).
+    // 1120, Processor Clearing 1150, Credit Cards 2050, Operating LOC 2510 per IRS Rev. Rul. 78-38).
     let is_settlement_acct = |code: &AccountCode| -> bool {
         matches!(
             code.as_str(),
@@ -1095,6 +1852,7 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                 | accounts::UNDEPOSITED_FUNDS
                 | accounts::PROCESSOR_CLEARING
                 | accounts::CREDIT_CARD
+                | accounts::OPERATING_LOC
         ) || catalog.get(code).is_some_and(|a| a.role.is_settlement_like())
     };
 
@@ -4547,5 +5305,178 @@ mod tests {
         .unwrap();
         assert!(lock_again.locked_periods.is_empty());
         assert_eq!(lock_again.already_closed_periods.len(), 12);
+    }
+
+    #[test]
+    fn ag_farm_schedule_f_separates_form_4797_classifies_loc_current_and_uses_role_aggregation() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FARM-RPT");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner().require_confirmed(&company, "test").unwrap();
+        let ccy = ws.currency();
+        let d26 = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+
+        // 1. Opening checking ($50k) + Farm Savings ($15k) + Machinery Term Loan ($40k) + Farmland Mortgage ($200k)
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "OPEN-FARM-RPT".into(),
+                    company: company.clone(),
+                    posting_date: d26(1, 1),
+                    document_date: d26(1, 1),
+                    period: FiscalPeriod::from_date(d26(1, 1)),
+                    reference: "OPEN:FARM".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("50000.00"), ccy, "Opening checking"),
+                        JournalLine::debit("1110", dec("15000.00"), ccy, "Opening farm savings"),
+                        JournalLine::debit("1500", dec("240000.00"), ccy, "Machinery & land"),
+                        JournalLine::credit("2520", dec("40000.00"), ccy, "Machinery term loan"),
+                        JournalLine::credit("2530", dec("200000.00"), ccy, "Farmland mortgage"),
+                        JournalLine::credit("3000", dec("65000.00"), ccy, "Owner capital"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // 2. Grain sale ($80k -> Schedule F Line 2) + Breeding livestock sale ($12k -> Form 4797 Part I, NOT SE-taxable)
+        //    + Sec 1245 equipment recapture ($3k -> Form 4797 Part III)
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "FARM-REV-1".into(),
+                    company: company.clone(),
+                    posting_date: d26(3, 15),
+                    document_date: d26(3, 15),
+                    period: FiscalPeriod::from_date(d26(3, 15)),
+                    reference: "GRAIN-SALE".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("95000.00"), ccy, "Deposits"),
+                        JournalLine::credit("4120", dec("80000.00"), ccy, "Corn harvest"),
+                        JournalLine::credit("4900", dec("12000.00"), ccy, "Culled breeding cows"),
+                        JournalLine::credit("4920", dec("3000.00"), ccy, "Sec 1245 recapture"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // 3. Farm & Crop Insurance (6200 = $4,500 -> Line 20) + Mortgage Interest (6210 = $6,200 -> Line 21a)
+        //    + Fuel (6190 = $3,100 -> Line 19) paid from checking
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "FARM-EXP-1".into(),
+                    company: company.clone(),
+                    posting_date: d26(4, 10),
+                    document_date: d26(4, 10),
+                    period: FiscalPeriod::from_date(d26(4, 10)),
+                    reference: "FARM-EXP".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6200", dec("4500.00"), ccy, "Crop insurance"),
+                        JournalLine::debit("6210", dec("6200.00"), ccy, "Mortgage interest"),
+                        JournalLine::debit("6190", dec("3100.00"), ccy, "Off-road diesel"),
+                        JournalLine::credit("1100", dec("13800.00"), ccy, "Farm checking"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // 4. Seeds purchased directly on Farm Credit Operating LOC (2510 = $10,000 -> MUST count on Cash P&L & Current Liability!)
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "FARM-LOC-SEED".into(),
+                    company: company.clone(),
+                    posting_date: d26(5, 1),
+                    document_date: d26(5, 1),
+                    period: FiscalPeriod::from_date(d26(5, 1)),
+                    reference: "LOC-SEED".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6260", dec("10000.00"), ccy, "Hybrid seed corn"),
+                        JournalLine::credit("2510", dec("10000.00"), ccy, "Operating LOC draw"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        let stmts = financial_statements(&ws, d26(1, 1), d26(12, 31), AccountingBasis::Cash).unwrap();
+
+        // Role-based aggregation: 6200 Insurance & 6210 Mortgage Interest MUST NOT bleed into processor_fees/bank_fees!
+        assert_eq!(stmts.processor_fees, dec("0.00"));
+        assert_eq!(stmts.bank_fees, dec("0.00"));
+        assert_eq!(stmts.fuel_expense, dec("3100.00"));
+        assert_eq!(stmts.operating_loc_balance, dec("10000.00"));
+        // Bank balance sums BOTH 1100 ($50k + $95k - $13.8k = $131.2k) AND 1110 Farm Savings ($15k) = $146.2k!
+        assert_eq!(stmts.checking_balance, dec("146200.00"));
+
+        // Schedule F report separates Form 4797 from SE-taxable farm profit & ties to comprehensive net income!
+        let sf = stmts.schedule_f.as_ref().expect("ag_farm populates schedule_f");
+        assert_eq!(sf.gross_farm_income_line_9, dec("80000.00"));
+        // Expenses = 4,500 (Line 20) + 6,200 (Line 21a) + 3,100 (Line 19) + 10,000 (Line 26 via Operating LOC!) = 23,800
+        assert_eq!(sf.total_farm_expenses_line_33, dec("23800.00"));
+        assert_eq!(sf.net_farm_profit_line_34, dec("56200.00"));
+        assert_eq!(sf.form_4797_net_total, dec("15000.00"));
+        assert_eq!(sf.total_comprehensive_net_income, dec("71200.00"));
+        assert_eq!(sf.total_comprehensive_net_income, stmts.income_statement.net_income);
+        assert_eq!(
+            sf.part_ii_expenses.iter().find(|l| l.line == "20").unwrap().amount,
+            dec("4500.00")
+        );
+        assert_eq!(
+            sf.part_ii_expenses.iter().find(|l| l.line == "21a").unwrap().amount,
+            dec("6200.00")
+        );
+        assert_eq!(
+            sf.part_ii_expenses.iter().find(|l| l.line == "26").unwrap().amount,
+            dec("10000.00")
+        );
+
+        // Balance Sheet Current vs Long-Term classification: 2510 LOC = current; 2520/2530 = long_term; NO 2250!
+        let bs_cls = stmts.balance_sheet_classification.as_ref().unwrap();
+        assert!(bs_cls.current_liabilities.iter().any(|l| l.account_code.as_str() == "2510" && l.classification == "current"));
+        assert!(bs_cls.long_term_liabilities.iter().any(|l| l.account_code.as_str() == "2520" && l.classification == "long_term"));
+        assert!(bs_cls.long_term_liabilities.iter().any(|l| l.account_code.as_str() == "2530" && l.classification == "long_term"));
+        assert!(!bs_cls.current_liabilities.iter().any(|l| l.account_code.as_str() == "2250"));
+        assert_eq!(bs_cls.total_current_liabilities, dec("10000.00"));
+        assert_eq!(bs_cls.total_long_term_liabilities, dec("240000.00"));
     }
 }

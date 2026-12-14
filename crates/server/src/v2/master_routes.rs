@@ -16,14 +16,15 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, header};
 use bomcad_auth::AuthenticatedPrincipal;
-use bomcad_erp_core::{CompanyCode, Permission};
+use bomcad_erp_core::{Authorizer, CompanyCode, Permission};
 use bomcad_master::{
     BankConnectionRecord, BomRecord, BusinessProfile, CompanyRecord, CustomerRecord, EntityKind,
     FixedAssetRecord, ItemRecord, ListPage, ListQuery, LoanRecord, MasterEntity, MasterStore,
-    PlannedOrderRecord, PlantRecord, PurchaseOrderRecord, PurchaseRequisitionRecord,
-    QuoteEstimateRecord, RecurringScheduleRecord, RoutingRecord, SalesOrderRecord,
-    SalesOrderStatus, ServiceItemRecord, StoredEntity, TaxProfileRecord, UpsertAccountInput,
-    VendorRecord, WarehouseBinRecord, WorkCenterRecord, WorkOrderRecord, WorkOrderStatus,
+    PlannedOrderRecord, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    PurchaseRequisitionRecord, QuoteEstimateRecord, RecurringScheduleRecord, RoutingRecord,
+    SalesOrderRecord, SalesOrderStatus, ServiceItemRecord, StoredEntity, TaxProfileRecord,
+    UpsertAccountInput, VendorRecord, WarehouseBinRecord, WorkCenterRecord, WorkOrderRecord,
+    WorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
@@ -160,70 +161,244 @@ struct NextSequenceRequest {
     year: Option<i32>,
 }
 
-fn require_master_write_role(principal: &AuthenticatedPrincipal) -> Result<(), ApiV2Err> {
-    if principal.is_agent {
-        return Err(ApiV2Err::forbidden(
-            "agent tokens are strictly read-only on master data mutations",
-        ));
-    }
-    if !principal.actor.has_permission(Permission::ManageMasterData) {
-        return Err(ApiV2Err::forbidden(
-            "insufficient permission: manage_master_data",
-        ));
-    }
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MasterWriteAction {
+    Create,
+    Update,
+    Archive,
+    Restore,
 }
 
-fn is_sales_writable_master_kind(kind: EntityKind) -> bool {
-    matches!(
-        kind,
-        EntityKind::SalesOrder | EntityKind::Customer | EntityKind::QuoteEstimate
-    )
-}
+const FINANCE_MASTER_PERMS: &[Permission] = &[
+    Permission::ManageFinanceMaster,
+    Permission::PostJournal,
+    Permission::ManageMasterData,
+];
 
-fn require_master_write_role_for_kind(
-    principal: &AuthenticatedPrincipal,
+fn permissions_for_master_kind(
     kind: EntityKind,
+    action: MasterWriteAction,
+) -> &'static [Permission] {
+    match kind {
+        // Engineering master: Parts/Items, BOMs, Routings.
+        // Planners (`EditPlanningParams`) may also update MM02 MRP 1–4 fields on Items.
+        EntityKind::Item => match action {
+            MasterWriteAction::Update => &[
+                Permission::EditEngineeringMaster,
+                Permission::EditPlanningParams,
+                Permission::ManageMasterData,
+            ],
+            MasterWriteAction::Create
+            | MasterWriteAction::Archive
+            | MasterWriteAction::Restore => &[
+                Permission::EditEngineeringMaster,
+                Permission::ManageMasterData,
+            ],
+        },
+        EntityKind::Bom | EntityKind::Routing => &[
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        // Planning & production master
+        EntityKind::WorkCenter => &[
+            Permission::EditPlanningParams,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::PurchaseRequisition => &[
+            Permission::EditPlanningParams,
+            Permission::ManageProcurementMaster,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::WorkOrder => &[
+            Permission::EditPlanningParams,
+            Permission::ReleaseProduction,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::PlannedOrder => &[
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+        // Warehouse master
+        EntityKind::WarehouseBin => &[
+            Permission::PostStock,
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+        // Procurement master
+        EntityKind::Vendor => &[
+            Permission::ManageProcurementMaster,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::PurchaseOrder => match action {
+            MasterWriteAction::Create | MasterWriteAction::Update => &[
+                Permission::ManageProcurementMaster,
+                Permission::ApprovePo,
+                Permission::EditPlanningParams,
+                Permission::ManageMasterData,
+            ],
+            MasterWriteAction::Archive | MasterWriteAction::Restore => &[
+                Permission::ManageProcurementMaster,
+                Permission::ApprovePo,
+                Permission::ManageMasterData,
+            ],
+        },
+        // Sales & commercial master
+        EntityKind::Customer | EntityKind::QuoteEstimate | EntityKind::SalesOrder => &[
+            Permission::WriteSales,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::ServiceItem => &[
+            Permission::EditEngineeringMaster,
+            Permission::WriteSales,
+            Permission::ManageProcurementMaster,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        // Finance & organizational master
+        EntityKind::Company
+        | EntityKind::Plant
+        | EntityKind::FixedAsset
+        | EntityKind::Loan
+        | EntityKind::TaxProfile
+        | EntityKind::RecurringSchedule
+        | EntityKind::BankConnection => FINANCE_MASTER_PERMS,
+    }
+}
+
+fn permissions_for_sequence_prefix(prefix: &str) -> &'static [Permission] {
+    match prefix.trim().to_ascii_uppercase().as_str() {
+        // Sales & commercial document numbers
+        "SO" | "QT" | "QTE" | "QUOTE" | "EST" | "CUST" | "CUS" | "INV" | "CR" | "CN" | "RMA" => &[
+            Permission::WriteSales,
+            Permission::PostInvoice,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        // Procurement document numbers
+        "PO" | "PR" | "REQ" | "VEND" | "VEN" | "RFQ" => &[
+            Permission::ManageProcurementMaster,
+            Permission::ApprovePo,
+            Permission::EditPlanningParams,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        // Engineering & PLM document numbers
+        "ITEM" | "PART" | "PN" | "SKU" | "BOM" | "RTG" | "ROUT" | "ECO" | "ECN" | "DWG" => &[
+            Permission::EditEngineeringMaster,
+            Permission::ApproveEco,
+            Permission::ManageMasterData,
+        ],
+        // Planning & production document numbers
+        "WO" | "PLO" | "PO-PLAN" | "WC" | "MO" | "JOB" => &[
+            Permission::EditPlanningParams,
+            Permission::ReleaseProduction,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        // Warehouse & inventory document numbers
+        "GR" | "GI" | "SHP" | "SHIP" | "DEL" | "BIN" | "LOT" | "SER" | "PICK" | "WAVE" | "REM" => &[
+            Permission::PostStock,
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+        // Quality management document numbers
+        "NCR" | "CAPA" | "INSP" | "FAI" | "COC" | "GAUGE" | "CAL" | "QPLAN" => &[
+            Permission::ManageQuality,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        // Finance & accounting document numbers
+        "JE" | "JRN" | "BILL" | "CHK" | "PAY" | "PMT" | "FA" | "ASSET" | "LOAN" | "TAX" => {
+            FINANCE_MASTER_PERMS
+        }
+        // Custom prefixes require any human domain master write permission (never Agent/Auditor)
+        _ => &[
+            Permission::ManageMasterData,
+            Permission::ManageFinanceMaster,
+            Permission::EditEngineeringMaster,
+            Permission::EditPlanningParams,
+            Permission::ManageProcurementMaster,
+            Permission::WriteSales,
+            Permission::ManageQuality,
+        ],
+    }
+}
+
+fn require_human_with_any_permission(
+    principal: &AuthenticatedPrincipal,
+    perms: &[Permission],
 ) -> Result<(), ApiV2Err> {
     if principal.is_agent {
         return Err(ApiV2Err::forbidden(
             "agent tokens are strictly read-only on master data mutations",
         ));
     }
-    if is_sales_writable_master_kind(kind) {
-        if principal.actor.has_permission(Permission::ManageMasterData)
-            || principal.actor.has_permission(Permission::WriteSales)
-        {
-            return Ok(());
-        }
-        return Err(ApiV2Err::forbidden(
-            "insufficient permission: write_sales or manage_master_data",
-        ));
+    if perms.iter().any(|p| principal.actor.has_permission(*p)) {
+        return Ok(());
     }
-    require_master_write_role(principal)
+    let joined = perms
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Err(ApiV2Err::forbidden(format!(
+        "insufficient permission: {joined}"
+    )))
+}
+
+fn authorize_any_for_company(
+    principal: &AuthenticatedPrincipal,
+    company: &CompanyCode,
+    perms: &[Permission],
+) -> bomcad_erp_core::ErpResult<()> {
+    if principal.is_agent {
+        let joined = perms
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+        return Err(bomcad_erp_core::ErpError::Unauthorized {
+            actor: principal.actor.id.clone(),
+            permission: joined,
+            company: company.to_string(),
+        });
+    }
+    Authorizer::check_any(&principal.actor, perms, company, None)
+}
+
+fn require_master_write_role_for_kind(
+    principal: &AuthenticatedPrincipal,
+    kind: EntityKind,
+    action: MasterWriteAction,
+) -> Result<(), ApiV2Err> {
+    require_human_with_any_permission(principal, permissions_for_master_kind(kind, action))
 }
 
 fn authorize_master_write_erp(
     principal: &AuthenticatedPrincipal,
     company: &CompanyCode,
     kind: EntityKind,
+    action: MasterWriteAction,
 ) -> bomcad_erp_core::ErpResult<()> {
-    if is_sales_writable_master_kind(kind) {
-        if principal
-            .authorize(company, Permission::ManageMasterData)
-            .is_ok()
-            || principal.authorize(company, Permission::WriteSales).is_ok()
-        {
-            return Ok(());
-        }
-        return principal.authorize(company, Permission::WriteSales);
-    }
-    principal.authorize(company, Permission::ManageMasterData)
+    authorize_any_for_company(principal, company, permissions_for_master_kind(kind, action))
 }
 
 fn has_finance_or_admin_control(principal: &AuthenticatedPrincipal) -> bool {
-    principal.actor.has_permission(Permission::PostJournal)
-        || principal.actor.has_permission(Permission::Admin)
+    !principal.is_agent
+        && (principal.actor.has_permission(Permission::PostJournal)
+            || principal.actor.has_permission(Permission::ManageFinanceMaster)
+            || principal.actor.has_permission(Permission::Admin))
+}
+
+fn has_procurement_po_issue_control(principal: &AuthenticatedPrincipal) -> bool {
+    !principal.is_agent
+        && (principal.actor.has_permission(Permission::ApprovePo)
+            || principal.actor.has_permission(Permission::ManageProcurementMaster)
+            || principal.actor.has_permission(Permission::ManageMasterData))
 }
 
 fn norm_opt_control(v: &Option<String>) -> Option<&str> {
@@ -266,6 +441,13 @@ fn validate_master_create_governance(
         }
         EntityKind::PurchaseOrder => {
             if let Ok(po) = serde_json::from_value::<PurchaseOrderRecord>(payload.clone()) {
+                if !has_procurement_po_issue_control(principal)
+                    && po.status != PurchaseOrderStatus::Draft
+                {
+                    return Err(ApiV2Err::forbidden(
+                        "Buyer approval is required to issue a purchase order; planners may only create draft purchase orders.",
+                    ));
+                }
                 for line in &po.lines {
                     if !is_non_stock_po_category(&line.item_category) {
                         crate::v2::ops_routes::check_item_mmsta_block_db(
@@ -300,11 +482,8 @@ fn validate_master_update_governance(
     path_id: &str,
     payload: &Value,
 ) -> Result<(), ApiV2Err> {
-    if has_finance_or_admin_control(principal) {
-        return Ok(());
-    }
     match kind {
-        EntityKind::Customer => {
+        EntityKind::Customer if !has_finance_or_admin_control(principal) => {
             if let Ok(incoming) = serde_json::from_value::<CustomerRecord>(payload.clone())
                 && let Some(existing) = db
                     .with_reader(|conn| MasterStore::get::<CustomerRecord>(conn, path_id))
@@ -324,7 +503,7 @@ fn validate_master_update_governance(
                 }
             }
         }
-        EntityKind::SalesOrder => {
+        EntityKind::SalesOrder if !has_finance_or_admin_control(principal) => {
             if let Ok(incoming) = serde_json::from_value::<SalesOrderRecord>(payload.clone())
                 && let Some(existing) = db
                     .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, path_id))
@@ -340,6 +519,24 @@ fn validate_master_update_governance(
                 {
                     return Err(ApiV2Err::forbidden(
                         "Finance or Admin permission is required to modify sales order credit_status, delivery_block, or billing_block. Request a governed block release instead.",
+                    ));
+                }
+            }
+        }
+        EntityKind::PurchaseOrder if !has_procurement_po_issue_control(principal) => {
+            if let Ok(incoming) = serde_json::from_value::<PurchaseOrderRecord>(payload.clone()) {
+                if incoming.status != PurchaseOrderStatus::Draft {
+                    return Err(ApiV2Err::forbidden(
+                        "Buyer approval is required to issue a purchase order; planners may only edit draft purchase orders.",
+                    ));
+                }
+                if let Some(existing) = db
+                    .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, path_id))
+                    .map_err(map_erp_err_v2)?
+                    && existing.data.status != PurchaseOrderStatus::Draft
+                {
+                    return Err(ApiV2Err::forbidden(
+                        "Buyer approval is required to modify an issued or closed purchase order.",
                     ));
                 }
             }
@@ -433,7 +630,8 @@ fn create_typed<T: MasterEntity>(
     let entity: T = serde_json::from_value(payload)
         .map_err(|e| ApiV2Err::validation(format!("invalid {} payload: {e}", T::KIND)))?;
     let company = CompanyCode::new(entity.company_code());
-    authorize_master_write_erp(principal, &company, T::KIND).map_err(map_erp_err_v2)?;
+    authorize_master_write_erp(principal, &company, T::KIND, MasterWriteAction::Create)
+        .map_err(map_erp_err_v2)?;
 
     let stored: StoredEntity<T> = db
         .with_writer_tx(|tx| MasterStore::create(tx, &entity))
@@ -482,12 +680,23 @@ fn update_typed<T: MasterEntity>(
     }
 
     let incoming_company = CompanyCode::new(entity.company_code());
-    authorize_master_write_erp(principal, &incoming_company, T::KIND).map_err(map_erp_err_v2)?;
+    authorize_master_write_erp(
+        principal,
+        &incoming_company,
+        T::KIND,
+        MasterWriteAction::Update,
+    )
+    .map_err(map_erp_err_v2)?;
 
     let stored: StoredEntity<T> = db
         .with_writer_tx(|tx| {
             if let Some(existing) = MasterStore::get_raw(tx, T::KIND, path_id)? {
-                authorize_master_write_erp(principal, &existing.company, T::KIND)?;
+                authorize_master_write_erp(
+                    principal,
+                    &existing.company,
+                    T::KIND,
+                    MasterWriteAction::Update,
+                )?;
             }
             MasterStore::update(tx, &entity, expected_version)
         })
@@ -647,7 +856,7 @@ pub async fn create_master_entity(
     }
     let kind = parse_entity_slug(&kind_slug)
         .ok_or_else(|| ApiV2Err::not_found(format!("unknown master entity kind '{kind_slug}'")))?;
-    require_master_write_role_for_kind(&principal, kind)?;
+    require_master_write_role_for_kind(&principal, kind, MasterWriteAction::Create)?;
     let payload: Value = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -705,7 +914,7 @@ pub async fn update_master_entity(
     }
     let kind = parse_entity_slug(&kind_slug)
         .ok_or_else(|| ApiV2Err::not_found(format!("unknown master entity kind '{kind_slug}'")))?;
-    require_master_write_role_for_kind(&principal, kind)?;
+    require_master_write_role_for_kind(&principal, kind, MasterWriteAction::Update)?;
     let raw_body: Value = parse_json_body(&body)?;
     let (expected_version, payload) =
         extract_put_version_and_payload(&headers, &version_query, raw_body)?;
@@ -745,9 +954,14 @@ pub async fn archive_master_entity(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are strictly read-only on master data mutations",
+        ));
+    }
     let kind = parse_entity_slug(&kind_slug)
         .ok_or_else(|| ApiV2Err::not_found(format!("unknown master entity kind '{kind_slug}'")))?;
+    require_master_write_role_for_kind(&principal, kind, MasterWriteAction::Archive)?;
     let expected_version = extract_delete_version(&headers, &version_query, &body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -757,7 +971,12 @@ pub async fn archive_master_entity(
         .with_writer_tx(|tx| {
             let mut company_str = String::new();
             if let Some(existing) = MasterStore::get_raw(tx, kind, &id)? {
-                principal.authorize(&existing.company, Permission::ManageMasterData)?;
+                authorize_master_write_erp(
+                    &principal,
+                    &existing.company,
+                    kind,
+                    MasterWriteAction::Archive,
+                )?;
                 company_str = existing.company.as_str().to_string();
             }
             let ver = MasterStore::archive(tx, kind, &id, expected_version)?;
@@ -795,9 +1014,14 @@ pub async fn restore_master_entity(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are strictly read-only on master data mutations",
+        ));
+    }
     let kind = parse_entity_slug(&kind_slug)
         .ok_or_else(|| ApiV2Err::not_found(format!("unknown master entity kind '{kind_slug}'")))?;
+    require_master_write_role_for_kind(&principal, kind, MasterWriteAction::Restore)?;
     let supplied_version = extract_optional_version(&headers, &version_query, &body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -807,7 +1031,12 @@ pub async fn restore_master_entity(
         .with_writer_tx(|tx| {
             let existing = MasterStore::get_raw(tx, kind, &id)?
                 .ok_or_else(|| bomcad_erp_core::ErpError::NotFound(format!("{kind}:{id}")))?;
-            principal.authorize(&existing.company, Permission::ManageMasterData)?;
+            authorize_master_write_erp(
+                &principal,
+                &existing.company,
+                kind,
+                MasterWriteAction::Restore,
+            )?;
             let company_str = existing.company.as_str().to_string();
             let target_version = match supplied_version {
                 Some(v) => v,
@@ -858,26 +1087,30 @@ fn resolve_company_for_accounts(
     db: &TenantDb,
     principal: &AuthenticatedPrincipal,
     requested: Option<&str>,
-    permission: Permission,
+    perms: &[Permission],
 ) -> Result<Option<String>, ApiV2Err> {
+    let check = |co: &CompanyCode| -> bomcad_erp_core::ErpResult<()> {
+        if perms == [Permission::ReadAll] {
+            principal.authorize(co, Permission::ReadAll)
+        } else {
+            authorize_any_for_company(principal, co, perms)
+        }
+    };
+
     if let Some(co) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        principal
-            .authorize(&CompanyCode::new(co), permission)
-            .map_err(map_erp_err_v2)?;
+        check(&CompanyCode::new(co)).map_err(map_erp_err_v2)?;
         return Ok(Some(co.to_string()));
     }
 
     if principal.actor.allowed_companies.len() == 1 {
         let co = principal.actor.allowed_companies[0].clone();
-        principal
-            .authorize(&co, permission)
-            .map_err(map_erp_err_v2)?;
+        check(&co).map_err(map_erp_err_v2)?;
         return Ok(Some(co.as_str().to_string()));
     }
 
     if let Ok(known) = db.known_companies() {
         for co in known {
-            if principal.authorize(&co, permission).is_ok() {
+            if check(&co).is_ok() {
                 return Ok(Some(co.as_str().to_string()));
             }
         }
@@ -887,7 +1120,7 @@ fn resolve_company_for_accounts(
         .with_reader(|conn| MasterStore::list::<CompanyRecord>(conn, &ListQuery::default()))
         .map_err(map_erp_err_v2)?;
     for item in page.items {
-        if principal.authorize(&item.company, permission).is_ok() {
+        if check(&item.company).is_ok() {
             return Ok(Some(item.company.as_str().to_string()));
         }
     }
@@ -914,7 +1147,7 @@ pub async fn list_accounts(
         &db,
         &principal,
         params.company.as_deref(),
-        Permission::ReadAll,
+        &[Permission::ReadAll],
     )?
     else {
         return ok_v2(json!({
@@ -954,7 +1187,7 @@ pub async fn get_account(
         &db,
         &principal,
         params.company.as_deref(),
-        Permission::ReadAll,
+        &[Permission::ReadAll],
     )?
     .ok_or_else(|| ApiV2Err::validation("company query parameter is required"))?;
 
@@ -976,11 +1209,10 @@ pub async fn upsert_account(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    require_human_with_any_permission(&principal, FINANCE_MASTER_PERMS)?;
 
     let input: UpsertAccountInput = parse_json_body(&body)?;
-    principal
-        .authorize(&input.company, Permission::ManageMasterData)
+    authorize_any_for_company(&principal, &input.company, FINANCE_MASTER_PERMS)
         .map_err(map_erp_err_v2)?;
 
     let db = state
@@ -1012,7 +1244,7 @@ pub async fn put_account(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    require_human_with_any_permission(&principal, FINANCE_MASTER_PERMS)?;
 
     let input: UpsertAccountInput = parse_json_body(&body)?;
     if input.code.as_str().trim() != code.trim() {
@@ -1022,8 +1254,7 @@ pub async fn put_account(
             code
         )));
     }
-    principal
-        .authorize(&input.company, Permission::ManageMasterData)
+    authorize_any_for_company(&principal, &input.company, FINANCE_MASTER_PERMS)
         .map_err(map_erp_err_v2)?;
 
     let db = state
@@ -1055,15 +1286,14 @@ pub async fn apply_coa_template(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    require_human_with_any_permission(&principal, FINANCE_MASTER_PERMS)?;
 
     let req: ApplyTemplateRequest = parse_json_body(&body)?;
     let company = req.company.trim().to_string();
     if company.is_empty() {
         return Err(ApiV2Err::validation("company must not be empty"));
     }
-    principal
-        .authorize(&CompanyCode::new(&company), Permission::ManageMasterData)
+    authorize_any_for_company(&principal, &CompanyCode::new(&company), FINANCE_MASTER_PERMS)
         .map_err(map_erp_err_v2)?;
 
     let db = state
@@ -1101,7 +1331,7 @@ pub async fn deactivate_account(
     Query(params): Query<AccountCompanyParam>,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    require_human_with_any_permission(&principal, FINANCE_MASTER_PERMS)?;
 
     let db = state
         .open_tenant_for_master(&tenant)
@@ -1110,7 +1340,7 @@ pub async fn deactivate_account(
         &db,
         &principal,
         params.company.as_deref(),
-        Permission::ManageMasterData,
+        FINANCE_MASTER_PERMS,
     )?
     .ok_or_else(|| ApiV2Err::validation("company query parameter is required"))?;
 
@@ -1157,7 +1387,11 @@ pub async fn next_sequence_number(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are strictly read-only on master data mutations",
+        ));
+    }
 
     let req: NextSequenceRequest = parse_json_body(&body)?;
     let company = req.company.trim().to_string();
@@ -1168,8 +1402,9 @@ pub async fn next_sequence_number(
     if prefix.is_empty() {
         return Err(ApiV2Err::validation("prefix must not be empty"));
     }
-    principal
-        .authorize(&CompanyCode::new(&company), Permission::ManageMasterData)
+    let seq_perms = permissions_for_sequence_prefix(&prefix);
+    require_human_with_any_permission(&principal, seq_perms)?;
+    authorize_any_for_company(&principal, &CompanyCode::new(&company), seq_perms)
         .map_err(map_erp_err_v2)?;
 
     let db = state
@@ -1477,8 +1712,9 @@ pub async fn get_item_where_used(
     };
 
     let requested_co = params.company.as_deref().or(item_company_hint.as_deref());
-    let company = resolve_company_for_accounts(&db, &principal, requested_co, Permission::ReadAll)?
-        .ok_or_else(|| ApiV2Err::validation("company query parameter is required"))?;
+    let company =
+        resolve_company_for_accounts(&db, &principal, requested_co, &[Permission::ReadAll])?
+            .ok_or_else(|| ApiV2Err::validation("company query parameter is required"))?;
 
     let payload = compute_item_where_used(&db, &company, &part_id)?;
     ok_v2(payload)

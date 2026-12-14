@@ -439,9 +439,13 @@ impl SalesMasterCatalog {
         store: &dyn EventStore,
         writer_id: &str,
     ) -> ErpResult<EventEnvelope> {
-        Authorizer::check(
+        Authorizer::check_any(
             actor,
-            Permission::ManageMasterData,
+            &[
+                Permission::WriteSales,
+                Permission::ManageFinanceMaster,
+                Permission::ManageMasterData,
+            ],
             &customer.company,
             Some(&customer.default_plant),
         )?;
@@ -472,7 +476,16 @@ impl SalesMasterCatalog {
         store: &dyn EventStore,
         writer_id: &str,
     ) -> ErpResult<EventEnvelope> {
-        Authorizer::check(actor, Permission::ManageMasterData, company, None)?;
+        Authorizer::check_any(
+            actor,
+            &[
+                Permission::WriteSales,
+                Permission::ManageFinanceMaster,
+                Permission::ManageMasterData,
+            ],
+            company,
+            None,
+        )?;
         let env = EventEnvelope::new(
             company.clone(),
             None,

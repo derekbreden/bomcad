@@ -10,6 +10,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
+use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_docs_pdf::{
     PartyAddress, QtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing, render_quote_pdf,
 };
@@ -71,6 +72,79 @@ use crate::v2::state::V2State;
 // ============================================================================
 // Shared Helpers
 // ============================================================================
+
+/// Enforces non-agent human RBAC requiring ANY permission in `permissions` for `(company, plant)`.
+pub(crate) fn enforce_tenant_write_any(
+    principal: &AuthenticatedPrincipal,
+    company: &CompanyCode,
+    plant: Option<&PlantId>,
+    permissions: &[Permission],
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+    Authorizer::check_any(&principal.actor, permissions, company, plant).map_err(map_erp_err_v2)
+}
+
+/// Read-only PO scope lookup used BEFORE any `EventStore` mirror sync so unauthorized callers
+/// fail closed with `403 FORBIDDEN` and write ZERO events to `EventStore`.
+fn lookup_po_scope_readonly(
+    db: &TenantDb,
+    company: &CompanyCode,
+    po_id: &str,
+) -> Result<(CompanyCode, Option<PlantId>, Option<PurchaseOrderRecord>), ApiV2Err> {
+    let master_opt = db
+        .with_reader(|conn| Ok(MasterStore::get::<PurchaseOrderRecord>(conn, po_id)?.map(|s| s.data)))
+        .map_err(map_erp_err_v2)?;
+    if let Some(ref m) = master_opt {
+        return Ok((m.company.clone(), Some(m.plant_id.clone()), master_opt));
+    }
+    if let Ok(po) = PurchaseOrder::replay_from_store_for_company(db, company, po_id) {
+        return Ok((po.company, Some(po.plant), None));
+    }
+    Ok((company.clone(), None, None))
+}
+
+/// Read-only SO scope lookup used BEFORE `ensure_so_in_event_store` so unauthorized callers
+/// fail closed with `403 FORBIDDEN` and write ZERO events to `EventStore`.
+fn lookup_so_scope_readonly(
+    db: &TenantDb,
+    company: &CompanyCode,
+    so_id: &str,
+) -> Result<(CompanyCode, Option<PlantId>, Option<SalesOrderRecord>), ApiV2Err> {
+    let master_opt = db
+        .with_reader(|conn| Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data)))
+        .map_err(map_erp_err_v2)?;
+    if let Some(ref m) = master_opt {
+        return Ok((m.company.clone(), Some(m.plant_id.clone()), master_opt));
+    }
+    if let Ok(so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
+        return Ok((so.company, Some(so.plant), None));
+    }
+    Ok((company.clone(), None, None))
+}
+
+/// Read-only WO scope lookup used BEFORE `ensure_wo_in_ops` so unauthorized callers
+/// fail closed with `403 FORBIDDEN` and write ZERO events to `EventStore`.
+fn lookup_wo_scope_readonly(
+    db: &TenantDb,
+    ops: &OpsEngine,
+    company: &CompanyCode,
+    wo_id: &WorkOrderId,
+) -> Result<(CompanyCode, Option<PlantId>), ApiV2Err> {
+    if let Some(existing) = ops.work_order(wo_id) {
+        return Ok((existing.company.clone(), Some(existing.plant.clone())));
+    }
+    let master_opt = db
+        .with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id.as_str())?.map(|s| s.data)))
+        .map_err(map_erp_err_v2)?;
+    if let Some(m) = master_opt {
+        return Ok((m.company, Some(m.plant_id)));
+    }
+    Ok((company.clone(), None))
+}
 
 /// Enforces SAP `MMSTA` (plant-specific material status) and cross-plant material status blocks
 /// before procurement (`"PO"`), production (`"WO"`), or sales (`"SO"`) execution.
@@ -1000,10 +1074,11 @@ fn ensure_wo_in_ops_with_release(
         })
         .map_err(map_erp_err_v2)?;
 
+    let sync_actor = Actor::system_admin(&actor.id);
     let created = ops
         .create_work_order(
             db,
-            actor,
+            &sync_actor,
             CreateWorkOrderInput {
                 id: wo_id.clone(),
                 company: rec.company.clone(),
@@ -1026,7 +1101,7 @@ fn ensure_wo_in_ops_with_release(
         .map_err(map_erp_err_v2)?;
     if auto_release {
         let released = ops
-            .release_work_order(db, actor, &created.order.id, rec.start_date)
+            .release_work_order(db, &sync_actor, &created.order.id, rec.start_date)
             .map_err(map_erp_err_v2)?;
         Ok(released.order)
     } else {
@@ -3708,11 +3783,11 @@ async fn post_ops_create_work_order(
         Some(p) => PlantId::new(p),
         None => default_plant_for_company(&db, &company)?,
     };
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         &principal,
         &company,
         Some(&plant),
-        Permission::ReleaseProduction,
+        &[Permission::ReleaseProduction, Permission::EditPlanningParams],
     )?;
 
     let item_str = req.item_id.trim();
@@ -4143,6 +4218,13 @@ async fn post_ops_kit_work_order(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-kit")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::PostStock,
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
     enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
 
@@ -4483,6 +4565,13 @@ async fn post_ops_remnant_return(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-remnant")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::PostStock,
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
     enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
 
@@ -4642,6 +4731,13 @@ async fn post_ops_outside_process_send(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-sub")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::PostStock,
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, req.op_seq)?;
     enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
 
@@ -4745,6 +4841,13 @@ async fn post_ops_outside_process_receive(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-sub")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::PostStock,
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, req.op_seq)?;
     enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
 
@@ -4872,6 +4975,13 @@ async fn post_ops_confirm_work_order(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-confirm")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::PostStock,
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, req.seq)?;
     enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
 
@@ -4992,6 +5102,13 @@ async fn post_ops_complete_work_order(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-complete")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::PostStock,
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
     enforce_tenant_write(&principal, &order.company, Some(&order.plant), Permission::PostStock)?;
 
@@ -5189,12 +5306,19 @@ async fn post_ops_reschedule_work_order(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-resched")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        &[Permission::ReleaseProduction, Permission::EditPlanningParams],
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         &principal,
         &order.company,
         Some(&order.plant),
-        Permission::ReleaseProduction,
+        &[Permission::ReleaseProduction, Permission::EditPlanningParams],
     )?;
 
     let new_due = parse_date_opt(req.due_date.as_deref().or(req.expected_date.as_deref()), "due_date")?
@@ -5248,12 +5372,19 @@ async fn post_ops_cancel_work_order(
     let wo_id = WorkOrderId::new(&wo_id_str);
 
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-cancel")?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(&db, &ops, &company, &wo_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        &[Permission::ReleaseProduction, Permission::EditPlanningParams],
+    )?;
     let order = ensure_wo_in_ops(&db, &mut ops, &principal.actor, &company, &wo_id, None)?;
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         &principal,
         &order.company,
         Some(&order.plant),
-        Permission::ReleaseProduction,
+        &[Permission::ReleaseProduction, Permission::EditPlanningParams],
     )?;
 
     let reason = req
@@ -5663,11 +5794,11 @@ async fn post_ops_release_work_order(
     let mut ops = hydrate_ops_engine(&db, &company, "v2-ops-release")?;
     let (mut wo_rec, master_ver_opt) =
         load_wo_record_or_ops_snapshot(&db, &ops, &company, &wo_id_str)?;
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         &principal,
         &wo_rec.company,
         Some(&wo_rec.plant_id),
-        Permission::ReleaseProduction,
+        &[Permission::ReleaseProduction, Permission::EditPlanningParams],
     )?;
 
     let ops_status = ops
@@ -5843,6 +5974,15 @@ pub(crate) fn ensure_po_in_event_store(
 
     if let Ok(mut po) = PurchaseOrder::replay_from_store_for_company(db, company, po_id) {
         if let Some(ref master_rec) = master_opt {
+            if po.status == PoStatus::Draft
+                && !matches!(
+                    master_rec.status,
+                    PurchaseOrderStatus::Draft | PurchaseOrderStatus::Cancelled
+                )
+            {
+                let sync_actor = Actor::system_admin(&actor.id);
+                let _ = po.approve(&sync_actor, db, "v2-procure-sync");
+            }
             sync_master_receipts_into_po(db, &mut po, master_rec, &actor.id)?;
         }
         return Ok((po, master_opt));
@@ -5887,6 +6027,7 @@ pub(crate) fn ensure_po_in_event_store(
                 .or(rec.expected_date),
         })
         .collect();
+    let sync_actor = Actor::system_admin(&actor.id);
     let mut po = PurchaseOrder::draft(
         &rec.id,
         rec.company.clone(),
@@ -5897,12 +6038,11 @@ pub(crate) fn ensure_po_in_event_store(
         Decimal::ONE,
         None,
         lines,
-        actor,
+        &sync_actor,
         db,
         "v2-procure",
     )
     .map_err(map_erp_err_v2)?;
-    let sync_actor = Actor::system_admin(&actor.id);
     if rec.status != PurchaseOrderStatus::Draft {
         let _ = po.approve(&sync_actor, db, "v2-procure");
     }
@@ -5963,22 +6103,47 @@ async fn post_procure_receive_po(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
-    let pre_master = db
-        .with_reader(|conn| Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &po_id)?.map(|s| s.data)))
-        .map_err(map_erp_err_v2)?;
+    let (scope_company, scope_plant, pre_master) =
+        lookup_po_scope_readonly(&db, &company, &po_id)?;
     enforce_tenant_write(
         &principal,
-        &company,
-        pre_master.as_ref().map(|m| &m.plant_id),
+        &scope_company,
+        scope_plant.as_ref(),
         Permission::PostStock,
     )?;
+    if let Some(ref m) = pre_master
+        && matches!(
+            m.status,
+            PurchaseOrderStatus::Draft | PurchaseOrderStatus::Cancelled
+        )
+    {
+        return Err(ApiV2Err::bad_request(
+            "PO must be approved/issued before receiving goods",
+        ));
+    }
 
     let (mut po, master_opt) = ensure_po_in_event_store(&db, &principal.actor, &company, &po_id)?;
     enforce_tenant_write(&principal, &po.company, Some(&po.plant), Permission::PostStock)?;
 
-    if po.status == bomcad_procure::PoStatus::Draft {
-        po.approve(&principal.actor, db.as_ref(), "v2-procure")
-            .map_err(map_erp_err_v2)?;
+    if matches!(
+        po.status,
+        bomcad_procure::PoStatus::Draft | bomcad_procure::PoStatus::Cancelled
+    ) {
+        let master_is_receivable = master_opt.as_ref().is_some_and(|m| {
+            !matches!(
+                m.status,
+                PurchaseOrderStatus::Draft | PurchaseOrderStatus::Cancelled
+            )
+        });
+        if po.status == bomcad_procure::PoStatus::Draft && master_is_receivable {
+            let sync_actor = Actor::system_admin(&principal.actor.id);
+            po.approve(&sync_actor, db.as_ref(), "v2-procure-sync")
+                .map_err(map_erp_err_v2)?;
+        } else {
+            return Err(ApiV2Err::bad_request(
+                "PO must be approved/issued before receiving goods",
+            ));
+        }
     }
 
     let receipt_date =
@@ -6299,13 +6464,11 @@ async fn post_procure_issue_po(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
-    let pre_master = db
-        .with_reader(|conn| Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &po_id)?.map(|s| s.data)))
-        .map_err(map_erp_err_v2)?;
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(&db, &company, &po_id)?;
     enforce_tenant_write(
         &principal,
-        &company,
-        pre_master.as_ref().map(|m| &m.plant_id),
+        &scope_company,
+        scope_plant.as_ref(),
         Permission::ApprovePo,
     )?;
 
@@ -6411,8 +6574,29 @@ async fn post_procure_expedite_po(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(&db, &company, &po_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        &[
+            Permission::ApprovePo,
+            Permission::ManageProcurementMaster,
+            Permission::EditPlanningParams,
+        ],
+    )?;
+
     let (mut po, _) = ensure_po_in_event_store(&db, &principal.actor, &company, &po_id)?;
-    enforce_tenant_write(&principal, &po.company, Some(&po.plant), Permission::WriteDraft)?;
+    enforce_tenant_write_any(
+        &principal,
+        &po.company,
+        Some(&po.plant),
+        &[
+            Permission::ApprovePo,
+            Permission::ManageProcurementMaster,
+            Permission::EditPlanningParams,
+        ],
+    )?;
 
     if matches!(
         po.status,
@@ -6437,10 +6621,15 @@ async fn post_procure_expedite_po(
             let norm = raw.to_ascii_lowercase();
             if !matches!(
                 norm.as_str(),
-                "unconfirmed" | "confirmed" | "expedited" | "in_transit" | "at_risk"
+                "unconfirmed"
+                    | "confirmed"
+                    | "expedited"
+                    | "expedite_requested"
+                    | "in_transit"
+                    | "at_risk"
             ) {
                 return Err(ApiV2Err::validation(format!(
-                    "Invalid vendor acknowledgment status '{raw}'. Expected one of: unconfirmed, confirmed, expedited, in_transit, at_risk."
+                    "Invalid vendor acknowledgment status '{raw}'. Expected one of: unconfirmed, confirmed, expedited, expedite_requested, in_transit, at_risk."
                 )));
             }
             Some(norm)
@@ -6585,8 +6774,29 @@ async fn post_procure_reschedule_po(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(&db, &company, &po_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        &[
+            Permission::ApprovePo,
+            Permission::ManageProcurementMaster,
+            Permission::EditPlanningParams,
+        ],
+    )?;
+
     let (mut po, _) = ensure_po_in_event_store(&db, &principal.actor, &company, &po_id)?;
-    enforce_tenant_write(&principal, &po.company, Some(&po.plant), Permission::WriteDraft)?;
+    enforce_tenant_write_any(
+        &principal,
+        &po.company,
+        Some(&po.plant),
+        &[
+            Permission::ApprovePo,
+            Permission::ManageProcurementMaster,
+            Permission::EditPlanningParams,
+        ],
+    )?;
 
     let new_date = parse_date_opt(
         req.expected_date.as_deref().or(req.due_date.as_deref()),
@@ -6652,6 +6862,14 @@ async fn post_procure_cancel_po(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(&db, &company, &po_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::ApprovePo,
+    )?;
 
     let (mut po, _) = ensure_po_in_event_store(&db, &principal.actor, &company, &po_id)?;
     enforce_tenant_write(&principal, &po.company, Some(&po.plant), Permission::ApprovePo)?;
@@ -6776,12 +6994,20 @@ async fn post_procure_create_po(
         .unwrap_or("issued")
         .to_ascii_lowercase();
     let is_draft = status_norm == "draft";
-    let required_perm = if is_draft {
-        Permission::WriteDraft
+    if is_draft {
+        enforce_tenant_write_any(
+            &principal,
+            &company,
+            Some(&plant),
+            &[
+                Permission::ApprovePo,
+                Permission::ManageProcurementMaster,
+                Permission::EditPlanningParams,
+            ],
+        )?;
     } else {
-        Permission::ApprovePo
-    };
-    enforce_tenant_write(&principal, &company, Some(&plant), required_perm)?;
+        enforce_tenant_write(&principal, &company, Some(&plant), Permission::ApprovePo)?;
+    }
 
     let vendor_trim = req.vendor_id.trim();
     if vendor_trim.is_empty() {
@@ -7058,12 +7284,25 @@ async fn patch_procure_po_line(
             company.as_str()
         )));
     }
-    let required_perm = if stored.data.status == PurchaseOrderStatus::Draft {
-        Permission::WriteDraft
+    if stored.data.status == PurchaseOrderStatus::Draft {
+        enforce_tenant_write_any(
+            &principal,
+            &company,
+            Some(&stored.data.plant_id),
+            &[
+                Permission::ApprovePo,
+                Permission::ManageProcurementMaster,
+                Permission::EditPlanningParams,
+            ],
+        )?;
     } else {
-        Permission::ApprovePo
-    };
-    enforce_tenant_write(&principal, &company, Some(&stored.data.plant_id), required_perm)?;
+        enforce_tenant_write(
+            &principal,
+            &company,
+            Some(&stored.data.plant_id),
+            Permission::ApprovePo,
+        )?;
+    }
 
     if matches!(
         stored.data.status,
@@ -7582,6 +7821,7 @@ fn ensure_so_in_event_store(
             promised_date: l.requested_date.or(rec.requested_date),
         })
         .collect();
+    let sync_actor = Actor::system_admin(&actor.id);
     let so = SalesOrder::create(
         &rec.id,
         rec.company.clone(),
@@ -7596,7 +7836,7 @@ fn ensure_so_in_event_store(
         rec.requested_date.unwrap_or(rec.order_date),
         lines,
         None,
-        actor,
+        &sync_actor,
         db,
         "v2-sales",
     )
@@ -7649,6 +7889,14 @@ async fn post_sales_ship_order(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let (scope_company, scope_plant, _) = lookup_so_scope_readonly(&db, &company, &so_id)?;
+    enforce_tenant_write(
+        &principal,
+        &scope_company,
+        scope_plant.as_ref(),
+        Permission::PostStock,
+    )?;
 
     let (mut so, master_so_opt) = ensure_so_in_event_store(&db, &principal.actor, &company, &so_id)?;
     enforce_tenant_write(&principal, &so.company, Some(&so.plant), Permission::PostStock)?;
@@ -7858,11 +8106,16 @@ async fn post_sales_reschedule_order(
             company.as_str()
         )));
     }
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         &principal,
         &company,
         Some(&stored.data.plant_id),
-        Permission::WriteDraft,
+        &[
+            Permission::WriteSales,
+            Permission::EditPlanningParams,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
     )?;
 
     let new_date = parse_date_opt(
@@ -7936,11 +8189,15 @@ async fn post_sales_cancel_order(
             company.as_str()
         )));
     }
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         &principal,
         &company,
         Some(&stored.data.plant_id),
-        Permission::WriteDraft,
+        &[
+            Permission::WriteSales,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
     )?;
 
     if stored.data.lines.iter().any(|l| l.qty_shipped > Decimal::ZERO) {
@@ -8060,7 +8317,17 @@ async fn post_sales_quote(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
-    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        None,
+        &[
+            Permission::WriteSales,
+            Permission::ConfigureQuote,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     if req.customer_id.trim().is_empty() {
         return Err(ApiV2Err::validation("customer_id must not be empty"));
@@ -8180,7 +8447,16 @@ async fn post_sales_award_quote(
         Some(p) => PlantId::new(p),
         None => default_plant_for_company(&db, &company)?,
     };
-    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        Some(&plant),
+        &[
+            Permission::WriteSales,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let stored = db
         .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, &quote_id))
@@ -9939,14 +10215,16 @@ async fn post_ops_convert_estimate_to_sales_order(
         }
     };
 
-    let write_perm = if principal.actor.has_permission(Permission::WriteSales) {
-        Permission::WriteSales
-    } else if principal.actor.has_permission(Permission::ManageMasterData) {
-        Permission::ManageMasterData
-    } else {
-        Permission::WriteDraft
-    };
-    enforce_tenant_write(&principal, &company, Some(&plant), write_perm)?;
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        Some(&plant),
+        &[
+            Permission::WriteSales,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let currency = match req.currency.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(code) => Currency::new(code).map_err(map_erp_err_v2)?,

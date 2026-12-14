@@ -13,7 +13,7 @@ use crate::fai::{As9102FaiPackage, BuildAs9102FaiInput, CocReadinessReport, vali
 use crate::gauge::{GaugeRecord, GaugeRegistry};
 use crate::inspection::{AttributeMeasurement, InspectionRecord, RecordInspectionInput};
 use crate::ncr::{
-    Capa, CapaId, CapaStatus, CorrectiveAction, Disposition, DispositionDecision,
+    Capa, Capa8dDisciplines, CapaId, CapaStatus, CorrectiveAction, Disposition, DispositionDecision,
     EffectivenessVerification, Ncr, NcrId, NcrSeverity, NcrStatus,
 };
 use crate::plan::{InspectionPlan, InspectionPlanId};
@@ -119,6 +119,13 @@ struct CapaClosedPayload {
     closed_ncrs: Vec<NcrId>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Capa8dUpdatedPayload {
+    capa_id: CapaId,
+    disciplines_8d: Capa8dDisciplines,
+    updated_by: String,
+}
+
 /// Event-sourced Quality Management Engine covering inspection plans, calibrated gauges,
 /// CAD digital + physical/attribute inspection records, AS9102 FAI & CoC gates,
 /// quarantined NCR dispositions (with balanced GL entries), and CAPA closure.
@@ -169,7 +176,7 @@ impl QualityEngine {
         plant: PlantId,
         gauge: GaugeRecord,
     ) -> ErpResult<EventEnvelope> {
-        Authorizer::check(actor, Permission::WriteDraft, &company, Some(&plant))?;
+        Authorizer::check(actor, Permission::ManageQuality, &company, Some(&plant))?;
         gauge.validate()?;
         let ev = EventEnvelope::new(
             company,
@@ -297,7 +304,12 @@ impl QualityEngine {
         input: RecordInspectionInput,
         attribute_measurements: Vec<AttributeMeasurement>,
     ) -> ErpResult<InspectionOutcome> {
-        Authorizer::check(actor, Permission::PostStock, &input.company, Some(&input.plant))?;
+        Authorizer::check(
+            actor,
+            Permission::ManageQuality,
+            &input.company,
+            Some(&input.plant),
+        )?;
         if self.inspections.contains_key(&input.id) {
             return Err(ErpError::Validation(format!(
                 "inspection record '{}' already exists",
@@ -349,7 +361,12 @@ impl QualityEngine {
         actor: &Actor,
         input: OpenNcrInput,
     ) -> ErpResult<NcrOutcome> {
-        Authorizer::check(actor, Permission::PostStock, &input.company, Some(&input.plant))?;
+        Authorizer::check(
+            actor,
+            Permission::ManageQuality,
+            &input.company,
+            Some(&input.plant),
+        )?;
         if self.ncrs.contains_key(&input.id) {
             return Err(ErpError::Validation(format!(
                 "NCR '{}' already exists",
@@ -394,6 +411,7 @@ impl QualityEngine {
             disposition: None,
             capa_id: None,
             wbs_id: input.wbs_id,
+            work_order_id: None,
         };
 
         let q_val = ncr.checked_total_quarantined_value()?;
@@ -476,7 +494,12 @@ impl QualityEngine {
             .ncrs
             .get(ncr_id)
             .ok_or_else(|| ErpError::NotFound(format!("NCR '{ncr_id}' not found")))?;
-        Authorizer::check(actor, Permission::PostStock, &ncr.company, Some(&ncr.plant))?;
+        Authorizer::check(
+            actor,
+            Permission::ManageQuality,
+            &ncr.company,
+            Some(&ncr.plant),
+        )?;
         if ncr.status != NcrStatus::Open {
             return Err(ErpError::Validation(format!(
                 "NCR '{ncr_id}' must be Open to disposition, got {:?}",
@@ -625,7 +648,12 @@ impl QualityEngine {
         actor: &Actor,
         input: OpenCapaInput,
     ) -> ErpResult<CapaOutcome> {
-        Authorizer::check(actor, Permission::WriteDraft, &input.company, Some(&input.plant))?;
+        Authorizer::check(
+            actor,
+            Permission::ManageQuality,
+            &input.company,
+            Some(&input.plant),
+        )?;
         if self.capas.contains_key(&input.id) {
             return Err(ErpError::Validation(format!(
                 "CAPA '{}' already exists",
@@ -658,7 +686,12 @@ impl QualityEngine {
                 });
             }
             if ncr.plant != input.plant {
-                Authorizer::check(actor, Permission::PostStock, &ncr.company, Some(&ncr.plant))?;
+                Authorizer::check(
+                    actor,
+                    Permission::ManageQuality,
+                    &ncr.company,
+                    Some(&ncr.plant),
+                )?;
             }
         }
 
@@ -675,6 +708,7 @@ impl QualityEngine {
             opened_by: actor.id.clone(),
             opened_at: input.opened_at,
             verification: None,
+            disciplines_8d: None,
         };
 
         let ev = EventEnvelope::new(
@@ -719,7 +753,12 @@ impl QualityEngine {
                 .capas
                 .get(capa_id)
                 .ok_or_else(|| ErpError::NotFound(format!("CAPA '{capa_id}' not found")))?;
-            Authorizer::check(actor, Permission::PostStock, &capa.company, Some(&capa.plant))?;
+            Authorizer::check(
+                actor,
+                Permission::ManageQuality,
+                &capa.company,
+                Some(&capa.plant),
+            )?;
             if capa.status != CapaStatus::Open {
                 return Err(ErpError::Validation(format!(
                     "CAPA '{capa_id}' is already closed"
@@ -775,6 +814,55 @@ impl QualityEngine {
         Ok(capa)
     }
 
+    /// Records or updates structured 8D problem-solving fields on an open [`Capa`].
+    pub fn update_capa_8d(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        capa_id: &CapaId,
+        disciplines_8d: Capa8dDisciplines,
+    ) -> ErpResult<&Capa> {
+        let (company, plant) = {
+            let capa = self
+                .capas
+                .get(capa_id)
+                .ok_or_else(|| ErpError::NotFound(format!("CAPA '{capa_id}' not found")))?;
+            Authorizer::check(
+                actor,
+                Permission::ManageQuality,
+                &capa.company,
+                Some(&capa.plant),
+            )?;
+            if capa.status != CapaStatus::Open {
+                return Err(ErpError::Validation(format!(
+                    "CAPA '{capa_id}' is already closed"
+                )));
+            }
+            (capa.company.clone(), capa.plant.clone())
+        };
+        let ev = EventEnvelope::new(
+            company,
+            Some(plant),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "capa",
+            capa_id.as_str(),
+            "capa.8d_updated",
+            serde_json::to_value(Capa8dUpdatedPayload {
+                capa_id: capa_id.clone(),
+                disciplines_8d: disciplines_8d.clone(),
+                updated_by: actor.id.clone(),
+            })?,
+        );
+        store.append(&[ev])?;
+        let capa = self
+            .capas
+            .get_mut(capa_id)
+            .ok_or_else(|| ErpError::NotFound(format!("CAPA '{capa_id}' not found")))?;
+        capa.disciplines_8d = Some(disciplines_8d);
+        Ok(capa)
+    }
+
     /// Records effectiveness verification and closes the [`Capa`], emitting `capa.closed`
     /// and transitioning linked dispositioned NCRs to [`NcrStatus::Closed`].
     pub fn verify_and_close_capa(
@@ -784,11 +872,58 @@ impl QualityEngine {
         capa_id: &CapaId,
         verification: EffectivenessVerification,
     ) -> ErpResult<CapaOutcome> {
+        self.verify_and_close_capa_with_eco_gate(store, actor, capa_id, verification, |_| true)
+    }
+
+    /// Same as [`Self::verify_and_close_capa`], additionally requiring every linked ECO on a
+    /// corrective action to be verified as `Implemented` by `eco_is_implemented`.
+    pub fn verify_and_close_capa_with_eco_gate<F>(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        capa_id: &CapaId,
+        verification: EffectivenessVerification,
+        eco_is_implemented: F,
+    ) -> ErpResult<CapaOutcome>
+    where
+        F: Fn(&str) -> bool,
+    {
         let capa = self
             .capas
             .get(capa_id)
             .ok_or_else(|| ErpError::NotFound(format!("CAPA '{capa_id}' not found")))?;
-        Authorizer::check(actor, Permission::PostStock, &capa.company, Some(&capa.plant))?;
+        Authorizer::check(
+            actor,
+            Permission::ManageQuality,
+            &capa.company,
+            Some(&capa.plant),
+        )?;
+        // Enforce cross-company / plant NCR authorization BEFORE field validations so an
+        // unauthorized caller always receives Unauthorized.
+        let mut closed_ncrs = Vec::new();
+        for ncr_id in &capa.ncr_ids {
+            if let Some(ncr) = self.ncrs.get(ncr_id) {
+                if ncr.company != capa.company {
+                    return Err(ErpError::Unauthorized {
+                        actor: actor.id.clone(),
+                        permission: format!(
+                            "close cross-company NCR '{}' (company '{}') via CAPA '{}' (company '{}')",
+                            ncr.id, ncr.company, capa.id, capa.company
+                        ),
+                        company: ncr.company.as_str().to_string(),
+                    });
+                }
+                Authorizer::check(
+                    actor,
+                    Permission::ManageQuality,
+                    &ncr.company,
+                    Some(&ncr.plant),
+                )?;
+                if ncr.status == NcrStatus::Dispositioned {
+                    closed_ncrs.push(ncr_id.clone());
+                }
+            }
+        }
         if capa.status != CapaStatus::Open {
             return Err(ErpError::Validation(format!(
                 "CAPA '{capa_id}' is already closed"
@@ -797,6 +932,14 @@ impl QualityEngine {
         if !verification.effective {
             return Err(ErpError::Validation(format!(
                 "cannot close CAPA '{capa_id}' when effectiveness verification failed"
+            )));
+        }
+        if verification.method.trim().is_empty()
+            || (verification.notes.trim().is_empty()
+                && verification.evidence_inspection_ids.is_empty())
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot close CAPA '{capa_id}': objective verification method and evidence notes or inspection IDs are required"
             )));
         }
         if let Some(incomplete) = capa
@@ -809,30 +952,25 @@ impl QualityEngine {
                 incomplete.action_id
             )));
         }
+        for action in &capa.corrective_actions {
+            if let Some(eco_id) = action
+                .linked_eco_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !eco_is_implemented(eco_id) {
+                    return Err(ErpError::Validation(format!(
+                        "cannot close CAPA '{capa_id}': linked ECO '{eco_id}' on corrective action '{}' is not yet Implemented",
+                        action.action_id
+                    )));
+                }
+            }
+        }
 
         let mut updated = capa.clone();
         updated.status = CapaStatus::Closed;
         updated.verification = Some(verification);
-
-        let mut closed_ncrs = Vec::new();
-        for ncr_id in &updated.ncr_ids {
-            if let Some(ncr) = self.ncrs.get(ncr_id) {
-                if ncr.company != updated.company {
-                    return Err(ErpError::Unauthorized {
-                        actor: actor.id.clone(),
-                        permission: format!(
-                            "close cross-company NCR '{}' (company '{}') via CAPA '{}' (company '{}')",
-                            ncr.id, ncr.company, updated.id, updated.company
-                        ),
-                        company: ncr.company.as_str().to_string(),
-                    });
-                }
-                Authorizer::check(actor, Permission::PostStock, &ncr.company, Some(&ncr.plant))?;
-                if ncr.status == NcrStatus::Dispositioned {
-                    closed_ncrs.push(ncr_id.clone());
-                }
-            }
-        }
 
         let ev = EventEnvelope::new(
             updated.company.clone(),
@@ -992,6 +1130,22 @@ impl QualityEngine {
                                 action.linked_eco_id = p.linked_eco_id;
                             }
                         }
+                    }
+                }
+                "capa.8d_updated" => {
+                    let Ok(p) = serde_json::from_value::<Capa8dUpdatedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if ev.aggregate_id != p.capa_id.as_str() {
+                        continue;
+                    }
+                    if let Some(capa) = capas.get_mut(&p.capa_id)
+                        && capa.company == ev.company
+                        && ev.plant.as_ref() == Some(&capa.plant)
+                        && capa.status == CapaStatus::Open
+                    {
+                        capa.disciplines_8d = Some(p.disciplines_8d);
                     }
                 }
                 "capa.closed" => {

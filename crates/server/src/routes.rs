@@ -49,6 +49,10 @@ use crate::rbac::{
 use crate::state::{AppState, CpqCacheDirStatus, verify_confined_real_dir};
 use crate::workspace::{detect_hsm_root, normalize_compliance_rel};
 
+mod embedded_web_dist {
+    include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
+}
+
 /// Standard API envelope: `{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`.
 pub type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
 
@@ -152,7 +156,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/compliance/artifact/{id}/xml", get(api_compliance_artifact_xml))
         .route("/api/compliance/validate", post(api_compliance_validate))
         .route("/api/migrate/graduate", post(api_migrate_graduate))
-        .route("/cad/{file}", get(serve_cad_file));
+        .route("/cad/{file}", get(serve_cad_file))
+        .route("/step/{file}", get(serve_step_asset));
 
     router = attach_phase2_routes(router);
     router = attach_phase3_routes(router);
@@ -162,10 +167,13 @@ pub fn build_router(state: AppState) -> Router {
     let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone()).layer(
         middleware::from_fn_with_state(state.clone(), odata_rbac_middleware),
     );
+    let serve_assets = state.inner.serve_assets;
     let web_viewer_dir = state.inner.web_viewer_dir.clone();
     let web_erp_dir = state.inner.web_erp_dir.clone();
+    let use_embedded_spa =
+        serve_assets && web_erp_dir.is_none() && embedded_web_dist::has_embedded();
 
-    if web_erp_dir.is_none() {
+    if web_erp_dir.is_none() && !use_embedded_spa {
         router = router.route("/", get(fallback_status_page));
     } else {
         router = router
@@ -188,6 +196,8 @@ pub fn build_router(state: AppState) -> Router {
         } else {
             app = app.fallback_service(ServeDir::new(erp_dir));
         }
+    } else if use_embedded_spa {
+        app = app.fallback(serve_embedded_web_asset);
     }
 
     // Enforce strict exact-origin CORS matching `bomcad_auth::CorsPolicy` across ALL routes
@@ -350,6 +360,114 @@ async fn fallback_status_page(State(state): State<AppState>) -> Html<String> {
     ))
 }
 
+async fn serve_embedded_web_asset(method: Method, uri: axum::http::Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    if raw_path == "api" || raw_path.starts_with("api/") {
+        return err_json(StatusCode::NOT_FOUND, "endpoint not found").into_response();
+    }
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    let build_asset_resp = |bytes: &'static [u8], mime: &'static str, immutable: bool| {
+        let mut resp = (StatusCode::OK, bytes).into_response();
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(if immutable {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            }),
+        );
+        resp
+    };
+
+    if let Some((bytes, mime)) = embedded_web_dist::lookup(raw_path) {
+        return build_asset_resp(bytes, mime, raw_path.starts_with("assets/"));
+    }
+
+    let last_segment = raw_path.rsplit('/').next().unwrap_or("");
+    let looks_like_static_file = last_segment.contains('.')
+        && !last_segment.ends_with(".html")
+        && !last_segment.ends_with(".htm");
+    if looks_like_static_file {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    if let Some((bytes, mime)) = embedded_web_dist::lookup("index.html") {
+        return build_asset_resp(bytes, mime, false);
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Serves standalone replaceable STEP runtime files (`/step/occt-import-js.js`,
+/// `/step/occt-import-js.wasm`, license notices, etc.) dynamically from disk (NEVER embedded).
+async fn serve_step_asset(
+    State(state): State<AppState>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+        || file.contains('\0')
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid STEP asset filename").into_response();
+    }
+
+    let lower = file.to_ascii_lowercase();
+    let mime = if lower.ends_with(".wasm") {
+        "application/wasm"
+    } else if lower.ends_with(".js") || lower.ends_with(".cjs") || lower.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        return err_json(StatusCode::NOT_FOUND, "STEP asset not found").into_response();
+    };
+
+    let mut extra_roots: Vec<&Path> = Vec::new();
+    if let Some(ref erp_dir) = state.inner.web_erp_dir {
+        extra_roots.push(erp_dir.as_path());
+    }
+    extra_roots.push(state.inner.workspace.as_path());
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(web_step) = bomcad_io::discover_step_web_dir(&extra_roots) {
+        search_dirs.push(web_step);
+    }
+    if let Some(assets) = bomcad_io::discover_step_assets() {
+        let occt_dir = assets.occt_dir().to_path_buf();
+        if !search_dirs.contains(&occt_dir) {
+            search_dirs.push(occt_dir);
+        }
+        let scripts_dir = assets.scripts_dir().to_path_buf();
+        if !search_dirs.contains(&scripts_dir) {
+            search_dirs.push(scripts_dir);
+        }
+    }
+
+    for dir in &search_dirs {
+        if let Some(path) = safe_join_under(dir, &file)
+            && path.is_file()
+            && let Ok(bytes) = fs::read(&path)
+        {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            );
+            return resp;
+        }
+    }
+
+    err_json(StatusCode::NOT_FOUND, "STEP runtime asset not found").into_response()
+}
+
 // ============================================================================
 // Static CAD `.mesh` hosting (`/cad/{file}`)
 // ============================================================================
@@ -494,8 +612,10 @@ async fn api_health(State(state): State<AppState>) -> ApiResult {
         "event_count": events.len(),
         "latest_seq": store.latest_seq().unwrap_or(0),
         "companies": companies,
-        "web_erp_available": state.inner.web_erp_dir.is_some(),
-        "web_viewer_available": state.inner.web_viewer_dir.is_some(),
+        "web_erp_available": state.inner.web_erp_dir.is_some()
+            || (state.inner.serve_assets && embedded_web_dist::has_embedded()),
+        "web_viewer_available": state.inner.web_viewer_dir.is_some()
+            || (state.inner.serve_assets && embedded_web_dist::lookup("viewer/viewer.js").is_some()),
     }))
 }
 

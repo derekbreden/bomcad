@@ -1,6 +1,6 @@
 //! Fail-closed `/api/v2/auth/*` authentication, session, loopback-exchange, and scoped token routes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -13,7 +13,7 @@ use bomcad_auth::{
     AuthMode, format_clear_session_cookie, format_session_set_cookie, generate_random_token,
     normalize_email,
 };
-use bomcad_erp_core::{CompanyCode, ErpError, PlantId, Role};
+use bomcad_erp_core::{Actor, CompanyCode, ErpError, PlantId, Role, capabilities_for_actor};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
@@ -243,20 +243,108 @@ pub async fn auth_logout(
     )
 }
 
-/// `GET /api/v2/auth/me` — returns the authenticated user and ONLY their authorized tenant slugs.
+/// `GET /api/v2/auth/me` — returns the authenticated user, ONLY their authorized tenant slugs,
+/// and per-tenant server-computed `roles`, `effective_permissions`, and `capabilities`.
 pub async fn auth_me(State(state): State<Arc<V2State>>, headers: HeaderMap) -> ApiV2Result {
     let auth_user = authenticate_user(&state, &headers)?;
     let tenants = authorized_tenant_slugs(&state, &auth_user)?;
     let tenant_set: BTreeSet<&str> = tenants.iter().map(String::as_str).collect();
 
-    let memberships: Vec<_> = state
+    let explicit_by_tenant: BTreeMap<String, _> = state
         .auth
         .store()
         .list_user_memberships(&auth_user.user.user_id)
         .map_err(map_erp_err_v2)?
         .into_iter()
         .filter(|m| tenant_set.contains(m.tenant_slug.as_str()))
+        .map(|m| (m.tenant_slug.clone(), m))
         .collect();
+
+    let is_local_single_owner = matches!(state.auth.mode(), AuthMode::LocalSingleOwner { .. });
+    let mut memberships = Vec::with_capacity(tenants.len());
+    let mut first_caps = None;
+
+    for slug in &tenants {
+        let (tenant_actor, is_agent) = match authenticate_for_tenant(&state, &headers, slug) {
+            Ok(principal) => (principal.actor, principal.is_agent),
+            Err(_) => {
+                if let Some(m) = explicit_by_tenant.get(slug) {
+                    (
+                        Actor {
+                            id: auth_user.user.user_id.clone(),
+                            display_name: auth_user.user.display_name.clone(),
+                            roles: m.roles.clone(),
+                            allowed_companies: m.allowed_companies.clone(),
+                            allowed_plants: m.allowed_plants.clone(),
+                        },
+                        auth_user.is_agent,
+                    )
+                } else if is_local_single_owner && auth_user.is_local_owner && !auth_user.is_agent {
+                    let mut admin_actor = Actor::system_admin(&auth_user.user.user_id);
+                    admin_actor.display_name = auth_user.user.display_name.clone();
+                    (admin_actor, false)
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        let mut effective_permissions: Vec<String> = tenant_actor
+            .effective_permissions()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        effective_permissions.sort();
+        let capabilities = capabilities_for_actor(&tenant_actor, is_agent);
+        if first_caps.is_none() {
+            first_caps = Some(capabilities.clone());
+        }
+
+        memberships.push(json!({
+            "user_id": auth_user.user.user_id,
+            "tenant_slug": slug,
+            "roles": tenant_actor.roles,
+            "allowed_companies": tenant_actor.allowed_companies,
+            "allowed_plants": tenant_actor.allowed_plants,
+            "effective_permissions": effective_permissions,
+            "capabilities": capabilities,
+        }));
+    }
+
+    let default_capabilities = if is_local_single_owner
+        && auth_user.is_local_owner
+        && !auth_user.is_agent
+    {
+        let mut admin_actor = Actor::system_admin(&auth_user.user.user_id);
+        admin_actor.display_name = auth_user.user.display_name.clone();
+        capabilities_for_actor(&admin_actor, false)
+    } else if auth_user.is_agent {
+        let agent_actor = Actor {
+            id: auth_user.user.user_id.clone(),
+            display_name: auth_user.user.display_name.clone(),
+            roles: vec![Role::Agent],
+            allowed_companies: vec![],
+            allowed_plants: vec![],
+        };
+        capabilities_for_actor(&agent_actor, true)
+    } else if let Some(caps) = first_caps {
+        caps
+    } else {
+        let empty_actor = Actor {
+            id: auth_user.user.user_id.clone(),
+            display_name: auth_user.user.display_name.clone(),
+            roles: vec![],
+            allowed_companies: vec![],
+            allowed_plants: vec![],
+        };
+        capabilities_for_actor(&empty_actor, false)
+    };
+
+    let auth_mode_str = if is_local_single_owner {
+        "local_single_owner"
+    } else {
+        "multi_user"
+    };
 
     ok_v2(json!({
         "user": auth_user.user,
@@ -264,9 +352,11 @@ pub async fn auth_me(State(state): State<Arc<V2State>>, headers: HeaderMap) -> A
         "email": auth_user.user.email,
         "display_name": auth_user.user.display_name,
         "auth_method": auth_user.auth_method,
+        "auth_mode": auth_mode_str,
         "is_agent": auth_user.is_agent,
         "tenants": tenants,
         "memberships": memberships,
+        "default_capabilities": default_capabilities,
     }))
 }
 
@@ -1220,6 +1310,111 @@ mod tests {
         assert_eq!(
             app.oneshot(eng_del).await.unwrap().status(),
             StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_me_emits_server_computed_capabilities_and_synthesizes_local_owner_memberships() {
+        // 1. MultiUser mode: planner membership emits exact roles, sorted effective_permissions, & capabilities.
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3481).expect("v2 state"),
+        );
+        let planner = state
+            .auth
+            .register_user("planner@plant.example", "Pat Planner", "PlannerPass!2026")
+            .unwrap();
+        state
+            .auth
+            .grant_membership(
+                &planner.user_id,
+                "alpha-plant",
+                vec![Role::Planner],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let planner_sess = state
+            .auth
+            .authenticate_password("planner@plant.example", "PlannerPass!2026")
+            .unwrap();
+        let planner_cookie = format!("{SESSION_COOKIE_NAME}={}", planner_sess.raw_token);
+        let app = v2_router(Arc::clone(&state));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v2/auth/me")
+                    .header(header::COOKIE, &planner_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["data"]["auth_mode"], "multi_user");
+        let memberships = body["data"]["memberships"].as_array().unwrap();
+        assert_eq!(memberships.len(), 1);
+        assert_eq!(memberships[0]["tenant_slug"], "alpha-plant");
+        assert_eq!(memberships[0]["roles"], json!(["planner"]));
+        let perms: Vec<&str> = memberships[0]["effective_permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut sorted = perms.clone();
+        sorted.sort();
+        assert_eq!(perms, sorted);
+        assert!(perms.contains(&"edit_planning_params"));
+        assert_eq!(memberships[0]["capabilities"]["can_edit_planning_params"], true);
+        assert_eq!(memberships[0]["capabilities"]["can_export_financials"], false);
+        assert_eq!(memberships[0]["capabilities"]["can_download_backup"], false);
+        assert_eq!(body["data"]["default_capabilities"]["can_edit_planning_params"], true);
+
+        // 2. LocalSingleOwner mode: synthesizes implicit Admin memberships with full capabilities
+        //    for all existing tenants in the platform DB even when explicit memberships are empty!
+        let local_state = Arc::new(
+            V2State::open_in_temp_with_mode(None, 3482).expect("local v2 state"),
+        );
+        local_state
+            .tenants
+            .create_tenant("solo-farm", Some("ag_farm"))
+            .expect("create solo tenant");
+        let loopback = local_state
+            .loopback_token()
+            .expect("local loopback token")
+            .to_string();
+        let local_app = v2_router(Arc::clone(&local_state));
+        let local_resp = local_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v2/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {loopback}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        let local_body: Value =
+            serde_json::from_slice(&to_bytes(local_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(local_body["data"]["auth_mode"], "local_single_owner");
+        assert_eq!(local_body["data"]["default_capabilities"]["is_admin"], true);
+        assert_eq!(local_body["data"]["default_capabilities"]["can_export_financials"], true);
+        assert_eq!(local_body["data"]["default_capabilities"]["can_restore_backup"], true);
+        let local_memberships = local_body["data"]["memberships"].as_array().unwrap();
+        assert!(
+            local_memberships
+                .iter()
+                .any(|m| m["tenant_slug"] == "solo-farm"
+                    && m["roles"] == json!(["admin"])
+                    && m["capabilities"]["is_admin"] == true),
+            "LocalSingleOwner must synthesize Admin membership with full capabilities: {local_body}"
         );
     }
 }

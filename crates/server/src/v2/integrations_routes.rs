@@ -388,7 +388,16 @@ pub async fn put_integration_credential(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
-    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
+    crate::v2::ops_routes::enforce_tenant_write_any(
+        &principal,
+        &company,
+        None,
+        &[
+            Permission::ManageFinanceMaster,
+            Permission::ManageProcurementMaster,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut insert_opt = |k: &str, v: Option<String>| {
@@ -468,7 +477,16 @@ pub async fn delete_integration_credential(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
-    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
+    crate::v2::ops_routes::enforce_tenant_write_any(
+        &principal,
+        &company,
+        None,
+        &[
+            Permission::ManageFinanceMaster,
+            Permission::ManageProcurementMaster,
+            Permission::ManageMasterData,
+        ],
+    )?;
 
     let label = query
         .account_label

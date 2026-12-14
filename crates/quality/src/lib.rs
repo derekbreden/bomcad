@@ -24,8 +24,8 @@ pub use inspection::{
     RecordInspectionInput,
 };
 pub use ncr::{
-    Capa, CapaId, CapaStatus, CorrectiveAction, Disposition, DispositionDecision,
-    EffectivenessVerification, Ncr, NcrId, NcrSeverity, NcrStatus,
+    Capa, Capa8dDisciplines, CapaId, CapaStatus, CorrectiveAction, Disposition,
+    DispositionDecision, EffectivenessVerification, Ncr, NcrId, NcrSeverity, NcrStatus,
 };
 pub use plan::{
     Characteristic, CharacteristicEval, CharacteristicKind, DigitalCheckKind, InspectionPlan,

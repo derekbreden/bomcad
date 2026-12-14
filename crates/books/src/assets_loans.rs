@@ -20,11 +20,23 @@ use crate::tax_payroll::ensure_system_books_account;
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
 use crate::vault::BooksWorkspace;
 use bomcad_master::{
-    DepreciationMethod as MasterDepreciationMethod, FixedAssetRecord as MasterFixedAssetRecord,
-    FixedAssetStatus as MasterFixedAssetStatus, LivestockClass as MasterLivestockClass,
-    LoanKind as MasterLoanKind, LoanRecord as MasterLoanRecord, LoanStatus as MasterLoanStatus,
-    MasterStore, PaymentFrequency as MasterPaymentFrequency,
+    BusinessProfile, DepreciationMethod as MasterDepreciationMethod,
+    FixedAssetRecord as MasterFixedAssetRecord, FixedAssetStatus as MasterFixedAssetStatus,
+    LivestockClass as MasterLivestockClass, LoanKind as MasterLoanKind,
+    LoanRecord as MasterLoanRecord, LoanStatus as MasterLoanStatus, MasterStore,
+    PaymentFrequency as MasterPaymentFrequency,
 };
+
+/// Rounds a monetary decimal to the currency's minor units and normalizes `-0.00` to positive `0.00`.
+#[inline]
+fn norm_ccy(amount: Decimal, currency: Currency) -> Decimal {
+    let rounded = round_ccy(amount, currency);
+    if rounded.is_zero() {
+        Decimal::new(0, currency.minor_units())
+    } else {
+        rounded
+    }
+}
 
 /// Other-income account credited on short-term Form 4797 Part II ordinary gain.
 pub const GAIN_ON_ASSET_DISPOSAL_ACCOUNT: &str = "4900";
@@ -94,7 +106,60 @@ const MACRS_20_MQ: [&[&str]; 4] = [
     &["0.00938", "0.07430", "0.06872", "0.06357", "0.05880", "0.05439", "0.05031", "0.04654", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04458", "0.04459", "0.04458", "0.04459", "0.03901"],
 ];
 
-/// Statutory IRC § 168(k) Bonus Depreciation phase-down rate by in-service tax year.
+// Official IRS Publication 946, Appendix A, Table A-14 (150% Declining Balance, Half-Year Convention)
+// required/selectable for farm property under IRC § 168(b)(2)(B). Every table sums to exact 1.0000.
+// (15-yr and 20-yr GDS already use 150% DB under IRC § 168(b)(2)(A) and share MACRS_15_HY / MACRS_20_HY.)
+const MACRS_3_150DB_HY: &[&str] = &["0.2500", "0.3750", "0.2500", "0.1250"];
+const MACRS_5_150DB_HY: &[&str] = &["0.1500", "0.2550", "0.1785", "0.1666", "0.1666", "0.0833"];
+const MACRS_7_150DB_HY: &[&str] = &[
+    "0.1071", "0.1913", "0.1503", "0.1225", "0.1225", "0.1225", "0.1225", "0.0613",
+];
+const MACRS_10_150DB_HY: &[&str] = &[
+    "0.0750", "0.1388", "0.1179", "0.1002", "0.0874", "0.0874", "0.0874", "0.0874", "0.0874",
+    "0.0874", "0.0437",
+];
+
+// Official IRS Publication 946, Appendix A, Tables A-15..A-18 (150% DB Mid-Quarter Q1..Q4).
+// Every table sums to exact 1.0000.
+const MACRS_3_150DB_MQ: [&[&str]; 4] = [
+    &["0.4375", "0.2813", "0.2500", "0.0312"],
+    &["0.3125", "0.3438", "0.2500", "0.0937"],
+    &["0.1875", "0.4063", "0.2500", "0.1562"],
+    &["0.0625", "0.4688", "0.2500", "0.2187"],
+];
+const MACRS_5_150DB_MQ: [&[&str]; 4] = [
+    &["0.2625", "0.2213", "0.1652", "0.1652", "0.1652", "0.0206"],
+    &["0.1875", "0.2438", "0.1706", "0.1676", "0.1676", "0.0629"],
+    &["0.1125", "0.2663", "0.1864", "0.1657", "0.1657", "0.1034"],
+    &["0.0375", "0.2888", "0.2021", "0.1640", "0.1640", "0.1436"],
+];
+const MACRS_7_150DB_MQ: [&[&str]; 4] = [
+    &["0.1875", "0.1741", "0.1368", "0.1216", "0.1216", "0.1216", "0.1216", "0.0152"],
+    &["0.1339", "0.1856", "0.1458", "0.1222", "0.1222", "0.1222", "0.1222", "0.0459"],
+    &["0.0804", "0.1971", "0.1548", "0.1228", "0.1228", "0.1228", "0.1228", "0.0765"],
+    &["0.0268", "0.2085", "0.1639", "0.1287", "0.1218", "0.1218", "0.1218", "0.1067"],
+];
+const MACRS_10_150DB_MQ: [&[&str]; 4] = [
+    &["0.1313", "0.1303", "0.1108", "0.0942", "0.0871", "0.0871", "0.0871", "0.0871", "0.0871", "0.0871", "0.0108"],
+    &["0.0938", "0.1359", "0.1155", "0.0982", "0.0873", "0.0873", "0.0873", "0.0873", "0.0873", "0.0873", "0.0328"],
+    &["0.0563", "0.1416", "0.1203", "0.1023", "0.0875", "0.0875", "0.0875", "0.0875", "0.0875", "0.0875", "0.0545"],
+    &["0.0188", "0.1472", "0.1251", "0.1063", "0.0904", "0.0872", "0.0872", "0.0872", "0.0872", "0.0872", "0.0762"],
+];
+
+/// Selectable federal depreciation tax regime for IRC § 179 and IRC § 168(k) Bonus Depreciation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepreciationTaxRegime {
+    /// TCJA phase-down baseline (2025: 40% bonus, $1,250,000 §179; 2026: 20% bonus, $1,290,000 §179).
+    #[default]
+    #[serde(alias = "tcja", alias = "tcja_phase_down")]
+    TcjaPhaseDown,
+    /// OBBBA (2025) restored 100% bonus depreciation and $2,500,000 §179 limit ($4,000,000 phaseout).
+    #[serde(alias = "obbba", alias = "obbba_2025", alias = "2025_obbba")]
+    Obbba2025,
+}
+
+/// Statutory IRC § 168(k) Bonus Depreciation phase-down rate by in-service tax year (TCJA baseline).
 pub fn statutory_bonus_depreciation_rate(tax_year: i32) -> Decimal {
     match tax_year {
         ..=2022 => Decimal::new(100, 2),
@@ -106,13 +171,102 @@ pub fn statutory_bonus_depreciation_rate(tax_year: i32) -> Decimal {
     }
 }
 
-/// Statutory IRC § 179 `(max_deduction, phaseout_threshold)` limits by tax year.
+/// Statutory IRC § 168(k) Bonus Depreciation rate under the selected [`DepreciationTaxRegime`].
+pub fn statutory_bonus_depreciation_rate_for_regime(
+    tax_year: i32,
+    regime: DepreciationTaxRegime,
+) -> Decimal {
+    match regime {
+        DepreciationTaxRegime::TcjaPhaseDown => statutory_bonus_depreciation_rate(tax_year),
+        DepreciationTaxRegime::Obbba2025 => {
+            if tax_year >= 2025 {
+                Decimal::new(100, 2)
+            } else {
+                statutory_bonus_depreciation_rate(tax_year)
+            }
+        }
+    }
+}
+
+/// Statutory IRC § 179 `(max_deduction, phaseout_threshold)` limits by tax year (TCJA baseline).
 pub fn statutory_section_179_limits(tax_year: i32) -> (Decimal, Decimal) {
     match tax_year {
         ..=2023 => (Decimal::from(1_160_000), Decimal::from(2_890_000)),
         2024 => (Decimal::from(1_220_000), Decimal::from(3_050_000)),
         2025 => (Decimal::from(1_250_000), Decimal::from(3_130_000)),
         _ => (Decimal::from(1_290_000), Decimal::from(3_220_000)),
+    }
+}
+
+/// Statutory IRC § 179 `(max_deduction, phaseout_threshold)` limits under the selected [`DepreciationTaxRegime`].
+pub fn statutory_section_179_limits_for_regime(
+    tax_year: i32,
+    regime: DepreciationTaxRegime,
+) -> (Decimal, Decimal) {
+    match regime {
+        DepreciationTaxRegime::TcjaPhaseDown => statutory_section_179_limits(tax_year),
+        DepreciationTaxRegime::Obbba2025 => {
+            if tax_year >= 2025 {
+                (Decimal::from(2_500_000), Decimal::from(4_000_000))
+            } else {
+                statutory_section_179_limits(tax_year)
+            }
+        }
+    }
+}
+
+/// Statutory Section 179 & Bonus Depreciation reference options displayed on Form 4562 schedules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatutoryDepreciationOptions {
+    pub tax_year: i32,
+    pub default_regime: DepreciationTaxRegime,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tcja_section_179_max: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tcja_section_179_phaseout: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tcja_bonus_rate: Decimal,
+    pub tcja_label: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub obbba_section_179_max: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub obbba_section_179_phaseout: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub obbba_bonus_rate: Decimal,
+    pub obbba_label: String,
+    pub farm_default_macrs_convention: String,
+}
+
+impl StatutoryDepreciationOptions {
+    pub fn for_year(tax_year: i32) -> Self {
+        let (tcja_179, tcja_po) =
+            statutory_section_179_limits_for_regime(tax_year, DepreciationTaxRegime::TcjaPhaseDown);
+        let tcja_bonus =
+            statutory_bonus_depreciation_rate_for_regime(tax_year, DepreciationTaxRegime::TcjaPhaseDown);
+        let (obbba_179, obbba_po) =
+            statutory_section_179_limits_for_regime(tax_year, DepreciationTaxRegime::Obbba2025);
+        let obbba_bonus =
+            statutory_bonus_depreciation_rate_for_regime(tax_year, DepreciationTaxRegime::Obbba2025);
+        Self {
+            tax_year,
+            default_regime: DepreciationTaxRegime::TcjaPhaseDown,
+            tcja_section_179_max: tcja_179,
+            tcja_section_179_phaseout: tcja_po,
+            tcja_bonus_rate: tcja_bonus,
+            tcja_label: format!(
+                "TCJA Phase-Down ({tax_year}: ${tcja_179} §179 cap, {}% bonus)",
+                (tcja_bonus * Decimal::from(100)).round()
+            ),
+            obbba_section_179_max: obbba_179,
+            obbba_section_179_phaseout: obbba_po,
+            obbba_bonus_rate: obbba_bonus,
+            obbba_label: format!(
+                "OBBBA 2025 ({tax_year}: ${obbba_179} §179 cap, {}% bonus)",
+                (obbba_bonus * Decimal::from(100)).round()
+            ),
+            farm_default_macrs_convention: "150% DB MACRS (IRC §168(b)(2)(B) — IRS Pub. 946 Table A-14)"
+                .to_string(),
+        }
     }
 }
 
@@ -135,6 +289,24 @@ pub enum DepreciationMethod {
     Macrs10,
     Macrs15,
     Macrs20,
+    /// 3-year 150% Declining Balance MACRS (IRC §168(b)(2)(B) farm property, IRS Pub. 946 Table A-14).
+    #[serde(alias = "macrs_3_150db", alias = "macrs3_150db", alias = "macrs_3_150", alias = "macrs3_150")]
+    Macrs3_150Db,
+    /// 5-year 150% Declining Balance MACRS (IRC §168(b)(2)(B) farm machinery/livestock, Table A-14).
+    #[serde(alias = "macrs_5_150db", alias = "macrs5_150db", alias = "macrs_5_150", alias = "macrs5_150")]
+    Macrs5_150Db,
+    /// 7-year 150% Declining Balance MACRS (IRC §168(b)(2)(B) farm equipment/grain bins, Table A-14).
+    #[serde(alias = "macrs_7_150db", alias = "macrs7_150db", alias = "macrs_7_150", alias = "macrs7_150")]
+    Macrs7_150Db,
+    /// 10-year 150% Declining Balance MACRS (IRC §168(b)(2)(B) single-purpose ag structures, Table A-14).
+    #[serde(alias = "macrs_10_150db", alias = "macrs10_150db", alias = "macrs_10_150", alias = "macrs10_150")]
+    Macrs10_150Db,
+    /// 15-year 150% Declining Balance MACRS (drainage tile, fencing, land improvements, Table A-14).
+    #[serde(alias = "macrs_15_150db", alias = "macrs15_150db", alias = "macrs_15_150", alias = "macrs15_150")]
+    Macrs15_150Db,
+    /// 20-year 150% Declining Balance MACRS (farm buildings & machine sheds, Table A-14).
+    #[serde(alias = "macrs_20_150db", alias = "macrs20_150db", alias = "macrs_20_150", alias = "macrs20_150")]
+    Macrs20_150Db,
     /// 27.5-year residential rental real property (IRS Pub. 946 Table A-6 Mid-Month Convention).
     #[serde(alias = "macrs_27_5", alias = "macrs27_5")]
     Macrs27_5MidMonth,
@@ -151,8 +323,12 @@ impl DepreciationMethod {
             Self::Macrs5 => Some(MACRS_5_HY),
             Self::Macrs7 => Some(MACRS_7_HY),
             Self::Macrs10 => Some(MACRS_10_HY),
-            Self::Macrs15 => Some(MACRS_15_HY),
-            Self::Macrs20 => Some(MACRS_20_HY),
+            Self::Macrs15 | Self::Macrs15_150Db => Some(MACRS_15_HY),
+            Self::Macrs20 | Self::Macrs20_150Db => Some(MACRS_20_HY),
+            Self::Macrs3_150Db => Some(MACRS_3_150DB_HY),
+            Self::Macrs5_150Db => Some(MACRS_5_150DB_HY),
+            Self::Macrs7_150Db => Some(MACRS_7_150DB_HY),
+            Self::Macrs10_150Db => Some(MACRS_10_150DB_HY),
             Self::StraightLine
             | Self::Macrs27_5MidMonth
             | Self::Macrs39MidMonth
@@ -167,8 +343,12 @@ impl DepreciationMethod {
             Self::Macrs5 => Some(MACRS_5_MQ[q]),
             Self::Macrs7 => Some(MACRS_7_MQ[q]),
             Self::Macrs10 => Some(MACRS_10_MQ[q]),
-            Self::Macrs15 => Some(MACRS_15_MQ[q]),
-            Self::Macrs20 => Some(MACRS_20_MQ[q]),
+            Self::Macrs15 | Self::Macrs15_150Db => Some(MACRS_15_MQ[q]),
+            Self::Macrs20 | Self::Macrs20_150Db => Some(MACRS_20_MQ[q]),
+            Self::Macrs3_150Db => Some(MACRS_3_150DB_MQ[q]),
+            Self::Macrs5_150Db => Some(MACRS_5_150DB_MQ[q]),
+            Self::Macrs7_150Db => Some(MACRS_7_150DB_MQ[q]),
+            Self::Macrs10_150Db => Some(MACRS_10_150DB_MQ[q]),
             Self::StraightLine
             | Self::Macrs27_5MidMonth
             | Self::Macrs39MidMonth
@@ -180,6 +360,63 @@ impl DepreciationMethod {
         matches!(self, Self::Macrs27_5MidMonth | Self::Macrs39MidMonth)
     }
 
+    pub fn is_150_db(self) -> bool {
+        matches!(
+            self,
+            Self::Macrs3_150Db
+                | Self::Macrs5_150Db
+                | Self::Macrs7_150Db
+                | Self::Macrs10_150Db
+                | Self::Macrs15
+                | Self::Macrs15_150Db
+                | Self::Macrs20
+                | Self::Macrs20_150Db
+        )
+    }
+
+    /// Converts any MACRS recovery class to its 150% Declining Balance equivalent (IRC §168(b)(2)(B)).
+    pub fn to_150_db(self) -> Self {
+        match self {
+            Self::Macrs3 => Self::Macrs3_150Db,
+            Self::Macrs5 => Self::Macrs5_150Db,
+            Self::Macrs7 => Self::Macrs7_150Db,
+            Self::Macrs10 => Self::Macrs10_150Db,
+            Self::Macrs15 => Self::Macrs15_150Db,
+            Self::Macrs20 => Self::Macrs20_150Db,
+            other => other,
+        }
+    }
+
+    /// Converts 3/5/7/10-year 150% DB methods to 200% DB GDS (15-yr and 20-yr remain 150% DB statutorily).
+    pub fn to_200_db(self) -> Self {
+        match self {
+            Self::Macrs3_150Db => Self::Macrs3,
+            Self::Macrs5_150Db => Self::Macrs5,
+            Self::Macrs7_150Db => Self::Macrs7,
+            Self::Macrs10_150Db => Self::Macrs10,
+            other => other,
+        }
+    }
+
+    /// Returns the IRS default MACRS method for a recovery class & tenant business profile:
+    /// `ag_farm` defaults to 150% DB per IRC §168(b)(2)(B); other profiles default to 200% DB GDS.
+    pub fn default_for_profile(profile: Option<BusinessProfile>, recovery_years: u32) -> Self {
+        let base = match recovery_years {
+            3 => Self::Macrs3,
+            5 => Self::Macrs5,
+            7 => Self::Macrs7,
+            10 => Self::Macrs10,
+            15 => Self::Macrs15,
+            20 => Self::Macrs20,
+            _ => Self::Macrs7,
+        };
+        if profile == Some(BusinessProfile::AgFarm) {
+            base.to_150_db()
+        } else {
+            base
+        }
+    }
+
     pub fn is_bonus_eligible(self) -> bool {
         matches!(
             self,
@@ -189,18 +426,30 @@ impl DepreciationMethod {
                 | Self::Macrs10
                 | Self::Macrs15
                 | Self::Macrs20
+                | Self::Macrs3_150Db
+                | Self::Macrs5_150Db
+                | Self::Macrs7_150Db
+                | Self::Macrs10_150Db
+                | Self::Macrs15_150Db
+                | Self::Macrs20_150Db
         )
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::StraightLine => "straight_line",
-            Self::Macrs3 => "macrs_3yr_hy",
-            Self::Macrs5 => "macrs_5yr_hy",
-            Self::Macrs7 => "macrs_7yr_hy",
-            Self::Macrs10 => "macrs_10yr_hy",
-            Self::Macrs15 => "macrs_15yr_hy",
-            Self::Macrs20 => "macrs_20yr_hy",
+            Self::Macrs3 => "macrs_3yr_200db_hy",
+            Self::Macrs5 => "macrs_5yr_200db_hy",
+            Self::Macrs7 => "macrs_7yr_200db_hy",
+            Self::Macrs10 => "macrs_10yr_200db_hy",
+            Self::Macrs15 => "macrs_15yr_150db_hy",
+            Self::Macrs20 => "macrs_20yr_150db_hy",
+            Self::Macrs3_150Db => "macrs_3yr_150db_hy",
+            Self::Macrs5_150Db => "macrs_5yr_150db_hy",
+            Self::Macrs7_150Db => "macrs_7yr_150db_hy",
+            Self::Macrs10_150Db => "macrs_10yr_150db_hy",
+            Self::Macrs15_150Db => "macrs_15yr_150db_hy",
+            Self::Macrs20_150Db => "macrs_20yr_150db_hy",
             Self::Macrs27_5MidMonth => "macrs_27_5yr_mm",
             Self::Macrs39MidMonth => "macrs_39yr_mm",
             Self::Section179 => "section_179",
@@ -304,6 +553,13 @@ pub struct RegisterFixedAssetV2Request {
     pub enterprise_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_or_vin: Option<String>,
+    /// Optional explicit MACRS declining balance selector (`150` for IRC §168(b)(2)(B) farm property
+    /// or `200` for standard GDS). When omitted, uses `method` as provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declining_balance_pct: Option<u16>,
+    /// Optional statutory depreciation tax regime (`tcja_phase_down` or `obbba_2025`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_regime: Option<DepreciationTaxRegime>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -331,6 +587,8 @@ impl From<RegisterFixedAssetRequest> for RegisterFixedAssetV2Request {
             funding_account: r.funding_account,
             enterprise_tag: r.enterprise_tag,
             serial_or_vin: r.serial_or_vin,
+            declining_balance_pct: None,
+            tax_regime: None,
             notes: r.notes,
             sign_off: r.sign_off,
         }
@@ -368,6 +626,8 @@ pub struct FixedAsset {
         with = "rust_decimal::serde::str_option"
     )]
     pub bonus_depreciation_rate_override: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_regime: Option<DepreciationTaxRegime>,
     #[serde(default)]
     pub is_real_property: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,6 +680,9 @@ pub struct PostDepreciationRunV2Request {
     /// Optional taxable business income ceiling for IRC § 179(b)(3); excess carries forward.
     #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
     pub business_income_limit: Option<Decimal>,
+    /// Optional statutory depreciation tax regime (`tcja_phase_down` or `obbba_2025`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_regime: Option<DepreciationTaxRegime>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
 }
@@ -432,6 +695,7 @@ impl From<PostDepreciationRunRequest> for PostDepreciationRunV2Request {
             posting_date: r.posting_date,
             asset_ids: r.asset_ids,
             business_income_limit: None,
+            tax_regime: None,
             sign_off: r.sign_off,
         }
     }
@@ -663,6 +927,8 @@ pub struct FixedAssetSchedule {
     pub total_section_1231_gain_loss: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_ordinary_gain_loss: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statutory_options: Option<StatutoryDepreciationOptions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -687,6 +953,8 @@ struct FixedAssetRegisteredPayload {
         with = "rust_decimal::serde::str_option"
     )]
     bonus_depreciation_rate_override: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tax_regime: Option<DepreciationTaxRegime>,
     #[serde(default)]
     is_real_property: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -744,11 +1012,22 @@ fn sync_fixed_asset_to_master(ws: &BooksWorkspace, asset: &FixedAsset) {
         DepreciationMethod::StraightLine
         | DepreciationMethod::Macrs27_5MidMonth
         | DepreciationMethod::Macrs39MidMonth => MasterDepreciationMethod::StraightLine,
-        DepreciationMethod::Macrs3 | DepreciationMethod::Macrs5 => MasterDepreciationMethod::Macrs5,
-        DepreciationMethod::Macrs7 => MasterDepreciationMethod::Macrs7,
-        DepreciationMethod::Macrs10 => MasterDepreciationMethod::Macrs10,
-        DepreciationMethod::Macrs15 => MasterDepreciationMethod::Macrs15,
-        DepreciationMethod::Macrs20 => MasterDepreciationMethod::Macrs20,
+        DepreciationMethod::Macrs3
+        | DepreciationMethod::Macrs5
+        | DepreciationMethod::Macrs3_150Db
+        | DepreciationMethod::Macrs5_150Db => MasterDepreciationMethod::Macrs5,
+        DepreciationMethod::Macrs7 | DepreciationMethod::Macrs7_150Db => {
+            MasterDepreciationMethod::Macrs7
+        }
+        DepreciationMethod::Macrs10 | DepreciationMethod::Macrs10_150Db => {
+            MasterDepreciationMethod::Macrs10
+        }
+        DepreciationMethod::Macrs15 | DepreciationMethod::Macrs15_150Db => {
+            MasterDepreciationMethod::Macrs15
+        }
+        DepreciationMethod::Macrs20 | DepreciationMethod::Macrs20_150Db => {
+            MasterDepreciationMethod::Macrs20
+        }
         DepreciationMethod::Section179 => MasterDepreciationMethod::Section179,
     };
     let master_livestock = match asset.livestock_class {
@@ -834,8 +1113,8 @@ pub fn register_fixed_asset_v2(
     }
 
     let ccy = ws.currency();
-    let cost_basis = round_ccy(req.cost_basis, ccy);
-    let salvage_value = round_ccy(req.salvage_value, ccy);
+    let cost_basis = norm_ccy(req.cost_basis, ccy);
+    let salvage_value = norm_ccy(req.salvage_value, ccy);
     if cost_basis < Decimal::ZERO || salvage_value < Decimal::ZERO {
         return Err(ErpError::Validation(
             "cost_basis and salvage_value cannot be negative".into(),
@@ -846,6 +1125,17 @@ pub fn register_fixed_asset_v2(
             "salvage_value cannot exceed cost_basis".into(),
         ));
     }
+
+    let resolved_method = match req.declining_balance_pct {
+        Some(150) => req.method.to_150_db(),
+        Some(200) => req.method.to_200_db(),
+        Some(other) => {
+            return Err(ErpError::Validation(format!(
+                "declining_balance_pct must be 150 or 200 (got {other})"
+            )));
+        }
+        None => req.method,
+    };
 
     if let Some(hc) = req.head_count
         && hc == 0
@@ -872,10 +1162,10 @@ pub fn register_fixed_asset_v2(
         }
     }
 
-    let is_real_property = req.is_real_property || req.method.is_mid_month_real_property();
+    let is_real_property = req.is_real_property || resolved_method.is_mid_month_real_property();
     let sec179 = match req.section_179_election {
         Some(v) => {
-            let r = round_ccy(v, ccy);
+            let r = norm_ccy(v, ccy);
             if r < Decimal::ZERO || r > cost_basis {
                 return Err(ErpError::Validation(format!(
                     "section_179_election ({r}) must be within 0..={cost_basis}"
@@ -897,7 +1187,7 @@ pub fn register_fixed_asset_v2(
             }
             r
         }
-        None if req.method == DepreciationMethod::Section179
+        None if resolved_method == DepreciationMethod::Section179
             && !is_real_property
             && !matches!(
                 req.livestock_class,
@@ -917,14 +1207,14 @@ pub fn register_fixed_asset_v2(
         )));
     }
 
-    let useful_life_months = req.useful_life_months.unwrap_or(match req.method {
+    let useful_life_months = req.useful_life_months.unwrap_or(match resolved_method {
         DepreciationMethod::StraightLine => 60,
-        DepreciationMethod::Macrs3 => 36,
-        DepreciationMethod::Macrs5 => 60,
-        DepreciationMethod::Macrs7 => 84,
-        DepreciationMethod::Macrs10 => 120,
-        DepreciationMethod::Macrs15 => 180,
-        DepreciationMethod::Macrs20 => 240,
+        DepreciationMethod::Macrs3 | DepreciationMethod::Macrs3_150Db => 36,
+        DepreciationMethod::Macrs5 | DepreciationMethod::Macrs5_150Db => 60,
+        DepreciationMethod::Macrs7 | DepreciationMethod::Macrs7_150Db => 84,
+        DepreciationMethod::Macrs10 | DepreciationMethod::Macrs10_150Db => 120,
+        DepreciationMethod::Macrs15 | DepreciationMethod::Macrs15_150Db => 180,
+        DepreciationMethod::Macrs20 | DepreciationMethod::Macrs20_150Db => 240,
         DepreciationMethod::Macrs27_5MidMonth => 330,
         DepreciationMethod::Macrs39MidMonth => 468,
         DepreciationMethod::Section179 => 12,
@@ -1004,11 +1294,12 @@ pub fn register_fixed_asset_v2(
         in_service_date: req.in_service_date,
         cost_basis,
         salvage_value,
-        method: req.method,
+        method: resolved_method,
         useful_life_months,
         section_179_election: sec179,
         bonus_depreciation_elected: req.bonus_depreciation_elected,
         bonus_depreciation_rate_override: req.bonus_depreciation_rate_override,
+        tax_regime: req.tax_regime,
         is_real_property,
         head_count: req.head_count,
         livestock_class: req.livestock_class,
@@ -1048,6 +1339,7 @@ pub fn register_fixed_asset_v2(
         section_179_election: payload.section_179_election,
         bonus_depreciation_elected: payload.bonus_depreciation_elected,
         bonus_depreciation_rate_override: payload.bonus_depreciation_rate_override,
+        tax_regime: payload.tax_regime,
         is_real_property: payload.is_real_property,
         head_count: payload.head_count,
         remaining_head_count: payload.head_count,
@@ -1162,7 +1454,7 @@ pub fn compute_asset_year_depreciation_detailed(
             if recovery_year == 1 {
                 let desired = sec179_allowed_override.unwrap_or(asset.cost_basis);
                 let sec179 = desired.min(depreciable_cap);
-                (round_ccy(sec179, currency), Decimal::ZERO, Decimal::ZERO, 1, "S179")
+                (norm_ccy(sec179, currency), Decimal::ZERO, Decimal::ZERO, 1, "S179")
             } else {
                 (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, recovery_year, "S179")
             }
@@ -1183,8 +1475,8 @@ pub fn compute_asset_year_depreciation_detailed(
                 12
             };
             let raw = total_depreciable * Decimal::from(active_months) / life_months;
-            let amt = round_ccy(raw, currency).min(depreciable_cap);
-            (Decimal::ZERO, Decimal::ZERO, amt, recovery_year, "SL")
+            let amt = norm_ccy(raw, currency).min(depreciable_cap);
+            (Decimal::ZERO, Decimal::ZERO, norm_ccy(amt, currency), recovery_year, "SL")
         }
         DepreciationMethod::Macrs27_5MidMonth | DepreciationMethod::Macrs39MidMonth => {
             // Official IRS Pub. 946 Mid-Month Convention (Tables A-6 & A-7a):
@@ -1208,14 +1500,14 @@ pub fn compute_asset_year_depreciation_detailed(
                 Decimal::from(12)
             };
             let raw = asset.cost_basis * months_in_year / life_months;
-            let amt = round_ccy(raw, currency).min(depreciable_cap);
-            (Decimal::ZERO, Decimal::ZERO, amt, recovery_year, "MM")
+            let amt = norm_ccy(raw, currency).min(depreciable_cap);
+            (Decimal::ZERO, Decimal::ZERO, norm_ccy(amt, currency), recovery_year, "MM")
         }
         macrs => {
             let idx = (recovery_year - 1) as usize;
             let raw_sec179 = sec179_allowed_override.unwrap_or(asset.section_179_election);
             let sec179_this_year = if recovery_year == 1 {
-                round_ccy(raw_sec179.min(depreciable_cap), currency)
+                norm_ccy(raw_sec179.min(depreciable_cap), currency)
             } else {
                 Decimal::ZERO
             };
@@ -1224,17 +1516,23 @@ pub fn compute_asset_year_depreciation_detailed(
                 && macrs.is_bonus_eligible()
                 && !asset.is_real_property
             {
+                let regime = asset.tax_regime.unwrap_or_default();
                 asset
                     .bonus_depreciation_rate_override
-                    .unwrap_or_else(|| statutory_bonus_depreciation_rate(asset.in_service_date.year()))
+                    .unwrap_or_else(|| {
+                        statutory_bonus_depreciation_rate_for_regime(
+                            asset.in_service_date.year(),
+                            regime,
+                        )
+                    })
             } else {
                 Decimal::ZERO
             };
             let basis_after_179 = (asset.cost_basis - raw_sec179).max(Decimal::ZERO);
-            let bonus_total = round_ccy(basis_after_179 * bonus_rate, currency);
+            let bonus_total = norm_ccy(basis_after_179 * bonus_rate, currency);
             let remaining_after_179 = (depreciable_cap - sec179_this_year).max(Decimal::ZERO);
             let bonus_this_year = if recovery_year == 1 {
-                bonus_total.min(remaining_after_179)
+                norm_ccy(bonus_total.min(remaining_after_179), currency)
             } else {
                 Decimal::ZERO
             };
@@ -1269,7 +1567,7 @@ pub fn compute_asset_year_depreciation_detailed(
                         raw /= Decimal::from(2);
                     }
                 }
-                round_ccy(raw, currency).min(remaining_for_regular)
+                norm_ccy(norm_ccy(raw, currency).min(remaining_for_regular), currency)
             } else {
                 Decimal::ZERO
             };
@@ -1383,7 +1681,9 @@ pub fn post_depreciation_run_v2(
     let mid_quarter_triggered_this_year = mq_by_year.get(&req.tax_year).copied().unwrap_or(false);
 
     // IRC § 179 annual statutory limit & phaseout cap for assets placed in service in `req.tax_year`.
-    let (sec179_max, sec179_phaseout) = statutory_section_179_limits(req.tax_year);
+    let run_regime = req.tax_regime.unwrap_or_default();
+    let (sec179_max, sec179_phaseout) =
+        statutory_section_179_limits_for_regime(req.tax_year, run_regime);
     let total_sec179_eligible_placed: Decimal = assets
         .iter()
         .filter(|a| {
@@ -1450,7 +1750,7 @@ pub fn post_depreciation_run_v2(
             allowed_179_opt,
             ccy,
         );
-        let total = round_ccy(sec179 + bonus + regular, ccy);
+        let total = norm_ccy(sec179 + bonus + regular, ccy);
         if total <= Decimal::ZERO {
             continue;
         }
@@ -1490,8 +1790,8 @@ pub fn post_depreciation_run_v2(
             JournalLine::credit(accum_acct.clone(), total, ccy, memo).with_dimensions(dims),
         );
 
-        let ending_accum = round_ccy(asset.accumulated_depreciation + total, ccy);
-        let ending_basis = round_ccy(asset.cost_basis - ending_accum, ccy);
+        let ending_accum = norm_ccy(asset.accumulated_depreciation + total, ccy);
+        let ending_basis = norm_ccy(asset.cost_basis - ending_accum, ccy);
         total_depr += total;
         total_bonus += bonus;
 
@@ -1538,9 +1838,9 @@ pub fn post_depreciation_run_v2(
         posting_date: req.posting_date,
         idempotent_replay: false,
         journal_entry_id,
-        total_depreciation: round_ccy(total_depr, ccy),
-        total_bonus_depreciation: round_ccy(total_bonus, ccy),
-        section_179_carryforward: round_ccy(total_sec179_carryforward, ccy),
+        total_depreciation: norm_ccy(total_depr, ccy),
+        total_bonus_depreciation: norm_ccy(total_bonus, ccy),
+        section_179_carryforward: norm_ccy(total_sec179_carryforward, ccy),
         mid_quarter_triggered: mid_quarter_triggered_this_year,
         lines,
     };
@@ -2181,6 +2481,7 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
                         section_179_election: p.section_179_election,
                         bonus_depreciation_elected: p.bonus_depreciation_elected,
                         bonus_depreciation_rate_override: p.bonus_depreciation_rate_override,
+                        tax_regime: p.tax_regime,
                         is_real_property: p.is_real_property,
                         head_count: p.head_count,
                         remaining_head_count: p.head_count,
@@ -2338,8 +2639,8 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
             }
         };
 
-        let end_accum = round_ccy(beg_accum + cy_depr, ccy);
-        let adj_basis = round_ccy((asset.cost_basis - end_accum).max(Decimal::ZERO), ccy);
+        let end_accum = norm_ccy(beg_accum + cy_depr, ccy);
+        let adj_basis = norm_ccy((asset.cost_basis - end_accum).max(Decimal::ZERO), ccy);
         let disposed_this_year = disp_year == Some(tax_year);
 
         for pd in &asset.partial_disposals {
@@ -2374,14 +2675,14 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
             method: asset.method,
             livestock_class: asset.livestock_class,
             enterprise_tag: asset.enterprise_tag,
-            cost_basis: asset.cost_basis,
-            salvage_value: asset.salvage_value,
-            beginning_accumulated_depreciation: round_ccy(beg_accum, ccy),
-            current_year_depreciation: cy_depr,
+            cost_basis: norm_ccy(asset.cost_basis, ccy),
+            salvage_value: norm_ccy(asset.salvage_value, ccy),
+            beginning_accumulated_depreciation: norm_ccy(beg_accum, ccy),
+            current_year_depreciation: norm_ccy(cy_depr, ccy),
             current_year_posted: cy_posted,
             ending_accumulated_depreciation: end_accum,
             adjusted_tax_basis: if disposed_this_year {
-                Decimal::ZERO
+                norm_ccy(Decimal::ZERO, ccy)
             } else {
                 adj_basis
             },
@@ -2397,13 +2698,14 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
         tax_year,
         rows,
         form_4797_disposals,
-        total_cost_basis: round_ccy(total_cost, ccy),
-        total_current_year_depreciation: round_ccy(total_cy_depr, ccy),
-        total_accumulated_depreciation: round_ccy(total_accum, ccy),
-        total_net_book_value: round_ccy(total_nbv, ccy),
-        total_section_1245_recapture: round_ccy(total_1245, ccy),
-        total_section_1231_gain_loss: round_ccy(total_1231, ccy),
-        total_ordinary_gain_loss: round_ccy(total_ord, ccy),
+        total_cost_basis: norm_ccy(total_cost, ccy),
+        total_current_year_depreciation: norm_ccy(total_cy_depr, ccy),
+        total_accumulated_depreciation: norm_ccy(total_accum, ccy),
+        total_net_book_value: norm_ccy(total_nbv, ccy),
+        total_section_1245_recapture: norm_ccy(total_1245, ccy),
+        total_section_1231_gain_loss: norm_ccy(total_1231, ccy),
+        total_ordinary_gain_loss: norm_ccy(total_ord, ccy),
+        statutory_options: Some(StatutoryDepreciationOptions::for_year(tax_year)),
     })
 }
 
@@ -5285,6 +5587,8 @@ mod tests {
                     funding_account: Some("1100".into()),
                     enterprise_tag: None,
                     serial_or_vin: None,
+                    declining_balance_pct: None,
+                    tax_regime: None,
                     notes: String::new(),
                     sign_off: owner(),
                 },
@@ -5315,6 +5619,8 @@ mod tests {
                 funding_account: Some("1100".into()),
                 enterprise_tag: Some("CORN-2026".into()),
                 serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
                 notes: "Q4 acquisition".into(),
                 sign_off: owner(),
             },
@@ -5344,6 +5650,8 @@ mod tests {
                 funding_account: Some("1100".into()),
                 enterprise_tag: None,
                 serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
                 notes: "Opt-in 2026 20% bonus depreciation".into(),
                 sign_off: owner(),
             },
@@ -5373,6 +5681,8 @@ mod tests {
                 funding_account: Some("1100".into()),
                 enterprise_tag: Some("CATTLE".into()),
                 serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
                 notes: "10-head herd".into(),
                 sign_off: owner(),
             },
@@ -5392,6 +5702,7 @@ mod tests {
                 posting_date: d(2026, 12, 31),
                 asset_ids: vec![],
                 business_income_limit: None,
+                tax_regime: None,
                 sign_off: owner(),
             },
         )
@@ -5499,6 +5810,8 @@ mod tests {
                 funding_account: Some("1100".into()),
                 enterprise_tag: Some("CATTLE".into()),
                 serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
                 notes: "20-head breeding herd".into(),
                 sign_off: owner(),
             },
@@ -5658,5 +5971,175 @@ mod tests {
             .expect("master loan exists");
         assert_eq!(master_loan.data.current_balance, dec("20000.00"));
         assert_eq!(master_loan.data.status, MasterLoanStatus::Active);
+    }
+
+    #[test]
+    fn farm_macrs_150db_tables_match_irs_pub_946_table_a14_and_obbba_limits() {
+        // Every 150% DB HY and MQ table must sum to exact 1.0000.
+        for method in [
+            DepreciationMethod::Macrs3_150Db,
+            DepreciationMethod::Macrs5_150Db,
+            DepreciationMethod::Macrs7_150Db,
+            DepreciationMethod::Macrs10_150Db,
+            DepreciationMethod::Macrs15_150Db,
+            DepreciationMethod::Macrs20_150Db,
+        ] {
+            let hy = method.macrs_table().expect("HY table");
+            let sum: Decimal = hy.iter().map(|s| s.parse::<Decimal>().unwrap()).sum();
+            assert_eq!(sum, Decimal::ONE, "HY 150% DB sum mismatch for {method:?}");
+            for q in 0..4 {
+                let mq = method.macrs_mid_quarter_table(q).expect("MQ table");
+                let mq_sum: Decimal = mq.iter().map(|s| s.parse::<Decimal>().unwrap()).sum();
+                assert_eq!(mq_sum, Decimal::ONE, "MQ Q{} 150% DB sum mismatch for {method:?}", q + 1);
+            }
+        }
+
+        // Verify ag_farm defaults to 150% DB under IRC §168(b)(2)(B).
+        assert_eq!(
+            DepreciationMethod::default_for_profile(Some(BusinessProfile::AgFarm), 7),
+            DepreciationMethod::Macrs7_150Db
+        );
+        assert_eq!(
+            DepreciationMethod::default_for_profile(Some(BusinessProfile::AgFarm), 10),
+            DepreciationMethod::Macrs10_150Db
+        );
+        assert_eq!(
+            DepreciationMethod::default_for_profile(Some(BusinessProfile::SmbGeneral), 7),
+            DepreciationMethod::Macrs7
+        );
+
+        // Verify serde aliases for 150% DB methods.
+        assert_eq!(
+            serde_json::from_str::<DepreciationMethod>("\"macrs_7_150db\"").unwrap(),
+            DepreciationMethod::Macrs7_150Db
+        );
+        assert_eq!(
+            serde_json::from_str::<DepreciationMethod>("\"macrs10_150\"").unwrap(),
+            DepreciationMethod::Macrs10_150Db
+        );
+
+        // Verify statutory Section 179 & Bonus options (TCJA vs OBBBA 2025).
+        assert_eq!(
+            statutory_section_179_limits_for_regime(2025, DepreciationTaxRegime::TcjaPhaseDown),
+            (Decimal::from(1_250_000), Decimal::from(3_130_000))
+        );
+        assert_eq!(
+            statutory_section_179_limits_for_regime(2025, DepreciationTaxRegime::Obbba2025),
+            (Decimal::from(2_500_000), Decimal::from(4_000_000))
+        );
+        assert_eq!(
+            statutory_bonus_depreciation_rate_for_regime(2025, DepreciationTaxRegime::TcjaPhaseDown),
+            dec("0.40")
+        );
+        assert_eq!(
+            statutory_bonus_depreciation_rate_for_regime(2025, DepreciationTaxRegime::Obbba2025),
+            dec("1.00")
+        );
+
+        // End-to-end 7-year and 10-year 150% DB farm machinery depreciation vs IRS Pub. 946 Table A-14.
+        let (_tmp, ws) = new_vault();
+        let combine = register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "COMBINE-7YR".into(),
+                name: "John Deere S780 Combine".into(),
+                category: "machinery".into(),
+                in_service_date: d(2025, 4, 10),
+                cost_basis: dec("100000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: None,
+                enterprise_tag: Some("CORN".into()),
+                serial_or_vin: None,
+                declining_balance_pct: Some(150),
+                tax_regime: Some(DepreciationTaxRegime::Obbba2025),
+                notes: "7-yr 150% DB farm machinery".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(combine.method, DepreciationMethod::Macrs7_150Db);
+
+        let bin = register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "GRAINBIN-10YR".into(),
+                name: "Single-Purpose Hog Barn".into(),
+                category: "structures".into(),
+                in_service_date: d(2025, 5, 1),
+                cost_basis: dec("100000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs10_150Db,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: None,
+                enterprise_tag: None,
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: Some(DepreciationTaxRegime::Obbba2025),
+                notes: "10-yr 150% DB ag structure".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(bin.method, DepreciationMethod::Macrs10_150Db);
+
+        let run_2025 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "DEP-150DB-2025".into(),
+                tax_year: 2025,
+                posting_date: d(2025, 12, 31),
+                asset_ids: vec![],
+                business_income_limit: None,
+                tax_regime: Some(DepreciationTaxRegime::Obbba2025),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let c25 = run_2025.lines.iter().find(|l| l.asset_id == "COMBINE-7YR").unwrap();
+        let b25 = run_2025.lines.iter().find(|l| l.asset_id == "GRAINBIN-10YR").unwrap();
+        // Table A-14 Year 1: 7-yr = 10.71%, 10-yr = 7.50%
+        assert_eq!(c25.regular_depreciation, dec("10710.00"));
+        assert_eq!(b25.regular_depreciation, dec("7500.00"));
+
+        let run_2026 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "DEP-150DB-2026".into(),
+                tax_year: 2026,
+                posting_date: d(2026, 12, 31),
+                asset_ids: vec![],
+                business_income_limit: None,
+                tax_regime: Some(DepreciationTaxRegime::Obbba2025),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let c26 = run_2026.lines.iter().find(|l| l.asset_id == "COMBINE-7YR").unwrap();
+        let b26 = run_2026.lines.iter().find(|l| l.asset_id == "GRAINBIN-10YR").unwrap();
+        // Table A-14 Year 2: 7-yr = 19.13%, 10-yr = 13.88%
+        assert_eq!(c26.regular_depreciation, dec("19130.00"));
+        assert_eq!(b26.regular_depreciation, dec("13880.00"));
+
+        // Verify schedule has statutory_options and zero "-0.00" strings anywhere in serialized JSON.
+        let sched = fixed_asset_schedule(&ws, 2026).unwrap();
+        assert!(sched.statutory_options.is_some());
+        let json = serde_json::to_string(&sched).unwrap();
+        assert!(!json.contains("-0.00"), "schedule must never contain -0.00: {json}");
     }
 }

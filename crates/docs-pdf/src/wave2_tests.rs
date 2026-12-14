@@ -344,7 +344,8 @@ fn voucher_check_words_and_three_part_laser_layout() {
     assert!(text.contains("Cedar Valley Co-op"));
     assert!(text.contains("**2,450.00"));
     assert!(text.contains("Two Thousand Four Hundred Fifty and 00/100 Dollars"));
-    assert!(text.contains("C1042C   A073902145A   884019283C"));
+    // Fake Courier ASCII MICR must NOT be printed on blank check stock.
+    assert!(!text.contains("C1042C   A073902145A   884019283C"));
     assert!(text.contains("REMITTANCE ADVICE"));
     assert!(text.contains("CHECK VOUCHER"));
     assert!(text.contains("Pioneer P1197 Seed Corn"));

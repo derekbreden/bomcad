@@ -247,9 +247,15 @@ pub fn decimal_to_cents(amount: Decimal) -> i64 {
     scaled.to_string().parse::<i64>().unwrap_or(0)
 }
 
-/// Formats a decimal to fixed 2-decimal string (e.g. `"1325.00"`).
+/// Formats a decimal to fixed 2-decimal string (e.g. `"1325.00"`), normalizing `-0.00` to `"0.00"`.
 pub fn fmt_money_2(amount: Decimal) -> String {
-    format!("{:.2}", round_ccy(amount, Currency::USD))
+    let rounded = round_ccy(amount, Currency::USD);
+    let normalized = if rounded.is_zero() {
+        Decimal::ZERO
+    } else {
+        rounded
+    };
+    format!("{normalized:.2}")
 }
 
 /// Flexible unit deserializer accepting `"ea"`, `"in"`, `"ft"`, `"lb"`, `"kg"`, etc. via `Unit::parse`.

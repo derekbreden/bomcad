@@ -1253,11 +1253,11 @@ TOTAL,,,,,,,0.00,
     assert_eq!(st_fup, StatusCode::CREATED, "{fup}");
 
     // 10. Download Auto-Schedule-F CPA `.zip`:
-    //     Default = EXACTLY 11 files (T2!), `?extended=true` = EXACTLY 15 files!
+    //     `ag_farm` defaults to full extended schedules (19 files), while `?extended=false` returns core 11 files!
     let (st_z11, _, z11_bytes) = send_req(
         &app,
         Method::GET,
-        "/api/v2/tenants/callahan-farm/exports/accountant/download?from=2026-01-01&to=2026-12-31",
+        "/api/v2/tenants/callahan-farm/exports/accountant/download?from=2026-01-01&to=2026-12-31&extended=false",
         &auth_hdr,
         None,
     )
@@ -1267,7 +1267,7 @@ TOTAL,,,,,,,0.00,
     assert_eq!(
         z11_files.len(),
         11,
-        "default CPA zip must keep exactly 11 files (T2): {:?}",
+        "core CPA zip (?extended=false) must keep exactly 11 files: {:?}",
         z11_files.keys().collect::<Vec<_>>()
     );
     let pl_cash_csv = String::from_utf8_lossy(
@@ -1283,7 +1283,7 @@ TOTAL,,,,,,,0.00,
     let (st_z15, _, z15_bytes) = send_req(
         &app,
         Method::GET,
-        "/api/v2/tenants/callahan-farm/exports/accountant/download?from=2026-01-01&to=2026-12-31&extended=true",
+        "/api/v2/tenants/callahan-farm/exports/accountant/download?from=2026-01-01&to=2026-12-31",
         &auth_hdr,
         None,
     )

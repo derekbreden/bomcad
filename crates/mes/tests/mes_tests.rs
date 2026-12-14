@@ -2047,9 +2047,13 @@ fn quarantine_322_intent_posts_to_ledger_and_use_as_is_mrb_unlocks_unit() {
     let intent = fail.quarantine_intent.unwrap();
     assert_eq!(intent.sap_movement_code, "322");
 
-    // Execute the generated SAP 322 movement intent directly in `LedgerService`!
+    // QualityInspector must NOT directly post stock movements; warehouse/shop operator executes the 322 transfer.
+    assert!(matches!(
+        LedgerService::post_movement(&store, &inspector, &policy, intent.movement_request.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
     let posted =
-        LedgerService::post_movement(&store, &inspector, &policy, intent.movement_request).unwrap();
+        LedgerService::post_movement(&store, &operator, &policy, intent.movement_request).unwrap();
     let je = posted.journal_entry.expect("322 quarantine GL entry");
     je.validate_balanced().unwrap();
     assert_eq!(je.lines[0].account.as_str(), accounts::INVENTORY_QUARANTINE);

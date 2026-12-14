@@ -15,19 +15,23 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use bomcad_erp_core::{
     Actor, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, JournalEntry,
-    LotId, PartId, Permission, PlantId, Qty, Revision, Role, SerialNo, Unit, WbsId, accounts,
+    LotId, PartId, Permission, PlantId, Qty, Revision, SerialNo, Unit, WbsId, accounts,
+};
+use bomcad_ledger::{
+    InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig, StockBucket,
+    StockLedger, ValuationMethod,
 };
 use bomcad_master::{
-    CompanyRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemRecord, ListQuery,
-    MasterEntity, MasterStore, PlantRecord, WorkOrderRecord,
+    CompanyRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemKind, ItemRecord,
+    ListQuery, MasterEntity, MasterStore, PlantRecord, WorkOrderRecord, WorkOrderStatus,
 };
 use bomcad_platform_db::{DrawingBalloonRow, TenantDb};
 use bomcad_quality::{
-    AttributeMeasurement, Capa, CapaId, Characteristic, CharacteristicKind, CorrectiveAction,
-    DigitalCheckEvidence, DigitalCheckKind, Disposition, DispositionDecision,
+    AttributeMeasurement, Capa, Capa8dDisciplines, CapaId, Characteristic, CharacteristicKind,
+    CorrectiveAction, DigitalCheckEvidence, DigitalCheckKind, Disposition, DispositionDecision,
     EffectivenessVerification, GaugeRecord, InspectionPlan, InspectionPlanId, InspectionRecord,
     InspectionStage, InspectionVerdict, Ncr, NcrId, NcrSeverity, OpenCapaInput, OpenNcrInput,
     PassFailVerdict, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
@@ -37,7 +41,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::v2::finance_routes::{enforce_tenant_read, enforce_tenant_write, resolve_company_code};
+use crate::v2::finance_routes::{enforce_tenant_read, resolve_company_code};
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, created_v2, map_erp_err_v2, ok_v2,
     parse_json_body,
@@ -89,7 +93,15 @@ pub fn router() -> Router<Arc<V2State>> {
             post(post_quality_capa_complete_action),
         )
         .route(
+            "/tenants/{tenant}/quality/capas/{id}/8d",
+            patch(patch_quality_capa_8d).put(patch_quality_capa_8d),
+        )
+        .route(
             "/tenants/{tenant}/quality/capas/{id}/verify-close",
+            post(post_quality_capa_verify_close),
+        )
+        .route(
+            "/tenants/{tenant}/quality/capas/{id}/close",
             post(post_quality_capa_verify_close),
         )
         .route(
@@ -118,6 +130,14 @@ struct NcrMetaRecord {
     work_order_id: Option<String>,
     #[serde(default)]
     linked_eco_id: Option<String>,
+    #[serde(default)]
+    quarantined_in_stock_ledger: bool,
+    #[serde(default)]
+    quarantined_value: Option<String>,
+    #[serde(default)]
+    gl_journal_entry_id: Option<String>,
+    #[serde(default)]
+    work_order_quality_hold_placed: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -129,8 +149,8 @@ struct CapaMetaRecord {
     action_types: BTreeMap<String, String>,
 }
 
-/// Authorizes Quality (`Permission::PostStock`) OR Engineering (`Permission::ApproveEco`) human
-/// actors within their company/plant scope and returns a scoped [`Actor`] for [`QualityEngine`].
+/// Authorizes Quality (`Permission::ManageQuality`: `QualityInspector`, `Engineer`, `Admin`)
+/// human actors within their company/plant scope and returns a scoped [`Actor`] for [`QualityEngine`].
 fn enforce_quality_or_eng_write(
     principal: &bomcad_auth::AuthenticatedPrincipal,
     company: &CompanyCode,
@@ -147,18 +167,12 @@ fn enforce_quality_or_eng_write(
             company.as_str()
         )));
     }
-    let has_qa = principal.actor.has_permission(Permission::PostStock);
-    let has_eng = principal.actor.has_permission(Permission::ApproveEco);
-    if !has_qa && !has_eng {
+    if !principal.actor.has_permission(Permission::ManageQuality) {
         return Err(ApiV2Err::forbidden(
-            "Quality, MRB, and CAPA actions require Quality (PostStock) or Engineering (ApproveEco) permission",
+            "Quality, inspection, gauge, MRB, and CAPA actions require Quality management permission",
         ));
     }
-    let mut engine_actor = principal.actor.clone();
-    if !has_qa {
-        engine_actor.roles.push(Role::QualityInspector);
-    }
-    Ok(engine_actor)
+    Ok(principal.actor.clone())
 }
 
 /// Replays registered inspection plans (`qm.plan_registered`) plus all canonical `QualityEngine`
@@ -227,14 +241,25 @@ fn load_ncr_meta(
         if let Ok(meta) = serde_json::from_value::<NcrMetaRecord>(ev.payload) {
             let entry = out.entry(meta.ncr_id.clone()).or_insert_with(|| NcrMetaRecord {
                 ncr_id: meta.ncr_id.clone(),
-                work_order_id: None,
-                linked_eco_id: None,
+                ..Default::default()
             });
             if meta.work_order_id.is_some() {
                 entry.work_order_id = meta.work_order_id;
             }
             if meta.linked_eco_id.is_some() {
                 entry.linked_eco_id = meta.linked_eco_id;
+            }
+            if meta.quarantined_in_stock_ledger {
+                entry.quarantined_in_stock_ledger = true;
+            }
+            if meta.quarantined_value.is_some() {
+                entry.quarantined_value = meta.quarantined_value;
+            }
+            if meta.gl_journal_entry_id.is_some() {
+                entry.gl_journal_entry_id = meta.gl_journal_entry_id;
+            }
+            if meta.work_order_quality_hold_placed {
+                entry.work_order_quality_hold_placed = true;
             }
         }
     }
@@ -347,6 +372,51 @@ fn company_currency(db: &TenantDb, company: &CompanyCode) -> Result<Currency, Ap
         })
         .map_err(map_erp_err_v2)?;
     Ok(rec.map(|c| c.base_currency).unwrap_or(Currency::USD))
+}
+
+fn build_quality_ledger_policy(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_override: Option<(&PartId, Unit, ValuationMethod, InventoryClass)>,
+) -> Result<LedgerPolicy, ApiV2Err> {
+    let currency = company_currency(db, company)?;
+    let mut policy = LedgerPolicy::new(currency)
+        .with_writer(QUALITY_WRITER_ID)
+        .with_company_currency(company.clone(), currency);
+
+    let items = list_all_master::<ItemRecord>(db, company)?;
+    for item in items {
+        let inv_class = match item.kind {
+            ItemKind::Manufactured => InventoryClass::FinishedGoods,
+            ItemKind::Purchased
+            | ItemKind::RawBarStock
+            | ItemKind::Service
+            | ItemKind::NonInventory
+            | ItemKind::Phantom => InventoryClass::Raw,
+        };
+        let mut cfg = PartValuationConfig::new(
+            item.id,
+            item.base_unit,
+            ValuationMethod::Fifo,
+            inv_class,
+            currency,
+        );
+        for conv in &item.uom_conversions {
+            if let Ok(from_u) = Unit::parse(&conv.from_unit)
+                && conv.factor > Decimal::ZERO
+            {
+                cfg.unit_factors.insert(from_u, conv.factor);
+            }
+        }
+        policy.register_company_part(company.clone(), cfg);
+    }
+    if let Some((pid, base_unit, val_method, inv_class)) = part_override {
+        let mut cfg = PartValuationConfig::new(pid.clone(), base_unit, val_method, inv_class, currency);
+        let existing = policy.part_config_for(company, pid);
+        cfg.unit_factors = existing.unit_factors;
+        policy.register_company_part(company.clone(), cfg);
+    }
+    Ok(policy)
 }
 
 fn append_journal_entry(
@@ -589,12 +659,18 @@ fn serialize_inspection(rec: &InspectionRecord) -> Value {
 }
 
 fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
+    let work_order_id = meta
+        .and_then(|m| m.work_order_id.as_deref())
+        .or(ncr.work_order_id.as_deref());
+    let quarantined_value = meta
+        .and_then(|m| m.quarantined_value.clone())
+        .unwrap_or_else(|| ncr.total_quarantined_value().amount.to_string());
     json!({
         "ncr_id": ncr.id.as_str(),
         "id": ncr.id.as_str(),
         "company": ncr.company.as_str(),
         "plant": ncr.plant.as_str(),
-        "work_order_id": meta.and_then(|m| m.work_order_id.as_deref()),
+        "work_order_id": work_order_id,
         "inspection_record_id": ncr.inspection_record_id,
         "part_id": ncr.part_id.as_str(),
         "revision": ncr.revision.as_str(),
@@ -603,6 +679,7 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
         "affected_qty": ncr.affected_qty,
         "unit_cost": ncr.unit_cost.to_string(),
         "currency": ncr.currency,
+        "source_inventory_account": ncr.source_inventory_account,
         "severity": ncr.severity,
         "description": ncr.description,
         "defect_codes": ncr.defect_codes,
@@ -613,6 +690,10 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
         "disposition": ncr.disposition,
         "capa_id": ncr.capa_id,
         "linked_eco_id": meta.and_then(|m| m.linked_eco_id.as_deref()),
+        "quarantined_in_stock_ledger": meta.map(|m| m.quarantined_in_stock_ledger).unwrap_or(false),
+        "quarantined_value": quarantined_value,
+        "gl_journal_entry_id": meta.and_then(|m| m.gl_journal_entry_id.as_deref()),
+        "work_order_quality_hold_placed": meta.map(|m| m.work_order_quality_hold_placed).unwrap_or(false),
     })
 }
 
@@ -668,6 +749,7 @@ fn serialize_capa(capa: &Capa, meta: Option<&CapaMetaRecord>) -> Value {
         "opened_by": capa.opened_by,
         "opened_at": capa.opened_at.to_string(),
         "verification": capa.verification,
+        "disciplines_8d": capa.disciplines_8d,
         "linked_eco_id": linked_eco_id,
     })
 }
@@ -763,7 +845,7 @@ async fn post_quality_gauge(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     let plant = default_plant(&db, &company, req.plant.as_deref())?;
-    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&plant))?;
 
     let gauge_id = match req
         .gauge_id
@@ -809,7 +891,7 @@ async fn post_quality_gauge(
     let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
     qe.register_gauge(
         db.as_ref(),
-        &principal.actor,
+        &qe_actor,
         company.clone(),
         plant.clone(),
         record.clone(),
@@ -867,7 +949,7 @@ async fn put_quality_gauge(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     let plant = default_plant(&db, &company, req.plant.as_deref())?;
-    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&plant))?;
 
     let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
     let existing = qe
@@ -913,7 +995,7 @@ async fn put_quality_gauge(
 
     qe.register_gauge(
         db.as_ref(),
-        &principal.actor,
+        &qe_actor,
         company.clone(),
         plant.clone(),
         updated.clone(),
@@ -1190,7 +1272,7 @@ async fn post_quality_plan(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     let plant = default_plant(&db, &company, req.plant.as_deref())?;
-    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+    let _ = enforce_quality_or_eng_write(&principal, &company, Some(&plant))?;
 
     let part_id_str = req.part_id.trim();
     if part_id_str.is_empty() {
@@ -1901,6 +1983,10 @@ struct CreateNcrBody {
     #[serde(default)]
     defect_codes: Vec<String>,
     #[serde(default)]
+    defect_code: Option<String>,
+    #[serde(default)]
+    storage_location: Option<String>,
+    #[serde(default)]
     opened_at: Option<String>,
     #[serde(default)]
     wbs_id: Option<String>,
@@ -1935,6 +2021,7 @@ async fn get_quality_ncrs(
             wo_filter.is_none_or(|wo| {
                 meta.get(n.id.as_str())
                     .and_then(|m| m.work_order_id.as_deref())
+                    .or(n.work_order_id.as_deref())
                     == Some(wo)
             })
         })
@@ -1964,14 +2051,27 @@ async fn post_quality_ncr(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
-    let wo_rec = if let Some(wo_id) = req
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+
+    let resolved_work_order_id: Option<String> = req
         .work_order_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            req.inspection_record_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|insp_id| qe.inspection(insp_id))
+                .and_then(|rec| rec.work_order_id.clone())
+        });
+
+    let wo_rec = if let Some(ref wo_id) = resolved_work_order_id {
         db.with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id)?.map(|s| s.data)))
             .map_err(map_erp_err_v2)?
+            .filter(|w| w.company == company)
     } else {
         None
     };
@@ -1988,6 +2088,11 @@ async fn post_quality_ncr(
     if part_id_str.is_empty() {
         return Err(ApiV2Err::validation("part_id must not be empty"));
     }
+    let item_rec = db
+        .with_reader(|conn| Ok(MasterStore::get::<ItemRecord>(conn, part_id_str)?.map(|s| s.data)))
+        .map_err(map_erp_err_v2)?
+        .filter(|i| i.company == company);
+
     let severity = parse_ncr_severity(&req.severity)?;
     let opened_at = match req.opened_at.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => parse_flexible_date(s, "opened_at")?,
@@ -2014,6 +2119,7 @@ async fn post_quality_ncr(
         .filter(|s| !s.is_empty())
         .map(Revision::new)
         .or_else(|| wo_rec.as_ref().map(|w| w.revision.clone()))
+        .or_else(|| item_rec.as_ref().and_then(|i| i.revision.clone()))
         .unwrap_or_else(|| Revision::new("A"));
     let qty_val = match req.affected_qty {
         Some(v) => v.parse("affected_qty")?,
@@ -2021,11 +2127,15 @@ async fn post_quality_ncr(
     };
     let unit = match req.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) => Unit::parse(u).map_err(map_erp_err_v2)?,
-        None => Unit::Ea,
+        None => item_rec.as_ref().map(|i| i.base_unit).unwrap_or(Unit::Ea),
     };
     let unit_cost = match req.unit_cost {
         Some(v) => v.parse("unit_cost")?,
-        None => Decimal::ZERO,
+        None => item_rec
+            .as_ref()
+            .map(|i| i.standard_unit_cost_6dp)
+            .filter(|c| *c > Decimal::ZERO)
+            .unwrap_or(Decimal::ZERO),
     };
     let currency = company_currency(&db, &company)?;
     let source_inventory_account = req
@@ -2033,10 +2143,39 @@ async fn post_quality_ncr(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(accounts::INVENTORY_WIP)
-        .to_string();
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if resolved_work_order_id.is_some() {
+                accounts::INVENTORY_WIP.to_string()
+            } else if let Some(ref item) = item_rec {
+                if let Some(ref acct) = item.inventory_account {
+                    acct.as_str().to_string()
+                } else if item.kind == ItemKind::Manufactured {
+                    accounts::INVENTORY_FG.to_string()
+                } else {
+                    accounts::INVENTORY_RAW.to_string()
+                }
+            } else {
+                accounts::INVENTORY_WIP.to_string()
+            }
+        });
 
-    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let mut defect_codes: Vec<String> = req
+        .defect_codes
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(dc) = req
+        .defect_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !defect_codes.iter().any(|existing| existing == dc)
+    {
+        defect_codes.push(dc.to_string());
+    }
+
     let out = qe
         .open_ncr(
             db.as_ref(),
@@ -2066,7 +2205,7 @@ async fn post_quality_ncr(
                 source_inventory_account,
                 severity,
                 description: req.description.trim().to_string(),
-                defect_codes: req.defect_codes,
+                defect_codes,
                 opened_at,
                 wbs_id: req
                     .wbs_id
@@ -2074,26 +2213,180 @@ async fn post_quality_ncr(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(WbsId::new)
-                    .or_else(|| wo_rec.and_then(|w| w.wbs_id)),
+                    .or_else(|| wo_rec.as_ref().and_then(|w| w.wbs_id.clone())),
             },
         )
         .map_err(map_quality_err)?;
 
-    if let Some(ref je) = out.journal_entry {
-        append_journal_entry(&db, &principal.actor.id, Some(&plant), je)?;
-    }
+    // Physically quarantine matching unrestricted/Q-stock in StockLedger via SAP 322 (`stock.quarantined`)
+    // so quarantined units cannot be picked or shipped.
+    let mut quarantined_in_stock_ledger = false;
+    let mut posted_journal_entry: Option<JournalEntry> = None;
+    let mut quarantined_value = out.ncr.total_quarantined_value().amount;
 
-    let meta = NcrMetaRecord {
-        ncr_id: ncr_id.as_str().to_string(),
-        work_order_id: req
-            .work_order_id
+    if let Ok(stock_ledger) = StockLedger::project(db.as_ref(), &company) {
+        let requested_sloc = req
+            .storage_location
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+            .filter(|s| !s.is_empty());
+        let matched_pos = stock_ledger
+            .positions()
+            .filter(|p| {
+                p.key.company == company
+                    && p.key.plant == plant
+                    && p.key.part_id == out.ncr.part_id
+                    && p.key.bucket.can_issue_or_deliver()
+                    && requested_sloc.is_none_or(|sl| p.key.storage_location.as_str() == sl)
+                    && match out.ncr.lot_id.as_ref() {
+                        Some(lot) => p.key.lot_id.as_ref() == Some(lot),
+                        None => true,
+                    }
+                    && match out.ncr.serial_no.as_ref() {
+                        Some(sn) => p.key.serial_no.as_ref() == Some(sn),
+                        None => p.key.serial_no.is_none(),
+                    }
+                    && p.available() >= qty_val
+            })
+            .min_by_key(|p| {
+                let bucket_rank = if matches!(p.key.bucket, StockBucket::Unrestricted) {
+                    0u8
+                } else {
+                    1u8
+                };
+                let lot_rank = if out.ncr.lot_id.is_none() && p.key.lot_id.is_none() {
+                    0u8
+                } else {
+                    1u8
+                };
+                (bucket_rank, lot_rank, p.key.storage_location.as_str().to_string())
+            })
+            .cloned();
+
+        if let Some(pos) = matched_pos {
+            let policy = build_quality_ledger_policy(
+                &db,
+                &company,
+                Some((
+                    &out.ncr.part_id,
+                    pos.base_unit,
+                    pos.valuation_method,
+                    pos.inventory_class,
+                )),
+            )?;
+            let mut mvt = MovementRequest::move_to_quarantine(
+                company.clone(),
+                plant.clone(),
+                pos.key.storage_location.clone(),
+                out.ncr.part_id.clone(),
+                Qty::new(qty_val, unit),
+                opened_at,
+                out.ncr.id.as_str(),
+            );
+            mvt.bucket = pos.key.bucket.clone();
+            mvt.lot_id = pos.key.lot_id.clone();
+            mvt.serial_no = pos.key.serial_no.clone();
+            mvt.wbs_id = out.ncr.wbs_id.clone();
+            mvt.order_id = resolved_work_order_id.clone();
+            mvt.reason = Some(format!(
+                "NCR {} physical quarantine: {}",
+                out.ncr.id.as_str(),
+                out.ncr.description
+            ));
+            let sys_actor = Actor::system_admin(principal.actor.id.clone());
+            if let Ok(mvt_res) =
+                LedgerService::post_movement(db.as_ref(), &sys_actor, &policy, mvt)
+            {
+                quarantined_in_stock_ledger = true;
+                if mvt_res.total_value.amount > Decimal::ZERO {
+                    quarantined_value = mvt_res.total_value.amount;
+                }
+                posted_journal_entry = mvt_res.journal_entry;
+            }
+        }
+    }
+
+    // Post QualityEngine's balanced DR 1340 / CR source_inventory_account JE only when
+    // LedgerService::post_movement did not already post the DR 1340 movement JE.
+    if posted_journal_entry.is_none()
+        && let Some(ref je) = out.journal_entry
+    {
+        append_journal_entry(&db, &principal.actor.id, Some(&plant), je)?;
+        posted_journal_entry = Some(je.clone());
+    }
+
+    // Place linked open WorkOrder on Quality Hold (`WorkOrderStatus::OnHold`) and emit audit event.
+    let mut wo_quality_hold_placed = false;
+    if let Some(ref wo_id) = resolved_work_order_id {
+        let (placed, held_plant) = db
+            .with_writer_tx(|tx| {
+                if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id)?
+                    && stored.data.company == company
+                    && !matches!(
+                        stored.data.status,
+                        WorkOrderStatus::Completed
+                            | WorkOrderStatus::Closed
+                            | WorkOrderStatus::Cancelled
+                    )
+                {
+                    stored.data.status = WorkOrderStatus::OnHold;
+                    let _ = MasterStore::update(tx, &stored.data, stored.version)?;
+                    return Ok((true, Some(stored.data.plant_id.clone())));
+                }
+                Ok((false, None))
+            })
+            .map_err(map_erp_err_v2)?;
+
+        if placed {
+            wo_quality_hold_placed = true;
+            let hold_env = EventEnvelope::new(
+                company.clone(),
+                held_plant.or_else(|| Some(plant.clone())),
+                &principal.actor.id,
+                QUALITY_WRITER_ID,
+                "wo",
+                wo_id,
+                "wo.quality_hold_placed",
+                json!({
+                    "work_order_id": wo_id,
+                    "ncr_id": out.ncr.id.as_str(),
+                    "part_id": out.ncr.part_id.as_str(),
+                    "severity": out.ncr.severity,
+                    "reason": out.ncr.description,
+                    "quality_hold": true,
+                    "placed_by": principal.actor.id,
+                    "placed_at": opened_at.to_string(),
+                }),
+            );
+            db.append(&[hold_env]).map_err(map_erp_err_v2)?;
+            state.publish_tenant_event(
+                &tenant,
+                json!({
+                    "kind": "wo.quality_hold_placed",
+                    "company": company.as_str(),
+                    "work_order_id": wo_id,
+                    "ncr_id": out.ncr.id.as_str(),
+                    "actor": principal.actor.id,
+                }),
+            );
+        }
+    }
+
+    let gl_journal_entry_id = posted_journal_entry.as_ref().map(|j| j.id.clone());
+    let meta = NcrMetaRecord {
+        ncr_id: ncr_id.as_str().to_string(),
+        work_order_id: resolved_work_order_id,
         linked_eco_id: None,
+        quarantined_in_stock_ledger,
+        quarantined_value: Some(quarantined_value.to_string()),
+        gl_journal_entry_id: gl_journal_entry_id.clone(),
+        work_order_quality_hold_placed: wo_quality_hold_placed,
     };
-    if meta.work_order_id.is_some() {
+    if meta.work_order_id.is_some()
+        || meta.quarantined_in_stock_ledger
+        || meta.gl_journal_entry_id.is_some()
+        || meta.work_order_quality_hold_placed
+    {
         let meta_env = EventEnvelope::new(
             company.clone(),
             Some(plant.clone()),
@@ -2116,13 +2409,19 @@ async fn post_quality_ncr(
             "ncr_id": out.ncr.id.as_str(),
             "part_id": out.ncr.part_id.as_str(),
             "severity": out.ncr.severity,
+            "quarantined_in_stock_ledger": quarantined_in_stock_ledger,
+            "work_order_quality_hold_placed": wo_quality_hold_placed,
             "actor": principal.actor.id,
         }),
     );
 
     created_v2(json!({
         "ncr": serialize_ncr(&out.ncr, Some(&meta)),
-        "journal_entry": out.journal_entry,
+        "journal_entry": posted_journal_entry,
+        "quarantined_in_stock_ledger": quarantined_in_stock_ledger,
+        "quarantined_value": quarantined_value.to_string(),
+        "gl_journal_entry_id": gl_journal_entry_id,
+        "work_order_quality_hold_placed": wo_quality_hold_placed,
     }))
 }
 
@@ -2198,6 +2497,8 @@ struct CreateCapaBody {
     due_date: Option<String>,
     #[serde(default)]
     opened_at: Option<String>,
+    #[serde(default)]
+    disciplines_8d: Option<Capa8dDisciplines>,
 }
 
 async fn get_quality_capas(
@@ -2476,7 +2777,7 @@ async fn post_quality_capa(
         }
     }
 
-    let out = qe
+    let mut capa_record = qe
         .open_capa(
             db.as_ref(),
             &qe_actor,
@@ -2492,10 +2793,21 @@ async fn post_quality_capa(
                 opened_at,
             },
         )
-        .map_err(map_quality_err)?;
+        .map_err(map_quality_err)?
+        .capa;
+
+    if let Some(d8) = req.disciplines_8d {
+        let sanitized = sanitize_capa_8d(d8);
+        if capa_8d_has_any_field(&sanitized) {
+            capa_record = qe
+                .update_capa_8d(db.as_ref(), &qe_actor, &capa_record.id, sanitized)
+                .map_err(map_quality_err)?
+                .clone();
+        }
+    }
 
     let capa_meta = CapaMetaRecord {
-        capa_id: out.capa.id.as_str().to_string(),
+        capa_id: capa_record.id.as_str().to_string(),
         linked_eco_id: None,
         action_types,
     };
@@ -2506,7 +2818,7 @@ async fn post_quality_capa(
             &principal.actor.id,
             QUALITY_WRITER_ID,
             "capa",
-            out.capa.id.as_str(),
+            capa_record.id.as_str(),
             EVENT_CAPA_META,
             serde_json::to_value(&capa_meta)
                 .map_err(|e| ApiV2Err::internal(format!("serializing CAPA meta: {e}")))?,
@@ -2519,13 +2831,13 @@ async fn post_quality_capa(
         json!({
             "kind": "capa.opened",
             "company": company.as_str(),
-            "capa_id": out.capa.id.as_str(),
+            "capa_id": capa_record.id.as_str(),
             "actor": principal.actor.id,
         }),
     );
 
     created_v2(json!({
-        "capa": serialize_capa(&out.capa, Some(&capa_meta)),
+        "capa": serialize_capa(&capa_record, Some(&capa_meta)),
     }))
 }
 
@@ -2749,6 +3061,149 @@ async fn post_quality_capa_complete_action(
     }))
 }
 
+fn clean_opt_str(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+fn sanitize_capa_8d(d: Capa8dDisciplines) -> Capa8dDisciplines {
+    Capa8dDisciplines {
+        d1_team: clean_opt_str(d.d1_team),
+        d2_problem_statement: clean_opt_str(d.d2_problem_statement),
+        d3_containment: clean_opt_str(d.d3_containment),
+        d4_root_cause_method: clean_opt_str(d.d4_root_cause_method),
+        d5_chosen_corrective_action: clean_opt_str(d.d5_chosen_corrective_action),
+        d6_implementation_notes: clean_opt_str(d.d6_implementation_notes),
+        d7_preventive_measures: clean_opt_str(d.d7_preventive_measures),
+        d8_team_recognition: clean_opt_str(d.d8_team_recognition),
+    }
+}
+
+fn capa_8d_has_any_field(d: &Capa8dDisciplines) -> bool {
+    d.d1_team.is_some()
+        || d.d2_problem_statement.is_some()
+        || d.d3_containment.is_some()
+        || d.d4_root_cause_method.is_some()
+        || d.d5_chosen_corrective_action.is_some()
+        || d.d6_implementation_notes.is_some()
+        || d.d7_preventive_measures.is_some()
+        || d.d8_team_recognition.is_some()
+}
+
+fn merge_capa_8d(base: Option<Capa8dDisciplines>, patch: Capa8dDisciplines) -> Capa8dDisciplines {
+    let base = base.unwrap_or_default();
+    let patch = sanitize_capa_8d(patch);
+    Capa8dDisciplines {
+        d1_team: patch.d1_team.or(base.d1_team),
+        d2_problem_statement: patch.d2_problem_statement.or(base.d2_problem_statement),
+        d3_containment: patch.d3_containment.or(base.d3_containment),
+        d4_root_cause_method: patch.d4_root_cause_method.or(base.d4_root_cause_method),
+        d5_chosen_corrective_action: patch
+            .d5_chosen_corrective_action
+            .or(base.d5_chosen_corrective_action),
+        d6_implementation_notes: patch
+            .d6_implementation_notes
+            .or(base.d6_implementation_notes),
+        d7_preventive_measures: patch
+            .d7_preventive_measures
+            .or(base.d7_preventive_measures),
+        d8_team_recognition: patch.d8_team_recognition.or(base.d8_team_recognition),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpdateCapa8dBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    disciplines_8d: Option<Capa8dDisciplines>,
+    #[serde(default)]
+    d1_team: Option<String>,
+    #[serde(default)]
+    d2_problem_statement: Option<String>,
+    #[serde(default)]
+    d3_containment: Option<String>,
+    #[serde(default)]
+    d4_root_cause_method: Option<String>,
+    #[serde(default)]
+    d5_chosen_corrective_action: Option<String>,
+    #[serde(default)]
+    d6_implementation_notes: Option<String>,
+    #[serde(default)]
+    d7_preventive_measures: Option<String>,
+    #[serde(default)]
+    d8_team_recognition: Option<String>,
+}
+
+async fn patch_quality_capa_8d(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: UpdateCapa8dBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let capa_id = CapaId::new(id.trim());
+    let existing = qe
+        .capa(&capa_id)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&existing.plant))?;
+
+    let mut merged = existing.disciplines_8d.clone();
+    if let Some(nested) = req.disciplines_8d {
+        merged = Some(merge_capa_8d(merged, nested));
+    }
+    let flat_patch = Capa8dDisciplines {
+        d1_team: req.d1_team,
+        d2_problem_statement: req.d2_problem_statement,
+        d3_containment: req.d3_containment,
+        d4_root_cause_method: req.d4_root_cause_method,
+        d5_chosen_corrective_action: req.d5_chosen_corrective_action,
+        d6_implementation_notes: req.d6_implementation_notes,
+        d7_preventive_measures: req.d7_preventive_measures,
+        d8_team_recognition: req.d8_team_recognition,
+    };
+    let final_8d = merge_capa_8d(merged, flat_patch);
+    if !capa_8d_has_any_field(&final_8d) {
+        return Err(ApiV2Err::bad_request(
+            "Provide at least one 8D discipline field (d1_team..d8_team_recognition)",
+        ));
+    }
+
+    let updated = qe
+        .update_capa_8d(db.as_ref(), &qe_actor, &capa_id, final_8d)
+        .map_err(map_quality_err)?
+        .clone();
+
+    let capa_meta = load_capa_meta(&db, &company)?;
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "capa.8d_updated",
+            "company": company.as_str(),
+            "capa_id": updated.id.as_str(),
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str())),
+    }))
+}
+
 fn default_true_effective() -> bool {
     true
 }
@@ -2799,6 +3254,71 @@ async fn post_quality_capa_verify_close(
         .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
     let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&existing.plant))?;
 
+    let method = req
+        .method
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let notes = req.notes.unwrap_or_default().trim().to_string();
+    let evidence_inspection_ids: Vec<String> = req
+        .evidence_inspection_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if method.is_empty() || (notes.is_empty() && evidence_inspection_ids.is_empty()) {
+        return Err(ApiV2Err {
+            status: StatusCode::BAD_REQUEST,
+            code: "CAPA_VERIFICATION_REQUIRED",
+            message: format!(
+                "Cannot close CAPA '{}': a non-empty verification method and either objective verification notes or evidence_inspection_ids are required",
+                capa_id.as_str()
+            ),
+            details: json!({ "capa_id": capa_id.as_str() }),
+        });
+    }
+
+    let capa_meta = load_capa_meta(&db, &company)?;
+    let is_eco_implemented = |eco_id: &str| -> bool {
+        match db.get_eco(eco_id) {
+            Ok(Some(row)) => {
+                row.company == company && row.status.trim().eq_ignore_ascii_case("implemented")
+            }
+            _ => false,
+        }
+    };
+    if let Some(meta_eco_id) = capa_meta
+        .get(capa_id.as_str())
+        .and_then(|m| m.linked_eco_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !is_eco_implemented(meta_eco_id)
+    {
+        let eco_status = db
+            .get_eco(meta_eco_id)
+            .ok()
+            .flatten()
+            .filter(|r| r.company == company)
+            .map(|r| r.status)
+            .unwrap_or_else(|| "not_found".to_string());
+        return Err(ApiV2Err {
+            status: StatusCode::CONFLICT,
+            code: "CAPA_LINKED_ECO_NOT_IMPLEMENTED",
+            message: format!(
+                "Cannot close CAPA '{}': linked ECO '{}' is currently '{}' and must be Implemented before CAPA closure",
+                capa_id.as_str(),
+                meta_eco_id,
+                eco_status
+            ),
+            details: json!({
+                "capa_id": capa_id.as_str(),
+                "linked_eco_id": meta_eco_id,
+                "eco_status": eco_status,
+            }),
+        });
+    }
+
     let verified_at = match req.verified_at.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => parse_flexible_date(s, "verified_at")?,
         _ => Utc::now().date_naive(),
@@ -2812,23 +3332,34 @@ async fn post_quality_capa_verify_close(
             .unwrap_or(&principal.actor.id)
             .to_string(),
         verified_at,
-        method: req
-            .method
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Audit & inspection verification")
-            .to_string(),
+        method,
         effective: req.effective,
-        evidence_inspection_ids: req.evidence_inspection_ids,
-        notes: req.notes.unwrap_or_default().trim().to_string(),
+        evidence_inspection_ids,
+        notes,
     };
 
     let out = qe
-        .verify_and_close_capa(db.as_ref(), &qe_actor, &capa_id, verification)
-        .map_err(map_quality_err)?;
+        .verify_and_close_capa_with_eco_gate(
+            db.as_ref(),
+            &qe_actor,
+            &capa_id,
+            verification,
+            is_eco_implemented,
+        )
+        .map_err(|err| {
+            if let ErpError::Validation(ref msg) = err
+                && msg.contains("is not yet Implemented")
+            {
+                return ApiV2Err {
+                    status: StatusCode::CONFLICT,
+                    code: "CAPA_LINKED_ECO_NOT_IMPLEMENTED",
+                    message: msg.clone(),
+                    details: json!({ "capa_id": capa_id.as_str() }),
+                };
+            }
+            map_quality_err(err)
+        })?;
 
-    let capa_meta = load_capa_meta(&db, &company)?;
     state.publish_tenant_event(
         &tenant,
         json!({
@@ -3015,8 +3546,22 @@ fn spawn_eco_from_quality(
         let prev_ncr_meta = load_ncr_meta(db, company)?.remove(nid);
         let ncr_meta = NcrMetaRecord {
             ncr_id: nid.clone(),
-            work_order_id: prev_ncr_meta.and_then(|m| m.work_order_id),
+            work_order_id: prev_ncr_meta.as_ref().and_then(|m| m.work_order_id.clone()),
             linked_eco_id: Some(eco_id.clone()),
+            quarantined_in_stock_ledger: prev_ncr_meta
+                .as_ref()
+                .map(|m| m.quarantined_in_stock_ledger)
+                .unwrap_or(false),
+            quarantined_value: prev_ncr_meta
+                .as_ref()
+                .and_then(|m| m.quarantined_value.clone()),
+            gl_journal_entry_id: prev_ncr_meta
+                .as_ref()
+                .and_then(|m| m.gl_journal_entry_id.clone()),
+            work_order_quality_hold_placed: prev_ncr_meta
+                .as_ref()
+                .map(|m| m.work_order_quality_hold_placed)
+                .unwrap_or(false),
         };
         let ncr_meta_env = EventEnvelope::new(
             company.clone(),
@@ -3193,6 +3738,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request, header};
     use bomcad_auth::{AuthMode, SESSION_COOKIE_NAME};
+    use bomcad_erp_core::{Role, StorageLocation};
     use bomcad_platform_db::TenantFileRow;
     use tower::ServiceExt;
 
@@ -3422,7 +3968,8 @@ mod tests {
             Some(json!({
                 "company": "QM01",
                 "effective": true,
-                "method": "SPC 30-piece capability run"
+                "method": "SPC 30-piece capability run",
+                "notes": "Cpk 1.72 verified across 30 consecutive bores"
             })),
         )
         .await;
@@ -3488,6 +4035,429 @@ mod tests {
         assert_eq!(chars[0]["nominal_mm"], "38.100");
         assert_eq!(chars[0]["tol_plus_mm"], "0.013");
         assert_eq!(chars[0]["critical"], true);
+        let _ = admin;
+    }
+
+    #[tokio::test]
+    async fn ncr_physical_quarantine_gl_1340_wo_hold_rbac_and_capa_8d_eco_hard_gate() {
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3480).expect("v2 state"),
+        );
+        let admin = state
+            .auth
+            .register_user("admin@qgate.example", "Admin", "AdminPass!2026")
+            .unwrap();
+        let qa = state
+            .auth
+            .register_user("quinn@qgate.example", "Quinn QA", "QaPass!2026")
+            .unwrap();
+        let wh = state
+            .auth
+            .register_user("wes@qgate.example", "Wes Warehouse", "WhPass!2026")
+            .unwrap();
+        let shop = state
+            .auth
+            .register_user("sam@qgate.example", "Sam ShopFloor", "ShopPass!2026")
+            .unwrap();
+
+        let admin_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("admin@qgate.example", "AdminPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let app = v2_router(state.clone());
+
+        let (st_t, t_json) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &admin_cookie,
+            Some(json!({
+                "slug": "qgate-org",
+                "legal_name": "QGate Mfg Corp",
+                "company_code": "QG01",
+                "business_profile": "enterprise_mfg",
+                "currency": "USD"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{t_json}");
+
+        state
+            .auth
+            .grant_membership(
+                &qa.user_id,
+                "qgate-org",
+                vec![Role::QualityInspector],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        state
+            .auth
+            .grant_membership(
+                &wh.user_id,
+                "qgate-org",
+                vec![Role::WarehouseOperator],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        state
+            .auth
+            .grant_membership(
+                &shop.user_id,
+                "qgate-org",
+                vec![Role::ShopFloorOperator],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+
+        let qa_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("quinn@qgate.example", "QaPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let wh_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("wes@qgate.example", "WhPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let shop_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("sam@qgate.example", "ShopPass!2026")
+                .unwrap()
+                .raw_token
+        );
+
+        // 1. Seed item master, unrestricted stock (10 EA @ $25), and open WO.
+        let db = state.open_tenant_for_master("qgate-org").unwrap();
+        let co = CompanyCode::new("QG01");
+        let plant = default_plant(&db, &co, None).unwrap();
+        let today = Utc::now().date_naive();
+
+        db.with_writer_tx(|tx| {
+            let item = ItemRecord {
+                id: PartId::new("PUMP-HOUSING-9"),
+                company: co.clone(),
+                sku: "PUMP-HOUSING-9".to_string(),
+                name: "Pump Housing Casting".to_string(),
+                description: "Cast aluminum housing".to_string(),
+                kind: ItemKind::Manufactured,
+                base_unit: Unit::Ea,
+                uom_conversions: Vec::new(),
+                standard_unit_cost_6dp: Decimal::from(25),
+                default_sell_price: Decimal::from(80),
+                revenue_account: None,
+                cogs_account: None,
+                inventory_account: None,
+                service_tax_category: None,
+                cad_part_id: None,
+                cad_file: None,
+                cad_digest: None,
+                min_remaining_shelf_life_days: None,
+                total_shelf_life_days: None,
+                valuation_method: None,
+                plant_mrp: BTreeMap::new(),
+                revision: Some(Revision::new("A")),
+                material_status: None,
+                purchasing_group: None,
+                procurement_type: None,
+            };
+            let _ = MasterStore::create(tx, &item)?;
+            let wo = WorkOrderRecord {
+                id: "WO-QG-100".to_string(),
+                company: co.clone(),
+                plant_id: plant.clone(),
+                item_id: PartId::new("PUMP-HOUSING-9"),
+                revision: Revision::new("A"),
+                qty_ordered: Decimal::from(10),
+                qty_completed: Decimal::ZERO,
+                qty_scrapped: Decimal::ZERO,
+                qty_remake: Decimal::ZERO,
+                sales_order_id: None,
+                wbs_id: None,
+                bom_id: None,
+                routing_id: None,
+                start_date: today,
+                due_date: today + Duration::days(7),
+                status: WorkOrderStatus::InProgress,
+                cad_commit: None,
+                quoted_total: None,
+                actual_material_cost: Decimal::ZERO,
+                actual_labor_cost: Decimal::ZERO,
+                actual_overhead_cost: Decimal::ZERO,
+                actual_outside_cost: Decimal::ZERO,
+                actual_scrap_cost: Decimal::ZERO,
+                priority: "normal".to_string(),
+                is_rush: false,
+                components: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &wo)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let policy = build_quality_ledger_policy(&db, &co, None).unwrap();
+        let gr = MovementRequest::goods_receipt_po(
+            co.clone(),
+            plant.clone(),
+            StorageLocation::new("MAIN"),
+            PartId::new("PUMP-HOUSING-9"),
+            Qty::new(Decimal::from(10), Unit::Ea),
+            Decimal::from(25),
+            today,
+            "PO-SEED-1",
+        )
+        .with_lot("LOT-H9");
+        LedgerService::post_movement(db.as_ref(), &Actor::system_admin("seed"), &policy, gr)
+            .unwrap();
+
+        // 2. RBAC: WarehouseOperator and ShopFloorOperator MUST receive 403 on NCR & gauge writes!
+        for cookie in [&wh_cookie, &shop_cookie] {
+            let (st_blk, blk_res) = req_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/qgate-org/quality/ncrs",
+                cookie,
+                Some(json!({
+                    "company": "QG01",
+                    "part_id": "PUMP-HOUSING-9",
+                    "severity": "major",
+                    "description": "Unauthorized NCR attempt"
+                })),
+            )
+            .await;
+            assert_eq!(st_blk, StatusCode::FORBIDDEN, "{blk_res}");
+        }
+
+        // 3. QualityInspector opens NCR (unit_cost omitted -> defaults from ItemRecord $25) for 3 EA on LOT-H9 + WO-QG-100.
+        let (st_ncr, ncr_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qgate-org/quality/ncrs",
+            &qa_cookie,
+            Some(json!({
+                "company": "QG01",
+                "part_id": "PUMP-HOUSING-9",
+                "lot_id": "LOT-H9",
+                "affected_qty": 3,
+                "work_order_id": "WO-QG-100",
+                "defect_code": "POROSITY-01",
+                "severity": "critical",
+                "description": "Casting porosity on seal face"
+            })),
+        )
+        .await;
+        assert_eq!(st_ncr, StatusCode::CREATED, "{ncr_res}");
+        assert_eq!(ncr_res["data"]["quarantined_in_stock_ledger"], true);
+        assert_eq!(ncr_res["data"]["work_order_quality_hold_placed"], true);
+        assert!(ncr_res["data"]["gl_journal_entry_id"].as_str().is_some());
+        assert_eq!(ncr_res["data"]["ncr"]["defect_codes"][0], "POROSITY-01");
+        let ncr_id = ncr_res["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
+
+        // StockLedger MUST have moved 3 EA from Unrestricted -> Quarantine (7 available, 3 quarantined).
+        let ledger = StockLedger::project(db.as_ref(), &co).unwrap();
+        let unrestricted_qty: Decimal = ledger
+            .positions()
+            .filter(|p| {
+                p.key.part_id.as_str() == "PUMP-HOUSING-9"
+                    && matches!(p.key.bucket, StockBucket::Unrestricted)
+            })
+            .map(|p| p.on_hand)
+            .sum();
+        let quarantine_qty: Decimal = ledger
+            .positions()
+            .filter(|p| {
+                p.key.part_id.as_str() == "PUMP-HOUSING-9"
+                    && matches!(p.key.bucket, StockBucket::Quarantine)
+            })
+            .map(|p| p.on_hand)
+            .sum();
+        assert_eq!(unrestricted_qty, Decimal::from(7));
+        assert_eq!(quarantine_qty, Decimal::from(3));
+
+        // WorkOrder MUST be placed OnHold with wo.quality_hold_placed audit event.
+        let wo_after = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-QG-100"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(wo_after.status, WorkOrderStatus::OnHold);
+        let hold_events = db
+            .query(&EventFilter {
+                company: Some(co.clone()),
+                aggregate_type: Some("wo".to_string()),
+                aggregate_id: Some("WO-QG-100".to_string()),
+                event_type: Some("wo.quality_hold_placed".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hold_events.len(), 1);
+
+        // 4. Open 8D CAPA, update 8D via PATCH /8d, link Draft ECO, verify CAPA close is hard-gated!
+        let (st_capa, capa_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qgate-org/quality/capas",
+            &qa_cookie,
+            Some(json!({
+                "company": "QG01",
+                "ncr_id": ncr_id,
+                "root_cause": "Riser vent undersized in casting die",
+                "disciplines_8d": {
+                    "d1_team": "Quinn QA, Kelly Eng, Foundry Lead",
+                    "d2_problem_statement": "3 of 10 housings exhibit seal-face porosity"
+                },
+                "corrective_actions": [{
+                    "action_id": "CA-DIE-1",
+                    "description": "Enlarge die riser vent via ECO",
+                    "linked_eco_id": "ECO-CAPA-GATE-1"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_capa, StatusCode::CREATED, "{capa_res}");
+        let capa_id = capa_res["data"]["capa"]["capa_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            capa_res["data"]["capa"]["disciplines_8d"]["d1_team"],
+            "Quinn QA, Kelly Eng, Foundry Lead"
+        );
+
+        let (st_8d, res_8d) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/qgate-org/quality/capas/{capa_id}/8d"),
+            &qa_cookie,
+            Some(json!({
+                "company": "QG01",
+                "d4_root_cause_method": "5-Why + X-ray CT scan",
+                "d5_chosen_corrective_action": "Increase vent diameter to 4.5 mm"
+            })),
+        )
+        .await;
+        assert_eq!(st_8d, StatusCode::OK, "{res_8d}");
+        assert_eq!(
+            res_8d["data"]["capa"]["disciplines_8d"]["d1_team"],
+            "Quinn QA, Kelly Eng, Foundry Lead"
+        );
+        assert_eq!(
+            res_8d["data"]["capa"]["disciplines_8d"]["d4_root_cause_method"],
+            "5-Why + X-ray CT scan"
+        );
+
+        // Complete action CA-DIE-1.
+        let (st_act, act_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qgate-org/quality/capas/{capa_id}/actions/CA-DIE-1/complete"),
+            &qa_cookie,
+            Some(json!({ "company": "QG01", "linked_eco_id": "ECO-CAPA-GATE-1" })),
+        )
+        .await;
+        assert_eq!(st_act, StatusCode::OK, "{act_res}");
+
+        // Seed ECO-CAPA-GATE-1 in Draft status.
+        let mut eco = EcoRecord {
+            eco_id: "ECO-CAPA-GATE-1".to_string(),
+            company: co.clone(),
+            part_id: PartId::new("PUMP-HOUSING-9"),
+            from_rev: Revision::new("A"),
+            to_rev: Revision::new("B"),
+            title: "Enlarge casting riser vent".to_string(),
+            reason: Some("quality_defect".to_string()),
+            status: "draft".to_string(),
+            process_kind: None,
+            before_file_id: None,
+            after_file_id: None,
+            affected_op_seq: None,
+            held_work_orders: Vec::new(),
+            stale_nc_programs: Vec::new(),
+            bom_changes: Vec::new(),
+            effective_date: None,
+            routing_changes: Vec::new(),
+            sales_order_id: None,
+            customer_id: None,
+            wbs_id: None,
+            source_ncr_id: Some(ncr_id.clone()),
+            source_capa_id: Some(capa_id.clone()),
+            workflow_id: None,
+            lane: None,
+            priority: None,
+            assignee: None,
+            due_date: None,
+            external_issue_key: None,
+            drafted_by: Some(qa.user_id.clone()),
+            rejected_reason: None,
+            changes_requested_note: None,
+            created_at: Some(Utc::now().to_rfc3339()),
+        };
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco)).unwrap();
+
+        // Blank verification MUST fail with 400 Bad Request.
+        let (st_blank, blank_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qgate-org/quality/capas/{capa_id}/close"),
+            &qa_cookie,
+            Some(json!({ "company": "QG01", "effective": true })),
+        )
+        .await;
+        assert_eq!(st_blank, StatusCode::BAD_REQUEST, "{blank_res}");
+
+        // Valid verification MUST STILL fail with 409 Conflict while ECO-CAPA-GATE-1 is Draft!
+        let (st_gate, gate_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qgate-org/quality/capas/{capa_id}/close"),
+            &qa_cookie,
+            Some(json!({
+                "company": "QG01",
+                "effective": true,
+                "method": "X-ray CT audit",
+                "notes": "Zero porosity in 20-piece trial lot"
+            })),
+        )
+        .await;
+        assert_eq!(st_gate, StatusCode::CONFLICT, "{gate_res}");
+        assert!(
+            gate_res["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ECO-CAPA-GATE-1")
+        );
+
+        // Transition ECO-CAPA-GATE-1 to Implemented -> CAPA closure now succeeds!
+        eco.status = "implemented".to_string();
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco)).unwrap();
+
+        let (st_ok, ok_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qgate-org/quality/capas/{capa_id}/close"),
+            &qa_cookie,
+            Some(json!({
+                "company": "QG01",
+                "effective": true,
+                "method": "X-ray CT audit",
+                "notes": "Zero porosity in 20-piece trial lot"
+            })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{ok_res}");
+        assert_eq!(ok_res["data"]["capa"]["status"], "closed");
         let _ = admin;
     }
 }

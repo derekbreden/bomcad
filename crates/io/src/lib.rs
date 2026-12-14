@@ -11,6 +11,7 @@ use std::{collections::HashMap, path::Path};
 
 mod cache;
 mod gltf;
+mod jsc_step;
 mod obj;
 mod payload;
 mod shared;
@@ -21,7 +22,10 @@ mod stream;
 #[cfg(feature = "threemf")]
 mod threemf;
 
-pub use step::{NodeConverter, StepConverter, kept_conversion, set_step_converter};
+pub use jsc_step::{JscStepConverter, StepAssets, discover_step_assets, discover_step_web_dir};
+pub use step::{
+    NodeConverter, StepConverter, kept_conversion, set_step_converter, set_step_converter_if_unset,
+};
 pub use step_cache::{
     DEFAULT_CACHE_SUBDIR, StepCacheStats, StepDiskCache, cache_key as step_cache_key,
     default_cache_dir as default_step_cache_dir,

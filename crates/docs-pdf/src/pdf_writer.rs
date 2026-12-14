@@ -834,49 +834,212 @@ impl PdfDocument {
         Ok(())
     }
 
-    /// Draws a horizontal key-value metadata bar with evenly spaced columns.
+    /// Draws a horizontal key-value metadata bar with proportional column widths, automatic
+    /// multi-row splitting when >4 cells would crowd the page, and multi-line wrapping so values
+    /// such as date ranges (`2025-01-01 to 2025-12-31`) or long part numbers never truncate.
     pub fn draw_kv_strip(&mut self, items: &[(&str, String)]) {
         if items.is_empty() {
             return;
         }
-        let h = 28.0;
-        self.ensure_space(h + 8.0);
         let cw = self.content_width();
-        let col_w = cw / items.len() as f64;
-        let y_bottom = self.cursor_y - h;
-        self.draw_rect(
-            MARGIN_X,
-            y_bottom,
-            cw,
-            h,
-            Some(ZEBRA_BG),
-            Some((BORDER_LIGHT, 0.5)),
-        );
-        for (i, (k, v)) in items.iter().enumerate() {
-            let x = MARGIN_X + i as f64 * col_w;
-            if i > 0 {
-                self.draw_line(x, y_bottom, x, y_bottom + h, BORDER_LIGHT, 0.5);
+        let pad_x = 6.0;
+        let key_size = 6.4;
+        let val_size = 8.4;
+        let line_h = 10.2;
+
+        // Measure desired width per cell; if > 4 items and single-row demand exceeds page width,
+        // split cleanly into balanced rows of at most 4 cells so every value stays legible.
+        let total_needed: f64 = items
+            .iter()
+            .map(|(k, v)| {
+                let kw = measure_text_width(&k.to_ascii_uppercase(), Font::HelveticaBold, key_size);
+                let vw = measure_text_width(v, Font::HelveticaBold, val_size);
+                kw.max(vw) + 2.0 * pad_x + 4.0
+            })
+            .sum();
+
+        let chunks: Vec<&[(&str, String)]> = if items.len() > 4 && total_needed > cw {
+            let split_at = items.len().div_ceil(2).min(4);
+            let mut out = Vec::new();
+            let mut start = 0;
+            while start < items.len() {
+                let end = (start + split_at).min(items.len());
+                out.push(&items[start..end]);
+                start = end;
             }
-            self.draw_text(
-                x + 6.0,
-                y_bottom + h - 10.0,
-                &k.to_ascii_uppercase(),
-                Font::HelveticaBold,
-                6.5,
-                SLATE_MUTED,
+            out
+        } else {
+            vec![items]
+        };
+
+        for (row_idx, row_items) in chunks.iter().enumerate() {
+            let weights: Vec<f64> = row_items
+                .iter()
+                .map(|(k, v)| {
+                    let kw =
+                        measure_text_width(&k.to_ascii_uppercase(), Font::HelveticaBold, key_size);
+                    let vw = measure_text_width(v, Font::HelveticaBold, val_size);
+                    (kw.max(vw) + 2.0 * pad_x + 4.0).max(58.0)
+                })
+                .collect();
+            let weight_sum: f64 = weights.iter().sum();
+            let col_widths: Vec<f64> = weights
+                .iter()
+                .map(|w| cw * (*w / weight_sum.max(1.0)))
+                .collect();
+
+            let mut wrapped_vals: Vec<Vec<String>> = Vec::with_capacity(row_items.len());
+            let mut max_lines = 1usize;
+            for ((_, v), &col_w) in row_items.iter().zip(col_widths.iter()) {
+                let inner_w = (col_w - 2.0 * pad_x).max(24.0);
+                let lines = wrap_text(v, Font::HelveticaBold, val_size, inner_w);
+                max_lines = max_lines.max(lines.len().max(1));
+                wrapped_vals.push(lines);
+            }
+
+            let h = 18.0 + max_lines as f64 * line_h;
+            self.ensure_space(h + 8.0);
+            let y_bottom = self.cursor_y - h;
+            self.draw_rect(
+                MARGIN_X,
+                y_bottom,
+                cw,
+                h,
+                Some(ZEBRA_BG),
+                Some((BORDER_LIGHT, 0.5)),
             );
-            let max_w = col_w - 12.0;
-            let fitted = truncate_to_width(v, Font::HelveticaBold, 8.5, max_w);
-            self.draw_text(
-                x + 6.0,
-                y_bottom + 6.5,
-                &fitted,
-                Font::HelveticaBold,
-                8.5,
-                SLATE_DARK,
-            );
+
+            let mut x = MARGIN_X;
+            for (i, ((k, _), &col_w)) in row_items.iter().zip(col_widths.iter()).enumerate() {
+                if i > 0 {
+                    self.draw_line(x, y_bottom, x, y_bottom + h, BORDER_LIGHT, 0.5);
+                }
+                let inner_w = (col_w - 2.0 * pad_x).max(24.0);
+                let key_txt = truncate_to_width(
+                    &k.to_ascii_uppercase(),
+                    Font::HelveticaBold,
+                    key_size,
+                    inner_w,
+                );
+                self.draw_text(
+                    x + pad_x,
+                    y_bottom + h - 10.0,
+                    &key_txt,
+                    Font::HelveticaBold,
+                    key_size,
+                    SLATE_MUTED,
+                );
+                let mut ly = y_bottom + h - 21.5;
+                for line in &wrapped_vals[i] {
+                    self.draw_text(
+                        x + pad_x,
+                        ly,
+                        line,
+                        Font::HelveticaBold,
+                        val_size,
+                        SLATE_DARK,
+                    );
+                    ly -= line_h;
+                }
+                x += col_w;
+            }
+            self.cursor_y = if row_idx + 1 < chunks.len() {
+                y_bottom - 3.0
+            } else {
+                y_bottom - 10.0
+            };
         }
-        self.cursor_y = y_bottom - 10.0;
+    }
+
+    /// Draws three side-by-side info cards (e.g. Vendor / Ship To / Bill To on Purchase Orders).
+    pub fn draw_three_column_cards(
+        &mut self,
+        col1_title: &str,
+        col1_lines: &[String],
+        col2_title: &str,
+        col2_lines: &[String],
+        col3_title: &str,
+        col3_lines: &[String],
+    ) {
+        let gap = 9.0;
+        let card_w = (self.content_width() - 2.0 * gap) / 3.0;
+        let inner_w = card_w - 12.0;
+        let font_size = 7.8;
+        let line_h = 10.2;
+
+        let wrap_block = |lines: &[String]| -> Vec<(String, bool)> {
+            let mut out = Vec::new();
+            for (idx, l) in lines.iter().enumerate() {
+                let is_bold = idx == 0;
+                let font = if is_bold {
+                    Font::HelveticaBold
+                } else {
+                    Font::Helvetica
+                };
+                for wrapped in wrap_text(l, font, font_size, inner_w) {
+                    out.push((wrapped, is_bold));
+                }
+            }
+            out
+        };
+
+        let w1 = wrap_block(col1_lines);
+        let w2 = wrap_block(col2_lines);
+        let w3 = wrap_block(col3_lines);
+        let max_lines = w1.len().max(w2.len()).max(w3.len()).max(1);
+        let header_h = 15.5;
+        let body_h = max_lines as f64 * line_h + 9.0;
+        let total_h = header_h + body_h;
+
+        self.ensure_space(total_h + 10.0);
+
+        let y_top = self.cursor_y;
+        let y_bottom = y_top - total_h;
+        let cols = [
+            (MARGIN_X, col1_title, w1),
+            (MARGIN_X + card_w + gap, col2_title, w2),
+            (MARGIN_X + 2.0 * (card_w + gap), col3_title, w3),
+        ];
+
+        for &(cx, title, ref wrapped) in &cols {
+            self.draw_rect(
+                cx,
+                y_bottom,
+                card_w,
+                total_h,
+                Some(WHITE),
+                Some((BORDER_LIGHT, 0.6)),
+            );
+            self.draw_rect(
+                cx,
+                y_top - header_h,
+                card_w,
+                header_h,
+                Some(TEAL_LIGHT_BG),
+                Some((BORDER_LIGHT, 0.5)),
+            );
+            self.draw_text(
+                cx + 6.0,
+                y_top - header_h + 4.6,
+                &truncate_to_width(&title.to_ascii_uppercase(), Font::HelveticaBold, 7.2, inner_w),
+                Font::HelveticaBold,
+                7.2,
+                TEAL_ACCENT,
+            );
+            let mut ly = y_top - header_h - 11.0;
+            for (line, is_bold) in wrapped {
+                let font = if *is_bold {
+                    Font::HelveticaBold
+                } else {
+                    Font::Helvetica
+                };
+                let color = if *is_bold { SLATE_DARK } else { SLATE_MUTED };
+                self.draw_text(cx + 6.0, ly, line, font, font_size, color);
+                ly -= line_h;
+            }
+        }
+
+        self.cursor_y = y_bottom - 12.0;
     }
 
     /// Draws two side-by-side info cards (e.g. Vendor / Ship-To, Exporter / Importer).

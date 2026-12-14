@@ -115,11 +115,16 @@ impl AccountRole {
         matches!(self, Self::Bank | Self::CreditCard | Self::OperatingLoc)
     }
 
-    /// Constructive-receipt / constructive-payment settlement accounts for Cash-Basis P&L.
+    /// Constructive-receipt / constructive-payment settlement accounts for Cash-Basis P&L
+    /// (IRS Pub. 225: expenses paid via Operating Line of Credit count in the year drawn/paid).
     pub fn is_settlement_like(self) -> bool {
         matches!(
             self,
-            Self::Bank | Self::UndepositedFunds | Self::ProcessorClearing | Self::CreditCard
+            Self::Bank
+                | Self::UndepositedFunds
+                | Self::ProcessorClearing
+                | Self::CreditCard
+                | Self::OperatingLoc
         )
     }
 

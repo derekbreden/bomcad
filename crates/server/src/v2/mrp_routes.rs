@@ -29,8 +29,8 @@ use bomcad_master::{
     BomRecord, CompanyRecord, ItemKind, ItemRecord, ListQuery, MasterEntity, MasterStore,
     MrpLotSizing, MrpType as MasterMrpType, PlannedOrderKind as MasterPlannedOrderKind,
     PlannedOrderRecord, PlannedOrderStatus, PlanningStrategy as MasterPlanningStrategy,
-    PlantMrpSettings, PlantRecord, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingRecord, SalesOrderRecord,
+    PlantMrpSettings, PlantRecord, PoExpediteNoteRecord, PoLineRecord, PurchaseOrderRecord,
+    PurchaseOrderStatus, PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingRecord, SalesOrderRecord,
     SalesOrderStatus, SpecialProcurement, StoredEntity, WorkCenterRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
@@ -3002,16 +3002,121 @@ pub async fn post_mrp_exception_execute(
                 .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str())));
 
             match action_norm.as_str() {
-                "expedite" | "defer" => {
-                    enforce_tenant_write(
+                "expedite" => {
+                    crate::v2::ops_routes::enforce_tenant_write_any(
                         &principal,
                         &company,
                         Some(&plant_id),
-                        Permission::WriteDraft,
+                        &[
+                            Permission::EditPlanningParams,
+                            Permission::ApprovePo,
+                            Permission::ManageProcurementMaster,
+                        ],
                     )?;
                     let new_date = target_date.ok_or_else(|| {
                         ApiV2Err::validation(format!(
-                            "{action_norm} on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
+                            "expedite on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
+                        ))
+                    })?;
+                    let is_terminal = master_po.as_ref().is_some_and(|m| {
+                        matches!(
+                            m.data.status,
+                            PurchaseOrderStatus::Closed | PurchaseOrderStatus::Cancelled
+                        )
+                    }) || event_po.as_ref().is_some_and(|p| {
+                        matches!(p.status, PoStatus::Closed | PoStatus::Cancelled)
+                    });
+                    if is_terminal {
+                        return Err(ApiV2Err::validation(format!(
+                            "Purchase order '{base_po_id}' cannot be expedited because it is already closed or cancelled."
+                        )));
+                    }
+
+                    let ev = EventEnvelope::new(
+                        company.clone(),
+                        Some(plant_id.clone()),
+                        &principal.actor.id,
+                        "v2-mrp-exception",
+                        "po",
+                        base_po_id,
+                        "po.expedite_requested",
+                        json!({
+                            "po_id": base_po_id,
+                            "line_no": line_no_opt,
+                            "required_date": new_date.to_string(),
+                            "vendor_ack_status": "expedite_requested",
+                            "requested_by": principal.actor.id,
+                            "reason": reason,
+                        }),
+                    );
+                    let appended = db.append(&[ev]).map_err(map_erp_err_v2)?;
+                    let ev_id = appended.first().map(|e| e.id.to_string());
+
+                    let author = if !principal.actor.display_name.trim().is_empty() {
+                        principal.actor.display_name.trim().to_string()
+                    } else {
+                        principal.actor.id.clone()
+                    };
+                    let scope_label = match line_no_opt {
+                        Some(ln) => format!("line {ln}"),
+                        None => "open lines".to_string(),
+                    };
+
+                    // OMDU Expedite honesty invariant: record the requested `required_date`,
+                    // set `vendor_ack_status = "expedite_requested"`, and append an expedite note
+                    // with `confirmed_date: None`. NEVER overwrite `vendor_confirmed_date` until
+                    // an actual supplier confirmation is explicitly recorded.
+                    let doc = if let Some(stored) = master_po {
+                        let mut updated = stored.data;
+                        updated.required_date = Some(new_date);
+                        updated.vendor_ack_status = Some("expedite_requested".to_string());
+                        for line in &mut updated.lines {
+                            let open = line.qty_ordered > line.qty_received;
+                            let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
+                            if open && matches_line {
+                                line.required_date = Some(new_date);
+                            }
+                        }
+                        let note_seq = updated.expedite_notes.len() + 1;
+                        updated.expedite_notes.push(PoExpediteNoteRecord {
+                            id: format!("EXP-{}-{note_seq:03}", updated.id),
+                            created_at: Utc::now().to_rfc3339(),
+                            author,
+                            note: format!(
+                                "Expedite requested for {scope_label} to {new_date} ({reason}) — awaiting supplier confirmation."
+                            ),
+                            confirmed_date: None,
+                            status: Some("expedite_requested".to_string()),
+                        });
+                        db.with_writer_tx(|tx| {
+                            MasterStore::update(tx, &updated, stored.version)?;
+                            Ok(())
+                        })
+                        .map_err(map_erp_err_v2)?;
+                        serde_json::to_value(&updated).unwrap_or(Value::Null)
+                    } else {
+                        json!({
+                            "id": base_po_id,
+                            "required_date": new_date,
+                            "vendor_ack_status": "expedite_requested",
+                        })
+                    };
+                    ("purchase_order", base_po_id.to_string(), ev_id, doc)
+                }
+                "defer" => {
+                    crate::v2::ops_routes::enforce_tenant_write_any(
+                        &principal,
+                        &company,
+                        Some(&plant_id),
+                        &[
+                            Permission::EditPlanningParams,
+                            Permission::ApprovePo,
+                            Permission::ManageProcurementMaster,
+                        ],
+                    )?;
+                    let new_date = target_date.ok_or_else(|| {
+                        ApiV2Err::validation(format!(
+                            "defer on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
                         ))
                     })?;
                     let (mut po, _) = crate::v2::ops_routes::ensure_po_in_event_store(
@@ -3042,24 +3147,14 @@ pub async fn post_mrp_exception_execute(
                         .map_err(map_erp_err_v2)?
                     };
                     let ev_id = Some(ev.id.to_string());
-                    let is_expedite = action_norm == "expedite";
                     let doc = if let Some(stored) = master_po {
                         let mut updated = stored.data;
                         updated.expected_date = Some(new_date);
-                        if is_expedite || updated.vendor_confirmed_date.is_some() {
-                            updated.vendor_confirmed_date = Some(new_date);
-                        }
-                        if is_expedite && updated.vendor_ack_status.is_none() {
-                            updated.vendor_ack_status = Some("expedited".to_string());
-                        }
                         for line in &mut updated.lines {
                             let open = line.qty_ordered > line.qty_received;
                             let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
                             if open && matches_line {
                                 line.vendor_promise_date = Some(new_date);
-                                if is_expedite || line.vendor_confirmed_date.is_some() {
-                                    line.vendor_confirmed_date = Some(new_date);
-                                }
                             }
                         }
                         db.with_writer_tx(|tx| {
@@ -3135,11 +3230,11 @@ pub async fn post_mrp_exception_execute(
                     .map(|w| w.plant.clone())
                     .or_else(|| master_wo.as_ref().map(|m| m.data.plant_id.clone()))
                     .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str())));
-                enforce_tenant_write(
+                crate::v2::ops_routes::enforce_tenant_write_any(
                     &principal,
                     &company,
                     Some(&plant_id),
-                    Permission::ReleaseProduction,
+                    &[Permission::ReleaseProduction, Permission::EditPlanningParams],
                 )?;
 
                 match action_norm.as_str() {
@@ -3262,11 +3357,15 @@ pub async fn post_mrp_exception_execute(
                 .with_reader(|conn| MasterStore::get::<PlannedOrderRecord>(conn, ref_id))
                 .map_err(map_erp_err_v2)?
             {
-                enforce_tenant_write(
+                crate::v2::ops_routes::enforce_tenant_write_any(
                     &principal,
                     &company,
                     Some(&stored_plo.data.plant_id),
-                    Permission::WriteDraft,
+                    &[
+                        Permission::EditPlanningParams,
+                        Permission::ReleaseProduction,
+                        Permission::ManageMasterData,
+                    ],
                 )?;
                 let mut updated = stored_plo.data;
                 match action_norm.as_str() {

@@ -119,6 +119,29 @@ pub fn coa_template_for_profile(profile: BusinessProfile) -> Vec<CoaTemplateAcco
     }
 }
 
+/// Single-source-of-truth lookup for an account definition within a [`BusinessProfile`] template.
+pub fn template_account_for_profile(
+    profile: BusinessProfile,
+    code: &str,
+) -> Option<CoaTemplateAccount> {
+    let trimmed = code.trim();
+    coa_template_for_profile(profile)
+        .into_iter()
+        .find(|row| row.code == trimmed)
+}
+
+/// Single-source-of-truth lookup for an `ag_farm` template account by GL code.
+pub fn ag_farm_template_account(code: &str) -> Option<CoaTemplateAccount> {
+    template_account_for_profile(BusinessProfile::AgFarm, code)
+}
+
+/// Single-source-of-truth IRS Schedule F / Form 4797 line hint for an `ag_farm` GL code.
+/// Every farm report, CPA ZIP export, and PcMars importer MUST read from this lookup rather than
+/// maintaining hardcoded duplicate account tables.
+pub fn ag_farm_schedule_f_line_hint(code: &str) -> Option<&'static str> {
+    ag_farm_template_account(code).and_then(|row| row.tax_line_hint)
+}
+
 /// IRS Schedule F + Form 4797 agricultural & farm Chart of Accounts (zero SAP intercompany clutter).
 fn ag_farm_template() -> Vec<CoaTemplateAccount> {
     use AccountType::*;
@@ -158,15 +181,15 @@ fn ag_farm_template() -> Vec<CoaTemplateAccount> {
         acct("4110", "Livestock & Produce Bought for Resale", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 1a"), false),
         acct("4120", "Grain & Crop Sales", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 2"), false),
         acct("4125", "Raised Market Cattle & Livestock Sales", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 2"), false),
-        acct(accounts::COOP_PATRONAGE_DIVIDENDS, "Cooperative Distributions", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 3a"), false),
+        acct(accounts::COOP_PATRONAGE_DIVIDENDS, "Cooperative Distributions", Revenue, Some(accounts::PRODUCT_REVENUE), Some("patronage_income"), Some("Schedule F Line 3a"), false),
         acct("4140", "Agricultural Program Payments (USDA/ARC/PLC)", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 4a"), false),
         acct(accounts::CCC_COMMODITY_LOANS, "CCC Commodity Loans (IRC Sec. 77)", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 5a"), false),
         acct("4160", "Crop Insurance & Disaster Proceeds", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 6a"), false),
         acct("4170", "Custom Hire (Machine Work) Income", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 7"), false),
         acct("4180", "Other Farm Income", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Schedule F Line 8"), false),
-        acct("4900", "Breeding Livestock Sales", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Form 4797 Part I"), false),
-        acct(accounts::FORM_4797_SEC_1231_GAIN_LOSS, "Form 4797 Part I — Sec. 1231 Capital Gain / (Loss)", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Form 4797 Part I"), false),
-        acct(accounts::FORM_4797_SEC_1245_RECAPTURE, "Form 4797 Part III — Sec. 1245 Ordinary Recapture", Revenue, Some(accounts::PRODUCT_REVENUE), Some("revenue"), Some("Form 4797 Part III"), false),
+        acct("4900", "Breeding Livestock Sales", Revenue, Some(accounts::PRODUCT_REVENUE), Some("form_4797_sec_1231"), Some("Form 4797 Part I"), false),
+        acct(accounts::FORM_4797_SEC_1231_GAIN_LOSS, "Form 4797 Part I — Sec. 1231 Capital Gain / (Loss)", Revenue, Some(accounts::PRODUCT_REVENUE), Some("form_4797_sec_1231"), Some("Form 4797 Part I"), false),
+        acct(accounts::FORM_4797_SEC_1245_RECAPTURE, "Form 4797 Part III — Sec. 1245 Ordinary Recapture", Revenue, Some(accounts::PRODUCT_REVENUE), Some("form_4797_sec_1245"), Some("Form 4797 Part III"), false),
         // Cost of Resale Livestock
         acct(accounts::COGS, "Cost of Livestock Bought for Resale", Expense, None, Some("cogs"), Some("Schedule F Line 1b"), false),
         // Farm Expenses (Schedule F Part II Lines 10-32)
