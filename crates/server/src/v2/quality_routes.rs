@@ -2448,7 +2448,7 @@ struct CapaActionInput {
     due_date: Option<String>,
     #[serde(default)]
     completed_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "eco_id")]
     linked_eco_id: Option<String>,
     #[serde(default, alias = "type")]
     action_type: Option<String>,
@@ -2497,6 +2497,8 @@ struct CreateCapaBody {
     due_date: Option<String>,
     #[serde(default)]
     opened_at: Option<String>,
+    #[serde(default, alias = "eco_id")]
+    linked_eco_id: Option<String>,
     #[serde(default)]
     disciplines_8d: Option<Capa8dDisciplines>,
 }
@@ -2665,6 +2667,7 @@ async fn post_quality_capa(
         let linked_eco = raw
             .linked_eco_id
             .as_deref()
+            .or(req.linked_eco_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
@@ -2759,7 +2762,12 @@ async fn post_quality_capa(
             owner: default_owner.clone(),
             due_date: default_due_date,
             completed_at: None,
-            linked_eco_id: None,
+            linked_eco_id: req
+                .linked_eco_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
         });
     } else if actions.is_empty() && !preventive_strings.is_empty() {
         for desc in &preventive_strings {
@@ -2806,12 +2814,24 @@ async fn post_quality_capa(
         }
     }
 
+    let top_linked_eco = req
+        .linked_eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            capa_record
+                .corrective_actions
+                .iter()
+                .find_map(|a| a.linked_eco_id.clone())
+        });
     let capa_meta = CapaMetaRecord {
         capa_id: capa_record.id.as_str().to_string(),
-        linked_eco_id: None,
+        linked_eco_id: top_linked_eco,
         action_types,
     };
-    if !capa_meta.action_types.is_empty() {
+    if !capa_meta.action_types.is_empty() || capa_meta.linked_eco_id.is_some() {
         let meta_env = EventEnvelope::new(
             company.clone(),
             Some(plant.clone()),
@@ -3121,6 +3141,8 @@ fn merge_capa_8d(base: Option<Capa8dDisciplines>, patch: Capa8dDisciplines) -> C
 struct UpdateCapa8dBody {
     #[serde(default)]
     company: Option<String>,
+    #[serde(default, alias = "eco_id")]
+    linked_eco_id: Option<String>,
     #[serde(default)]
     disciplines_8d: Option<Capa8dDisciplines>,
     #[serde(default)]

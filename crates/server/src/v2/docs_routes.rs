@@ -1534,6 +1534,8 @@ pub struct HydratedPdfQuery {
     #[serde(default)]
     preprinted_stock: Option<bool>,
     #[serde(default)]
+    stock: Option<String>,
+    #[serde(default)]
     draw_form_guides: Option<bool>,
     #[serde(default)]
     offset_x_mm: Option<f64>,
@@ -1550,6 +1552,91 @@ fn is_placeholder_owner(raw: &str) -> bool {
         || norm == "system"
         || norm.starts_with("local-owner@")
         || norm == "owner@local.bomcad"
+}
+
+fn is_uuid_like(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-'
+        && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// Resolves an actor/user ID (including multi-user UUIDs) into a human display name via
+/// `V2State.auth.store()` so production PDFs never print raw UUIDs or `local-owner`.
+fn resolve_actor_id_label(state: &V2State, raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if is_placeholder_owner(trimmed) {
+        return fallback.to_string();
+    }
+    if let Ok(Some(user)) = state.auth.store().get_user_by_id(trimmed) {
+        if !is_placeholder_owner(&user.display_name) {
+            return user.display_name.trim().to_string();
+        }
+        if !is_placeholder_owner(&user.email) {
+            return user.email.trim().to_string();
+        }
+    }
+    if is_uuid_like(trimmed) {
+        return fallback.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Hydrates a part drawing revision from `ItemRecord`, falling back to active `BomRecord`
+/// or linked PDM files when the item record omits `revision`.
+fn resolve_item_revision_fallback(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_id: &str,
+    item_opt: Option<&ItemRecord>,
+) -> Option<String> {
+    if let Some(rev) = item_opt
+        .and_then(|i| i.revision.as_ref())
+        .map(|r| r.as_str().trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(rev);
+    }
+    if let Ok(page) = db.with_reader(|conn| {
+        MasterStore::list::<BomRecord>(
+            conn,
+            &ListQuery {
+                company: Some(company.as_str().to_string()),
+                limit: Some(500),
+                ..Default::default()
+            },
+        )
+    }) {
+        if let Some(rev) = page
+            .items
+            .into_iter()
+            .filter(|b| b.data.parent_item_id.as_str() == part_id)
+            .map(|b| b.data.revision.as_str().trim().to_string())
+            .find(|s| !s.is_empty())
+        {
+            return Some(rev);
+        }
+    }
+    if let Ok(files) = db.list_files(company, None) {
+        if let Some(rev) = files
+            .into_iter()
+            .filter(|f| f.linked_entity_id.as_deref() == Some(part_id))
+            .filter_map(|f| {
+                f.revision
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "-" && *s != "—")
+                    .map(ToOwned::to_owned)
+            })
+            .next()
+        {
+            return Some(rev);
+        }
+    }
+    None
 }
 
 fn resolve_department_display_name(
@@ -3601,17 +3688,21 @@ pub async fn post_docs_purchase_order(
     let mut line_meta: BTreeMap<u32, PoLineExtraMeta> = explicit_line_meta;
     for line in &po.lines {
         let entry = line_meta.entry(line.line_no).or_default();
-        if entry.revision.is_none()
-            && let Ok(Some(item)) = db.with_reader(|conn| {
-                Ok(MasterStore::get::<ItemRecord>(conn, line.part_id.as_str())?
-                    .filter(|s| s.data.company == company)
-                    .map(|s| s.data))
-            })
-        {
-            entry.revision = item
-                .revision
-                .map(|r| r.as_str().trim().to_string())
-                .filter(|s| !s.is_empty());
+        if entry.revision.is_none() {
+            let item_opt = db
+                .with_reader(|conn| {
+                    Ok(MasterStore::get::<ItemRecord>(conn, line.part_id.as_str())?
+                        .filter(|s| s.data.company == company)
+                        .map(|s| s.data))
+                })
+                .ok()
+                .flatten();
+            entry.revision = resolve_item_revision_fallback(
+                db.as_ref(),
+                &company,
+                line.part_id.as_str(),
+                item_opt.as_ref(),
+            );
         }
         if entry.vendor_part_number.is_none()
             && let Some(ref cat) = sourcing_catalog
@@ -3678,6 +3769,13 @@ async fn get_books_check_pdf(
     let mut doc = build_voucher_check_doc(&ws, &check_id).map_err(map_erp_err_v2)?;
     if doc.branding.legal_name.trim().is_empty() {
         doc.branding = company_branding_from_master(&db, &company)?;
+    }
+    if let Some(ref stock) = query.stock {
+        match stock.trim().to_ascii_lowercase().as_str() {
+            "preprinted" | "pre_printed" | "pre-printed" => doc.draw_form_guides = false,
+            "blank" | "blank_stock" | "blank-stock" => doc.draw_form_guides = true,
+            _ => {}
+        }
     }
     if let Some(preprinted) = query.preprinted_stock {
         doc.draw_form_guides = !preprinted;
@@ -4143,7 +4241,7 @@ fn render_hydrated_work_order_pick_list_pdf(
             Ok(MasterStore::get::<ItemRecord>(conn, part_id.as_str())?.map(|s| s.data))
         })
         .map_err(map_erp_err_v2)?;
-    let parent_name = parent_item
+    let _parent_name = parent_item
         .as_ref()
         .map(|i| i.name.clone())
         .filter(|s| !s.trim().is_empty())
@@ -4376,11 +4474,9 @@ fn render_hydrated_work_order_pick_list_pdf(
     }
 
     let subtitle = format!(
-        "Parent {} Rev {} ({}) · Dest: {} · Due {}",
+        "Parent {} Rev {} · Due {}",
         part_id.as_str(),
         revision.as_str(),
-        parent_name,
-        destination_wc,
         due_date
     );
     let qr_payload = format!("bomcad://work-orders/{wo_trimmed}/pick-list");
@@ -5070,11 +5166,12 @@ async fn get_sales_order_acknowledgement_pdf(
             })
             .ok()
             .flatten();
-        let revision = item_opt
-            .as_ref()
-            .and_then(|i| i.revision.as_ref())
-            .map(|r| r.as_str().trim().to_string())
-            .filter(|s| !s.is_empty());
+        let revision = resolve_item_revision_fallback(
+            db.as_ref(),
+            &company,
+            line.item_id.as_str(),
+            item_opt.as_ref(),
+        );
         let description = if !line.description.trim().is_empty() {
             line.description.trim().to_string()
         } else {
@@ -5362,6 +5459,15 @@ async fn get_eco_packet_pdf(
         })
         .collect();
 
+    let approvals: Vec<EcoApprovalSignoff> = approvals
+        .into_iter()
+        .map(|mut a| {
+            if !a.reviewer.trim().is_empty() && a.reviewer.trim() != "-" {
+                a.reviewer = resolve_actor_id_label(&state, &a.reviewer, "CCB Reviewer");
+            }
+            a
+        })
+        .collect();
     let checklist: Vec<EcoChecklistEntry> = db
         .list_eco_checklist_items(&company, &eco_row.eco_id)
         .unwrap_or_default()
@@ -5370,17 +5476,21 @@ async fn get_eco_packet_pdf(
             label: c.label,
             required: c.required,
             completed: c.completed,
-            completed_by: c.completed_by.filter(|s| !is_placeholder_owner(s)),
+            completed_by: c
+                .completed_by
+                .filter(|s| !is_placeholder_owner(s))
+                .map(|s| resolve_actor_id_label(&state, &s, "Engineering")),
             completed_at: c.completed_at,
         })
         .collect();
 
     let branding = company_branding_from_master(&db, &company)?;
+    let drafted_by_fallback = resolve_department_display_name(&principal, "Engineering");
     let drafted_by = eco_rec
         .as_ref()
-        .and_then(|e| e.drafted_by.clone())
-        .filter(|s| !is_placeholder_owner(s))
-        .or_else(|| Some(resolve_department_display_name(&principal, "Engineering")));
+        .and_then(|e| e.drafted_by.as_deref())
+        .map(|s| resolve_actor_id_label(&state, s, &drafted_by_fallback))
+        .or(Some(drafted_by_fallback));
 
     let open_wos: Vec<String> = open_wo_set.into_iter().collect();
     let open_pos: Vec<String> = open_po_set.into_iter().collect();
@@ -5492,6 +5602,15 @@ async fn get_ncr_report_pdf(
         .flatten();
 
     let branding = company_branding_from_master(&db, &company)?;
+    let qa_fallback = resolve_department_display_name(&principal, "Quality Assurance");
+    ncr.opened_by = resolve_actor_id_label(&state, &ncr.opened_by, &qa_fallback);
+    if let Some(ref mut disp) = ncr.disposition {
+        disp.decided_by = resolve_actor_id_label(&state, &disp.decided_by, "MRB Chair");
+        disp.concession_approver = disp
+            .concession_approver
+            .as_deref()
+            .map(|a| resolve_actor_id_label(&state, a, "Engineering"));
+    }
     let bytes = render_ncr_report_pdf(&NcrReportPdfDoc {
         branding,
         ncr,
@@ -5521,7 +5640,7 @@ async fn get_capa_8d_pdf(
     enforce_tenant_read(&principal, &company)?;
 
     let qe = hydrate_quality_engine(&db, &company, "v2-docs-capa")?;
-    let capa = qe
+    let mut capa = qe
         .capa(&CapaId::new(capa_id.trim()))
         .filter(|c| c.company == company)
         .cloned()
@@ -5532,6 +5651,46 @@ async fn get_capa_8d_pdf(
         .can_access_scope(&company, Some(&capa.plant))
     {
         return Err(ApiV2Err::forbidden("CAPA plant is outside caller scope"));
+    }
+
+    // Hydrate top-level linked_eco_id from `qm.capa_meta` onto actions lacking an explicit ECO ID.
+    let mut meta_linked_eco: Option<String> = None;
+    if let Ok(meta_events) = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("capa".to_string()),
+        event_type: Some("qm.capa_meta".to_string()),
+        ..Default::default()
+    }) {
+        for ev in meta_events {
+            if ev.payload.get("capa_id").and_then(Value::as_str) == Some(capa.id.as_str())
+                && let Some(eco) = ev
+                    .payload
+                    .get("linked_eco_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                meta_linked_eco = Some(eco.to_string());
+            }
+        }
+    }
+    let qa_fallback = resolve_department_display_name(&principal, "Quality Assurance");
+    capa.opened_by = resolve_actor_id_label(&state, &capa.opened_by, &qa_fallback);
+    for action in &mut capa.corrective_actions {
+        action.owner = resolve_actor_id_label(&state, &action.owner, &qa_fallback);
+        if action
+            .linked_eco_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && meta_linked_eco.is_some()
+        {
+            action.linked_eco_id = meta_linked_eco.clone();
+        }
+    }
+    if let Some(ref mut ver) = capa.verification {
+        ver.verified_by = resolve_actor_id_label(&state, &ver.verified_by, &qa_fallback);
     }
 
     let branding = company_branding_from_master(&db, &company)?;

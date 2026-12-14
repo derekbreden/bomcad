@@ -7884,6 +7884,13 @@ async fn post_sales_ship_order(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    // Authorize human `PostStock` BEFORE parsing/validating the JSON payload so non-shipping roles
+    // (such as `QualityInspector`, `SalesRep`, or `Agent`) always receive 403 rather than 422.
+    if principal.is_agent || !principal.actor.has_permission(Permission::PostStock) {
+        return Err(ApiV2Err::forbidden(
+            "Shipping a sales order requires human PostStock permission",
+        ));
+    }
     let req: ShipSoBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)

@@ -1426,7 +1426,8 @@ pub fn extract_receipt_fields_for_catalog(
             "total",
             "amount",
         ],
-    );
+    )
+    .or_else(|| extract_largest_currency_amount(text));
 
     let pick_semantic = |needles: &[&str], excludes: &[&str], no_catalog_fallback: &str| -> AccountCode {
         if let Some(cat) = catalog {
@@ -1768,9 +1769,19 @@ pub fn extract_receipt_fields_for_catalog(
     }
 }
 
+fn parse_ocr_amount_match(raw: &str) -> Option<Decimal> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    cleaned.parse::<Decimal>().ok()
+}
+
 fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
-    let amt_re = Regex::new(r"\$?\s*([0-9][0-9,]*\.[0-9]{2})").expect("valid amt regex");
-    let lines: Vec<&str> = text.lines().collect();
+    // Handles optional `$` and occasional Vision OCR spaces after commas (e.g. `$24, 274.00`).
+    let amt_re =
+        Regex::new(r"\$?\s*([0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}").expect("valid amt regex");
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     for (idx, line) in lines.iter().enumerate() {
         let low = line.to_ascii_lowercase();
         for label in labels {
@@ -1779,14 +1790,28 @@ fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
                     continue;
                 }
                 let tail = &line[pos + label.len()..];
-                if let Some(caps) = amt_re.captures(tail)
-                    && let Ok(d) = caps[1].replace(',', "").parse::<Decimal>()
+                if let Some(m) = amt_re.find(tail)
+                    && let Some(d) = parse_ocr_amount_match(m.as_str())
                 {
                     return Some(d);
                 }
-                if let Some(next_line) = lines.get(idx + 1)
-                    && let Some(caps) = amt_re.captures(next_line)
-                    && let Ok(d) = caps[1].replace(',', "").parse::<Decimal>()
+                // Check next 1–2 lines (Vision OCR often puts right-column amounts on a separate line,
+                // or a dashed separator line sits between the label and the total).
+                for lookahead in [1usize, 2usize] {
+                    if let Some(next_line) = lines.get(idx + lookahead)
+                        && let Some(m) = amt_re.find(next_line)
+                        && let Some(d) = parse_ocr_amount_match(m.as_str())
+                    {
+                        return Some(d);
+                    }
+                }
+                // On slightly tilted 2-column phone photos, Vision may emit the right-column
+                // currency value 1 line BEFORE the left-column "TOTAL DUE" label.
+                if idx > 0
+                    && let Some(prev_line) = lines.get(idx - 1)
+                    && prev_line.contains('$')
+                    && let Some(m) = amt_re.find(prev_line)
+                    && let Some(d) = parse_ocr_amount_match(m.as_str())
                 {
                     return Some(d);
                 }
@@ -1794,6 +1819,17 @@ fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
         }
     }
     None
+}
+
+/// Fallback for tilted/multi-column OCR receipts where Vision separates the currency figure from
+/// its `"TOTAL"` label by more than two lines: returns the largest explicit `$`-prefixed amount.
+fn extract_largest_currency_amount(text: &str) -> Option<Decimal> {
+    let dollar_re =
+        Regex::new(r"\$\s*([0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}").expect("valid dollar regex");
+    dollar_re
+        .find_iter(text)
+        .filter_map(|m| parse_ocr_amount_match(m.as_str()))
+        .max()
 }
 
 #[cfg(test)]

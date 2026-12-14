@@ -85,16 +85,9 @@ pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
         NcrStatus::Open => ("QUARANTINED / OPEN", BadgeStyle::Fail),
     };
 
-    let part_desc = data
-        .part_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|n| format!(" ({n})"))
-        .unwrap_or_default();
     let subtitle = format!(
-        "Part {} Rev {}{} · Plant {} · Opened {}",
-        ncr.part_id, ncr.revision, part_desc, ncr.plant, ncr.opened_at
+        "Part {} Rev {} · Opened {}",
+        ncr.part_id, ncr.revision, ncr.opened_at
     );
     let qr_uri = format!("bomcad://quality/ncrs/{}", ncr.id);
 
