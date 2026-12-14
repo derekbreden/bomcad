@@ -125,8 +125,8 @@
           </div>
           <div class="roster-complaint">
             <span class="roster-complaint-label">Jerry's biggest remaining complaint</span>
-            <span class="roster-complaint-headline">Tag the Installer</span>
-            <p class="roster-complaint-blurb">Calm Books shell, PcMars $/acre P&amp;L, Paper Reconcile &amp; 19-file CPA .zip shine — now publish the first tagged .dmg/.msi release.</p>
+            <span class="roster-complaint-headline">Shoebox Photo OCR</span>
+            <p class="roster-complaint-blurb">v2.0.1 Mac .dmg &amp; Windows .exe/.msi installers are live, alongside PcMars $/acre P&amp;L &amp; 19-file CPA .zip — next wish is offline OCR on phone photos.</p>
           </div>
           <div class="roster-stats">
             <span><strong>6</strong> easy to miss</span>
@@ -241,7 +241,7 @@
             <span class="verdict-pill is-ecstatic">✓ Verdict: Ecstatic — recommends to farm neighbors on day one</span>
           </div>
           <p class="dossier-role-line">Retired Farm Tax Preparer · Trusted County Accounting &amp; Software Oracle</p>
-          <blockquote class="dossier-quote">“Open the farm workspace and you get a clean checkbook, Cash-Basis P&amp;L by enterprise with bushels and dollars per acre, paper-statement reconcile, a 19-file CPA zip, and zero factory clutter. Cut that first tagged desktop installer so folks don't touch a terminal and I'll hand this to half the county.”</blockquote>
+          <blockquote class="dossier-quote">“Open the farm workspace and you get a clean checkbook, Cash-Basis P&amp;L by enterprise with bushels and dollars per acre, paper-statement reconcile, a 19-file CPA zip, zero factory clutter, and real Mac &amp; Windows installers (<code>v2.0.1</code>). Folks don't touch a terminal — I'll hand this to half the county.”</blockquote>
 
           <div class="reach-out-grid">
             <div class="reach-box">
@@ -288,11 +288,11 @@
       <!-- 2. Prominent Biggest Remaining Complaint -->
       <section class="complaint-hero" id="jerry-complaint" aria-labelledby="jerry-complaint-h">
         <div class="complaint-eyebrow">Jerry's biggest remaining complaint</div>
-        <h3 class="complaint-headline" id="jerry-complaint-h">Tag the Installer</h3>
-        <p class="complaint-blurb">Inside the app, every accounting, tax, checkbook, PcMars, and CPA-handoff workflow now passes Jerry's audit with flying colors — the one thing left outside the code is publishing the first tagged GitHub Release so non-technical farmers can double-click a signed <code>.dmg</code> or <code>.msi</code> without touching a command prompt.</p>
+        <h3 class="complaint-headline" id="jerry-complaint-h">Shoebox Photo OCR</h3>
+        <p class="complaint-blurb">With live Mac (<code>.dmg</code>) and Windows (<code>.exe</code>/<code>.msi</code>) desktop installers now published in <a href="https://github.com/derekbreden/bomcad/releases/tag/v2.0.1"><code>v2.0.1</code></a> and every accounting, tax, PcMars, and CPA-handoff workflow verified live, Jerry's biggest remaining wish is offline image OCR for crumpled phone photos of co-op receipts alongside the existing PDF text extractor.</p>
         <div class="complaint-detail">
           <span class="complaint-detail-label">Slightly more detail</span>
-          The Tauri desktop bundle, icons, sidecar configuration, and Mac/Windows CI release workflow (<code>.github/workflows/release.yml</code>) are all built and ready in the repo, and <code>bomcad.com</code> honestly explains the release targets. Until the first <code>v*</code> tag is published (with optional Apple Developer and Windows Authenticode signing keys so Gatekeeper and SmartScreen stay quiet), a farmer trying it today still needs someone to launch the local binary once. Once that first installer is posted, Jerry's only secondary wish is local image OCR for crumpled phone photos of co-op receipts alongside the existing PDF text extractor.
+          The Shoebox Receipt Inbox already accepts multi-file batches, preserves SHA-256 originals, parses text from digital PDFs, and opens a side-by-side preview for fast coding — but a crooked smartphone JPG of a crinkled elevator ticket or hardware stub still requires typing the vendor and dollar total by hand. On desktop install, <a href="https://github.com/derekbreden/bomcad/releases/tag/v2.0.1"><code>v2.0.1</code></a> now ships zero-terminal Apple Silicon Mac and Windows 64-bit installers directly on GitHub Releases as unsigned open-source builds (first launch uses Mac <em>Right-click → Open</em> or Windows <em>More info → Run anyway</em>); adding optional Apple/Windows signing certificates later would skip that one-time OS prompt too.
         </div>
       </section>
 
@@ -399,12 +399,12 @@
             </div>
             <ul class="contrast-list">
               <li class="contrast-item">
-                <div class="contrast-item-head"><h4>Tagged &amp; Signed Desktop Release</h4><span class="mini-badge missing">External</span></div>
-                <p>Pipeline is built (<code>release.yml</code>); needs the first public <code>v*</code> tag and optional Apple/Windows signing certs for zero-warning double-click install.</p>
-              </li>
-              <li class="contrast-item">
                 <div class="contrast-item-head"><h4>Offline Image OCR on Phone Photos</h4><span class="mini-badge missing">Future</span></div>
                 <p>Multi-file drop, PDF text extraction, and side-by-side preview work great; crumpled JPG/PNG shoebox photos still need manual vendor/total typing.</p>
+              </li>
+              <li class="contrast-item">
+                <div class="contrast-item-head"><h4>Signed Desktop Certificates</h4><span class="mini-badge missing">Optional</span></div>
+                <p><a href="https://github.com/derekbreden/bomcad/releases/tag/v2.0.1"><code>v2.0.1</code></a> ships live Mac <code>.dmg</code> and Windows <code>.exe</code>/<code>.msi</code> installers on GitHub Releases; optional Apple/Windows signing certs would skip the one-time OS prompt.</p>
               </li>
               <li class="contrast-item">
                 <div class="contrast-item-head"><h4>Direct QuickBooks <code>.QBW</code> Reader</h4><span class="mini-badge missing">Proprietary</span></div>
@@ -604,7 +604,7 @@
               <li class="scenario-step"><div class="step-row"><strong>Calm Farm workspace</strong><span class="status-tag works">Works Live</span></div>Opens directly to Cash-Basis Schedule F Books with zero factory tabs and plain-English onboarding.</li>
               <li class="scenario-step"><div class="step-row"><strong>PcMars &amp; QB import</strong><span class="status-tag works">Works Live</span></div>2-step wizard previews exact Schedule F mappings and enforces $0.00 debits = credits before posting a single row.</li>
               <li class="scenario-step"><div class="step-row"><strong>Enterprise $/acre P&amp;L</strong><span class="status-tag works">Works Live</span></div>Matches PcMars's enterprise profit-per-acre and per-bushel reporting out of the box with CSV &amp; Print.</li>
-              <li class="scenario-step"><div class="step-row"><strong>Desktop installer</strong><span class="status-tag workaround">Tag Pending</span></div>Tauri Mac/Windows release workflow is ready; once the first <code>v*</code> tag ships, zero terminal is needed.</li>
+              <li class="scenario-step"><div class="step-row"><strong>Desktop installer</strong><span class="status-tag works">Works Live</span></div>Native Mac <code>.dmg</code> and Windows <code>.exe</code>/<code>.msi</code> installers are live on <a href="https://github.com/derekbreden/bomcad/releases/tag/v2.0.1">GitHub Releases (<code>v2.0.1</code>)</a> — zero terminal required.</li>
             </ol>
           </article>
 
@@ -626,7 +626,7 @@
           <div>
             <div class="kicker"><span class="dot" aria-hidden="true"></span> Kitchen-Table Verdict · Verified Ecstatic</div>
             <h3 id="jerry-verdict-h" style="margin:0">Would Jerry recommend Bomcad today?</h3>
-            <p class="verdict-quote">“Yes — wholeheartedly. The checkbook fits on one screen, the grain ticket splits drying and checkoff to the right Schedule F lines, PcMars imports without swapping a single tax category, enterprise P&amp;L shows dollars per acre and per bushel, and the CPA zip has all 19 schedules ready to hand off. Tag that first desktop installer release and you won't have to pay Intuit another dime.”</p>
+            <p class="verdict-quote">“Yes — wholeheartedly. The checkbook fits on one screen, the grain ticket splits drying and checkoff to the right Schedule F lines, PcMars imports without swapping a single tax category, enterprise P&amp;L shows dollars per acre and per bushel, and the CPA zip has all 19 schedules ready to hand off. Download the <code>v2.0.1</code> Mac or Windows installer and you won't have to pay Intuit another dime.”</p>
           </div>
           <div class="flip-box">
             <h4>What Jerry checks before signing off on any farm</h4>
