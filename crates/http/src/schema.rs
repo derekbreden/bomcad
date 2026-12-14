@@ -473,6 +473,10 @@ impl_object_schema!(ApiTokenRecord, "ApiTokenRecord", {
 impl_object_schema!(HealthStatus, "HealthStatus", {
     "status": String,
     "version": String,
+    "auth_mode": String,
+    "storage_backend": String,
+    "loopback_enabled": bool,
+    "needs_setup": bool,
 });
 
 impl ApiSchema for OpenApiDocument {

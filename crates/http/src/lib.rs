@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assets;
 pub mod caller;
 pub mod contract;
 pub mod envelope;
@@ -27,14 +28,26 @@ use axum::http::header::{
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use bomcad_auth::{AuthService, AuthStore, CorsPolicy};
+use bomcad_auth::{AuthMode, AuthService, AuthStore, CorsPolicy, sha256_hex};
 use bomcad_erp_core::{ErpError, ErpResult};
 use bomcad_integrations::vault::MasterKey;
 use bomcad_platform_db::TenantRegistry;
 use uuid::Uuid;
 
+use crate::assets::{attach_static_assets, locate_web_app_dir, locate_web_viewer_dir};
 use crate::envelope::HEADER_REQUEST_ID;
 use crate::routes::build_http_router;
+
+/// Environment variable supplying optional comma-separated exact CORS origins.
+pub const ENV_CORS_ORIGINS: &str = "BOMCAD_CORS_ORIGINS";
+/// Environment variable supplying a desktop-minted loopback exchange secret.
+pub const ENV_LOOPBACK_TOKEN: &str = "BOMCAD_LOOPBACK_TOKEN";
+/// Environment variable selecting `"multi_user"` authentication mode.
+pub const ENV_AUTH_MODE: &str = "BOMCAD_AUTH_MODE";
+/// Environment variable enabling the `Secure` attribute on session cookies.
+pub const ENV_SECURE_COOKIES: &str = "BOMCAD_SECURE_COOKIES";
+/// Minimum required length for an externally supplied loopback secret.
+pub const MIN_LOOPBACK_TOKEN_LEN: usize = 32;
 
 pub use caller::{
     Access, Gate, PublicContext, Session, SessionCookie, SignedWebhookContext, TenantContext,
@@ -64,6 +77,9 @@ pub struct ServerConfig {
     pub port: u16,
     pub secure_cookies: bool,
     pub cors: CorsPolicy,
+    pub web_dir: Option<PathBuf>,
+    pub serve_assets: bool,
+    pub auth_mode: Option<AuthMode>,
 }
 
 impl ServerConfig {
@@ -74,7 +90,30 @@ impl ServerConfig {
             port,
             secure_cookies: false,
             cors: CorsPolicy::for_local_port(port),
+            web_dir: None,
+            serve_assets: true,
+            auth_mode: None,
         }
+    }
+
+    pub fn with_web_dir(mut self, web_dir: Option<PathBuf>) -> Self {
+        self.web_dir = web_dir;
+        self
+    }
+
+    pub fn with_serve_assets(mut self, serve_assets: bool) -> Self {
+        self.serve_assets = serve_assets;
+        self
+    }
+
+    pub fn with_auth_mode(mut self, auth_mode: Option<AuthMode>) -> Self {
+        self.auth_mode = auth_mode;
+        self
+    }
+
+    pub fn with_secure_cookies(mut self, secure: bool) -> Self {
+        self.secure_cookies = secure;
+        self
     }
 }
 
@@ -83,16 +122,41 @@ pub struct BootedServer {
     pub app: App,
     pub loopback_token: String,
     pub data_root: PathBuf,
+    pub web_dir: Option<PathBuf>,
+    pub viewer_dir: Option<PathBuf>,
+    pub serve_assets: bool,
+    pub external_loopback_token: bool,
 }
 
 impl BootedServer {
-    /// Binds the TCP listener and serves the single route table until shutdown.
+    /// Builds the full HTTP router including optional static SPA and 3D viewer asset serving.
+    pub fn into_router(self) -> axum::Router {
+        let api_router = build_http_router(self.app);
+        attach_static_assets(api_router, self.web_dir, self.viewer_dir, self.serve_assets)
+    }
+
+    /// Binds the TCP listener and serves API routes and static web assets until shutdown.
     pub async fn serve(self, host: &str, port: u16) -> ErpResult<()> {
-        let router = build_http_router(self.app);
         let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
-            bomcad_erp_core::ErpError::Validation(format!("invalid bind address: {e}"))
+            ErpError::Validation(format!("invalid bind address: {e}"))
         })?;
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        let is_local_owner = self.app.auth().mode().is_local_single_owner();
+        let show_signin_url = is_local_owner
+            && !self.external_loopback_token
+            && !self.loopback_token.is_empty();
+        let token = self.loopback_token.clone();
+        let workspace_display = self
+            .app
+            .workspace_root()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.data_root.display().to_string());
+        eprintln!("bomcad listening on http://{bound} · workspace={workspace_display}");
+        if show_signin_url {
+            eprintln!("Open in browser (auto sign-in): http://{bound}/?loopback_token={token}");
+        }
+        let router = self.into_router();
         axum::serve(listener, router).await?;
         Ok(())
     }
@@ -103,27 +167,103 @@ pub fn data_root(workspace: &Path) -> PathBuf {
     workspace.join(".bomcad")
 }
 
+fn env_flag_true(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn resolve_cors_with_env(config: &ServerConfig) -> ErpResult<CorsPolicy> {
+    let extra = std::env::var(ENV_CORS_ORIGINS).ok();
+    if extra.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        CorsPolicy::from_env_csv(config.port, extra.as_deref())
+    } else {
+        config.cors.validate()?;
+        Ok(config.cors.clone())
+    }
+}
+
 /// Opens the workspace's single `auth.sqlite` and `TenantRegistry`, returning a ready [`App`].
 pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
     let root = data_root(&config.workspace);
+    let cors = resolve_cors_with_env(config)?;
+    let secure_cookies = config.secure_cookies || env_flag_true(ENV_SECURE_COOKIES);
     let auth_store = AuthStore::open_in_dir(&root)?;
-    let (auth_service, loopback_token) =
-        AuthService::local_single_owner(auth_store, "local-owner", "Local Owner")?;
+
+    let env_multi_user = std::env::var(ENV_AUTH_MODE)
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("multi_user"));
+    let requested_mode = config
+        .auth_mode
+        .clone()
+        .or_else(|| env_multi_user.then_some(AuthMode::MultiUser));
+
+    let (auth_service, loopback_token, external_loopback_token) = match requested_mode {
+        Some(mode) => {
+            let svc = AuthService::new(auth_store, mode)?;
+            (svc, String::new(), false)
+        }
+        None => {
+            let env_token = std::env::var(ENV_LOOPBACK_TOKEN)
+                .ok()
+                .map(|raw| raw.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(raw_token) = env_token {
+                if raw_token.len() < MIN_LOOPBACK_TOKEN_LEN
+                    || raw_token
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    return Err(ErpError::Validation(format!(
+                        "{ENV_LOOPBACK_TOKEN} must be at least {MIN_LOOPBACK_TOKEN_LEN} non-whitespace characters"
+                    )));
+                }
+                let mode = AuthMode::LocalSingleOwner {
+                    loopback_token_hash: sha256_hex(&raw_token),
+                    owner_user_id: "local-owner".to_string(),
+                    owner_display_name: "Local Owner".to_string(),
+                };
+                let svc = AuthService::new(auth_store, mode)?;
+                (svc, raw_token, true)
+            } else {
+                let (svc, raw_token) =
+                    AuthService::local_single_owner(auth_store, "local-owner", "Local Owner")?;
+                (svc, raw_token, false)
+            }
+        }
+    };
+
     let tenants = TenantRegistry::open(&root)?;
     let vault_key = MasterKey::load_or_create_in_dir(&root)
         .map_err(|e| ErpError::Storage(format!("loading vault master key: {e}")))?;
     let app = App::new(
         Arc::new(auth_service),
         Arc::new(tenants),
-        config.cors.clone(),
-        config.secure_cookies,
+        cors,
+        secure_cookies,
     )
     .with_workspace_root(config.workspace.clone())
     .with_vault_master_key(vault_key);
+
+    let web_dir = if config.serve_assets {
+        locate_web_app_dir(config.web_dir.as_deref(), &config.workspace)
+    } else {
+        None
+    };
+    let viewer_dir = if config.serve_assets {
+        locate_web_viewer_dir(web_dir.as_deref(), &config.workspace)
+    } else {
+        None
+    };
+
     Ok(BootedServer {
         app,
         loopback_token,
         data_root: root,
+        web_dir,
+        viewer_dir,
+        serve_assets: config.serve_assets,
+        external_loopback_token,
     })
 }
 

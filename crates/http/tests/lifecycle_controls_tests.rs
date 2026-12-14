@@ -32,6 +32,19 @@ async fn lifecycle_controls_auth_wip_sto_jira_mrp_split_ship_and_pick_list() {
         );
     }
 
+    // 0. Public status reports needs_setup=true before the first human user registers.
+    let (st, _, status_before) = send_json(
+        &router,
+        json_req(Method::GET, "/api/status", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{status_before}");
+    assert_matches_openapi(&spec, "/api/status", Method::GET, st, &status_before);
+    assert_eq!(status_before["data"]["auth_mode"], "local_single_owner");
+    assert_eq!(status_before["data"]["storage_backend"], "sqlite_wal");
+    assert_eq!(status_before["data"]["loopback_enabled"], true);
+    assert_eq!(status_before["data"]["needs_setup"], true);
+
     // 1. Public registration sets an authenticated session cookie.
     let (st, hdrs, reg) = send_json(
         &router,
@@ -74,6 +87,14 @@ async fn lifecycle_controls_auth_wip_sto_jira_mrp_split_ship_and_pick_list() {
     .await;
     assert_eq!(st, StatusCode::OK, "{me}");
     assert_eq!(me["data"]["user_id"], eng_user_id);
+
+    let (st, _, status_after) = send_json(
+        &router,
+        json_req(Method::GET, "/api/status", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{status_after}");
+    assert_eq!(status_after["data"]["needs_setup"], false);
 
     // Register a planner for MM02 governance checks.
     let planner = app
@@ -1094,4 +1115,51 @@ async fn lifecycle_controls_auth_wip_sto_jira_mrp_split_ship_and_pick_list() {
         child_split["data"]["child_backorder_order"]["delivery_block"],
         "credit_hold"
     );
+}
+
+#[tokio::test]
+async fn static_spa_fallback_serves_web_assets_without_swallowing_api_404s() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let web_dir = dir.path().join("web_dist");
+    std::fs::create_dir_all(&web_dir).expect("create web_dir");
+    std::fs::write(web_dir.join("index.html"), "<html><body>Bomcad SPA</body></html>")
+        .expect("write index.html");
+    std::fs::write(web_dir.join("app.js"), "console.log('bomcad');").expect("write app.js");
+
+    let cfg = ServerConfig::local(dir.path(), 3480).with_web_dir(Some(web_dir));
+    let booted = boot_local_workspace(&cfg).expect("boot");
+    let router = booted.into_router();
+
+    let (st, _, root_bytes) = send(
+        &router,
+        json_req(Method::GET, "/", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&root_bytes).contains("Bomcad SPA"));
+
+    let (st, _, js_bytes) = send(
+        &router,
+        json_req(Method::GET, "/app.js", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&js_bytes).contains("bomcad"));
+
+    let (st, _, deep_bytes) = send(
+        &router,
+        json_req(Method::GET, "/t/demo/engineering/ecos", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&deep_bytes).contains("Bomcad SPA"));
+
+    let (st, _, api_404) = send_json(
+        &router,
+        json_req(Method::GET, "/api/does-not-exist", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{api_404}");
+    assert_eq!(api_404["ok"], false);
+    assert_eq!(api_404["error"]["code"], "NOT_FOUND");
 }

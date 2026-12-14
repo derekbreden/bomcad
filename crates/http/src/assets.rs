@@ -1,0 +1,185 @@
+//! Static web application and 3D viewer asset serving with SPA fallback.
+//!
+//! Unknown `/api/*` paths always return structured JSON 404 errors rather than falling back to
+//! `index.html`.
+
+use std::path::{Path, PathBuf};
+
+use axum::Router;
+use axum::extract::Request;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use tower::ServiceExt;
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::envelope::ApiError;
+
+mod embedded_web_dist {
+    include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
+}
+
+/// Locates the built React web application bundle (`web/app/dist/`) from an explicit directory,
+/// workspace, current directory, executable ancestors, or compile-time repository root.
+pub fn locate_web_app_dir(explicit: Option<&Path>, workspace: &Path) -> Option<PathBuf> {
+    if let Some(dir) = explicit
+        && dir.is_dir()
+    {
+        return Some(dir.to_path_buf());
+    }
+    let mut roots = vec![workspace.to_path_buf()];
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            roots.push(anc.to_path_buf());
+        }
+    }
+    if let Some(repo) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) {
+        roots.push(repo.to_path_buf());
+    }
+    for root in roots {
+        let dist = root.join("web").join("app").join("dist");
+        if dist.join("index.html").is_file() {
+            return Some(dist);
+        }
+    }
+    None
+}
+
+/// Locates the optional `web/viewer/` directory for the standalone 3D viewer bundle.
+pub fn locate_web_viewer_dir(web_app_dir: Option<&Path>, workspace: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(app_dir) = web_app_dir
+        && let Some(parent) = app_dir.parent()
+    {
+        candidates.push(parent.join("viewer"));
+        if let Some(grandparent) = parent.parent() {
+            candidates.push(grandparent.join("viewer"));
+        }
+    }
+    candidates.push(workspace.join("web").join("viewer"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("web").join("viewer"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            candidates.push(anc.join("web").join("viewer"));
+        }
+    }
+    if let Some(repo) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) {
+        candidates.push(repo.join("web").join("viewer"));
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn is_api_path(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+fn api_not_found(path: &str) -> Response {
+    ApiError::not_found("NOT_FOUND", format!("route '{path}' not found")).into_response()
+}
+
+fn serve_embedded_response(path: &str) -> Response {
+    if is_api_path(path) {
+        return api_not_found(path);
+    }
+    let trimmed = path.trim_start_matches('/');
+    if let Some((bytes, mime)) = embedded_web_dist::lookup(trimmed) {
+        let cache = if trimmed.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        return (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, HeaderValue::from_static(mime)),
+                (CACHE_CONTROL, HeaderValue::from_static(cache)),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    let looks_like_file = trimmed
+        .rsplit('/')
+        .next()
+        .is_some_and(|seg| seg.contains('.'));
+    if !looks_like_file
+        && let Some((index_bytes, mime)) = embedded_web_dist::lookup("index.html")
+    {
+        return (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, HeaderValue::from_static(mime)),
+                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            ],
+            index_bytes,
+        )
+            .into_response();
+    }
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+async fn status_landing_page() -> Html<&'static str> {
+    Html(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Bomcad</title></head>\
+         <body><h1>Bomcad Server</h1><p>API available at <code>/api/status</code> and <code>/api/openapi.json</code>.</p></body></html>",
+    )
+}
+
+/// Attaches optional `/viewer` and web application static asset serving onto an HTTP router.
+pub fn attach_static_assets(
+    mut router: Router,
+    web_dir: Option<PathBuf>,
+    viewer_dir: Option<PathBuf>,
+    serve_assets: bool,
+) -> Router {
+    if let Some(vdir) = viewer_dir {
+        router = router.nest_service("/viewer", ServeDir::new(vdir));
+    }
+
+    if let Some(dir) = web_dir {
+        let index_path = dir.join("index.html");
+        let has_index = index_path.is_file();
+        return router.fallback(move |req: Request| {
+            let dir = dir.clone();
+            let index_path = index_path.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                if is_api_path(&path) {
+                    return api_not_found(&path);
+                }
+                if has_index {
+                    let svc = ServeDir::new(dir).fallback(ServeFile::new(index_path));
+                    match svc.oneshot(req).await {
+                        Ok(resp) => resp.into_response(),
+                        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "asset error").into_response(),
+                    }
+                } else {
+                    match ServeDir::new(dir).oneshot(req).await {
+                        Ok(resp) => resp.into_response(),
+                        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "asset error").into_response(),
+                    }
+                }
+            }
+        });
+    }
+
+    if serve_assets && embedded_web_dist::has_embedded() {
+        return router.fallback(|req: Request| async move {
+            serve_embedded_response(req.uri().path())
+        });
+    }
+
+    router.fallback(|req: Request| async move {
+        let path = req.uri().path();
+        if path == "/" {
+            status_landing_page().await.into_response()
+        } else {
+            api_not_found(path)
+        }
+    })
+}
