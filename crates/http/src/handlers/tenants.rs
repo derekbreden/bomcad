@@ -1,24 +1,34 @@
+use std::convert::Infallible;
 use std::fs;
+use std::time::Duration;
 
-use axum::http::HeaderName;
 use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderName, StatusCode};
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bomcad_auth::TenantMembership;
-use bomcad_erp_core::{CompanyCode, Permission, PlantId, Role};
+use bomcad_erp_core::{CompanyCode, EventStore, Permission, PlantId, Role};
 use bomcad_master::BusinessProfile;
 use bomcad_platform_db::{TenantDescriptor, TenantHealthStats};
+use bomcad_samples::{
+    SampleError, SeedSampleRequest, TenantOverviewParams, compute_tenant_overview,
+};
+use futures_util::StreamExt;
+use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::caller::{Session, TenantContext};
 use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, JsonBody, PathParams,
-    RawBody,
+    QueryParams, RawBody, SseReply,
 };
 use crate::handlers::auth::DeletedReply;
-use crate::schema::impl_object_schema;
+use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, impl_object_schema, qparam};
 
 pub(crate) const BACKUP_DOWNLOAD_PERMS: &[Permission] = &[
     Permission::Admin,
@@ -297,9 +307,116 @@ pub async fn restore_backup(ctx: TenantContext, body: RawBody) -> ApiResult<Json
     };
 
     let report = ctx.restore_tenant_in_place(&archive_bytes)?;
+    ctx.publish_event(json!({
+        "kind": "tenant.backup_restored",
+        "tenant": ctx.tenant(),
+        "event_count": report.event_count,
+        "last_seq": report.last_seq,
+        "actor": ctx.actor().id,
+    }));
     let data = serde_json::to_value(report).map_err(|e| ApiError::validation(e.to_string()))?;
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
+
+fn map_sample_err(err: SampleError) -> ApiError {
+    match err {
+        SampleError::Validation(msg) => ApiError::validation(msg),
+        SampleError::Conflict(msg) => ApiError {
+            status: StatusCode::CONFLICT,
+            code: "CONFLICT",
+            message: msg,
+            details: None,
+            retryable: false,
+        },
+        SampleError::Erp(inner) => ApiError::from(inner),
+    }
+}
+
+pub async fn seed_sample(
+    session: Session,
+    JsonBody(req): JsonBody<SeedSampleRequest>,
+) -> ApiCreatedResult<JsonValue> {
+    let (_reused, payload) = session.seed_sample(&req).map_err(map_sample_err)?;
+    Ok(ApiCreated::new(payload))
+}
+
+pub async fn get_overview(
+    ctx: TenantContext,
+    QueryParams(params): QueryParams<TenantOverviewParams>,
+) -> ApiResult<JsonValue> {
+    let tenant_dir = ctx.tenant_dir()?;
+    let payload = compute_tenant_overview(ctx.tenant(), &tenant_dir, &ctx.db, ctx.actor(), &params)
+        .map_err(map_sample_err)?;
+    Ok(ApiOk::ok(payload).with_tenant(ctx.tenant()))
+}
+
+pub async fn stream_events(ctx: TenantContext) -> Result<SseReply, ApiError> {
+    let tenant = ctx.tenant().to_string();
+    let last_seq = ctx.db.latest_seq().unwrap_or(0);
+    let rx = ctx.subscribe_events();
+    let actor = ctx.actor().clone();
+
+    let init = Event::default().event("connected").data(
+        json!({
+            "tenant": tenant,
+            "last_seq": last_seq,
+        })
+        .to_string(),
+    );
+    let initial_stream = stream::once(async move { Ok::<Event, Infallible>(init) });
+
+    let live_stream = stream::unfold((rx, actor), |(mut rx, actor)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(payload) => {
+                    if let Some(co) = payload.get("company").and_then(JsonValue::as_str)
+                        && !co.trim().is_empty()
+                        && !actor.can_access_scope(&CompanyCode::new(co), None)
+                    {
+                        continue;
+                    }
+                    let event_name = payload
+                        .get("event")
+                        .or_else(|| payload.get("kind"))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("tenant_event")
+                        .to_string();
+                    let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                    let ev = Event::default().event(event_name).data(data);
+                    return Some((Ok::<Event, Infallible>(ev), (rx, actor)));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    let combined = initial_stream.chain(live_stream);
+    let sse = Sse::new(combined).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    );
+    Ok(SseReply(sse.into_response()))
+}
+
+impl QuerySchema for TenantOverviewParams {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![
+            qparam("company", String::schema(reg)),
+            qparam("as_of", String::schema(reg)),
+            qparam("tax_year", i32::schema(reg)),
+            qparam("basis", String::schema(reg)),
+        ]
+    }
+}
+
+impl_object_schema!(SeedSampleRequest, "SeedSampleRequest", {
+    "sample": String,
+    "slug": Option<String> => opt,
+    "legal_name": Option<String> => opt,
+    "reuse_existing": bool => opt,
+});
 
 impl_object_schema!(UpdateMemberRequest, "UpdateMemberRequest", {
     "roles": Vec<Role>,

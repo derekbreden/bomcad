@@ -18,6 +18,9 @@ use bomcad_erp_core::{
 use bomcad_platform_db::{
     InPlaceRestoreReport, TenantBackupReport, TenantDb, TenantDescriptor,
 };
+use bomcad_samples::{SampleResult, SeedSampleRequest};
+use serde_json::Value as JsonValue;
+use tokio::sync::broadcast;
 
 use crate::envelope::ApiError;
 use crate::handlers::auth::MembershipView;
@@ -175,6 +178,15 @@ impl Session {
 
         Ok(views)
     }
+
+    pub fn seed_sample(&self, req: &SeedSampleRequest) -> SampleResult<(bool, JsonValue)> {
+        self.app.seed_sample_for_user(
+            &self.user.user_id,
+            &self.user.display_name,
+            self.is_local_owner,
+            req,
+        )
+    }
 }
 
 /// Context passed to tenant-scoped handlers after authentication, tenant membership,
@@ -212,6 +224,14 @@ impl TenantContext {
     pub fn restore_tenant_in_place(&self, archive_bytes: &[u8]) -> ErpResult<InPlaceRestoreReport> {
         self.app
             .restore_verified_tenant_in_place(&self.principal, archive_bytes)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<JsonValue> {
+        self.app.subscribe_verified_tenant_events(&self.principal)
+    }
+
+    pub fn publish_event(&self, payload: JsonValue) {
+        self.app.publish_tenant_event(self.tenant(), payload);
     }
 }
 

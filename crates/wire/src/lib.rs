@@ -21,7 +21,9 @@ pub mod x12;
 
 pub use error::{WireError, WireResult};
 pub use idoc::*;
-pub use live_odata::{LiveODataProvider, TenantDbODataProvider, live_odata_router};
+pub use live_odata::{
+    LiveODataProvider, TenantDbODataProvider, dispatch_live_odata, live_odata_router,
+};
 pub use ltmc::{cutover_sap_to_master, cutover_sap_to_master_with_options};
 pub use odata::*;
 pub use x12::*;

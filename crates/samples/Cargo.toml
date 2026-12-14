@@ -1,0 +1,33 @@
+[package]
+name = "bomcad-samples"
+description = "Sample workspace seeders and live cross-domain tenant overview summaries."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bomcad-books.workspace = true
+bomcad-configurator.workspace = true
+bomcad-copilots.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-io.workspace = true
+bomcad-ledger.workspace = true
+bomcad-master.workspace = true
+bomcad-ops.workspace = true
+bomcad-platform-db.workspace = true
+bomcad-procure.workspace = true
+bomcad-quality.workspace = true
+bomcad-sales.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

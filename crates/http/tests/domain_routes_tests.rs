@@ -802,3 +802,138 @@ async fn end_to_end_master_migrations_and_tenant_backup_workflows() {
     );
     assert_eq!(restored["data"]["restored"], true);
 }
+
+#[tokio::test]
+async fn end_to_end_sample_workspaces_overview_sse_and_odata_bridge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth_store = AuthStore::open_in_memory().expect("auth store");
+    let auth = Arc::new(AuthService::multi_user(auth_store));
+    let tenants = Arc::new(TenantRegistry::open(dir.path()).expect("registry"));
+
+    let owner = auth
+        .register_user("owner@samples.test", "Owner", "PassOwner!2026")
+        .expect("owner");
+    let sess = auth
+        .authenticate_password("owner@samples.test", "PassOwner!2026")
+        .expect("session");
+    let cookie = format!("{}={}", bomcad_auth::SESSION_COOKIE_NAME, sess.raw_token);
+
+    let app = App::new(auth.clone(), tenants, CorsPolicy::for_local_port(3480), false);
+    let router = build_http_router(app);
+    let (st, _, spec) = send_json(
+        &router,
+        json_req(Method::GET, "/api/openapi.json", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Seed a real hardware_d2c workspace and verify reuse_existing works.
+    let (st, _, seeded) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/seed-sample",
+            None,
+            Some(&cookie),
+            Some(json!({ "sample": "hardware_d2c", "slug": "sunpulse-test" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{seeded}");
+    assert_matches_openapi(&spec, "/api/tenants/seed-sample", Method::POST, st, &seeded);
+    assert_eq!(seeded["data"]["slug"], "sunpulse-test");
+    assert_eq!(seeded["data"]["company_code"], "SP01");
+
+    // Cross-domain overview reflects live Books balances and pending proposal count.
+    let (st, _, overview) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/sunpulse-test/overview",
+            None,
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{overview}");
+    assert_matches_openapi(
+        &spec,
+        "/api/tenants/{tenant}/overview",
+        Method::GET,
+        st,
+        &overview,
+    );
+    assert_eq!(overview["data"]["pending_proposals"], 1);
+    assert_eq!(overview["data"]["books"]["ledger_balanced"], true);
+
+    // SSE stream emits initial connected event immediately.
+    let (st, hdrs, sse_first) = send(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/sunpulse-test/events",
+            None,
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ct = hdrs
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.starts_with("text/event-stream"), "got content-type {ct}");
+    let sse_text = String::from_utf8_lossy(&sse_first);
+    assert!(sse_text.contains("event: connected"), "sse={sse_text}");
+    assert!(sse_text.contains("sunpulse-test"), "sse={sse_text}");
+
+    // OData v4 bridge: $metadata XML, live A_Product list, and Agent rejected on POST A_SalesOrder.
+    let (st, _, meta_bytes) = send(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/sunpulse-test/odata/$metadata",
+            None,
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&meta_bytes).contains("A_Product"));
+
+    let (st, _, products) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/sunpulse-test/odata/API_PRODUCT_SRV/A_Product?$top=2",
+            None,
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{products}");
+    assert_eq!(products["value"].as_array().expect("value array").len(), 2);
+
+    let agent_tok = format!(
+        "Bearer {}",
+        auth.mint_agent_token(&owner.user_id, "sunpulse-test", "odata-agent", vec![], vec![], None)
+            .expect("agent tok")
+            .raw_token
+    );
+    let (st, _, err_agent) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/sunpulse-test/odata/API_SALES_ORDER_SRV/A_SalesOrder",
+            Some(&agent_tok),
+            None,
+            Some(json!({})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err_agent}");
+}

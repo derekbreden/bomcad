@@ -829,7 +829,10 @@ dependencies = [
  "bomcad-issues",
  "bomcad-master",
  "bomcad-platform-db",
+ "bomcad-samples",
+ "bomcad-wire",
  "chrono",
+ "futures-util",
  "http-body-util",
  "jsonschema",
  "rust_decimal",
@@ -1190,6 +1193,32 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "bomcad-samples"
+version = "0.1.0"
+dependencies = [
+ "bomcad-books",
+ "bomcad-configurator",
+ "bomcad-copilots",
+ "bomcad-erp-core",
+ "bomcad-io",
+ "bomcad-ledger",
+ "bomcad-master",
+ "bomcad-ops",
+ "bomcad-platform-db",
+ "bomcad-procure",
+ "bomcad-quality",
+ "bomcad-sales",
+ "chrono",
+ "rusqlite",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

@@ -193,6 +193,24 @@ impl IntoResponse for BinaryReply {
     }
 }
 
+/// Pass-through HTTP response for protocol endpoints (e.g. OData v4 JSON/EDMX XML).
+pub struct RawReply(pub Response);
+
+impl IntoResponse for RawReply {
+    fn into_response(self) -> Response {
+        self.0
+    }
+}
+
+/// Server-Sent Events (`text/event-stream`) streaming reply.
+pub struct SseReply(pub Response);
+
+impl IntoResponse for SseReply {
+    fn into_response(self) -> Response {
+        self.0
+    }
+}
+
 /// Structured HTTP error mapped to a canonical `{ "ok": false, "error": ... }` JSON response.
 #[derive(Debug)]
 pub struct ApiError {
@@ -571,5 +589,16 @@ impl<S: Send + Sync> FromRequest<S> for RawBody {
             headers: parts.headers,
             bytes,
         })
+    }
+}
+
+/// Raw URI query string extractor for protocol endpoints such as OData v4.
+pub struct RawQuery(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for RawQuery {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(RawQuery(parts.uri.query().unwrap_or("").to_string()))
     }
 }

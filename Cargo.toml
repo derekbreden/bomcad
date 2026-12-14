@@ -11,7 +11,7 @@ members = [
     "crates/wms", "crates/mes", "crates/maintenance", "crates/wire",
     "crates/copilots", "crates/books",
     "crates/platform-db", "crates/auth", "crates/master", "crates/cad-bridge", "crates/integrations",
-    "crates/issues", "crates/escalations", "crates/crm", "crates/http",
+    "crates/issues", "crates/escalations", "crates/crm", "crates/samples", "crates/http",
 ]
 resolver = "2"
 
@@ -109,6 +109,7 @@ bomcad-integrations = { path = "crates/integrations" }
 bomcad-issues = { path = "crates/issues" }
 bomcad-escalations = { path = "crates/escalations" }
 bomcad-crm = { path = "crates/crm" }
+bomcad-samples = { path = "crates/samples" }
 
 [profile.release]
 debug = 0

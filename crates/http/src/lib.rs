@@ -10,6 +10,7 @@ pub mod caller;
 pub mod contract;
 pub mod envelope;
 pub mod handlers;
+pub mod router;
 pub mod routes;
 pub mod schema;
 pub mod state;
@@ -36,8 +37,12 @@ use crate::routes::build_http_router;
 
 pub use caller::{Access, Gate, PublicContext, Session, SessionCookie, TenantContext};
 pub use contract::openapi_json;
-pub use envelope::{ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, RawJson};
-pub use routes::{RouteDoc, RouteEntry, RouteTable, route_table};
+pub use envelope::{
+    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, RawJson, RawReply,
+    SseReply,
+};
+pub use router::{RouteDoc, RouteEntry, RouteTable};
+pub use routes::route_table;
 pub use state::App;
 
 tokio::task_local! {
@@ -107,7 +112,8 @@ pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
         Arc::new(tenants),
         config.cors.clone(),
         config.secure_cookies,
-    );
+    )
+    .with_workspace_root(config.workspace.clone());
     Ok(BootedServer {
         app,
         loopback_token,

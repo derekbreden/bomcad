@@ -1,11 +1,20 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use bomcad_auth::{AuthService, AuthenticatedPrincipal, CorsPolicy};
 use bomcad_erp_core::{CompanyCode, ErpError, ErpResult, PlantId, Role};
+use bomcad_master::{CompanyRecord, ListQuery, MasterStore, has_master_schema};
 use bomcad_platform_db::{
     InPlaceRestoreReport, TenantBackupReport, TenantDb, TenantDescriptor, TenantRegistry,
+    validate_tenant_slug,
 };
+use bomcad_samples::{
+    SampleError, SampleResult, SeedSampleRequest, list_seeded_files_meta, resolve_sample_spec,
+    seed_sample_workspace_db,
+};
+use serde_json::{Value as JsonValue, json};
+use tokio::sync::broadcast;
 
 /// Shared application state for the HTTP server.
 ///
@@ -21,6 +30,8 @@ struct AppInner {
     tenants: Arc<TenantRegistry>,
     cors: CorsPolicy,
     secure_cookies: bool,
+    workspace_root: Option<PathBuf>,
+    sse_channels: RwLock<BTreeMap<String, broadcast::Sender<JsonValue>>>,
 }
 
 impl App {
@@ -36,6 +47,21 @@ impl App {
                 tenants,
                 cors,
                 secure_cookies,
+                workspace_root: None,
+                sse_channels: RwLock::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    pub fn with_workspace_root(self, root: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(AppInner {
+                auth: Arc::clone(&self.inner.auth),
+                tenants: Arc::clone(&self.inner.tenants),
+                cors: self.inner.cors.clone(),
+                secure_cookies: self.inner.secure_cookies,
+                workspace_root: Some(root),
+                sse_channels: RwLock::new(BTreeMap::new()),
             }),
         }
     }
@@ -50,6 +76,41 @@ impl App {
 
     pub fn secure_cookies(&self) -> bool {
         self.inner.secure_cookies
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.inner.workspace_root.as_deref()
+    }
+
+    /// Publishes a live event notification to subscribers connected to `tenant`'s SSE stream.
+    pub fn publish_tenant_event(&self, tenant: &str, payload: JsonValue) {
+        if let Ok(guard) = self.inner.sse_channels.read()
+            && let Some(tx) = guard.get(tenant)
+        {
+            let _ = tx.send(payload);
+        }
+    }
+
+    /// Subscribes to live event notifications for a verified caller's tenant.
+    pub(crate) fn subscribe_verified_tenant_events(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> broadcast::Receiver<JsonValue> {
+        let slug = &principal.tenant_slug;
+        if let Ok(guard) = self.inner.sse_channels.read()
+            && let Some(tx) = guard.get(slug)
+        {
+            return tx.subscribe();
+        }
+        let mut guard = self
+            .inner
+            .sse_channels
+            .write()
+            .expect("sse_channels write lock");
+        let tx = guard
+            .entry(slug.clone())
+            .or_insert_with(|| broadcast::channel(128).0);
+        tx.subscribe()
     }
 
     /// Opens the tenant database identified by a verified caller principal.
@@ -143,5 +204,133 @@ impl App {
             cached: true,
             size_bytes,
         })
+    }
+
+    /// Provisions (or reuses when authorized) a seeded sample workspace vault for a human user.
+    ///
+    /// Returns `(reused, payload)` so the HTTP handler can respond `200 OK` on reuse or
+    /// `201 Created` on fresh creation.
+    pub(crate) fn seed_sample_for_user(
+        &self,
+        user_id: &str,
+        display_name: &str,
+        is_local_owner: bool,
+        req: &SeedSampleRequest,
+    ) -> SampleResult<(bool, JsonValue)> {
+        let spec = resolve_sample_spec(&req.sample)?;
+        let base_slug = req
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(spec.default_slug)
+            .to_string();
+        validate_tenant_slug(&base_slug)?;
+
+        let legal_name = req
+            .legal_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(spec.default_legal_name)
+            .to_string();
+
+        if req.reuse_existing && self.inner.tenants.tenant_db_path(&base_slug)?.exists() {
+            let authorized = is_local_owner
+                || self
+                    .inner
+                    .auth
+                    .store()
+                    .get_membership(user_id, &base_slug)?
+                    .is_some();
+            if authorized {
+                let db = self.inner.tenants.open_tenant(&base_slug)?;
+                let stored_company = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    let page = MasterStore::list::<CompanyRecord>(
+                        conn,
+                        &ListQuery {
+                            include_archived: false,
+                            limit: Some(1),
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(page.items.into_iter().next())
+                })?;
+                let company_code = stored_company
+                    .as_ref()
+                    .map(|c| c.data.company_code.as_str().to_string())
+                    .unwrap_or_else(|| spec.company_code.to_string());
+                let files = list_seeded_files_meta(&db, &base_slug, &CompanyCode::new(&company_code));
+                let mut health = db.health_stats()?;
+                health.db_path = None;
+                return Ok((
+                    true,
+                    json!({
+                        "slug": base_slug,
+                        "sample": spec.sample_key,
+                        "business_profile": spec.profile.as_str(),
+                        "company_code": company_code,
+                        "company": stored_company,
+                        "reused": true,
+                        "files": files,
+                        "health": health,
+                    }),
+                ));
+            }
+        }
+
+        let (slug, db) = self.allocate_unique_sample_slug(&base_slug, spec.profile.as_str())?;
+        self.inner
+            .auth
+            .grant_membership(user_id, &slug, vec![Role::Admin], vec![], vec![])?;
+        let tenant_dir = self.inner.tenants.tenant_dir(&slug)?;
+        let payload = seed_sample_workspace_db(
+            spec,
+            &slug,
+            &tenant_dir,
+            self.workspace_root(),
+            &db,
+            &legal_name,
+            user_id,
+            display_name,
+            None,
+        )?;
+        Ok((false, payload))
+    }
+
+    fn allocate_unique_sample_slug(
+        &self,
+        base_slug: &str,
+        profile: &str,
+    ) -> SampleResult<(String, Arc<TenantDb>)> {
+        for idx in 1u32..=999 {
+            let candidate = if idx == 1 {
+                base_slug.to_string()
+            } else {
+                let suffix = format!("-{idx}");
+                let max_prefix = 64usize.saturating_sub(suffix.len()).max(1);
+                let trimmed = base_slug
+                    .get(..base_slug.len().min(max_prefix))
+                    .unwrap_or(base_slug)
+                    .trim_end_matches(['-', '_']);
+                let prefix = if trimmed.is_empty() { "sample" } else { trimmed };
+                format!("{prefix}{suffix}")
+            };
+            validate_tenant_slug(&candidate)?;
+            if self.inner.tenants.tenant_db_path(&candidate)?.exists() {
+                continue;
+            }
+            match self.inner.tenants.create_tenant(&candidate, Some(profile)) {
+                Ok(db) => return Ok((candidate, db)),
+                Err(err) if err.to_string().contains("already exists") => continue,
+                Err(err) => return Err(SampleError::from(err)),
+            }
+        }
+        Err(SampleError::Conflict(format!(
+            "unable to allocate an unused workspace slug derived from '{base_slug}'"
+        )))
     }
 }

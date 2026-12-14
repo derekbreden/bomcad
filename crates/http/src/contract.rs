@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::caller::Access;
-use crate::routes::{RouteEntry, RouteTable};
+use crate::router::{RouteEntry, RouteTable};
 use crate::schema::ResponseContract;
 
 /// Generates a complete OpenAPI 3.1.0 JSON document directly from the live [`RouteTable`].

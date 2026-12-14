@@ -26,7 +26,7 @@ fn fill_path(template: &str, tenant: &str) -> String {
             out.push_str(&rest[open..]);
             return out;
         };
-        let param = &after[..close];
+        let param = after[..close].trim_start_matches('*');
         match param {
             "tenant" => out.push_str(tenant),
             "project_key" => out.push_str("ENG"),

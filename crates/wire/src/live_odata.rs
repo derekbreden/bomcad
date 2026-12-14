@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -575,6 +575,225 @@ pub fn live_odata_router(provider: Arc<dyn LiveODataProvider>) -> Router {
             get(live_get_material_doc_by_key),
         )
         .with_state(provider)
+}
+
+/// Dispatches a live OData v4 request directly against `provider` without constructing an inner
+/// Axum router. Accepts both full `/sap/opu/odata4/bomcad/...` paths and short service-relative
+/// paths such as `API_SALES_ORDER_SRV/A_SalesOrder` or `$metadata`.
+pub async fn dispatch_live_odata(
+    provider: &dyn LiveODataProvider,
+    method: &Method,
+    rel_path: &str,
+    raw_query: &str,
+    body: &[u8],
+) -> Response {
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    let stripped = trimmed
+        .strip_prefix("sap/opu/odata4/bomcad/")
+        .or_else(|| trimmed.strip_prefix("sap/opu/odata4/bomcad"))
+        .unwrap_or(trimmed)
+        .trim_start_matches('/');
+
+    if stripped == "$metadata" {
+        return if *method == Method::GET {
+            handle_metadata().await
+        } else {
+            odata_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "only GET is allowed on $metadata".into(),
+            )
+        };
+    }
+
+    let Some((service, segment)) = stripped.split_once('/') else {
+        return odata_error(
+            StatusCode::NOT_FOUND,
+            format!("unknown OData resource path '{stripped}'"),
+        );
+    };
+
+    if *method == Method::POST {
+        if service == "API_SALES_ORDER_SRV" && segment == "A_SalesOrder" {
+            let req: CreateSalesOrderRequest = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return odata_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid OData A_SalesOrder payload: {e}"),
+                    );
+                }
+            };
+            let created = match provider.create_sales_order(req) {
+                Ok(c) => c,
+                Err(e) => return provider_error_response(e),
+            };
+            let mut obj = match serde_json::to_value(&created) {
+                Ok(Value::Object(m)) => m,
+                _ => {
+                    return odata_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "serialization error".into(),
+                    );
+                }
+            };
+            obj.insert(
+                "@odata.context".to_string(),
+                Value::String(format!("{ODATA_BASE_PATH}/$metadata#A_SalesOrder/$entity")),
+            );
+            let location = format!(
+                "{ODATA_BASE_PATH}/API_SALES_ORDER_SRV/A_SalesOrder('{}')",
+                encode_odata_key_literal(&created.sales_order)
+            );
+            let mut headers = odata_json_headers();
+            if let Ok(loc_val) = HeaderValue::from_str(&location) {
+                headers.insert(header::LOCATION, loc_val);
+            }
+            return (StatusCode::CREATED, headers, Json(Value::Object(obj))).into_response();
+        }
+        return odata_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("POST is not supported on OData path '{stripped}'"),
+        );
+    }
+
+    if *method != Method::GET {
+        return odata_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("method {method} is not supported on OData endpoint"),
+        );
+    }
+
+    let query = match ODataQuery::parse(raw_query) {
+        Ok(q) => q,
+        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    match (service, segment) {
+        ("API_PRODUCT_SRV", "A_Product") => match provider.list_products() {
+            Ok(items) => collection_response("A_Product", &items, &query, &["to_Plant"]),
+            Err(e) => provider_error_response(e),
+        },
+        ("API_PRODUCT_SRV", seg) => {
+            let Some(key) = parse_entity_key(seg, "A_Product") else {
+                return odata_error(
+                    StatusCode::NOT_FOUND,
+                    format!("unknown OData resource segment '{seg}'"),
+                );
+            };
+            match provider.list_products() {
+                Ok(items) => match items.iter().find(|p| p.product == key) {
+                    Some(entity) => single_entity_response("A_Product", entity, &query, &["to_Plant"]),
+                    None => odata_error(StatusCode::NOT_FOUND, format!("A_Product('{key}') not found")),
+                },
+                Err(e) => provider_error_response(e),
+            }
+        }
+        ("API_BILL_OF_MATERIAL_SRV", "MaterialBOM") => match provider.list_boms() {
+            Ok(items) => collection_response("MaterialBOM", &items, &query, &["to_BillOfMaterialItem"]),
+            Err(e) => provider_error_response(e),
+        },
+        ("API_BILL_OF_MATERIAL_SRV", seg) => {
+            let Some(key) = parse_entity_key(seg, "MaterialBOM") else {
+                return odata_error(
+                    StatusCode::NOT_FOUND,
+                    format!("unknown OData resource segment '{seg}'"),
+                );
+            };
+            match provider.list_boms() {
+                Ok(items) => match items.iter().find(|b| b.bill_of_material == key) {
+                    Some(entity) => {
+                        single_entity_response("MaterialBOM", entity, &query, &["to_BillOfMaterialItem"])
+                    }
+                    None => {
+                        odata_error(StatusCode::NOT_FOUND, format!("MaterialBOM('{key}') not found"))
+                    }
+                },
+                Err(e) => provider_error_response(e),
+            }
+        }
+        ("API_SALES_ORDER_SRV", "A_SalesOrder") => match provider.list_sales_orders() {
+            Ok(items) => collection_response("A_SalesOrder", &items, &query, &["to_Item"]),
+            Err(e) => provider_error_response(e),
+        },
+        ("API_SALES_ORDER_SRV", seg) => {
+            let Some(key) = parse_entity_key(seg, "A_SalesOrder") else {
+                return odata_error(
+                    StatusCode::NOT_FOUND,
+                    format!("unknown OData resource segment '{seg}'"),
+                );
+            };
+            match provider.list_sales_orders() {
+                Ok(items) => match items.iter().find(|o| o.sales_order == key) {
+                    Some(entity) => single_entity_response("A_SalesOrder", entity, &query, &["to_Item"]),
+                    None => {
+                        odata_error(StatusCode::NOT_FOUND, format!("A_SalesOrder('{key}') not found"))
+                    }
+                },
+                Err(e) => provider_error_response(e),
+            }
+        }
+        ("API_PURCHASEORDER_PROCESS_SRV", "PurchaseOrder") => match provider.list_purchase_orders() {
+            Ok(items) => collection_response("PurchaseOrder", &items, &query, &["to_PurchaseOrderItem"]),
+            Err(e) => provider_error_response(e),
+        },
+        ("API_PURCHASEORDER_PROCESS_SRV", seg) => {
+            let Some(key) = parse_entity_key(seg, "PurchaseOrder") else {
+                return odata_error(
+                    StatusCode::NOT_FOUND,
+                    format!("unknown OData resource segment '{seg}'"),
+                );
+            };
+            match provider.list_purchase_orders() {
+                Ok(items) => match items.iter().find(|p| p.purchase_order == key) {
+                    Some(entity) => {
+                        single_entity_response("PurchaseOrder", entity, &query, &["to_PurchaseOrderItem"])
+                    }
+                    None => {
+                        odata_error(StatusCode::NOT_FOUND, format!("PurchaseOrder('{key}') not found"))
+                    }
+                },
+                Err(e) => provider_error_response(e),
+            }
+        }
+        ("API_MATERIAL_DOCUMENT_SRV", "A_MaterialDocumentHeader") => {
+            match provider.list_material_documents() {
+                Ok(items) => collection_response(
+                    "A_MaterialDocumentHeader",
+                    &items,
+                    &query,
+                    &["to_MaterialDocumentItem"],
+                ),
+                Err(e) => provider_error_response(e),
+            }
+        }
+        ("API_MATERIAL_DOCUMENT_SRV", seg) => {
+            let Some(key) = parse_entity_key(seg, "A_MaterialDocumentHeader") else {
+                return odata_error(
+                    StatusCode::NOT_FOUND,
+                    format!("unknown OData resource segment '{seg}'"),
+                );
+            };
+            match provider.list_material_documents() {
+                Ok(items) => match items.iter().find(|d| d.material_document == key) {
+                    Some(entity) => single_entity_response(
+                        "A_MaterialDocumentHeader",
+                        entity,
+                        &query,
+                        &["to_MaterialDocumentItem"],
+                    ),
+                    None => odata_error(
+                        StatusCode::NOT_FOUND,
+                        format!("A_MaterialDocumentHeader('{key}') not found"),
+                    ),
+                },
+                Err(e) => provider_error_response(e),
+            }
+        }
+        _ => odata_error(
+            StatusCode::NOT_FOUND,
+            format!("unknown OData service or entity '{stripped}'"),
+        ),
+    }
 }
 
 fn provider_error_response(err: WireError) -> Response {

@@ -14,13 +14,27 @@ pub async fn send(router: &Router, req: Request<Body>) -> (StatusCode, HeaderMap
         .expect("router oneshot");
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes()
-        .to_vec();
+    let is_sse = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+    let bytes = if is_sse {
+        let mut body = resp.into_body();
+        match body.frame().await {
+            Some(Ok(frame)) => frame
+                .into_data()
+                .map(|b| b.to_vec())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    } else {
+        resp.into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes()
+            .to_vec()
+    };
     (status, headers, bytes)
 }
 
