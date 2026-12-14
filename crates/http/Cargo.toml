@@ -10,6 +10,7 @@ repository.workspace = true
 axum.workspace = true
 base64.workspace = true
 bomcad-auth.workspace = true
+bomcad-books.workspace = true
 bomcad-configurator.workspace = true
 bomcad-copilots.workspace = true
 bomcad-crm.workspace = true
@@ -33,7 +34,6 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-bomcad-books.workspace = true
 http-body-util.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true

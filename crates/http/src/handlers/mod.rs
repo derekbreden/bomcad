@@ -3,6 +3,7 @@ pub mod auth;
 pub mod configurator;
 pub mod crm;
 pub mod escalations;
+pub mod finance;
 pub mod hana;
 pub mod integrations;
 pub mod issues;

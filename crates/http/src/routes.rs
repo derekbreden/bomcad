@@ -2,7 +2,7 @@ use axum::Router;
 
 use crate::caller::Gate;
 use crate::handlers::{
-    analyzers, auth, configurator, crm, escalations, hana, integrations, issues, master,
+    analyzers, auth, configurator, crm, escalations, finance, hana, integrations, issues, master,
     migrations, mrp, odata, proposals, quality, sales_workbench, system, tenants,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
@@ -237,6 +237,23 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/mrp/planned-orders/{id}/unfirm", post(mrp::post_unfirm_planned_order), Gate::tenant_human_write(), doc("mrp", "unfirm_planned_order", "Unfirm a persisted planned order back to planned status"))
         .route("/api/tenants/{tenant}/mrp/planned-orders/{id}/split", post(mrp::post_split_planned_order), Gate::tenant_human_write(), doc("mrp", "split_planned_order", "Split a planned order into two firmed lots"))
         .route("/api/tenants/{tenant}/mrp/planned-orders/batch-convert", post(mrp::post_batch_convert_planned_orders), Gate::tenant_human_write(), doc("mrp", "batch_convert_planned_orders", "Batch-convert multiple planned orders into execution documents"))
+        // Finance, Books Command Bridge & Accountant Exports
+        .route("/api/tenants/{tenant}/finance/trial-balance", get(finance::get_trial_balance), Gate::tenant_read(), doc("finance", "get_trial_balance", "Compute a balanced trial balance as of a date"))
+        .route("/api/tenants/{tenant}/finance/statements", get(finance::get_financial_statements), Gate::tenant_read(), doc("finance", "get_financial_statements", "Generate cash or accrual income statement and balance sheet"))
+        .route("/api/tenants/{tenant}/finance/schedule-f", get(finance::get_schedule_f), Gate::tenant_read(), doc("finance", "get_schedule_f", "Generate IRS Schedule F farm income and expense report"))
+        .route("/api/tenants/{tenant}/finance/dimension-pnl", get(finance::get_dimension_pnl), Gate::tenant_read(), doc("finance", "get_dimension_pnl", "Generate a profit and loss statement grouped by a reporting dimension"))
+        .route("/api/tenants/{tenant}/finance/consolidation", post(finance::post_consolidation), Gate::tenant_read(), doc("finance", "consolidate_balance_sheets", "Combine balance sheets across authorized tenants or companies with intercompany elimination"))
+        .route("/api/tenants/{tenant}/finance/journal", get(finance::get_finance_journal), Gate::tenant_read(), doc("finance", "list_finance_journal", "List general ledger journal entries with optional filters"))
+        .route("/api/tenants/{tenant}/finance/journal", post(finance::post_journal), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_POST_JOURNAL), doc("finance", "post_finance_journal", "Post a balanced manual journal entry"))
+        .route("/api/tenants/{tenant}/finance/journal/{id}/reverse", post(finance::post_reverse_journal), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_POST_JOURNAL), doc("finance", "reverse_finance_journal", "Post a reversing entry for an existing journal entry"))
+        .route("/api/tenants/{tenant}/finance/periods/{period}/close", post(finance::post_close_period), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_CLOSE_PERIOD), doc("finance", "close_finance_period", "Close an accounting fiscal period"))
+        .route("/api/tenants/{tenant}/finance/periods/{period}/reopen", post(finance::post_reopen_period), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_CLOSE_PERIOD), doc("finance", "reopen_finance_period", "Reopen a closed fiscal period with an audit reason"))
+        .route("/api/tenants/{tenant}/finance/1099-summary", get(finance::get_1099_summary), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_EXPORT_FINANCIALS), doc("finance", "get_1099_summary", "Compute 1099-NEC and 1099-MISC vendor payment totals for a tax year"))
+        .route("/api/tenants/{tenant}/finance/payroll-filing-summary", get(finance::get_payroll_filing_summary), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_EXPORT_FINANCIALS), doc("finance", "get_payroll_filing_summary", "Summarize Form 941 and Form 943 payroll tax totals for a tax year"))
+        .route("/api/tenants/{tenant}/finance/1099-iris", post(finance::post_1099_iris), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_EXPORT_FINANCIALS), doc("finance", "generate_1099_iris", "Generate IRS 1099-IRIS CSV or XML filing export hydrated with payer tax details"))
+        .route("/api/tenants/{tenant}/books/op/{op}", post(finance::post_books_op), Gate::tenant_read(), doc("books", "execute_books_op", "Execute a tenant-isolated Books operation with per-operation RBAC"))
+        .route("/api/tenants/{tenant}/exports/accountant/download", get(finance::download_accountant_zip), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_EXPORT_FINANCIALS), doc("exports", "download_accountant_zip", "Stream a checksum-verified CPA accountant package ZIP archive"))
+        .route("/api/tenants/{tenant}/exports/accountant/adjustments", post(finance::post_cpa_adjustments), Gate::tenant_human_any(bomcad_books::finance_service::PERMS_POST_JOURNAL), doc("exports", "import_cpa_adjustments", "Import CPA year-end adjusting journal entries from CSV or JSON"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

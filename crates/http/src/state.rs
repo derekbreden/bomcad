@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use bomcad_auth::{AuthService, AuthenticatedPrincipal, CorsPolicy};
-use bomcad_erp_core::{CompanyCode, ErpError, ErpResult, PlantId, Role};
+use bomcad_erp_core::{CompanyCode, Currency, ErpError, ErpResult, FxTable, PlantId, Role};
 use bomcad_integrations::service::{IntegrationError, IntegrationResult, WebhookTenantLookup};
 use bomcad_integrations::vault::{MasterKey, TenantCredentialVault, VaultError};
 use bomcad_master::{CompanyRecord, ListQuery, MasterStore, has_master_schema};
@@ -199,6 +199,38 @@ impl App {
         self.inner
             .tenants
             .restore_tenant_in_place(&principal.tenant_slug, archive_bytes)
+    }
+
+    /// Computes a combined balance sheet across pre-authorized tenant vaults using read-only
+    /// SQLite attachments (`mode=ro`, `PRAGMA query_only = ON`).
+    pub(crate) fn run_verified_consolidation(
+        &self,
+        authorized_principals: &[AuthenticatedPrincipal],
+        targets: &[(String, CompanyCode)],
+        as_of: chrono::NaiveDate,
+        reporting_currency: Currency,
+        fx: &FxTable,
+    ) -> ErpResult<JsonValue> {
+        let slugs: Vec<&str> = authorized_principals
+            .iter()
+            .map(|p| p.tenant_slug.as_str())
+            .collect();
+        let entity_sheets = self
+            .inner
+            .tenants
+            .read_only_attached_query(&slugs, |conn, attached| {
+                bomcad_books::finance_service::read_attached_entity_balance_sheets(
+                    conn, attached, targets, as_of,
+                )
+            })?;
+        bomcad_books::finance_service::combine_entity_balance_sheets(
+            &slugs,
+            targets,
+            &entity_sheets,
+            as_of,
+            reporting_currency,
+            fx,
+        )
     }
 
     /// Lists vaults visible to the authenticated user.

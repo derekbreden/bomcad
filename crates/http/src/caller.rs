@@ -9,11 +9,12 @@ use axum::http::HeaderMap;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use bomcad_auth::{
-    AuthMethod, AuthenticatedPrincipal, TenantMemberRecord, TenantMembership, UserRecord,
+    AuthMethod, AuthMode, AuthenticatedPrincipal, TenantMemberRecord, TenantMembership, UserRecord,
     extract_bearer_token, extract_session_cookie,
 };
 use bomcad_erp_core::{
-    Actor, CompanyCode, ErpError, ErpResult, Permission, PlantId, Role, capabilities_for_actor,
+    Actor, CompanyCode, Currency, ErpError, ErpResult, FxTable, Permission, PlantId, Role,
+    capabilities_for_actor,
 };
 use bomcad_integrations::service::{
     IntegrationResult, WebhookHeaders, WebhookOutcome, process_global_webhook,
@@ -315,6 +316,109 @@ impl TenantContext {
 
     pub fn publish_event(&self, payload: JsonValue) {
         self.app.publish_tenant_event(self.tenant(), payload);
+    }
+
+    /// Verifies that the current caller also holds `Permission::ReadAll` on `slug` and opens
+    /// that tenant's vault. Tenant-scoped tokens cannot access other tenant slugs.
+    pub fn authorize_additional_tenant_read(
+        &self,
+        slug: &str,
+    ) -> Result<(AuthenticatedPrincipal, Arc<TenantDb>), ApiError> {
+        if slug == self.tenant() {
+            return Ok((self.principal.clone(), Arc::clone(&self.db)));
+        }
+        let other_principal = match self.principal.auth_method {
+            AuthMethod::LoopbackToken => AuthenticatedPrincipal {
+                tenant_slug: slug.to_string(),
+                ..self.principal.clone()
+            },
+            AuthMethod::SessionCookie => {
+                let is_local_owner = matches!(
+                    self.app.auth().mode(),
+                    AuthMode::LocalSingleOwner { owner_user_id, .. }
+                        if owner_user_id == &self.principal.user_id
+                );
+                if let Some(m) = self
+                    .app
+                    .auth()
+                    .store()
+                    .get_membership(&self.principal.user_id, slug)?
+                {
+                    if m.roles.is_empty() {
+                        return Err(ApiError::forbidden(
+                            "TENANT_ACCESS_DENIED",
+                            format!("caller does not have access to tenant '{slug}'"),
+                        ));
+                    }
+                    let actor = Actor {
+                        id: self.principal.user_id.clone(),
+                        display_name: self.principal.display_name.clone(),
+                        roles: m.roles,
+                        allowed_companies: m.allowed_companies,
+                        allowed_plants: m.allowed_plants,
+                    };
+                    AuthenticatedPrincipal {
+                        tenant_slug: slug.to_string(),
+                        actor,
+                        ..self.principal.clone()
+                    }
+                } else if is_local_owner {
+                    AuthenticatedPrincipal {
+                        tenant_slug: slug.to_string(),
+                        ..self.principal.clone()
+                    }
+                } else {
+                    return Err(ApiError::forbidden(
+                        "TENANT_ACCESS_DENIED",
+                        format!("caller does not have access to tenant '{slug}'"),
+                    ));
+                }
+            }
+            AuthMethod::ApiToken | AuthMethod::AgentToken | AuthMethod::JwtBearer => {
+                return Err(ApiError::forbidden(
+                    "TENANT_ACCESS_DENIED",
+                    format!("tenant-scoped token cannot access tenant '{slug}'"),
+                ));
+            }
+        };
+
+        if !other_principal.actor.has_permission(Permission::ReadAll) {
+            return Err(ApiError::forbidden(
+                "INSUFFICIENT_PERMISSION",
+                format!(
+                    "actor '{}' lacks ReadAll permission on tenant '{slug}'",
+                    other_principal.actor.id
+                ),
+            ));
+        }
+
+        let db = match self.app.open_verified_tenant(&other_principal) {
+            Ok(db) => db,
+            Err(ErpError::NotFound(msg)) => {
+                return Err(ApiError::not_found("TENANT_NOT_FOUND", msg));
+            }
+            Err(other) => return Err(other.into()),
+        };
+
+        Ok((other_principal, db))
+    }
+
+    /// Runs a multi-entity balance sheet consolidation across pre-authorized tenant principals.
+    pub fn run_verified_consolidation(
+        &self,
+        authorized_principals: &[AuthenticatedPrincipal],
+        targets: &[(String, CompanyCode)],
+        as_of: chrono::NaiveDate,
+        reporting_currency: Currency,
+        fx: &FxTable,
+    ) -> ErpResult<JsonValue> {
+        self.app.run_verified_consolidation(
+            authorized_principals,
+            targets,
+            as_of,
+            reporting_currency,
+            fx,
+        )
     }
 }
 

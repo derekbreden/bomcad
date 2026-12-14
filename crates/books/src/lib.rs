@@ -13,6 +13,7 @@ pub mod checks;
 pub mod crm_service;
 pub mod dispatch;
 pub mod export_zip;
+pub mod finance_service;
 pub mod pdf;
 pub mod purchasing;
 pub mod receipts;
