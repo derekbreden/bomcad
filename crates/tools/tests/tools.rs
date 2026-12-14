@@ -959,7 +959,7 @@ fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
         }),
     );
 
-    // 7. 1099-NEC vendor profile + ACH payment ($900 reportable) + CreditCard payment ($750 excluded 1099-K!)
+    // 7. 1099-NEC vendor profile + ACH payment ($2,400 reportable above 2026 $2,000 threshold) + CreditCard payment ($750 excluded 1099-K)
     call_books(
         "books.vendors.tax_profile.upsert",
         json!({
@@ -979,7 +979,7 @@ fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
             "payment_id": "PAY-1099-ACH",
             "vendor_id": "V-CONTRACTOR",
             "date": "2026-04-20",
-            "amount": "900.00",
+            "amount": "2400.00",
             "payment_channel": "ach",
             "expense_account": "6360",
             "memo": "Welding fabrication ACH",
@@ -1207,7 +1207,7 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
     assert_eq!(bank["suggestions_count"], 1);
     assert_eq!(bank["suggestions"][0]["suggested_account"], "6320");
 
-    // 8. `books_1099` — ACH reportable ($900), CreditCard excluded ($750)
+    // 8. `books_1099` — ACH reportable ($2,400 above 2026 $2,000 threshold), CreditCard excluded ($750)
     let f1099 = kit.ok("books_1099", json!({ "tenant_dir": tenant_str, "tax_year": 2026 }));
     let v_line = f1099["nec_vendors"]
         .as_array()
@@ -1215,10 +1215,10 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
         .iter()
         .find(|v| v["vendor_id"] == "V-CONTRACTOR")
         .expect("1099-NEC vendor line");
-    assert_eq!(v_line["reportable_amount"], "900.00");
+    assert_eq!(v_line["reportable_amount"], "2400.00");
     assert_eq!(v_line["excluded_card_or_pse_amount"], "750.00");
     assert_eq!(v_line["reportable"], true);
-    assert_eq!(f1099["total_1099_nec"], "900.00");
+    assert_eq!(f1099["total_1099_nec"], "2400.00");
     assert_eq!(f1099["excluded_card_1099k_total"], "750.00");
 
     // 9. `books_job_profitability` — recurring route & visit profitability

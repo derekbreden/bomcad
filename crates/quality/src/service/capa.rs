@@ -959,11 +959,26 @@ pub fn spawn_eco_from_capa(
         .ok_or_else(|| QualityError::NotFound(format!("CAPA '{}' not found", capa_id.as_str())))?;
     let _ = enforce_quality_or_eng_write(caller, &company, Some(&capa.plant))?;
 
-    let linked_ncr = capa.ncr_ids.first().and_then(|nid| qe.ncr(nid)).cloned();
-    let default_part = linked_ncr
-        .as_ref()
-        .map(|n| n.part_id.clone())
-        .unwrap_or_else(|| PartId::new("PART-CAPA"));
+    let linked_ncr = capa.ncr_ids.iter().find_map(|nid| qe.ncr(nid)).cloned();
+    let explicit_part = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PartId::new);
+    let default_part = explicit_part
+        .or_else(|| {
+            linked_ncr
+                .as_ref()
+                .map(|n| n.part_id.clone())
+                .filter(|p| !p.as_str().trim().is_empty())
+        })
+        .ok_or_else(|| {
+            QualityError::Validation(format!(
+                "CAPA '{}' has no linked NCR part; provide a non-empty part_id when spawning an ECO from a standalone CAPA",
+                capa.id.as_str()
+            ))
+        })?;
     let default_rev = linked_ncr
         .as_ref()
         .map(|n| n.revision.clone())
@@ -1196,5 +1211,70 @@ mod tests {
         )
         .expect_err("empty patch rejected");
         assert!(matches!(empty_err, QualityError::BadRequest(_)));
+    }
+
+    #[test]
+    fn spawn_eco_from_standalone_capa_requires_explicit_part_id() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let caller = QualityCaller {
+            actor: bomcad_erp_core::Actor::system_admin("qa-1"),
+            user_id: "qa-1".to_string(),
+            display_name: "Quinn Quality".to_string(),
+            is_agent: false,
+        };
+        open_capa(
+            &db,
+            &caller,
+            &[],
+            CreateCapaBody {
+                company: Some("US01".to_string()),
+                plant: Some("US01-01".to_string()),
+                capa_id: Some("CAPA-STANDALONE-1".to_string()),
+                ncr_id: None,
+                ncr_ids: Vec::new(),
+                root_cause: "Deburr step omitted on fixture change".to_string(),
+                corrective_action: Some("Add deburr operation".to_string()),
+                corrective_actions: Vec::new(),
+                containment_action: None,
+                preventive_actions: Vec::new(),
+                owner: Some("qa-1".to_string()),
+                due_date: Some("2026-07-01".to_string()),
+                opened_at: Some("2026-06-01".to_string()),
+                linked_eco_id: None,
+                disciplines_8d: None,
+            },
+        )
+        .expect("open standalone capa");
+
+        for missing_part in [None, Some(String::new()), Some("   ".to_string())] {
+            let err = spawn_eco_from_capa(
+                &db,
+                &caller,
+                &[],
+                "CAPA-STANDALONE-1",
+                SpawnQualityEcoBody {
+                    company: Some("US01".to_string()),
+                    part_id: missing_part,
+                    ..Default::default()
+                },
+            )
+            .expect_err("standalone CAPA without part_id rejected");
+            assert!(matches!(err, QualityError::Validation(_)));
+        }
+
+        let spawned = spawn_eco_from_capa(
+            &db,
+            &caller,
+            &[],
+            "CAPA-STANDALONE-1",
+            SpawnQualityEcoBody {
+                company: Some("US01".to_string()),
+                part_id: Some("BRK-100".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("standalone CAPA with explicit part_id succeeds");
+        assert_eq!(spawned.data["eco"]["part_id"], "BRK-100");
+        assert_eq!(spawned.data["eco"]["source_capa_id"], "CAPA-STANDALONE-1");
     }
 }

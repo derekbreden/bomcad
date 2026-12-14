@@ -36,7 +36,7 @@ use crate::builds_sales::{
     BooksBuildRecord, BooksInvoice, BooksShipment, BooksStockReport, CustomerInvoicesReport,
     list_builds, list_customer_invoices, list_shipments, list_stock,
 };
-use crate::checks::list_checks;
+use crate::checks::{CheckStatus, VoidCheckRequest, list_checks, void_check};
 use crate::crm_service::list_service_customers;
 use crate::purchasing::{
     BooksGoodsReceipt, BooksPurchaseOrder, VendorBillsReport, list_goods_receipts,
@@ -2291,6 +2291,31 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                 )
             })
         });
+        let is_owner_capital_acct = |code: &AccountCode| -> bool {
+            if matches!(code.as_str(), accounts::COMMON_STOCK | "3100") {
+                return true;
+            }
+            catalog.get(code).is_some_and(|a| {
+                a.role == AccountRole::Equity
+                    && !matches!(a.code.as_str(), accounts::RETAINED_EARNINGS | "3900")
+                    && {
+                        let lc = a.name.to_ascii_lowercase();
+                        lc.contains("owner")
+                            && (lc.contains("capital")
+                                || lc.contains("paid")
+                                || lc.contains("contribution"))
+                    }
+            })
+        };
+        let touches_excluded_equity = entry.lines.iter().any(|l| {
+            matches!(l.account.as_str(), accounts::RETAINED_EARNINGS | "3900")
+                || (l.account.as_str() != accounts::COMMON_STOCK
+                    && catalog.get(&l.account).is_some_and(|a| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .contains("opening balance equity")
+                    }))
+        });
         let touches_opening_equity = entry.lines.iter().any(|l| {
             matches!(
                 l.account.as_str(),
@@ -2301,6 +2326,46 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                     .contains("opening balance equity")
             })
         });
+        let is_owner_paid_entry_shape = |e: &JournalEntry| -> bool {
+            let credits_owner_capital = e
+                .lines
+                .iter()
+                .any(|l| is_owner_capital_acct(&l.account) && l.functional_credit > Decimal::ZERO);
+            if !credits_owner_capital {
+                return false;
+            }
+            let is_receipt_je = e.id.starts_with("RCPT-JE-")
+                || e.reference.starts_with("RCPT:")
+                || e.reference.starts_with("RCPT-");
+            if is_receipt_je {
+                return true;
+            }
+            is_manual_or_adjusting_journal(e)
+                && e.lines
+                    .iter()
+                    .any(|l| engine.coa().classify(&l.account) == AccountType::Expense)
+        };
+        let is_owner_paid_expense_entry = !touches_accrual_subledger
+            && !touches_excluded_equity
+            && (is_owner_paid_entry_shape(entry)
+                || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
+                    entries_by_id
+                        .get(orig)
+                        .is_some_and(|o| is_owner_paid_entry_shape(o))
+                        || (orig.starts_with("RCPT-JE-")
+                            && entry
+                                .lines
+                                .iter()
+                                .any(|l| is_owner_capital_acct(&l.account)))
+                }));
+        let is_fixed_asset_disposal_entry = entry.id.starts_with("FA-DISP-")
+            || entry.reference.starts_with("FA-DISP:")
+            || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
+                orig.starts_with("FA-DISP-")
+                    || entries_by_id.get(orig).is_some_and(|o| {
+                        o.id.starts_with("FA-DISP-") || o.reference.starts_with("FA-DISP:")
+                    })
+            });
         let is_pnl_reclass_entry = !entry.lines.is_empty()
             && entry.lines.iter().all(|l| {
                 matches!(
@@ -2367,11 +2432,15 @@ pub(crate) fn collect_cash_basis_pnl_lines(
             if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
                 continue;
             }
+            let is_disposal_loss_line = is_fixed_asset_disposal_entry
+                && l.account.as_str() == crate::assets_loans::LOSS_ON_ASSET_DISPOSAL_ACCOUNT;
             let include = touches_settlement
                 || is_pnl_reclass_entry
                 || is_manual_or_cpa_adjustment
+                || is_owner_paid_expense_entry
                 || is_qualified_patronage_entry
                 || is_ccc_forfeiture_entry
+                || is_disposal_loss_line
                 || is_non_cash_tax_deduction(&l.account)
                 || is_inventory_cogs_line(&l.account);
             if !include {
@@ -2936,6 +3005,17 @@ pub fn reverse_journal(
             "cannot reverse journal entry '{entry_id}' because it is matched to bank statement line '{cleared_ref}'; unmatch that statement line first"
         )));
     }
+    let linked_check = list_checks(ws)?
+        .into_iter()
+        .find(|c| c.journal_entry_id == entry_id && c.status != CheckStatus::Voided);
+    if let Some(ref chk) = linked_check
+        && req.date < chk.date
+    {
+        return Err(ErpError::Validation(format!(
+            "cannot reverse check '{}' (#{}) on {} before issue date {}",
+            chk.check_id, chk.check_number, req.date, chk.date
+        )));
+    }
     let reason = if req.reason.trim().is_empty() {
         None
     } else {
@@ -2950,6 +3030,20 @@ pub fn reverse_journal(
         req.date,
         reason,
     )?;
+    if let Some(chk) = linked_check {
+        let void_reason = reason
+            .unwrap_or("Reversed via journal register")
+            .to_string();
+        void_check(
+            ws,
+            VoidCheckRequest {
+                check_id: chk.check_id,
+                void_date: req.date,
+                reason: void_reason,
+                sign_off: req.sign_off,
+            },
+        )?;
+    }
     let _ = crate::assets_loans::resync_loan_by_journal_entry(ws, entry_id);
     Ok(reversed)
 }
@@ -6577,5 +6671,422 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn cash_basis_includes_owner_paid_receipts_manual_jes_and_zero_proceeds_asset_writeoffs() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        use crate::assets_loans::{
+            DepreciationMethod, DisposeFixedAssetRequest, RegisterFixedAssetRequest,
+            dispose_fixed_asset, register_fixed_asset,
+        };
+        use crate::receipts::{
+            ApproveReceiptRequest, IngestReceiptRequest, ReceiptSplitLine, approve_receipt,
+            ingest_receipt,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FARMOWN");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-FARMOWN".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening farm cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Owner-paid shoebox receipt crediting 3000 appears on cash-basis P&L and Schedule F.
+        let rcpt = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "owner-parts.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "John Deere Parts\nDate: 2026-04-12\nHydraulic Hose\nTOTAL $485.00".into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let approved = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: rcpt.receipt_id,
+                date: d(2026, 4, 12),
+                vendor: "John Deere Parts".into(),
+                paid_from_account: "3000".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6250".into(),
+                    amount: dec("485.00"),
+                    job_or_wbs: None,
+                    memo: "Hydraulic hose paid personally".into(),
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let rcpt_je_id = approved.journal_entry_id.unwrap();
+
+        // Manual journal crediting 3000 for an owner-paid expense appears on cash-basis P&L and Schedule F.
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-OWNER-FUEL".into(),
+                date: d(2026, 5, 10),
+                reference: "OWNER-FUEL-1".into(),
+                memo: "Owner paid diesel personally".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6190".into(),
+                        debit: Some(dec("315.00")),
+                        credit: None,
+                        memo: "Off-road diesel".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "3000".into(),
+                        debit: None,
+                        credit: Some(dec("315.00")),
+                        memo: "Owner capital contribution".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Zero-proceeds fixed asset disposal posts 6590 Form 4797 loss with no settlement line.
+        register_fixed_asset(
+            &ws,
+            RegisterFixedAssetRequest {
+                asset_id: "AUGER-2024".into(),
+                name: "Grain Auger".into(),
+                category: "machinery".into(),
+                in_service_date: d(2024, 3, 1),
+                cost_basis: dec("10000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: None,
+                serial_or_vin: None,
+                notes: "Scrapped auger".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let disp = dispose_fixed_asset(
+            &ws,
+            DisposeFixedAssetRequest {
+                disposal_id: "SCRAP-AUGER-26".into(),
+                asset_id: "AUGER-2024".into(),
+                disposal_date: d(2026, 6, 15),
+                sale_proceeds: Decimal::ZERO,
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: false,
+                notes: "Zero-proceeds write-off".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let disp_je_id = disp.journal_entry_id.unwrap();
+
+        let cash_stmts =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        let accrual_stmts = financial_statements(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            AccountingBasis::Accrual,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cash_stmts
+                .income_statement
+                .account_balances
+                .get(&AccountCode::from("6250"))
+                .copied(),
+            Some(dec("485.00"))
+        );
+        assert_eq!(
+            cash_stmts
+                .income_statement
+                .account_balances
+                .get(&AccountCode::from("6190"))
+                .copied(),
+            Some(dec("315.00"))
+        );
+        assert_eq!(
+            cash_stmts
+                .income_statement
+                .account_balances
+                .get(&AccountCode::from("6590"))
+                .copied(),
+            Some(dec("10000.00"))
+        );
+        assert_eq!(
+            cash_stmts.income_statement.total_opex,
+            accrual_stmts.income_statement.total_opex
+        );
+        assert_eq!(
+            cash_stmts.income_statement.net_income,
+            accrual_stmts.income_statement.net_income
+        );
+        assert_eq!(cash_stmts.form_4797_net_total, dec("-10000.00"));
+        assert_eq!(
+            cash_stmts.form_4797_net_total,
+            accrual_stmts.form_4797_net_total
+        );
+
+        let sf = cash_stmts.schedule_f.as_ref().expect("Schedule F");
+        let sf_line = |code: &str| {
+            sf.part_ii_expenses
+                .iter()
+                .find(|l| l.line == code)
+                .map(|l| l.amount)
+                .unwrap_or(Decimal::ZERO)
+        };
+        assert_eq!(sf_line("25"), dec("485.00"));
+        assert_eq!(sf_line("19"), dec("315.00"));
+        assert_eq!(sf.total_farm_expenses_line_33, dec("800.00"));
+        assert_eq!(sf.form_4797_net_total, dec("-10000.00"));
+
+        // Reversing all three entries zeroes cash-basis P&L cleanly.
+        for je_id in [rcpt_je_id, "JE-OWNER-FUEL".to_string(), disp_je_id] {
+            reverse_journal(
+                &ws,
+                ReverseJournalRequest {
+                    entry_id: je_id,
+                    date: d(2026, 6, 30),
+                    reason: "Reverse test entry".into(),
+                    sign_off: owner(),
+                },
+            )
+            .unwrap();
+        }
+        let cash_after = compute_cash_basis_income_statement(&ws, d(2026, 1, 1), d(2026, 12, 31))
+            .unwrap();
+        assert_eq!(cash_after.total_opex, Decimal::ZERO);
+        assert_eq!(cash_after.net_income, Decimal::ZERO);
+    }
+
+    #[test]
+    fn reverse_journal_on_check_voids_check_reopens_ap_bills_and_clears_1099() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        use crate::assets_loans::{
+            Form1099Type, UpsertVendorTaxProfileRequest, VendorEntityType, compute_1099_summary,
+            upsert_vendor_tax_profile,
+        };
+        use crate::checks::{WriteCheckV2Request, write_check};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("CHKREV");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-CHKREV".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-FENCE".into(),
+                legal_name: "Prairie Fencing LLC".into(),
+                tin_or_ein: "47-1234567".into(),
+                entity_type: VendorEntityType::Llc,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: None,
+                w9_on_file: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        record_vendor_bill(
+            &ws,
+            RecordBillV2Request {
+                bill_id: "BILL-FENCE-1".into(),
+                date: d(2026, 4, 1),
+                due_date: Some(d(2026, 5, 1)),
+                vendor_id: "V-FENCE".into(),
+                vendor_name: "Prairie Fencing LLC".into(),
+                printed_reference: "INV-F-1".into(),
+                receipt_id: None,
+                offset_account: None,
+                description: "Pasture fence repair".into(),
+                amount: Some(dec("2500.00")),
+                lines: vec![BillLineInput {
+                    account_code: "6250".into(),
+                    amount: dec("2500.00"),
+                    memo: "Fence posts and labor".into(),
+                    dimensions: None,
+                }],
+                dimensions: None,
+                final_receipt_match: false,
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let chk = write_check(
+            &ws,
+            WriteCheckV2Request {
+                check_id: Some("CHK-1100-1001".into()),
+                check_number: Some("1001".into()),
+                bank_account_code: "1100".into(),
+                date: d(2026, 4, 10),
+                payee_vendor_id: Some("V-FENCE".into()),
+                payee_name: "Prairie Fencing LLC".into(),
+                memo: "Pay fence bill".into(),
+                lines: vec![],
+                apply_to_bills: vec![],
+                apply_to_bill_ids: vec!["BILL-FENCE-1".into()],
+                payee_address_lines: vec![],
+                bank_name: None,
+                micr: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(chk.status, CheckStatus::Issued);
+        assert_eq!(
+            compute_1099_summary(&ws, 2026).unwrap().total_1099_nec,
+            dec("2500.00")
+        );
+        let bills_before = list_vendor_bills(&ws, d(2026, 4, 30)).unwrap();
+        assert_eq!(bills_before.total_open_bills, Decimal::ZERO);
+
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: chk.journal_entry_id.clone(),
+                date: d(2026, 4, 12),
+                reason: "Reversed duplicate check".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let checks_after = list_checks(&ws).unwrap();
+        let voided = checks_after
+            .iter()
+            .find(|c| c.check_id == chk.check_id)
+            .expect("check record");
+        assert_eq!(voided.status, CheckStatus::Voided);
+        assert_eq!(voided.void_date, Some(d(2026, 4, 12)));
+        assert_eq!(
+            voided.void_journal_entry_id.as_deref(),
+            Some(format!("REV-{}", chk.journal_entry_id).as_str())
+        );
+
+        let bills_after = list_vendor_bills(&ws, d(2026, 4, 30)).unwrap();
+        assert!(bills_after.reconciles_to_gl);
+        assert_eq!(bills_after.total_open_bills, dec("2500.00"));
+        let reopened = bills_after
+            .bills
+            .iter()
+            .find(|b| b.bill_id == "BILL-FENCE-1")
+            .expect("reopened bill");
+        assert_eq!(reopened.open_amount, dec("2500.00"));
+
+        let s1099_after = compute_1099_summary(&ws, 2026).unwrap();
+        assert_eq!(s1099_after.total_1099_nec, Decimal::ZERO);
+
+        let cash_pl =
+            compute_cash_basis_income_statement(&ws, d(2026, 1, 1), d(2026, 12, 31)).unwrap();
+        assert_eq!(cash_pl.total_opex, Decimal::ZERO);
+        assert_eq!(cash_pl.net_income, Decimal::ZERO);
     }
 }

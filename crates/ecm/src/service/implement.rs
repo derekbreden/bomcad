@@ -628,6 +628,28 @@ pub fn push_work_orders(
     ))
 }
 
+fn should_link_released_file_to_part(row: &TenantFileRow, eco: &EcoRecord) -> bool {
+    let linked_kind = row
+        .linked_entity_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let linked_id = row
+        .linked_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (linked_kind, linked_id) {
+        (_, None) => true,
+        (None, Some(id)) => {
+            id.eq_ignore_ascii_case(&eco.eco_id) || id.eq_ignore_ascii_case(eco.part_id.as_str())
+        }
+        (Some(k), Some(_)) if k.eq_ignore_ascii_case("eco") => true,
+        (_, Some(id)) if id.eq_ignore_ascii_case(&eco.eco_id) => true,
+        _ => false,
+    }
+}
+
 /// Atomically implements an approved ECO: computes blast radius, places optional MES stop-work
 /// holds, versions BOMs and routings without mutating prior revisions, stages replacement PRs,
 /// transitions revised PDM vault files to released and superseded matching-kind files to obsolete.
@@ -1552,6 +1574,7 @@ pub fn implement_eco(
                 continue;
             }
             let prev_state = row.pdm_state.clone();
+            let link_to_part = should_link_released_file_to_part(&row, &eco);
             if db
                 .update_file_pdm_fields(
                     fid,
@@ -1561,6 +1584,9 @@ pub fn implement_eco(
                         checked_out_by: Some(None),
                         checked_out_at: Some(None),
                         eco_id: Some(Some(eco.eco_id.clone())),
+                        linked_entity_kind: link_to_part.then(|| Some("item".to_string())),
+                        linked_entity_id: link_to_part
+                            .then(|| Some(eco.part_id.as_str().to_string())),
                         ..Default::default()
                     },
                 )?
@@ -1585,6 +1611,33 @@ pub fn implement_eco(
                     }),
                 ));
             }
+        }
+    }
+
+    // Link pre-released target-revision files still pointing at the ECO to the released part.
+    for f in &company_files {
+        if after_file_ids.contains(&f.file_id)
+            || before_file_id_trimmed.as_deref() == Some(f.file_id.as_str())
+            || !f.pdm_state.eq_ignore_ascii_case("released")
+            || is_released_from_rev_file(f, eco.from_rev.as_str(), eco.to_rev.as_str())
+        {
+            continue;
+        }
+        let attached_to_eco = f.eco_id.as_deref() == Some(eco.eco_id.as_str())
+            || (f
+                .linked_entity_kind
+                .as_deref()
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("eco"))
+                && f.linked_entity_id.as_deref() == Some(eco.eco_id.as_str()));
+        if attached_to_eco && should_link_released_file_to_part(f, &eco) {
+            let _ = db.update_file_pdm_fields(
+                &f.file_id,
+                &FilePdmFieldsUpdate {
+                    linked_entity_kind: Some(Some("item".to_string())),
+                    linked_entity_id: Some(Some(eco.part_id.as_str().to_string())),
+                    ..Default::default()
+                },
+            )?;
         }
     }
 

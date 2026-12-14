@@ -962,6 +962,23 @@ impl SalesOrder {
                         so.status = next_status;
                     }
                 }
+                "so.cancelled" | "so.rescheduled" => {
+                    let Some(so) = so_opt.as_mut() else { continue };
+                    if ev.company != so.company || ev.aggregate_id != so.id || ev.plant.as_ref() != Some(&so.plant) {
+                        continue;
+                    }
+                    if ev.event_type == "so.cancelled" {
+                        so.status = SalesOrderStatus::Cancelled;
+                    } else {
+                        let d = |k: &str| NaiveDate::parse_from_str(ev.payload.get(k)?.as_str()?.trim(), "%Y-%m-%d").ok();
+                        if let Some(req) = ["requested_delivery_date", "new_requested_date", "requested_date", "new_date", "target_date", "due_date"].into_iter().find_map(&d) {
+                            so.requested_delivery_date = req;
+                        }
+                        if let Some(prom) = ["promised_delivery_date", "promised_date"].into_iter().find_map(&d) {
+                            so.promised_delivery_date = Some(prom);
+                        }
+                    }
+                }
                 _ => {}
             }
         }

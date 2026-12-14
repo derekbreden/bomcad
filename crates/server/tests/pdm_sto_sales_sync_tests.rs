@@ -954,6 +954,6 @@ async fn eco_pdm_cutover_sto_sod_sales_event_sync_and_mrp_clamping() {
         &clamped,
     );
     assert_eq!(clamped["data"]["planned_order"]["start_date"], "2026-06-10");
-    assert_eq!(clamped["data"]["planned_order"]["due_date"], "2026-06-15");
+    assert_eq!(clamped["data"]["planned_order"]["due_date"], "2026-06-17");
     assert_eq!(clamped["data"]["planned_order"]["qty"], "8");
 }

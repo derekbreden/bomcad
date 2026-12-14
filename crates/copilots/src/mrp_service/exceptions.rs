@@ -1,23 +1,27 @@
 //! Persistent MRP exception triage and one-click OMDU exception execution across purchase orders,
 //! work orders, persisted or ephemeral planned orders, and bucket shortage proposals.
 
-use bomcad_erp_core::{CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId};
+use std::collections::BTreeSet;
+
+use bomcad_erp_core::{
+    BusinessCalendar, CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId,
+};
 use bomcad_master::{
     ItemKind, ItemRecord, MasterStore, PlannedOrderKind as MasterPlannedOrderKind,
-    PlannedOrderRecord, PlannedOrderStatus, PoExpediteNoteRecord, PurchaseOrderRecord,
+    PlannedOrderRecord, PlannedOrderStatus, PlantRecord, PoExpediteNoteRecord, PurchaseOrderRecord,
     PurchaseOrderStatus, SpecialProcurement, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus, has_master_schema,
 };
-use bomcad_mrp::{MrpOutput, PlannedOrderKind, run_mrp_v2};
+use bomcad_mrp::{MrpException, MrpExceptionKind, MrpOutput, PlannedOrderKind, run_mrp_v2};
 use bomcad_ops::{OpsEngine, WorkOrderId};
 use bomcad_platform_db::{MrpExceptionTriageRow, TenantDb};
 use bomcad_procure::{PoStatus, PurchaseOrder};
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::mrp_hydration::{HydratedTenantMrp, hydrate_live_tenant_mrp};
+use crate::mrp_hydration::{HydratedTenantMrp, hydrate_live_tenant_mrp, list_all_master};
 use crate::service::resolve_company_code;
 
 use super::planned_orders::{ConvertPlannedOrderRequest, convert_single_planned_order};
@@ -67,6 +71,104 @@ pub struct ExecuteExceptionRequest {
     pub planning_date: Option<String>,
 }
 
+/// Builds the canonical plant-scoped OMDU triage key (`{plant}:{code}:{ref}`).
+pub fn build_omdu_triage_key(
+    plant_id: Option<&str>,
+    exception_code: Option<&str>,
+    reference_id: &str,
+) -> String {
+    let plant = plant_id.map(str::trim).filter(|s| !s.is_empty());
+    let code = exception_code.map(str::trim).filter(|s| !s.is_empty());
+    let ref_id = reference_id.trim();
+    match (plant, code) {
+        (Some(p), Some(c)) => format!("{p}:{c}:{ref_id}"),
+        (Some(p), None) => format!("{p}:{ref_id}"),
+        (None, Some(c)) => format!("{c}:{ref_id}"),
+        (None, None) => ref_id.to_string(),
+    }
+}
+
+/// Checks whether a persisted triage key matches `(plant_id, exception_code, reference_id)`,
+/// matching the plant-scoped key first and remaining readable for older unprefixed keys.
+pub fn triage_key_matches_exception(
+    stored_key: &str,
+    plant_id: Option<&str>,
+    exception_code: Option<&str>,
+    reference_id: &str,
+) -> bool {
+    let stored = stored_key.trim();
+    if stored.is_empty() {
+        return false;
+    }
+    let canonical = build_omdu_triage_key(plant_id, exception_code, reference_id);
+    if stored.eq_ignore_ascii_case(&canonical) {
+        return true;
+    }
+    let without_plant = build_omdu_triage_key(None, exception_code, reference_id);
+    if stored.eq_ignore_ascii_case(&without_plant) {
+        return true;
+    }
+    stored.eq_ignore_ascii_case(reference_id.trim())
+}
+
+fn triage_key_matches_plant(
+    stored_key: &str,
+    plant_filter: &str,
+    known_plants_upper: &BTreeSet<String>,
+) -> bool {
+    let trimmed = stored_key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.splitn(3, ':').collect();
+    match parts.as_slice() {
+        [prefix, _, _] => prefix.trim().eq_ignore_ascii_case(plant_filter),
+        [prefix, _] => {
+            let prefix_upper = prefix.trim().to_ascii_uppercase();
+            if known_plants_upper.contains(&prefix_upper) {
+                prefix.trim().eq_ignore_ascii_case(plant_filter)
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+fn exception_kind_matches(kind: MrpExceptionKind, code: &str) -> bool {
+    let norm = code.trim().to_ascii_lowercase();
+    match kind {
+        MrpExceptionKind::Expedite => matches!(norm.as_str(), "expedite" | "10"),
+        MrpExceptionKind::Defer => matches!(norm.as_str(), "defer" | "15"),
+        MrpExceptionKind::Cancel => matches!(norm.as_str(), "cancel" | "20"),
+        MrpExceptionKind::PastDue => matches!(norm.as_str(), "past_due" | "05" | "06"),
+        MrpExceptionKind::Shortage => norm == "shortage",
+        MrpExceptionKind::SafetyStockBreach => norm == "safety_stock_breach",
+    }
+}
+
+fn find_matching_live_exception<'a>(
+    exceptions: &'a [MrpException],
+    ref_id: &str,
+    plant_opt: Option<&PlantId>,
+    part_opt: Option<&PartId>,
+    code_opt: Option<&str>,
+) -> Option<&'a MrpException> {
+    let base_matches = |e: &MrpException| -> bool {
+        e.reference_id.eq_ignore_ascii_case(ref_id)
+            && plant_opt.is_none_or(|pl| e.plant.as_ref() == Some(pl))
+            && part_opt.is_none_or(|p| &e.part_id == p)
+    };
+    if let Some(code) = code_opt
+        && let Some(exact) = exceptions
+            .iter()
+            .find(|e| base_matches(e) && exception_kind_matches(e.kind, code))
+    {
+        return Some(exact);
+    }
+    exceptions.iter().find(|e| base_matches(e))
+}
+
 pub fn list_exception_triage(
     db: &TenantDb,
     caller: &MrpCaller,
@@ -75,7 +177,30 @@ pub fn list_exception_triage(
     let company = resolve_company_code(db, &caller.actor, query.company.as_deref())?;
     enforce_tenant_read(caller, &company)?;
 
-    let triage = db.list_mrp_exception_triage(&company)?;
+    let mut triage = db.list_mrp_exception_triage(&company)?;
+    if let Some(plant_filter) = query
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let plant_id = PlantId::new(plant_filter);
+        if !caller.actor.can_access_scope(&company, Some(&plant_id)) {
+            return Err(MrpError::Forbidden(format!(
+                "plant '{plant_filter}' is outside caller scope"
+            )));
+        }
+        let mut known_plants_upper: BTreeSet<String> =
+            list_all_master::<PlantRecord>(db, &company)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.plant_id.as_str().trim().to_ascii_uppercase())
+                .collect();
+        known_plants_upper.insert(plant_filter.to_ascii_uppercase());
+        triage.retain(|row| {
+            triage_key_matches_plant(&row.exception_key, plant_filter, &known_plants_upper)
+        });
+    }
     Ok(json!({
         "company": company.as_str(),
         "triage": triage,
@@ -243,6 +368,7 @@ fn load_live_mrp<'a>(
 struct ExceptionExecutionOutcome {
     entity_kind: &'static str,
     resolved_id: String,
+    plant_id: Option<PlantId>,
     event_id: Option<String>,
     updated_doc: Value,
     created_order_id: Option<String>,
@@ -252,13 +378,58 @@ struct ExceptionExecutionOutcome {
     stock_transfer_order: Option<Value>,
 }
 
+fn resolve_plant_calendar(
+    db: &TenantDb,
+    hydrated: Option<&HydratedTenantMrp>,
+    plant_id: &PlantId,
+    planning_date: NaiveDate,
+) -> BusinessCalendar {
+    if let Some(h) = hydrated {
+        return h
+            .mrp_input
+            .plant_calendars
+            .get(plant_id)
+            .cloned()
+            .unwrap_or_else(|| h.mrp_input.calendar.clone());
+    }
+    let plan_year = planning_date.year();
+    if let Ok(Some(stored)) = db.with_reader(|conn| {
+        if !has_master_schema(conn)? {
+            return Ok(None);
+        }
+        MasterStore::get::<PlantRecord>(conn, plant_id.as_str())
+    }) {
+        return BusinessCalendar::from_code(
+            &stored.data.calendar_code,
+            &stored.data.country_iso2,
+            plan_year,
+        );
+    }
+    BusinessCalendar::from_code("STD", "", plan_year)
+}
+
+fn clamp_order_dates_working_days(
+    raw_due: NaiveDate,
+    planning_date: NaiveDate,
+    lead_days: i64,
+    cal: &BusinessCalendar,
+) -> (NaiveDate, NaiveDate) {
+    let lead = lead_days.max(0);
+    let floor_start = cal.next_working_day(planning_date);
+    let new_start = cal.sub_working_days(raw_due, lead).max(floor_start);
+    let new_due = raw_due.max(cal.add_working_days(new_start, lead));
+    (new_start, new_due)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_planned_order_reschedule_dates(
     action_norm: &str,
     cur_start: NaiveDate,
     cur_due: NaiveDate,
     planning_date: NaiveDate,
     requested_target: Option<NaiveDate>,
-    fallback_lead_days: i64,
+    item_lead_days: i64,
+    cal: &BusinessCalendar,
     ref_id: &str,
 ) -> MrpResult<(NaiveDate, NaiveDate)> {
     let is_past_due = cur_start < planning_date || cur_due < planning_date;
@@ -270,18 +441,25 @@ fn compute_planned_order_reschedule_dates(
                 "{action_norm} on planned order '{ref_id}' requires target_date"
             ))
         })?;
-    let existing_span = (cur_due - cur_start).num_days().max(0);
-    let lead_days = if existing_span > 0 {
-        existing_span
+    let lead_days = if item_lead_days > 0 {
+        item_lead_days
     } else {
-        fallback_lead_days.max(0)
+        cal.working_days_between(cur_start, cur_due).max(0)
     };
-    let new_start = (target - Duration::days(lead_days)).max(planning_date);
-    let new_due = target.max(new_start + Duration::days(lead_days));
-    Ok((new_start, new_due))
+    Ok(clamp_order_dates_working_days(
+        target,
+        planning_date,
+        lead_days,
+        cal,
+    ))
 }
 
-fn lookup_item_lead_time_days(db: &TenantDb, part_id: &PartId, plant_id: &PlantId) -> i64 {
+fn lookup_item_lead_time_days(
+    db: &TenantDb,
+    part_id: &PartId,
+    plant_id: &PlantId,
+    kind: MasterPlannedOrderKind,
+) -> i64 {
     let Ok(Some(stored)) = db.with_reader(|conn| {
         if !has_master_schema(conn)? {
             return Ok(None);
@@ -293,10 +471,16 @@ fn lookup_item_lead_time_days(db: &TenantDb, part_id: &PartId, plant_id: &PlantI
     let Some(settings) = stored.data.plant_mrp.get(plant_id.as_str()) else {
         return 0;
     };
-    let days = settings
-        .in_house_production_days
-        .or(settings.planned_delivery_days)
-        .unwrap_or(settings.lead_time_days);
+    let days = match kind {
+        MasterPlannedOrderKind::Make => settings
+            .in_house_production_days
+            .unwrap_or(settings.lead_time_days),
+        MasterPlannedOrderKind::Buy
+        | MasterPlannedOrderKind::Subcontract
+        | MasterPlannedOrderKind::Transfer => settings
+            .planned_delivery_days
+            .unwrap_or(settings.lead_time_days),
+    };
     i64::from(days).max(0)
 }
 
@@ -326,6 +510,7 @@ fn convert_planned_order_for_exception(
             return Ok(ExceptionExecutionOutcome {
                 entity_kind: "planned_order",
                 resolved_id: plo_rec.id.clone(),
+                plant_id: Some(plo_rec.plant_id.clone()),
                 event_id: None,
                 updated_doc: plo_val.clone(),
                 created_order_id: Some(plo_rec.id.clone()),
@@ -370,6 +555,7 @@ fn convert_planned_order_for_exception(
     Ok(ExceptionExecutionOutcome {
         entity_kind: outcome.converted_kind,
         resolved_id: outcome.converted_id.clone(),
+        plant_id: Some(plo_rec.plant_id.clone()),
         event_id: None,
         updated_doc: doc_val,
         created_order_id: Some(outcome.converted_id),
@@ -426,6 +612,12 @@ pub fn execute_exception(
         .map(PlantId::new);
     let req_qty_opt = parse_opt_positive_decimal(req.quantity.as_ref(), "quantity")?;
 
+    let req_code_opt = req
+        .exception_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut live_mrp_cache: Option<(HydratedTenantMrp, MrpOutput)> = None;
 
     let mut target_date = parse_opt_date(req.target_date.as_deref(), "target_date")?;
@@ -433,11 +625,14 @@ pub fn execute_exception(
         && target_date.is_none()
         && let Ok((_, out)) = load_live_mrp(&mut live_mrp_cache, db, &company, planning_date)
     {
-        target_date = out
-            .exceptions
-            .iter()
-            .find(|e| e.reference_id == ref_id)
-            .and_then(|e| e.recommended_date);
+        target_date = find_matching_live_exception(
+            &out.exceptions,
+            ref_id,
+            req_plant_opt.as_ref(),
+            req_part_opt.as_ref(),
+            req_code_opt,
+        )
+        .and_then(|e| e.recommended_date);
     }
     let reason = req
         .reason
@@ -474,22 +669,13 @@ pub fn execute_exception(
     let outcome: ExceptionExecutionOutcome = if is_bucket_ref {
         let (hydrated, live_out) =
             load_live_mrp(&mut live_mrp_cache, db, &company, planning_date)?;
-        let matched_exc = live_out
-            .exceptions
-            .iter()
-            .find(|e| {
-                e.reference_id.eq_ignore_ascii_case(ref_id)
-                    && req_part_opt.as_ref().is_none_or(|p| &e.part_id == p)
-                    && req_plant_opt
-                        .as_ref()
-                        .is_none_or(|pl| e.plant.as_ref() == Some(pl))
-            })
-            .or_else(|| {
-                live_out
-                    .exceptions
-                    .iter()
-                    .find(|e| e.reference_id.eq_ignore_ascii_case(ref_id))
-            });
+        let matched_exc = find_matching_live_exception(
+            &live_out.exceptions,
+            ref_id,
+            req_plant_opt.as_ref(),
+            req_part_opt.as_ref(),
+            req_code_opt,
+        );
         let plant_id = req_plant_opt
             .clone()
             .or_else(|| matched_exc.and_then(|e| e.plant.clone()))
@@ -500,6 +686,7 @@ pub fn execute_exception(
             ExceptionExecutionOutcome {
                 entity_kind: "mrp_bucket",
                 resolved_id: ref_id.to_string(),
+                plant_id: Some(plant_id.clone()),
                 event_id: None,
                 updated_doc: json!({
                     "reference_id": ref_id,
@@ -524,16 +711,18 @@ pub fn execute_exception(
             let qty = req_qty_opt
                 .or_else(|| matched_exc.map(|e| e.qty).filter(|q| *q > Decimal::ZERO))
                 .unwrap_or(Decimal::ONE);
-            let due_date = target_date
+            let raw_due = target_date
                 .or_else(|| matched_exc.and_then(|e| e.recommended_date))
                 .or_else(|| matched_exc.map(|e| e.date))
                 .or_else(|| parse_bucket_date(ref_id))
                 .unwrap_or(planning_date);
-            target_date = Some(due_date);
 
             let (plo_kind, source_plant, lead_days) =
                 resolve_item_planned_order_spec(hydrated, &part_id, &plant_id);
-            let start_date = (due_date - Duration::days(lead_days)).min(due_date);
+            let cal = resolve_plant_calendar(db, Some(hydrated), &plant_id, planning_date);
+            let (start_date, due_date) =
+                clamp_order_dates_working_days(raw_due, planning_date, lead_days, &cal);
+            target_date = Some(due_date);
             let seq = db.next_sequence("PLO-EXC")?;
             let plo_id = format!("PLO-EXC-{seq:06}");
             let plo_rec = PlannedOrderRecord {
@@ -573,6 +762,7 @@ pub fn execute_exception(
                 ExceptionExecutionOutcome {
                     entity_kind: "planned_order",
                     resolved_id: plo_id.clone(),
+                    plant_id: Some(plant_id),
                     event_id: None,
                     updated_doc: plo_val.clone(),
                     created_order_id: Some(plo_id),
@@ -842,6 +1032,7 @@ pub fn execute_exception(
         ExceptionExecutionOutcome {
             entity_kind: ek,
             resolved_id: rid,
+            plant_id: Some(plant_id),
             event_id: eid,
             updated_doc: doc,
             created_order_id: None,
@@ -992,6 +1183,7 @@ pub fn execute_exception(
             ExceptionExecutionOutcome {
                 entity_kind: ek,
                 resolved_id: rid,
+                plant_id: Some(plant_id),
                 event_id: eid,
                 updated_doc: doc,
                 created_order_id: None,
@@ -1035,15 +1227,26 @@ pub fn execute_exception(
                         updated.firmed = false;
                     }
                     "expedite" | "defer" | "reschedule" => {
-                        let fallback_lead =
-                            lookup_item_lead_time_days(db, &updated.part_id, &updated.plant_id);
+                        let item_lead = lookup_item_lead_time_days(
+                            db,
+                            &updated.part_id,
+                            &updated.plant_id,
+                            updated.kind,
+                        );
+                        let cal = resolve_plant_calendar(
+                            db,
+                            live_mrp_cache.as_ref().map(|(h, _)| h),
+                            &updated.plant_id,
+                            planning_date,
+                        );
                         let (new_start, new_due) = compute_planned_order_reschedule_dates(
                             action_norm.as_str(),
                             updated.start_date,
                             updated.due_date,
                             planning_date,
                             target_date,
-                            fallback_lead,
+                            item_lead,
+                            &cal,
                             ref_id,
                         )?;
                         target_date = Some(new_due);
@@ -1054,6 +1257,7 @@ pub fn execute_exception(
                     }
                     _ => unreachable!(),
                 }
+                let plo_plant = updated.plant_id.clone();
                 db.with_writer_tx(|tx| {
                     MasterStore::update(tx, &updated, stored_plo.version)?;
                     Ok(())
@@ -1062,6 +1266,7 @@ pub fn execute_exception(
                 ExceptionExecutionOutcome {
                     entity_kind: "planned_order",
                     resolved_id: ref_id.to_string(),
+                    plant_id: Some(plo_plant),
                     event_id: None,
                     updated_doc: plo_val.clone(),
                     created_order_id: None,
@@ -1153,6 +1358,7 @@ pub fn execute_exception(
                         ExceptionExecutionOutcome {
                             entity_kind: "planned_order",
                             resolved_id: rec.id.clone(),
+                            plant_id: Some(rec.plant_id),
                             event_id: None,
                             updated_doc: plo_val.clone(),
                             created_order_id: None,
@@ -1164,21 +1370,27 @@ pub fn execute_exception(
                     }
                     "expedite" | "defer" | "reschedule" => {
                         let resolved_target = target_date.or_else(|| {
-                            live_out
-                                .exceptions
-                                .iter()
-                                .find(|e| e.reference_id == plo.id)
-                                .and_then(|e| e.recommended_date)
+                            find_matching_live_exception(
+                                &live_out.exceptions,
+                                &plo.id,
+                                Some(&plo.plant),
+                                Some(&plo.part_id),
+                                req_code_opt,
+                            )
+                            .and_then(|e| e.recommended_date)
                         });
-                        let (_, _, fallback_lead) =
+                        let (_, _, item_lead) =
                             resolve_item_planned_order_spec(hydrated, &rec.part_id, &rec.plant_id);
+                        let cal =
+                            resolve_plant_calendar(db, Some(hydrated), &rec.plant_id, planning_date);
                         let (new_start, new_due) = compute_planned_order_reschedule_dates(
                             action_norm.as_str(),
                             rec.start_date,
                             rec.due_date,
                             planning_date,
                             resolved_target,
-                            fallback_lead,
+                            item_lead,
+                            &cal,
                             &plo.id,
                         )?;
                         target_date = Some(new_due);
@@ -1194,6 +1406,7 @@ pub fn execute_exception(
                         ExceptionExecutionOutcome {
                             entity_kind: "planned_order",
                             resolved_id: rec.id.clone(),
+                            plant_id: Some(rec.plant_id),
                             event_id: None,
                             updated_doc: plo_val.clone(),
                             created_order_id: Some(rec.id.clone()),
@@ -1205,9 +1418,27 @@ pub fn execute_exception(
                     }
                     "create_order" => {
                         if let Some(d) = target_date {
-                            let span = (rec.due_date - rec.start_date).num_days().max(0);
-                            rec.due_date = d;
-                            rec.start_date = d - Duration::days(span);
+                            let (_, _, item_lead) = resolve_item_planned_order_spec(
+                                hydrated,
+                                &rec.part_id,
+                                &rec.plant_id,
+                            );
+                            let cal = resolve_plant_calendar(
+                                db,
+                                Some(hydrated),
+                                &rec.plant_id,
+                                planning_date,
+                            );
+                            let eff_lead = if item_lead > 0 {
+                                item_lead
+                            } else {
+                                cal.working_days_between(rec.start_date, rec.due_date).max(0)
+                            };
+                            let (new_start, new_due) =
+                                clamp_order_dates_working_days(d, planning_date, eff_lead, &cal);
+                            rec.start_date = new_start;
+                            rec.due_date = new_due;
+                            target_date = Some(new_due);
                         }
                         db.with_writer_tx(|tx| {
                             MasterStore::create(tx, &rec)?;
@@ -1237,11 +1468,13 @@ pub fn execute_exception(
                     PERMS_MRP_EXCEPTION_EXECUTE,
                 )?;
                 let qty = req_qty_opt.unwrap_or(Decimal::ONE);
-                let due_date = target_date.unwrap_or(planning_date);
-                target_date = Some(due_date);
+                let raw_due = target_date.unwrap_or(planning_date);
                 let (plo_kind, source_plant, lead_days) =
                     resolve_item_planned_order_spec(hydrated, &part_id, &plant_id);
-                let start_date = (due_date - Duration::days(lead_days)).min(due_date);
+                let cal = resolve_plant_calendar(db, Some(hydrated), &plant_id, planning_date);
+                let (start_date, due_date) =
+                    clamp_order_dates_working_days(raw_due, planning_date, lead_days, &cal);
+                target_date = Some(due_date);
                 let seq = db.next_sequence("PLO-EXC")?;
                 let plo_id = format!("PLO-EXC-{seq:06}");
                 let plo_rec = PlannedOrderRecord {
@@ -1280,15 +1513,12 @@ pub fn execute_exception(
         }
     };
 
-    let triage_key = match req
-        .exception_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(code) => format!("{code}:{ref_id}"),
-        None => ref_id.to_string(),
-    };
+    let resolved_plant = outcome
+        .plant_id
+        .as_ref()
+        .or(req_plant_opt.as_ref())
+        .map(PlantId::as_str);
+    let triage_key = build_omdu_triage_key(resolved_plant, req_code_opt, ref_id);
     let triage_row = MrpExceptionTriageRow {
         company: company.clone(),
         exception_key: triage_key,
@@ -1341,4 +1571,255 @@ pub fn execute_exception(
         data: Value::Object(resp),
         events: vec![event],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use bomcad_erp_core::{Actor, Currency, Unit};
+    use bomcad_master::{
+        BusinessProfile, CompanyRecord, PlantMrpSettings, PostalAddress,
+    };
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn seed_basic_tenant(db: &TenantDb, co: &CompanyCode) {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Planning Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            for (pid, name) in [("P100", "Milwaukee"), ("P200", "Stuttgart")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: co.clone(),
+                        name: name.into(),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "STD".into(),
+                    },
+                )?;
+            }
+            let mut plant_mrp = BTreeMap::new();
+            plant_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    lead_time_days: 7,
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("SHAFT-10"),
+                    company: co.clone(),
+                    sku: "SHAFT-10".into(),
+                    name: "Drive Shaft".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: Vec::new(),
+                    standard_unit_cost_6dp: Decimal::from(15),
+                    default_sell_price: Decimal::from(40),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp,
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed planning tenant");
+    }
+
+    #[test]
+    fn reschedule_uses_working_days_without_weekend_inflation() {
+        let cal = BusinessCalendar::standard_mon_fri("STD");
+        let plan_date = d(2026, 12, 14); // Monday
+        // Past-due order spanning 7 working days across two weekends (11 calendar days).
+        let (new_start, new_due) = compute_planned_order_reschedule_dates(
+            "reschedule",
+            d(2026, 12, 10),
+            d(2026, 12, 21),
+            plan_date,
+            Some(plan_date),
+            7,
+            &cal,
+            "PLO-1",
+        )
+        .expect("reschedule past-due order");
+        assert_eq!(new_start, d(2026, 12, 14));
+        assert_eq!(new_due, d(2026, 12, 23));
+
+        // When item lead time is 0, fallback uses working days between cur_start and cur_due (7).
+        let (fb_start, fb_due) = compute_planned_order_reschedule_dates(
+            "expedite",
+            d(2026, 12, 10),
+            d(2026, 12, 21),
+            plan_date,
+            None,
+            0,
+            &cal,
+            "PLO-1",
+        )
+        .expect("fallback working-day span");
+        assert_eq!(fb_start, d(2026, 12, 14));
+        assert_eq!(fb_due, d(2026, 12, 23));
+
+        // Deferring into the future subtracts 7 working days from the target date.
+        let (def_start, def_due) = compute_planned_order_reschedule_dates(
+            "defer",
+            d(2026, 12, 14),
+            d(2026, 12, 23),
+            plan_date,
+            Some(d(2027, 1, 14)),
+            7,
+            &cal,
+            "PLO-1",
+        )
+        .expect("defer order");
+        assert_eq!(def_start, d(2027, 1, 5));
+        assert_eq!(def_due, d(2027, 1, 14));
+    }
+
+    #[test]
+    fn bucket_create_order_clamps_start_date_and_writes_plant_scoped_triage_key() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        seed_basic_tenant(&db, &co);
+        let caller = MrpCaller {
+            actor: Actor::system_admin("planner"),
+            is_agent: false,
+        };
+
+        let out = execute_exception(
+            &db,
+            &caller,
+            ExecuteExceptionRequest {
+                company: Some("US01".into()),
+                exception_code: Some("shortage".into()),
+                reference_id: "BUCKET-2026-12-14".into(),
+                action: "create_order".into(),
+                target_date: None,
+                reason: None,
+                part_id: Some("SHAFT-10".into()),
+                plant: Some("P100".into()),
+                quantity: Some(json!("10")),
+                planning_date: Some("2026-12-14".into()),
+            },
+        )
+        .expect("execute bucket create_order");
+
+        assert_eq!(out.data["planned_order"]["start_date"], "2026-12-14");
+        assert_eq!(out.data["planned_order"]["due_date"], "2026-12-23");
+        assert_eq!(
+            out.data["triage"]["exception_key"],
+            "P100:shortage:BUCKET-2026-12-14"
+        );
+    }
+
+    #[test]
+    fn plant_scoped_triage_keys_isolate_plants_and_preserve_unprefixed_keys() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        seed_basic_tenant(&db, &co);
+        let caller = MrpCaller {
+            actor: Actor::system_admin("planner"),
+            is_agent: false,
+        };
+
+        let k_p100 = build_omdu_triage_key(Some("P100"), Some("shortage"), "BUCKET-2026-12-14");
+        let k_p200 = build_omdu_triage_key(Some("P200"), Some("shortage"), "BUCKET-2026-12-14");
+        assert_eq!(k_p100, "P100:shortage:BUCKET-2026-12-14");
+        assert_eq!(k_p200, "P200:shortage:BUCKET-2026-12-14");
+        assert_ne!(k_p100, k_p200);
+        assert!(triage_key_matches_exception(
+            &k_p100,
+            Some("P100"),
+            Some("shortage"),
+            "BUCKET-2026-12-14"
+        ));
+        assert!(!triage_key_matches_exception(
+            &k_p200,
+            Some("P100"),
+            Some("shortage"),
+            "BUCKET-2026-12-14"
+        ));
+        assert!(triage_key_matches_exception(
+            "shortage:BUCKET-2026-12-14",
+            Some("P100"),
+            Some("shortage"),
+            "BUCKET-2026-12-14"
+        ));
+
+        for key in [&k_p100, &k_p200, &"shortage:BUCKET-2026-06-15".to_string()] {
+            save_exception_triage(
+                &db,
+                &caller,
+                SaveTriageRequest {
+                    company: Some("US01".into()),
+                    exception_key: key.clone(),
+                    status: "acknowledged".into(),
+                    note: None,
+                },
+            )
+            .expect("save triage");
+        }
+
+        let p100_list = list_exception_triage(
+            &db,
+            &caller,
+            &TriageQuery {
+                company: Some("US01".into()),
+                plant: Some("P100".into()),
+            },
+        )
+        .expect("list P100 triage");
+        let keys: Vec<&str> = p100_list["triage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["exception_key"].as_str())
+            .collect();
+        assert!(keys.contains(&"P100:shortage:BUCKET-2026-12-14"));
+        assert!(keys.contains(&"shortage:BUCKET-2026-06-15"));
+        assert!(!keys.contains(&"P200:shortage:BUCKET-2026-12-14"));
+    }
 }

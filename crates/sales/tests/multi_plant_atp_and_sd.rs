@@ -2280,3 +2280,172 @@ fn rt1_p10_p0_01_replay_preserves_cross_plant_and_split_plant_shipments_and_dedu
     assert_eq!(replayed_legacy.shipments.len(), 1);
     assert_eq!(replayed_legacy.shipments[0].plant, us_p2);
 }
+
+#[test]
+fn sales_order_replays_rescheduled_and_cancelled_events() {
+    use bomcad_erp_core::EventEnvelope;
+    use bomcad_sales::SalesOrderLine;
+
+    let store = InMemoryEventStore::new();
+    let us01 = CompanyCode::from("US01");
+    let de01 = CompanyCode::from("DE01");
+    let us_p1 = PlantId::from("US-01");
+    let us_p2 = PlantId::from("US-02");
+    let admin = Actor::system_admin("sd-admin");
+
+    let line = SalesOrderLine {
+        line_no: 1,
+        part_id: PartId::from("PART-REPLAY"),
+        description: "Hydraulic Valve".into(),
+        ordered_qty: dec("5"),
+        allocated_qty: Decimal::ZERO,
+        shipped_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        unit: Unit::Ea,
+        list_unit_price: dec("100.00"),
+        discount_pct: Decimal::ZERO,
+        net_unit_price: dec("100.00"),
+        line_total: dec("500.00"),
+        commodity_code: None,
+        source_plant: None,
+        fulfillment_path: None,
+        promised_date: None,
+        wbs_id: None,
+    };
+
+    SalesOrder::create(
+        "SO-REPLAY-LIFECYCLE",
+        us01.clone(),
+        us_p1.clone(),
+        CustomerId::from("CUST-US-1"),
+        None,
+        None,
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        d(2026, 6, 1),
+        d(2026, 6, 15),
+        vec![line],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    // Cross-company and cross-plant events are ignored during replay.
+    store
+        .append(&[
+            EventEnvelope::new(
+                de01,
+                Some(us_p1.clone()),
+                "sd-admin",
+                "sd-test",
+                "so",
+                "SO-REPLAY-LIFECYCLE",
+                "so.cancelled",
+                serde_json::json!({ "sales_order_id": "SO-REPLAY-LIFECYCLE" }),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(us_p2),
+                "sd-admin",
+                "sd-test",
+                "so",
+                "SO-REPLAY-LIFECYCLE",
+                "so.rescheduled",
+                serde_json::json!({ "new_requested_date": "2026-09-01" }),
+            ),
+        ])
+        .unwrap();
+
+    let after_mismatched =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-REPLAY-LIFECYCLE").unwrap();
+    assert_eq!(after_mismatched.status, SalesOrderStatus::Created);
+    assert_eq!(after_mismatched.requested_delivery_date, d(2026, 6, 15));
+    assert_eq!(after_mismatched.promised_delivery_date, None);
+
+    // Matching reschedule via new_requested_date updates requested_delivery_date.
+    store
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(us_p1.clone()),
+            "sd-admin",
+            "sd-test",
+            "so",
+            "SO-REPLAY-LIFECYCLE",
+            "so.rescheduled",
+            serde_json::json!({
+                "sales_order_id": "SO-REPLAY-LIFECYCLE",
+                "new_requested_date": "2026-07-01"
+            }),
+        )])
+        .unwrap();
+
+    let after_req =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-REPLAY-LIFECYCLE").unwrap();
+    assert_eq!(after_req.requested_delivery_date, d(2026, 7, 1));
+    assert_eq!(after_req.promised_delivery_date, None);
+
+    // Reschedule with requested_delivery_date and promised_delivery_date updates both fields.
+    store
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(us_p1.clone()),
+            "sd-admin",
+            "sd-test",
+            "so",
+            "SO-REPLAY-LIFECYCLE",
+            "so.rescheduled",
+            serde_json::json!({
+                "requested_delivery_date": "2026-07-10",
+                "promised_delivery_date": "2026-07-12"
+            }),
+        )])
+        .unwrap();
+
+    let after_both =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-REPLAY-LIFECYCLE").unwrap();
+    assert_eq!(after_both.requested_delivery_date, d(2026, 7, 10));
+    assert_eq!(after_both.promised_delivery_date, Some(d(2026, 7, 12)));
+
+    // Reschedule via target_date updates requested_delivery_date and preserves promised date.
+    store
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(us_p1.clone()),
+            "sd-admin",
+            "sd-test",
+            "so",
+            "SO-REPLAY-LIFECYCLE",
+            "so.rescheduled",
+            serde_json::json!({ "target_date": "2026-07-20" }),
+        )])
+        .unwrap();
+
+    let after_target =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-REPLAY-LIFECYCLE").unwrap();
+    assert_eq!(after_target.requested_delivery_date, d(2026, 7, 20));
+    assert_eq!(after_target.promised_delivery_date, Some(d(2026, 7, 12)));
+
+    // Matching so.cancelled transitions order status to Cancelled.
+    store
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(us_p1),
+            "sd-admin",
+            "sd-test",
+            "so",
+            "SO-REPLAY-LIFECYCLE",
+            "so.cancelled",
+            serde_json::json!({
+                "sales_order_id": "SO-REPLAY-LIFECYCLE",
+                "reason": "Customer requested cancellation"
+            }),
+        )])
+        .unwrap();
+
+    let after_cancel =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-REPLAY-LIFECYCLE").unwrap();
+    assert_eq!(after_cancel.status, SalesOrderStatus::Cancelled);
+}

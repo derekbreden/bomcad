@@ -7,7 +7,7 @@ use bomcad_docs_pdf::{
     TableColumn, TableRow, TravelerContext, render_shop_floor_traveler_pdf,
 };
 use bomcad_erp_core::{
-    Actor, CompanyCode, Currency, EventFilter, EventStore, PartId, PlantId, Qty, Unit,
+    Actor, CompanyCode, Currency, EventFilter, EventStore, PartId, PlantId, Qty, Revision, Unit,
 };
 use bomcad_ledger::{StockEventPayload, StockLedger};
 use bomcad_master::{
@@ -15,6 +15,7 @@ use bomcad_master::{
     WarehouseBinRecord, WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
+use bomcad_ops::service::hydration::{is_bom_line_effective, select_effective_bom};
 use bomcad_ops::{
     OpsEngine, Routing, RoutingId, RoutingOperation, WorkCenterId, WorkOrder, WorkOrderId,
     WorkOrderStatus,
@@ -323,12 +324,65 @@ pub fn render_traveler(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn load_effective_bom_for_pick_list(
+    db: &TenantDb,
+    company: &CompanyCode,
+    plant_id: &PlantId,
+    parent_part_id: &PartId,
+    preferred_revision: Option<&Revision>,
+    bom_id: Option<&str>,
+    ref_date: NaiveDate,
+) -> DocsResult<Option<BomRecord>> {
+    let bom_opt = db.with_reader(|conn| {
+        if let Some(bid) = bom_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = MasterStore::get::<BomRecord>(conn, bid)?
+            && found.data.company == *company
+        {
+            return Ok(Some(found.data));
+        }
+        let mut boms = Vec::new();
+        let mut offset = 0usize;
+        let limit = 1_000usize;
+        loop {
+            let page = MasterStore::list::<BomRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(company.as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(limit),
+                    offset,
+                    ..Default::default()
+                },
+            )?;
+            let fetched = page.items.len();
+            boms.extend(page.items.into_iter().map(|s| s.data));
+            offset += fetched;
+            if fetched < limit || (offset as u64) >= page.total {
+                break;
+            }
+        }
+        Ok(select_effective_bom(
+            &boms,
+            company,
+            Some(plant_id),
+            parent_part_id,
+            preferred_revision,
+            bom_id,
+            ref_date,
+        )
+        .cloned())
+    })?;
+    Ok(bom_opt)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hydrate_wo_pick_components(
     db: &TenantDb,
     company: &CompanyCode,
     wo_id: &str,
     plant_id: &PlantId,
     parent_part_id: &PartId,
+    order_revision: Option<&Revision>,
     bom_id: Option<&str>,
     qty_ordered: Decimal,
     start_date: NaiveDate,
@@ -368,34 +422,19 @@ fn hydrate_wo_pick_components(
             .collect());
     }
 
-    let bom_opt: Option<BomRecord> = db.with_reader(|conn| {
-        if let Some(bid) = bom_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(found) = MasterStore::get::<BomRecord>(conn, bid)?
-            && found.data.company == *company
-        {
-            return Ok(Some(found.data));
-        }
-        let page = MasterStore::list::<BomRecord>(
-            conn,
-            &ListQuery {
-                company: Some(company.as_str().to_string()),
-                include_archived: false,
-                limit: Some(500),
-                ..Default::default()
-            },
-        )?;
-        let matching: Vec<BomRecord> = page
-            .items
-            .into_iter()
-            .map(|s| s.data)
-            .filter(|b| b.parent_item_id == *parent_part_id)
-            .collect();
-        Ok(matching
-            .iter()
-            .find(|b| b.plant_id == *plant_id)
-            .cloned()
-            .or_else(|| matching.into_iter().next()))
-    })?;
+    let preferred_revision = items_by_id
+        .get(parent_part_id)
+        .and_then(|item| item.revision.as_ref())
+        .or(order_revision);
+    let bom_opt = load_effective_bom_for_pick_list(
+        db,
+        company,
+        plant_id,
+        parent_part_id,
+        preferred_revision,
+        bom_id,
+        start_date,
+    )?;
 
     let Some(bom) = bom_opt else {
         return Ok(Vec::new());
@@ -424,22 +463,15 @@ fn hydrate_wo_pick_components(
     };
     let mut components = Vec::new();
     for line in &bom.lines {
-        if line.is_by_product || line.qty_per <= Decimal::ZERO {
-            continue;
-        }
-        if let Some(from) = line.effective_from
-            && start_date < from
-        {
-            continue;
-        }
-        if let Some(to) = line.effective_to
-            && start_date > to
-        {
+        if !is_bom_line_effective(line, start_date) {
             continue;
         }
         let scrap_factor =
             Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
         let qty_req = ((line.qty_per / base_qty) * qty_ordered * scrap_factor).round_dp(4);
+        if qty_req <= Decimal::ZERO {
+            continue;
+        }
         let qty_issued = issued_by_part
             .get(&line.component_item_id)
             .copied()
@@ -567,6 +599,7 @@ fn render_hydrated_work_order_pick_list_pdf(
         wo_trimmed,
         &plant_id,
         &part_id,
+        Some(&revision),
         bom_id.as_deref(),
         qty_ordered,
         start_date,
@@ -624,52 +657,34 @@ fn render_hydrated_work_order_pick_list_pdf(
         })
         .unwrap_or_default();
 
-    let component_op_seqs: BTreeMap<PartId, u32> = db
-        .with_reader(|conn| {
-            let bom_opt =
-                if let Some(bid) = bom_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    MasterStore::get::<BomRecord>(conn, bid)?
-                        .filter(|s| s.data.company == *company)
-                        .map(|s| s.data)
-                } else {
-                    None
-                }
-                .or_else(|| {
-                    MasterStore::list::<BomRecord>(
-                        conn,
-                        &ListQuery {
-                            company: Some(company.as_str().to_string()),
-                            include_archived: false,
-                            limit: Some(500),
-                            ..Default::default()
-                        },
-                    )
-                    .ok()
-                    .and_then(|page| {
-                        let matching: Vec<BomRecord> = page
-                            .items
-                            .into_iter()
-                            .map(|s| s.data)
-                            .filter(|b| b.parent_item_id == part_id)
-                            .collect();
-                        matching
-                            .iter()
-                            .find(|b| b.plant_id == plant_id)
-                            .cloned()
-                            .or_else(|| matching.into_iter().next())
-                    })
-                });
-            let mut map = BTreeMap::new();
-            if let Some(bom) = bom_opt {
-                for line in bom.lines {
-                    if let Some(seq) = line.operation_seq {
-                        map.entry(line.component_item_id).or_insert(seq);
-                    }
-                }
+    let preferred_rev = parent_item
+        .as_ref()
+        .and_then(|i| i.revision.as_ref())
+        .or(Some(&revision));
+    let component_op_seqs: BTreeMap<PartId, u32> = load_effective_bom_for_pick_list(
+        db,
+        company,
+        &plant_id,
+        &part_id,
+        preferred_rev,
+        bom_id.as_deref(),
+        start_date,
+    )
+    .ok()
+    .flatten()
+    .map(|bom| {
+        let mut map = BTreeMap::new();
+        for line in &bom.lines {
+            if !is_bom_line_effective(line, start_date) {
+                continue;
             }
-            Ok(map)
-        })
-        .unwrap_or_default();
+            if let Some(seq) = line.operation_seq {
+                map.entry(line.component_item_id.clone()).or_insert(seq);
+            }
+        }
+        map
+    })
+    .unwrap_or_default();
 
     let mut plant_bins: Vec<WarehouseBinRecord> = db
         .with_reader(|conn| {
@@ -1188,4 +1203,169 @@ pub fn render_pick_list(
         bytes,
         &format!("pick-list-{}", req.work_order_id.trim()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_master::{BomLineRecord, ItemKind};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn line(part: &str, qty: i64) -> BomLineRecord {
+        BomLineRecord {
+            component_item_id: PartId::new(part),
+            qty_per: Decimal::from(qty),
+            unit: Unit::Ea,
+            component_scrap_pct: Decimal::ZERO,
+            is_phantom: false,
+            operation_seq: Some(10),
+            is_optional: false,
+            effective_from: None,
+            effective_to: None,
+            alt_group: None,
+            usage_probability_pct: None,
+            is_co_product: false,
+            is_by_product: false,
+        }
+    }
+
+    #[test]
+    fn pick_list_hydrates_plant_revision_and_effective_bom_lines() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let p200 = PlantId::new("P200");
+        let parent = PartId::new("ASM-PICK");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: parent.clone(),
+                    company: co.clone(),
+                    sku: "ASM-PICK".into(),
+                    name: "Pick Assembly".into(),
+                    description: String::new(),
+                    kind: ItemKind::Manufactured,
+                    base_unit: Unit::Ea,
+                    uom_conversions: Vec::new(),
+                    standard_unit_cost_6dp: Decimal::from(50),
+                    default_sell_price: Decimal::from(100),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: BTreeMap::new(),
+                    revision: Some(Revision::new("B")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: None,
+                },
+            )?;
+
+            let mut expired_line = line("COMP-EXPIRED", 1);
+            expired_line.effective_to = Some(d(2026, 12, 10));
+            let mut optional_line = line("COMP-OPT", 1);
+            optional_line.is_optional = true;
+            let mut by_product_line = line("COMP-BYP", 1);
+            by_product_line.is_by_product = true;
+
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-PICK-P100-A".into(),
+                    company: co.clone(),
+                    plant_id: p100.clone(),
+                    parent_item_id: parent.clone(),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 1, 1)),
+                    valid_to: Some(d(2026, 12, 10)),
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("COMP-OLD", 4)],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-PICK-P100-B".into(),
+                    company: co.clone(),
+                    plant_id: p100.clone(),
+                    parent_item_id: parent.clone(),
+                    revision: Revision::new("B"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 12, 11)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![
+                        line("COMP-ACTIVE", 2),
+                        expired_line,
+                        optional_line,
+                        by_product_line,
+                    ],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-PICK-P200-A".into(),
+                    company: co.clone(),
+                    plant_id: p200.clone(),
+                    parent_item_id: parent.clone(),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 1, 1)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("COMP-P200", 3)],
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed pick list BOMs");
+
+        let p100_comps = hydrate_wo_pick_components(
+            &db,
+            &co,
+            "WO-PICK-1",
+            &p100,
+            &parent,
+            Some(&Revision::new("A")),
+            None,
+            Decimal::from(5),
+            d(2026, 12, 14),
+            &[],
+        )
+        .expect("hydrate P100 pick components");
+        assert_eq!(p100_comps.len(), 1);
+        assert_eq!(p100_comps[0].part_id, PartId::new("COMP-ACTIVE"));
+        assert_eq!(p100_comps[0].qty_required, Decimal::from(10));
+
+        let p200_comps = hydrate_wo_pick_components(
+            &db,
+            &co,
+            "WO-PICK-2",
+            &p200,
+            &parent,
+            Some(&Revision::new("A")),
+            None,
+            Decimal::from(2),
+            d(2026, 12, 14),
+            &[],
+        )
+        .expect("hydrate P200 pick components");
+        assert_eq!(p200_comps.len(), 1);
+        assert_eq!(p200_comps[0].part_id, PartId::new("COMP-P200"));
+        assert_eq!(p200_comps[0].qty_required, Decimal::from(6));
+    }
 }

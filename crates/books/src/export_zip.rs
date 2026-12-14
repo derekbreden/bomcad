@@ -1322,11 +1322,14 @@ fn build_gl_enrichment(
         }
     }
 
-    // 3. Receipts inbox (approved receipts carry extracted.vendor + linked_journal_id).
+    // 3. Receipts inbox (approved receipts prefer approved_vendor over extracted.vendor).
     if let Ok(rcpts) = list_receipts(ws) {
         for r in rcpts {
             if let Some(je_id) = r.linked_journal_id
-                && let Some(vendor) = r.extracted.vendor
+                && let Some(vendor) = r
+                    .approved_vendor
+                    .filter(|v| !v.trim().is_empty())
+                    .or(r.extracted.vendor)
                 && !vendor.trim().is_empty()
             {
                 enrich.payee_by_je.entry(je_id).or_insert(vendor);
@@ -2303,26 +2306,46 @@ fn build_fixed_assets_csv(
         for row in &sched.rows {
             let extra = asset_by_id.get(&row.asset_id);
             let sec179 = extra.map(|a| a.section_179_election).unwrap_or(Decimal::ZERO);
-            let disp_ref = extra.and_then(|a| {
-                a.disposal.as_ref().or_else(|| {
-                    a.partial_disposals
-                        .iter()
-                        .rfind(|p| p.disposal_date.year() == to.year())
-                })
+            let mut year_disposals: Vec<&crate::assets_loans::AssetDisposalRecord> = Vec::new();
+            if let Some(a) = extra {
+                for pd in &a.partial_disposals {
+                    if pd.disposal_date.year() == to.year() {
+                        year_disposals.push(pd);
+                    }
+                }
+                if let Some(ref d) = a.disposal
+                    && d.disposal_date.year() == to.year()
+                {
+                    year_disposals.push(d);
+                }
+            }
+            year_disposals.sort_by(|a, b| {
+                a.disposal_date
+                    .cmp(&b.disposal_date)
+                    .then_with(|| a.disposal_id.cmp(&b.disposal_id))
             });
-            let disp_date = disp_ref
+            let disp_date = year_disposals
+                .iter()
                 .map(|d| d.disposal_date.to_string())
-                .unwrap_or_default();
-            let gain_loss = disp_ref.map(|d| d.total_gain_loss).unwrap_or(Decimal::ZERO);
-            let form_part = disp_ref
-                .map(|d| d.form_4797_part.as_str())
-                .unwrap_or("");
-            let sec1231 = disp_ref
+                .collect::<Vec<_>>()
+                .join("; ");
+            let gain_loss: Decimal = year_disposals.iter().map(|d| d.total_gain_loss).sum();
+            let mut seen_parts: Vec<&str> = Vec::new();
+            for d in &year_disposals {
+                let p = d.form_4797_part.trim();
+                if !p.is_empty() && !seen_parts.contains(&p) {
+                    seen_parts.push(p);
+                }
+            }
+            let form_part = seen_parts.join("; ");
+            let sec1231: Decimal = year_disposals
+                .iter()
                 .map(|d| d.section_1231_gain_loss)
-                .unwrap_or(Decimal::ZERO);
-            let sec1245 = disp_ref
+                .sum();
+            let sec1245: Decimal = year_disposals
+                .iter()
                 .map(|d| d.section_1245_recapture)
-                .unwrap_or(Decimal::ZERO);
+                .sum();
 
             wtr.write_record([
                 &row.asset_id,
@@ -2337,7 +2360,7 @@ fn build_fixed_assets_csv(
                 &fmt_money_2(row.adjusted_tax_basis),
                 &disp_date,
                 &fmt_money_2(gain_loss),
-                form_part,
+                form_part.as_str(),
                 &fmt_money_2(sec1231),
                 &fmt_money_2(sec1245),
             ])
@@ -6022,5 +6045,281 @@ mod tests {
             sf_csv.contains("Part I,5c,Schedule F Line 5c,CCC loans forfeited — Taxable amount,0.00,0.00,"),
             "{sf_csv}"
         );
+    }
+
+    #[test]
+    fn fixed_assets_csv_filters_disposals_by_tax_year_and_aggregates_all_partial_culls() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_master::{BusinessProfile, MasterStore};
+        use bomcad_platform_db::TenantDb;
+
+        use crate::assets_loans::{
+            DepreciationMethod, DisposeFixedAssetV2Request, LivestockClass,
+            PostDepreciationRunV2Request, RegisterFixedAssetV2Request, dispose_fixed_asset_v2,
+            post_depreciation_run_v2, register_fixed_asset_v2,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FAZIP");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-FAZIP".into(),
+                date: nd(2023, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("150000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("150000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "TRACTOR-2023".into(),
+                name: "Row-Crop Tractor".into(),
+                category: "machinery".into(),
+                in_service_date: nd(2023, 1, 15),
+                cost_basis: dec("40000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CORN".into()),
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "Tractor disposed in 2026".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "HERD-2023".into(),
+                name: "Angus Breeding Herd".into(),
+                category: "livestock".into(),
+                in_service_date: nd(2023, 1, 15),
+                cost_basis: dec("25000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs5,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: Some(10),
+                livestock_class: LivestockClass::PurchasedBreeding,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CATTLE".into()),
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "10-head herd".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        for yr in [2023, 2024, 2025] {
+            post_depreciation_run_v2(
+                &ws,
+                PostDepreciationRunV2Request {
+                    run_id: format!("DEP-{yr}"),
+                    tax_year: yr,
+                    posting_date: nd(yr, 12, 31),
+                    asset_ids: vec![],
+                    business_income_limit: None,
+                    tax_regime: None,
+                    sign_off: owner.clone(),
+                },
+            )
+            .unwrap();
+        }
+
+        // Two partial herd culls in 2025.
+        let cull1 = dispose_fixed_asset_v2(
+            &ws,
+            DisposeFixedAssetV2Request {
+                disposal_id: "CULL-2025-A".into(),
+                asset_id: "HERD-2023".into(),
+                disposal_date: nd(2025, 4, 10),
+                sale_proceeds: dec("6000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: true,
+                culled_head_count: Some(2),
+                auto_post_disposal_year_depreciation: false,
+                notes: "Spring cull".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let cull2 = dispose_fixed_asset_v2(
+            &ws,
+            DisposeFixedAssetV2Request {
+                disposal_id: "CULL-2025-B".into(),
+                asset_id: "HERD-2023".into(),
+                disposal_date: nd(2025, 10, 15),
+                sale_proceeds: dec("9500.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: true,
+                culled_head_count: Some(3),
+                auto_post_disposal_year_depreciation: false,
+                notes: "Fall cull".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // Full disposals in 2026 stay out of the 2025 schedule.
+        let tractor_disp_26 = dispose_fixed_asset_v2(
+            &ws,
+            DisposeFixedAssetV2Request {
+                disposal_id: "DISP-TRAC-26".into(),
+                asset_id: "TRACTOR-2023".into(),
+                disposal_date: nd(2026, 6, 15),
+                sale_proceeds: dec("35000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: false,
+                culled_head_count: None,
+                auto_post_disposal_year_depreciation: false,
+                notes: "Sold tractor in 2026".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let herd_disp_26 = dispose_fixed_asset_v2(
+            &ws,
+            DisposeFixedAssetV2Request {
+                disposal_id: "DISP-HERD-26".into(),
+                asset_id: "HERD-2023".into(),
+                disposal_date: nd(2026, 8, 20),
+                sale_proceeds: dec("14000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: true,
+                culled_head_count: None,
+                auto_post_disposal_year_depreciation: false,
+                notes: "Dispersed remaining herd in 2026".into(),
+                sign_off: owner,
+            },
+        )
+        .unwrap();
+
+        let parse_fa_rows = |csv_text: &str| -> BTreeMap<String, Vec<String>> {
+            let mut rdr = csv::Reader::from_reader(csv_text.as_bytes());
+            let mut out = BTreeMap::new();
+            for rec in rdr.records() {
+                let rec = rec.unwrap();
+                let vals: Vec<String> = rec.iter().map(ToOwned::to_owned).collect();
+                out.insert(vals[0].clone(), vals);
+            }
+            out
+        };
+
+        // 2025 ZIP: tractor shows no disposal; herd aggregates both 2025 partial culls only.
+        let zip25 =
+            build_accountant_zip_bytes(&ws, nd(2025, 1, 1), nd(2025, 12, 31), "ag_farm").unwrap();
+        let mut arc25 = ZipArchive::new(Cursor::new(zip25.zip_bytes.as_slice())).unwrap();
+        let fa25_csv =
+            String::from_utf8(read_zip_entry(&mut arc25, "08_fixed_assets_depreciation.csv"))
+                .unwrap();
+        let rows25 = parse_fa_rows(&fa25_csv);
+
+        let trac25 = rows25.get("TRACTOR-2023").expect("2025 tractor row");
+        assert_eq!(trac25[10], "");
+        assert_eq!(trac25[11], "0.00");
+        assert_eq!(trac25[12], "");
+        assert_eq!(trac25[13], "0.00");
+        assert_eq!(trac25[14], "0.00");
+
+        let herd25 = rows25.get("HERD-2023").expect("2025 herd row");
+        assert_eq!(herd25[10], "2025-04-10; 2025-10-15");
+        assert_eq!(
+            herd25[11],
+            fmt_money_2(cull1.total_gain_loss + cull2.total_gain_loss)
+        );
+        assert_eq!(
+            herd25[13],
+            fmt_money_2(cull1.section_1231_gain_loss + cull2.section_1231_gain_loss)
+        );
+        assert_eq!(
+            herd25[14],
+            fmt_money_2(cull1.section_1245_recapture + cull2.section_1245_recapture)
+        );
+
+        let sched25 = fixed_asset_schedule(&ws, 2025).unwrap();
+        assert_eq!(herd25[13], fmt_money_2(sched25.total_section_1231_gain_loss));
+        assert_eq!(herd25[14], fmt_money_2(sched25.total_section_1245_recapture));
+
+        // 2026 ZIP: both assets report only their 2026 disposals.
+        let zip26 =
+            build_accountant_zip_bytes(&ws, nd(2026, 1, 1), nd(2026, 12, 31), "ag_farm").unwrap();
+        let mut arc26 = ZipArchive::new(Cursor::new(zip26.zip_bytes.as_slice())).unwrap();
+        let fa26_csv =
+            String::from_utf8(read_zip_entry(&mut arc26, "08_fixed_assets_depreciation.csv"))
+                .unwrap();
+        let rows26 = parse_fa_rows(&fa26_csv);
+
+        let trac26 = rows26.get("TRACTOR-2023").expect("2026 tractor row");
+        assert_eq!(trac26[10], "2026-06-15");
+        assert_eq!(trac26[11], fmt_money_2(tractor_disp_26.total_gain_loss));
+        assert_eq!(
+            trac26[14],
+            fmt_money_2(tractor_disp_26.section_1245_recapture)
+        );
+
+        let herd26 = rows26.get("HERD-2023").expect("2026 herd row");
+        assert_eq!(herd26[10], "2026-08-20");
+        assert_eq!(herd26[11], fmt_money_2(herd_disp_26.total_gain_loss));
+        assert_eq!(herd26[13], fmt_money_2(herd_disp_26.section_1231_gain_loss));
+        assert_eq!(herd26[14], fmt_money_2(herd_disp_26.section_1245_recapture));
     }
 }

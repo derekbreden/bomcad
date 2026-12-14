@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_cad_bridge::service::{is_cad_model_filename, load_tenant_file_row};
+use bomcad_cad_bridge::service::is_cad_model_filename;
 use bomcad_erp_core::{CompanyCode, EventEnvelope, EventFilter, EventStore, Role};
 use bomcad_master::EcoRecord;
 use bomcad_platform_db::{
@@ -1144,6 +1144,7 @@ pub(crate) fn is_valid_eco_target_cad_file(row: &TenantFileRow, eco: &EcoRecord)
 pub(crate) fn validate_eco_after_file_id(
     db: &TenantDb,
     company: &CompanyCode,
+    eco_part_id: &str,
     eco_from_rev: &str,
     eco_to_rev: &str,
     before_file_id: Option<&str>,
@@ -1159,29 +1160,71 @@ pub(crate) fn validate_eco_after_file_id(
                 .into(),
         ));
     }
-    if let Ok(row) = load_tenant_file_row(db, company, af) {
-        if classify_vault_file_kind(&row) == VaultFileKind::DrawingPdf {
+    let Some(row) = db
+        .get_tenant_file(af)?
+        .filter(|r| r.company == *company)
+    else {
+        return Err(EcmServiceError::Validation(format!(
+            "after_file_id '{af}' was not found in the company vault; upload the proposed 3D CAD file first"
+        )));
+    };
+    match classify_vault_file_kind(&row) {
+        VaultFileKind::DrawingPdf => {
             return Err(EcmServiceError::Validation(format!(
                 "after_file_id ('{}') is for the proposed 3D CAD file, not a 2D drawing PDF; attach revised 2D drawing PDFs to the ECO via eco_id or revision '{}'",
                 row.filename,
                 eco_to_rev.trim()
             )));
         }
-        if !is_non_obsolete_file(&row) {
+        VaultFileKind::Other => {
             return Err(EcmServiceError::Validation(format!(
-                "after_file_id '{}' ('{}') is obsolete and cannot be used as the proposed target revision CAD file",
+                "after_file_id '{}' ('{}') must be a 3D CAD model file, not a generic attachment",
                 row.file_id, row.filename
             )));
         }
-        if is_released_from_rev_file(&row, eco_from_rev, eco_to_rev) {
+        VaultFileKind::CadModel => {}
+    }
+    if !is_non_obsolete_file(&row) {
+        return Err(EcmServiceError::Validation(format!(
+            "after_file_id '{}' ('{}') is obsolete and cannot be used as the proposed target revision CAD file",
+            row.file_id, row.filename
+        )));
+    }
+    if row.pdm_state.trim().eq_ignore_ascii_case("released") {
+        let to_rev = eco_to_rev.trim();
+        let file_rev = row.revision.as_deref().map(str::trim).unwrap_or("");
+        let matches_target_rev =
+            !to_rev.is_empty() && !file_rev.is_empty() && file_rev.eq_ignore_ascii_case(to_rev);
+        if !matches_target_rev || is_released_from_rev_file(&row, eco_from_rev, eco_to_rev) {
+            let rev_label = if file_rev.is_empty() {
+                "an unspecified revision".to_string()
+            } else {
+                format!("Rev {file_rev}")
+            };
             return Err(EcmServiceError::Validation(format!(
-                "after_file_id '{}' ('{}') is already released at Rev {}; upload a new proposed Rev {} 3D CAD file instead of reusing the released baseline file",
-                row.file_id,
-                row.filename,
-                eco_from_rev.trim(),
-                eco_to_rev.trim()
+                "after_file_id '{}' ('{}') is already released at {rev_label}; upload a new proposed Rev {to_rev} 3D CAD file instead of reusing an earlier released file",
+                row.file_id, row.filename
             )));
         }
+    }
+    if row
+        .linked_entity_kind
+        .as_deref()
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case("item"))
+        && let Some(linked_part) = row
+            .linked_entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && !linked_part.eq_ignore_ascii_case(eco_part_id.trim())
+    {
+        return Err(EcmServiceError::Validation(format!(
+            "after_file_id '{}' ('{}') is linked to part '{}' rather than ECO part '{}'",
+            row.file_id,
+            row.filename,
+            linked_part,
+            eco_part_id.trim()
+        )));
     }
     Ok(())
 }

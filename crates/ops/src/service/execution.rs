@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    EventFilter, EventStore, JournalEntry, LotId, PartId, Permission, Qty, StorageLocation, Unit,
+    EventFilter, EventStore, JournalEntry, LotId, PartId, Permission, PlantId, Qty, SerialNo,
+    StorageLocation, Unit, WbsId,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, build_tenant_ledger_policy, enforce_write,
@@ -12,7 +13,7 @@ use bomcad_ledger::inventory_service::{
 };
 use bomcad_ledger::{
     InventoryClass, LedgerService, MovementRequest, MovementType, RemnantService,
-    ReturnRemnantRequest, StockBucket,
+    ReturnRemnantRequest, StockBucket, StockKey, StockLedger,
 };
 use bomcad_master::{
     ItemRecord, MasterStore, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
@@ -193,6 +194,228 @@ pub struct ScrapRemakeBody {
     pub input: ScrapAndRemakeInput,
 }
 
+#[derive(Debug, Clone)]
+struct PlannedKitSlice {
+    bucket: StockBucket,
+    storage_location: StorageLocation,
+    lot_id: Option<LotId>,
+    serial_no: Option<SerialNo>,
+    qty_base: Decimal,
+}
+
+fn try_take_kit_slices_at_sloc(
+    remaining_avail: &mut BTreeMap<StockKey, Decimal>,
+    plant: &PlantId,
+    part_id: &PartId,
+    bucket: &StockBucket,
+    sloc: &StorageLocation,
+    lot_opt: Option<&LotId>,
+    qty_base: Decimal,
+) -> Option<Vec<PlannedKitSlice>> {
+    let mut matching_keys: Vec<StockKey> = remaining_avail
+        .iter()
+        .filter(|(k, v)| {
+            **v > Decimal::ZERO
+                && k.plant == *plant
+                && k.part_id == *part_id
+                && k.bucket == *bucket
+                && k.storage_location == *sloc
+                && lot_opt.is_none_or(|lot| k.lot_id.as_ref() == Some(lot))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    if matching_keys.is_empty() {
+        return None;
+    }
+
+    if lot_opt.is_none()
+        && let Some(unlotted_key) = matching_keys
+            .iter()
+            .find(|k| k.lot_id.is_none() && k.serial_no.is_none())
+            .cloned()
+        && remaining_avail
+            .get(&unlotted_key)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            >= qty_base
+    {
+        if let Some(bal) = remaining_avail.get_mut(&unlotted_key) {
+            *bal -= qty_base;
+        }
+        return Some(vec![PlannedKitSlice {
+            bucket: bucket.clone(),
+            storage_location: sloc.clone(),
+            lot_id: None,
+            serial_no: None,
+            qty_base,
+        }]);
+    }
+
+    matching_keys.sort();
+    let total_avail: Decimal = matching_keys
+        .iter()
+        .filter_map(|k| remaining_avail.get(k).copied())
+        .sum();
+    if total_avail < qty_base {
+        return None;
+    }
+
+    let mut slices = Vec::new();
+    let mut rem = qty_base;
+    for key in matching_keys {
+        if rem <= Decimal::ZERO {
+            break;
+        }
+        let avail = remaining_avail.get(&key).copied().unwrap_or(Decimal::ZERO);
+        let take = rem.min(avail);
+        if take <= Decimal::ZERO {
+            continue;
+        }
+        if let Some(bal) = remaining_avail.get_mut(&key) {
+            *bal -= take;
+        }
+        slices.push(PlannedKitSlice {
+            bucket: bucket.clone(),
+            storage_location: sloc.clone(),
+            lot_id: key.lot_id,
+            serial_no: key.serial_no,
+            qty_base: take,
+        });
+        rem -= take;
+    }
+    Some(slices)
+}
+
+fn best_stocked_sloc_for_part(
+    remaining_avail: &BTreeMap<StockKey, Decimal>,
+    plant: &PlantId,
+    part_id: &PartId,
+    bucket: &StockBucket,
+    lot_opt: Option<&LotId>,
+) -> Option<(StorageLocation, Decimal)> {
+    let mut by_sloc: BTreeMap<String, Decimal> = BTreeMap::new();
+    for (k, v) in remaining_avail {
+        if *v <= Decimal::ZERO
+            || k.plant != *plant
+            || k.part_id != *part_id
+            || k.bucket != *bucket
+            || lot_opt.is_some_and(|lot| k.lot_id.as_ref() != Some(lot))
+        {
+            continue;
+        }
+        let sloc = k.storage_location.as_str().trim();
+        if sloc.is_empty() {
+            continue;
+        }
+        *by_sloc.entry(sloc.to_string()).or_insert(Decimal::ZERO) += *v;
+    }
+    by_sloc
+        .into_iter()
+        .filter(|(_, qty)| *qty > Decimal::ZERO)
+        .max_by(|(a_sloc, a_qty), (b_sloc, b_qty)| a_qty.cmp(b_qty).then_with(|| b_sloc.cmp(a_sloc)))
+        .map(|(sloc, qty)| (StorageLocation::new(sloc), qty))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_kit_line_slices(
+    remaining_avail: &mut BTreeMap<StockKey, Decimal>,
+    plant: &PlantId,
+    wbs_id: Option<&WbsId>,
+    part_id: &PartId,
+    qty_base: Decimal,
+    lot_opt: Option<&LotId>,
+    requested_sloc: &StorageLocation,
+    allow_auto_sloc: bool,
+) -> OpsServiceResult<Vec<PlannedKitSlice>> {
+    let mut candidate_buckets = Vec::with_capacity(2);
+    if let Some(wbs) = wbs_id {
+        candidate_buckets.push(StockBucket::ProjectQStock(wbs.clone()));
+    }
+    candidate_buckets.push(StockBucket::Unrestricted);
+
+    for bucket in &candidate_buckets {
+        if let Some(slices) = try_take_kit_slices_at_sloc(
+            remaining_avail,
+            plant,
+            part_id,
+            bucket,
+            requested_sloc,
+            lot_opt,
+            qty_base,
+        ) {
+            return Ok(slices);
+        }
+        if allow_auto_sloc
+            && let Some((best_sloc, _)) =
+                best_stocked_sloc_for_part(remaining_avail, plant, part_id, bucket, lot_opt)
+            && best_sloc != *requested_sloc
+            && let Some(slices) = try_take_kit_slices_at_sloc(
+                remaining_avail,
+                plant,
+                part_id,
+                bucket,
+                &best_sloc,
+                lot_opt,
+                qty_base,
+            )
+        {
+            return Ok(slices);
+        }
+    }
+
+    let avail_at_requested: Decimal = candidate_buckets
+        .iter()
+        .map(|b| {
+            remaining_avail
+                .iter()
+                .filter(|(k, v)| {
+                    **v > Decimal::ZERO
+                        && k.plant == *plant
+                        && k.part_id == *part_id
+                        && k.bucket == *b
+                        && k.storage_location == *requested_sloc
+                        && lot_opt.is_none_or(|lot| k.lot_id.as_ref() == Some(lot))
+                })
+                .map(|(_, v)| *v)
+                .sum::<Decimal>()
+        })
+        .max()
+        .unwrap_or(Decimal::ZERO);
+
+    let best_in_plant = if allow_auto_sloc {
+        candidate_buckets
+            .iter()
+            .filter_map(|b| best_stocked_sloc_for_part(remaining_avail, plant, part_id, b, lot_opt))
+            .max_by(|(a_sloc, a_qty), (b_sloc, b_qty)| {
+                a_qty.cmp(b_qty).then_with(|| b_sloc.cmp(a_sloc))
+            })
+    } else {
+        None
+    };
+
+    let detail = match best_in_plant {
+        Some((sloc, qty)) if sloc != *requested_sloc => format!(
+            "available at {}/{}={} (highest stocked warehouse {}: {})",
+            plant.as_str(),
+            requested_sloc.as_str(),
+            avail_at_requested.normalize(),
+            sloc.as_str(),
+            qty.normalize(),
+        ),
+        _ => format!(
+            "available at {}/{}={}",
+            plant.as_str(),
+            requested_sloc.as_str(),
+            avail_at_requested.normalize(),
+        ),
+    };
+    Err(OpsServiceError::Validation(format!(
+        "insufficient available stock to kit '{}' (requested {}, {detail})",
+        part_id.as_str(),
+        qty_base.normalize(),
+    )))
+}
+
 pub fn kit_work_order(
     db: &TenantDb,
     caller: OpsCaller<'_>,
@@ -308,12 +531,61 @@ pub fn kit_work_order(
         return Err(OpsServiceError::Validation(msg));
     }
 
+    if ops.is_order_cancelled(&wo_id) {
+        return Err(OpsServiceError::Validation(format!(
+            "work order '{wo_id_str}' is cancelled and cannot be kitted"
+        )));
+    }
+    if !matches!(
+        order.status,
+        OpsWorkOrderStatus::Released
+            | OpsWorkOrderStatus::Kitted
+            | OpsWorkOrderStatus::InProgress
+    ) {
+        return Err(OpsServiceError::Validation(format!(
+            "work order '{wo_id_str}' cannot be kitted in status {:?}",
+            order.status
+        )));
+    }
+
+    let req_sloc_trimmed = req.storage_location.trim();
+    let allow_auto_sloc =
+        req_sloc_trimmed.is_empty() || req_sloc_trimmed.eq_ignore_ascii_case("MAIN");
+    let requested_sloc = if req_sloc_trimmed.is_empty() {
+        StorageLocation::new("MAIN")
+    } else {
+        StorageLocation::new(req_sloc_trimmed)
+    };
+
+    let ledger = StockLedger::project(db, &order.company)?;
+    let mut remaining_avail: BTreeMap<StockKey, Decimal> = ledger
+        .positions()
+        .filter(|pos| pos.key.plant == order.plant && pos.available() > Decimal::ZERO)
+        .map(|pos| (pos.key.clone(), pos.available()))
+        .collect();
+
+    let mut planned_movements: Vec<(usize, Unit, Vec<PlannedKitSlice>)> =
+        Vec::with_capacity(target_lines.len());
+    for (idx, (pid, qty, lot_opt, _uc_opt, unit)) in target_lines.iter().enumerate() {
+        let part_cfg = policy.part_config_for(&order.company, pid);
+        let qty_base = part_cfg.to_base_qty(Qty::new(*qty, *unit))?;
+        let slices = plan_kit_line_slices(
+            &mut remaining_avail,
+            &order.plant,
+            order.wbs_id.as_ref(),
+            pid,
+            qty_base.value,
+            lot_opt.as_ref(),
+            &requested_sloc,
+            allow_auto_sloc,
+        )?;
+        planned_movements.push((idx, part_cfg.base_unit, slices));
+    }
+
     let mut stock_event_ids = Vec::new();
     let mut ledger_jes = Vec::new();
     let mut kit_lines_for_ops = Vec::new();
     let mut kitted_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
-    let mut any_posted_via_ledger = false;
-    let mut all_posted_via_ledger = true;
 
     let res_parts: BTreeSet<PartId> = order
         .reservations
@@ -321,75 +593,64 @@ pub fn kit_work_order(
         .map(|r| r.part_id.clone())
         .collect();
 
-    for (pid, qty, lot_opt, uc_opt, unit) in &target_lines {
-        let bucket = match &order.wbs_id {
-            Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
-            None => StockBucket::Unrestricted,
-        };
-        let mut mvt = MovementRequest {
-            movement_type: MovementType::GoodsIssueToOrder,
-            company: order.company.clone(),
-            plant: order.plant.clone(),
-            storage_location: StorageLocation::new(&req.storage_location),
-            part_id: pid.clone(),
-            qty: Qty::new(*qty, *unit),
-            posting_date: issue_date,
-            occurred_at: None,
-            bucket,
-            dest_plant: None,
-            dest_storage_location: None,
-            dest_bucket: None,
-            unit_cost: *uc_opt,
-            currency: Some(order.currency),
-            fx_rate: None,
-            lot_id: lot_opt.clone(),
-            serial_no: None,
-            reference: format!("KIT-{wo_id_str}"),
-            order_id: Some(wo_id_str.to_string()),
-            planned_qty: None,
-            wbs_id: order.wbs_id.clone(),
-            cost_center: None,
-            partner_company: None,
-            source_plant: None,
-            source_storage_location: None,
-            consume_reservation: false,
-            reason: Some(format!("Kit issue to WO {wo_id_str}")),
-            git_commit: None,
-            correlation_id: None,
-            reverses_event_id: None,
-            service_fee_total: None,
-            dest_inventory_class: None,
-            target_layer_id: None,
-        };
-        let mvt_res = match LedgerService::post_movement(db, caller.actor, &policy, mvt.clone()) {
-            Ok(r) => Ok(r),
-            Err(_) if mvt.bucket != StockBucket::Unrestricted => {
-                mvt.bucket = StockBucket::Unrestricted;
-                LedgerService::post_movement(db, caller.actor, &policy, mvt)
-            }
-            Err(e) => Err(e),
-        };
+    for (idx, base_unit, slices) in planned_movements {
+        let (pid, qty, _lot_opt, uc_opt, unit) = &target_lines[idx];
+        let single_slice = slices.len() == 1;
+        let mut total_line_amt = Decimal::ZERO;
 
-        let mut posted_this_line = false;
-        let resolved_uc = match mvt_res {
-            Ok(r) => {
-                any_posted_via_ledger = true;
-                posted_this_line = true;
-                stock_event_ids.push(r.stock_event_id);
-                let total_amt = r.total_value.amount;
-                if let Some(je) = r.journal_entry {
-                    ledger_jes.push(je);
-                }
-                if *qty > Decimal::ZERO && total_amt > Decimal::ZERO {
-                    Some((total_amt / *qty).round_dp(6))
-                } else {
-                    *uc_opt
-                }
+        for slice in slices {
+            let mvt_qty = if single_slice {
+                Qty::new(*qty, *unit)
+            } else {
+                Qty::new(slice.qty_base, base_unit)
+            };
+            let mvt = MovementRequest {
+                movement_type: MovementType::GoodsIssueToOrder,
+                company: order.company.clone(),
+                plant: order.plant.clone(),
+                storage_location: slice.storage_location,
+                part_id: pid.clone(),
+                qty: mvt_qty,
+                posting_date: issue_date,
+                occurred_at: None,
+                bucket: slice.bucket,
+                dest_plant: None,
+                dest_storage_location: None,
+                dest_bucket: None,
+                unit_cost: *uc_opt,
+                currency: Some(order.currency),
+                fx_rate: None,
+                lot_id: slice.lot_id,
+                serial_no: slice.serial_no,
+                reference: format!("KIT-{wo_id_str}"),
+                order_id: Some(wo_id_str.to_string()),
+                planned_qty: None,
+                wbs_id: order.wbs_id.clone(),
+                cost_center: None,
+                partner_company: None,
+                source_plant: None,
+                source_storage_location: None,
+                consume_reservation: false,
+                reason: Some(format!("Kit issue to WO {wo_id_str}")),
+                git_commit: None,
+                correlation_id: None,
+                reverses_event_id: None,
+                service_fee_total: None,
+                dest_inventory_class: None,
+                target_layer_id: None,
+            };
+            let posted = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
+            stock_event_ids.push(posted.stock_event_id);
+            total_line_amt += posted.total_value.amount;
+            if let Some(je) = posted.journal_entry {
+                ledger_jes.push(je);
             }
-            Err(_) => {
-                all_posted_via_ledger = false;
-                *uc_opt
-            }
+        }
+
+        let resolved_uc = if *qty > Decimal::ZERO && total_line_amt > Decimal::ZERO {
+            Some((total_line_amt / *qty).round_dp(6))
+        } else {
+            *uc_opt
         };
 
         if res_parts.contains(pid) {
@@ -398,33 +659,15 @@ pub fn kit_work_order(
                 qty: *qty,
                 actual_unit_cost: resolved_uc,
             });
-            *kitted_by_part.entry(pid.clone()).or_insert(Decimal::ZERO) += *qty;
-        } else if posted_this_line {
-            *kitted_by_part.entry(pid.clone()).or_insert(Decimal::ZERO) += *qty;
         }
-    }
-
-    if !any_posted_via_ledger && kit_lines_for_ops.is_empty() {
-        return Err(OpsServiceError::Validation(format!(
-            "insufficient stock in StockLedger and no matching BOM reservation for kit lines on WO '{wo_id_str}'"
-        )));
+        *kitted_by_part.entry(pid.clone()).or_insert(Decimal::ZERO) += *qty;
     }
 
     let final_order = if !kit_lines_for_ops.is_empty() {
         let out = ops.issue_kit(db, caller.actor, &wo_id, issue_date, Some(kit_lines_for_ops))?;
-        if !all_posted_via_ledger {
-            append_journal_entries_to_db(
-                db,
-                &caller.actor.id,
-                "ops-kit",
-                Some(&out.order.plant),
-                &out.journal_entries,
-            )?;
-            ledger_jes.extend(out.journal_entries);
-        }
         sync_wo_to_master(db, &ops, &out.order);
         if !kitted_by_part.is_empty() {
-            let _ = db.with_writer_tx(|tx| {
+            db.with_writer_tx(|tx| {
                 if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
                     let mut changed = false;
                     for comp in &mut stored.data.components {
@@ -441,11 +684,11 @@ pub fn kit_work_order(
                         }
                     }
                     if changed {
-                        let _ = MasterStore::update(tx, &stored.data, stored.version);
+                        MasterStore::update(tx, &stored.data, stored.version)?;
                     }
                 }
                 Ok(())
-            });
+            })?;
         }
         out.order
     } else {
@@ -455,7 +698,7 @@ pub fn kit_work_order(
             .filter(|l| l.account.as_str() == "1310")
             .map(|l| l.debit)
             .sum();
-        let _ = db.with_writer_tx(|tx| {
+        db.with_writer_tx(|tx| {
             if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
                 stored.data.actual_material_cost += issued_val;
                 if matches!(
@@ -476,10 +719,10 @@ pub fn kit_work_order(
                         }
                     }
                 }
-                let _ = MasterStore::update(tx, &stored.data, stored.version);
+                MasterStore::update(tx, &stored.data, stored.version)?;
             }
             Ok(())
-        });
+        })?;
         order
     };
 
@@ -1286,4 +1529,282 @@ pub fn scrap_remake(
             "actor": caller.actor.id,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, Revision};
+    use bomcad_master::{
+        BusinessProfile, CompanyRecord, ItemKind, WorkOrderComponentRecord,
+    };
+    use chrono::NaiveDate;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn seed_company_and_wo(
+        db: &TenantDb,
+        co: &CompanyCode,
+        plant: &PlantId,
+        wo_id: &str,
+        components: Vec<WorkOrderComponentRecord>,
+    ) {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            if MasterStore::get::<CompanyRecord>(tx, co.as_str())?.is_none() {
+                MasterStore::create(
+                    tx,
+                    &CompanyRecord {
+                        company_code: co.clone(),
+                        legal_name: "Test Mfg".into(),
+                        business_profile: BusinessProfile::EnterpriseMfg,
+                        base_currency: Currency::USD,
+                        fiscal_year_start_month: 1,
+                        tax_id: String::new(),
+                        street: String::new(),
+                        city: String::new(),
+                        state: String::new(),
+                        postal_code: String::new(),
+                        country_iso2: "US".into(),
+                        phone: None,
+                        email: None,
+                        website: None,
+                        remit_to_note: None,
+                        logo_base64: None,
+                        show_barcode: false,
+                        multi_entity_group_id: None,
+                    },
+                )?;
+            }
+            for comp in &components {
+                if MasterStore::get::<ItemRecord>(tx, comp.part_id.as_str())?.is_none() {
+                    MasterStore::create(
+                        tx,
+                        &ItemRecord {
+                            id: comp.part_id.clone(),
+                            company: co.clone(),
+                            sku: comp.part_id.as_str().to_string(),
+                            name: comp.description.clone(),
+                            description: String::new(),
+                            kind: ItemKind::Purchased,
+                            base_unit: comp.unit,
+                            uom_conversions: Vec::new(),
+                            standard_unit_cost_6dp: Decimal::from(5),
+                            default_sell_price: Decimal::from(10),
+                            revenue_account: None,
+                            cogs_account: None,
+                            inventory_account: None,
+                            service_tax_category: None,
+                            cad_part_id: None,
+                            cad_file: None,
+                            cad_digest: None,
+                            min_remaining_shelf_life_days: None,
+                            total_shelf_life_days: None,
+                            valuation_method: None,
+                            plant_mrp: BTreeMap::new(),
+                            revision: Some(Revision::new("A")),
+                            material_status: None,
+                            purchasing_group: None,
+                            procurement_type: None,
+                        },
+                    )?;
+                }
+            }
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: wo_id.to_string(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    item_id: PartId::new("ASM-DRIVE"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(5),
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: d(2026, 12, 14),
+                    due_date: d(2026, 12, 23),
+                    status: MasterWorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".into(),
+                    is_rush: false,
+                    components,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed company and WO");
+    }
+
+    #[test]
+    fn kit_work_order_resolves_stocked_warehouse_when_main_is_empty() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+
+        seed_company_and_wo(
+            &db,
+            &co,
+            &p100,
+            "WO-KIT-AUTO",
+            vec![WorkOrderComponentRecord {
+                part_id: PartId::new("COMP-BOLT"),
+                description: "Bolt".into(),
+                qty_required: Decimal::from(10),
+                qty_issued: Decimal::ZERO,
+                unit: Unit::Ea,
+            }],
+        );
+
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("policy");
+        LedgerService::post_movement(
+            &db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                p100.clone(),
+                StorageLocation::new("WH-MKE"),
+                PartId::new("COMP-BOLT"),
+                Qty::new(Decimal::from(25), Unit::Ea),
+                Decimal::from(5),
+                d(2026, 12, 14),
+                "PO-SEED-1",
+            ),
+        )
+        .expect("seed WH-MKE");
+
+        let out = kit_work_order(
+            &db,
+            caller,
+            "WO-KIT-AUTO",
+            KitWorkOrderBody {
+                company: Some("US01".into()),
+                posting_date: Some("2026-12-14".into()),
+                storage_location: "MAIN".into(),
+                lines: Vec::new(),
+            },
+        )
+        .expect("kit should auto-resolve WH-MKE");
+
+        assert_eq!(out.data["stock_event_ids"].as_array().unwrap().len(), 1);
+        let ledger = StockLedger::project(&db, &co).expect("project ledger");
+        let wh_key = StockKey::new(
+            co,
+            p100,
+            StorageLocation::new("WH-MKE"),
+            PartId::new("COMP-BOLT"),
+            StockBucket::Unrestricted,
+            None,
+            None,
+        );
+        assert_eq!(ledger.position(&wh_key).unwrap().on_hand, Decimal::from(15));
+    }
+
+    #[test]
+    fn kit_work_order_fails_closed_without_partial_ledger_or_phantom_wip() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p200 = PlantId::new("P200");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+
+        seed_company_and_wo(
+            &db,
+            &co,
+            &p200,
+            "WO-KIT-SHORT",
+            vec![
+                WorkOrderComponentRecord {
+                    part_id: PartId::new("COMP-IN-STOCK"),
+                    description: "Available Part".into(),
+                    qty_required: Decimal::from(5),
+                    qty_issued: Decimal::ZERO,
+                    unit: Unit::Ea,
+                },
+                WorkOrderComponentRecord {
+                    part_id: PartId::new("COMP-MISSING"),
+                    description: "Short Part".into(),
+                    qty_required: Decimal::from(8),
+                    qty_issued: Decimal::ZERO,
+                    unit: Unit::Ea,
+                },
+            ],
+        );
+
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("policy");
+        LedgerService::post_movement(
+            &db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                p200.clone(),
+                StorageLocation::new("WH-STG"),
+                PartId::new("COMP-IN-STOCK"),
+                Qty::new(Decimal::from(20), Unit::Ea),
+                Decimal::from(4),
+                d(2026, 12, 14),
+                "PO-SEED-2",
+            ),
+        )
+        .expect("seed WH-STG");
+
+        let err = kit_work_order(
+            &db,
+            caller,
+            "WO-KIT-SHORT",
+            KitWorkOrderBody {
+                company: Some("US01".into()),
+                posting_date: Some("2026-12-14".into()),
+                storage_location: "MAIN".into(),
+                lines: Vec::new(),
+            },
+        )
+        .expect_err("short component must fail closed");
+        assert!(matches!(err, OpsServiceError::Validation(_)), "got {err:?}");
+
+        let ledger = StockLedger::project(&db, &co).expect("project ledger");
+        let wh_key = StockKey::new(
+            co.clone(),
+            p200,
+            StorageLocation::new("WH-STG"),
+            PartId::new("COMP-IN-STOCK"),
+            StockBucket::Unrestricted,
+            None,
+            None,
+        );
+        assert_eq!(
+            ledger.position(&wh_key).unwrap().on_hand,
+            Decimal::from(20),
+            "first line stock remains untouched when second line fails"
+        );
+
+        let ops = hydrate_ops_engine(&db, &co, "verify").expect("hydrate ops");
+        let wo = ops
+            .work_order(&WorkOrderId::new("WO-KIT-SHORT"))
+            .expect("wo in ops");
+        assert_eq!(wo.wip_material_cost, Decimal::ZERO);
+        assert!(wo.reservations.iter().all(|r| r.issued_qty == Decimal::ZERO));
+    }
 }

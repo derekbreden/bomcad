@@ -98,6 +98,8 @@ impl ActionSignOff {
             "planner" => Role::Planner,
             "warehouse" => Role::WarehouseOperator,
             "shop_floor" => Role::ShopFloorOperator,
+            "engineer" => Role::Engineer,
+            "quality_inspector" | "quality" => Role::QualityInspector,
             "auditor" => Role::Auditor,
             "agent" => {
                 return Err(ErpError::Unauthorized {

@@ -706,6 +706,7 @@ pub fn signoff_eco(
         )?,
     );
 
+    let previous_status = eco.status.clone();
     if decision == "rejected" {
         eco.status = "rejected".to_string();
         eco.rejected_reason =
@@ -725,7 +726,7 @@ pub fn signoff_eco(
         db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
     }
 
-    let ev = EventEnvelope::new(
+    let mut events = vec![EventEnvelope::new(
         company.clone(),
         None,
         &caller.actor.id,
@@ -741,8 +742,27 @@ pub fn signoff_eco(
             "auto_approved": auto_approved,
             "single_owner_override": override_used,
         }),
-    );
-    db.append(&[ev])?;
+    )];
+    if auto_approved {
+        events.push(EventEnvelope::new(
+            company.clone(),
+            None,
+            &caller.actor.id,
+            ECM_WRITER_ID,
+            "eco",
+            eco_id,
+            "eco.approved",
+            json!({
+                "eco_id": eco_id,
+                "approved_by": caller.user_id,
+                "stage_id": signoff.stage_id,
+                "previous_status": previous_status,
+                "auto_approved": true,
+                "single_owner_override": override_used,
+            }),
+        ));
+    }
+    db.append(&events)?;
 
     let notify = json!({
         "kind": "eco.signoff_recorded",
@@ -768,4 +788,270 @@ pub fn signoff_eco(
         }),
         notify,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use bomcad_cad_bridge::service::CadHostRoots;
+    use bomcad_erp_core::{Actor, CompanyCode, EventFilter, EventStore};
+    use bomcad_platform_db::{TenantDb, TenantFileRow};
+
+    use super::*;
+    use crate::service::ecos::{
+        CreateEcoRequest, PatchEcoChecklistItemRequest, create_eco, patch_checklist_item,
+    };
+    use crate::service::governance::EcoWorkflowChecklistTemplate;
+    use crate::service::implement::{ImplementEcoRequest, implement_eco};
+    use crate::service::workflows::{UpsertEcoWorkflowRequest, create_workflow};
+
+    fn test_roots() -> CadHostRoots {
+        CadHostRoots {
+            tenant_dir: PathBuf::from("/tmp/bomcad-ecm-lifecycle-test"),
+            tenants_dir: PathBuf::from("/tmp/bomcad-ecm-lifecycle-test"),
+            workspace_root: None,
+        }
+    }
+
+    fn make_caller<'a>(
+        actor: &'a Actor,
+        roots: &'a CadHostRoots,
+        names: &'a BTreeMap<String, String>,
+        resolver: &'a dyn Fn(&str) -> Option<(String, String)>,
+    ) -> EcmCaller<'a> {
+        EcmCaller {
+            tenant: "test-co",
+            user_id: actor.id.as_str(),
+            display_name: actor.display_name.as_str(),
+            actor,
+            is_agent: false,
+            is_local_owner: false,
+            active_member_count: 2,
+            host_roots: roots,
+            resolve_user: resolver,
+            member_names: names,
+        }
+    }
+
+    #[test]
+    fn checklist_audit_signoff_auto_approval_and_released_file_part_linking() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let company = CompanyCode::new("US01");
+
+        let eng_actor = Actor {
+            id: "eng-1".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let qa_actor = Actor {
+            id: "qa-1".into(),
+            display_name: "Quinn Quality".into(),
+            roles: vec![Role::QualityInspector, Role::Admin],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let eng = make_caller(&eng_actor, &roots, &names, &resolver);
+        let qa = make_caller(&qa_actor, &roots, &names, &resolver);
+
+        create_workflow(
+            &db,
+            &qa,
+            UpsertEcoWorkflowRequest {
+                company: Some("US01".into()),
+                workflow_id: Some("WF-QA-1".into()),
+                name: "Single QA Signoff".into(),
+                lane: "standard_ccb".into(),
+                mode: None,
+                sla_hours: Some(24),
+                stages: vec![EcoWorkflowStage {
+                    stage_id: "stg-qa".into(),
+                    name: "Quality Approval".into(),
+                    order: 1,
+                    mode: "sequential".into(),
+                    roles: vec!["quality_inspector".into()],
+                    min_approvals: 1,
+                    sla_hours: Some(24),
+                    escalation_role: None,
+                    escalation_user_id: None,
+                }],
+                required_checklist: vec![EcoWorkflowChecklistTemplate {
+                    label: "Drawing redlines verified".into(),
+                    required: true,
+                    linked_rule_id: None,
+                }],
+                required_artifacts: Vec::new(),
+                block_self_approval: true,
+                is_default: false,
+            },
+        )
+        .expect("create workflow");
+
+        // Stage Rev B 3D mesh (unlinked) and Rev B 2D drawing PDF (linked to the ECO).
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-CAD-B".into(),
+            company: company.clone(),
+            filename: "BRK-100_RevB.mesh".into(),
+            mime_type: "application/json".into(),
+            sha256: "sha-cad-b".into(),
+            size_bytes: 512,
+            storage_rel_path: "files/FILE-CAD-B".into(),
+            linked_entity_kind: None,
+            linked_entity_id: None,
+            uploaded_by: "eng-1".into(),
+            created_at: "2026-06-01T00:00:00Z".into(),
+            doc_number: Some("CAD-BRK-100".into()),
+            revision: Some("B".into()),
+            pdm_state: "in_work".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: Some("ECO-LINK-1".into()),
+        })
+        .expect("insert Rev B CAD");
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-DWG-B".into(),
+            company: company.clone(),
+            filename: "BRK-100_RevB.pdf".into(),
+            mime_type: "application/pdf".into(),
+            sha256: "sha-dwg-b".into(),
+            size_bytes: 256,
+            storage_rel_path: "files/FILE-DWG-B".into(),
+            linked_entity_kind: Some("eco".into()),
+            linked_entity_id: Some("ECO-LINK-1".into()),
+            uploaded_by: "eng-1".into(),
+            created_at: "2026-06-01T00:01:00Z".into(),
+            doc_number: Some("DWG-BRK-100".into()),
+            revision: Some("B".into()),
+            pdm_state: "in_work".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: Some("ECO-LINK-1".into()),
+        })
+        .expect("insert Rev B PDF");
+
+        let create_req: CreateEcoRequest = serde_json::from_value(json!({
+            "company": "US01",
+            "eco_id": "ECO-LINK-1",
+            "part_id": "BRK-100",
+            "from_rev": "A",
+            "to_rev": "B",
+            "title": "Reinforce mounting flange",
+            "workflow_id": "WF-QA-1",
+            "after_file_id": "FILE-CAD-B"
+        }))
+        .expect("create eco req");
+        create_eco(&db, &eng, create_req).expect("create eco");
+
+        let sub = submit_eco(
+            &db,
+            &eng,
+            "ECO-LINK-1",
+            SubmitEcoRequest {
+                company: Some("US01".into()),
+                workflow_id: None,
+                note: None,
+            },
+        )
+        .expect("submit eco");
+        let item_id = sub.data["checklist"][0]["id"]
+            .as_str()
+            .expect("checklist item id")
+            .to_string();
+
+        patch_checklist_item(
+            &db,
+            &eng,
+            "ECO-LINK-1",
+            &item_id,
+            PatchEcoChecklistItemRequest {
+                company: Some("US01".into()),
+                completed: true,
+                label: None,
+                required: None,
+                note: Some("Checked flange thickness callout".into()),
+            },
+        )
+        .expect("complete checklist item");
+
+        let signed = signoff_eco(
+            &db,
+            &qa,
+            "ECO-LINK-1",
+            EcoSignoffRequest {
+                company: Some("US01".into()),
+                stage_id: "stg-qa".into(),
+                stage_name: None,
+                role: Some("quality_inspector".into()),
+                decision: "approved".into(),
+                comment: Some("Looks good".into()),
+                single_owner_override: false,
+            },
+        )
+        .expect("signoff eco");
+        assert_eq!(signed.data["auto_approved"], true);
+        assert_eq!(signed.data["eco"]["status"], "approved");
+
+        let eco_events = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("eco".into()),
+                aggregate_id: Some("ECO-LINK-1".into()),
+                ..Default::default()
+            })
+            .expect("query eco events");
+
+        let chk_ev = eco_events
+            .iter()
+            .find(|e| e.event_type == "eco.checklist_item_updated")
+            .expect("checklist update audit event emitted");
+        assert_eq!(chk_ev.payload["item_id"], item_id);
+        assert_eq!(chk_ev.payload["label"], "Drawing redlines verified");
+        assert_eq!(chk_ev.payload["completed"], true);
+        assert_eq!(chk_ev.payload["completed_by"], "eng-1");
+        assert_eq!(chk_ev.payload["note"], "Checked flange thickness callout");
+
+        let appr_ev = eco_events
+            .iter()
+            .find(|e| e.event_type == "eco.approved")
+            .expect("explicit eco.approved audit event emitted");
+        assert_eq!(appr_ev.payload["approved_by"], "qa-1");
+        assert_eq!(appr_ev.payload["stage_id"], "stg-qa");
+        assert_eq!(appr_ev.payload["previous_status"], "in_review");
+
+        implement_eco(
+            &db,
+            &qa,
+            "ECO-LINK-1",
+            ImplementEcoRequest {
+                company: Some("US01".into()),
+                ..Default::default()
+            },
+        )
+        .expect("implement eco");
+
+        for fid in ["FILE-CAD-B", "FILE-DWG-B"] {
+            let row = db
+                .get_tenant_file(fid)
+                .expect("get file")
+                .expect("file exists");
+            assert_eq!(row.pdm_state, "released", "fid={fid}");
+            assert_eq!(row.revision.as_deref(), Some("B"), "fid={fid}");
+            assert_eq!(row.linked_entity_kind.as_deref(), Some("item"), "fid={fid}");
+            assert_eq!(row.linked_entity_id.as_deref(), Some("BRK-100"), "fid={fid}");
+        }
+        let part_files = db
+            .list_files_for_entity(&company, Some("item"), "BRK-100")
+            .expect("part-scoped vault query");
+        assert_eq!(part_files.len(), 2);
+    }
 }

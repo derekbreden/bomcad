@@ -167,6 +167,8 @@ pub struct PatchEcoChecklistItemRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub required: Option<bool>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +297,7 @@ pub fn create_eco(
     validate_eco_after_file_id(
         db,
         &company,
+        part_id,
         req.from_rev.trim(),
         req.to_rev.trim(),
         req.before_file_id.as_deref(),
@@ -820,7 +823,8 @@ pub fn patch_eco(
     if let Some(ref af) = req.after_file_id {
         eco.after_file_id = (!af.trim().is_empty()).then(|| af.trim().to_string());
     }
-    if (req.after_file_id.is_some()
+    if (req.part_id.is_some()
+        || req.after_file_id.is_some()
         || req.before_file_id.is_some()
         || req.from_rev.is_some()
         || req.to_rev.is_some())
@@ -829,6 +833,7 @@ pub fn patch_eco(
         validate_eco_after_file_id(
             db,
             &company,
+            eco.part_id.as_str(),
             eco.from_rev.as_str(),
             eco.to_rev.as_str(),
             eco.before_file_id.as_deref(),
@@ -982,6 +987,30 @@ pub fn patch_checklist_item(
 
     db.upsert_eco_checklist_item(&item)?;
 
+    let note_opt = req
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut audit_events = vec![EventEnvelope::new(
+        company.clone(),
+        None,
+        &caller.actor.id,
+        ECM_WRITER_ID,
+        "eco",
+        &eco.eco_id,
+        "eco.checklist_item_updated",
+        json!({
+            "eco_id": eco.eco_id,
+            "item_id": item.id,
+            "label": item.label,
+            "completed": item.completed,
+            "completed_by": item.completed_by,
+            "note": note_opt,
+        }),
+    )];
+
     let mut auto_approved = false;
     if eco.status.eq_ignore_ascii_case("in_review") {
         let workflow = resolve_active_workflow_for_eco(db, &company, &eco, true)?;
@@ -1006,11 +1035,30 @@ pub fn patch_checklist_item(
             )?,
         );
         if progress.ready_to_approve && fit_gate_failures.is_empty() {
+            let previous_status = eco.status.clone();
             eco.status = "approved".to_string();
             auto_approved = true;
             db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
+            audit_events.push(EventEnvelope::new(
+                company.clone(),
+                None,
+                &caller.actor.id,
+                ECM_WRITER_ID,
+                "eco",
+                &eco.eco_id,
+                "eco.approved",
+                json!({
+                    "eco_id": eco.eco_id,
+                    "approved_by": caller.user_id,
+                    "stage_id": Value::Null,
+                    "previous_status": previous_status,
+                    "auto_approved": true,
+                    "checklist_item_id": item.id,
+                }),
+            ));
         }
     }
+    db.append(&audit_events)?;
 
     Ok(EcmOutcome::ok(json!({
         "item": serialize_eco_checklist_item(caller, &item),

@@ -158,6 +158,16 @@ pub struct ReceiptRecord {
     pub linked_journal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_statement_line_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_vendor: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub approved_total: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_splits: Option<Vec<ReceiptSplitLine>>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "ocrRawText")]
     pub ocr_raw_text: Option<String>,
 }
@@ -351,6 +361,9 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
         status: "needs_review".to_string(),
         linked_journal_id: None,
         linked_statement_line_id: None,
+        approved_vendor: None,
+        approved_total: None,
+        approved_splits: None,
         ocr_raw_text: truncate_ocr_raw_text(&text_for_ocr),
     };
     let ev = EventEnvelope::new(
@@ -370,13 +383,26 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
 fn build_receipt_split_dimensions(
     job_or_wbs: Option<&str>,
     is_ag_farm: bool,
+    vendor: &str,
 ) -> Option<DimensionTags> {
-    let tag = job_or_wbs.map(str::trim).filter(|s| !s.is_empty())?;
-    let mut dims = DimensionTags::new().with_job_id(tag);
-    if is_ag_farm {
-        dims = dims.with_enterprise(tag);
+    let mut dims = DimensionTags::new();
+    if let Some(tag) = job_or_wbs.map(str::trim).filter(|s| !s.is_empty()) {
+        dims = dims.with_job_id(tag);
+        if is_ag_farm {
+            dims = dims.with_enterprise(tag);
+        }
     }
-    Some(dims)
+    let trimmed_vendor = vendor.trim();
+    if !trimmed_vendor.is_empty() {
+        dims = dims
+            .with_custom("vendor_name", trimmed_vendor)
+            .with_custom("payee", trimmed_vendor);
+    }
+    if dims.is_empty() {
+        None
+    } else {
+        Some(dims)
+    }
 }
 
 /// Approves a reviewed receipt: either attaches to an existing journal/bill (zero extra expense)
@@ -400,16 +426,32 @@ pub fn approve_receipt(
             status: rec.status,
             duplicate_expense_prevented: true,
             journal_entry_id: rec.linked_journal_id,
-            split_count: req.splits.len(),
+            split_count: rec
+                .approved_splits
+                .as_ref()
+                .map(|s| s.len())
+                .unwrap_or(req.splits.len()),
         });
     }
 
-    let (journal_id, split_count, staged) = if let Some(ref existing_je) = req.attach_only_to_journal_id {
+    let (
+        journal_id,
+        split_count,
+        staged,
+        approved_vendor,
+        approved_total,
+        approved_splits,
+    ) = if let Some(ref existing_je) = req.attach_only_to_journal_id {
         let id = existing_je.trim();
         if crate::accounts::find_existing_journal(ws, id)?.is_none() {
             return Err(ErpError::NotFound(format!("journal '{id}' not found")));
         }
-        (id.to_owned(), 0, None)
+        let approved_vendor = if req.vendor.trim().is_empty() {
+            None
+        } else {
+            Some(req.vendor.trim().to_string())
+        };
+        (id.to_owned(), 0, None, approved_vendor, None, None)
     } else {
         if req.splits.is_empty() {
             return Err(ErpError::Validation(
@@ -434,6 +476,7 @@ pub fn approve_receipt(
             rec.extracted
                 .vendor
                 .clone()
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Vendor".to_string())
         } else {
             req.vendor.trim().to_string()
@@ -463,6 +506,15 @@ pub fn approve_receipt(
                 "receipt net total across split lines must be positive".into(),
             ));
         }
+        let normalized_splits: Vec<ReceiptSplitLine> = validated_splits
+            .iter()
+            .map(|(cat, amt, wbs_opt, memo)| ReceiptSplitLine {
+                category_account: cat.code.as_str().to_string(),
+                amount: *amt,
+                job_or_wbs: wbs_opt.clone(),
+                memo: memo.clone(),
+            })
+            .collect();
 
         let is_ag_farm = crate::reports::is_ag_farm_workspace(ws, &catalog);
 
@@ -475,7 +527,8 @@ pub fn approve_receipt(
             let bill_lines: Vec<BillLineInput> = validated_splits
                 .iter()
                 .map(|(cat, amt, wbs_opt, memo)| {
-                    let dimensions = build_receipt_split_dimensions(wbs_opt.as_deref(), is_ag_farm);
+                    let dimensions =
+                        build_receipt_split_dimensions(wbs_opt.as_deref(), is_ag_farm, &vendor);
                     BillLineInput {
                         account_code: cat.code.as_str().to_string(),
                         amount: *amt,
@@ -504,7 +557,14 @@ pub fn approve_receipt(
                     sign_off: req.sign_off.clone(),
                 },
             )?;
-            (bill.journal_entry_id, req.splits.len(), None)
+            (
+                bill.journal_entry_id,
+                req.splits.len(),
+                None,
+                Some(vendor),
+                Some(total),
+                Some(normalized_splits),
+            )
         } else {
             let mut lines = Vec::with_capacity(validated_splits.len() + 1);
             for (cat, amt, wbs_opt, memo) in validated_splits {
@@ -518,7 +578,9 @@ pub fn approve_receipt(
                 {
                     jl = jl.with_wbs(Some(WbsId::new(wbs.trim())));
                 }
-                if let Some(dims) = build_receipt_split_dimensions(wbs_opt.as_deref(), is_ag_farm) {
+                if let Some(dims) =
+                    build_receipt_split_dimensions(wbs_opt.as_deref(), is_ag_farm, &vendor)
+                {
                     jl = jl.with_dimensions(dims);
                 }
                 lines.push(jl);
@@ -532,7 +594,11 @@ pub fn approve_receipt(
                 }
                 _ => format!("Paid receipt {} ({})", rec.receipt_id, vendor),
             };
-            lines.push(JournalLine::credit(pay_acct.code, total, ccy, credit_memo));
+            let mut credit_line = JournalLine::credit(pay_acct.code, total, ccy, credit_memo);
+            if let Some(dims) = build_receipt_split_dimensions(None, false, &vendor) {
+                credit_line = credit_line.with_dimensions(dims);
+            }
+            lines.push(credit_line);
 
             let je_id = format!("RCPT-JE-{}", rec.receipt_id);
             let entry = JournalEntry {
@@ -549,13 +615,23 @@ pub fn approve_receipt(
             };
             let engine = build_finance_engine(ws)?;
             let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
-            (je_id, req.splits.len(), Some((posted.entry, je_ev)))
+            (
+                je_id,
+                req.splits.len(),
+                Some((posted.entry, je_ev)),
+                Some(vendor),
+                Some(total),
+                Some(normalized_splits),
+            )
         }
     };
 
     rec.status = "approved".to_string();
     rec.linked_journal_id = Some(journal_id.clone());
     rec.linked_statement_line_id = req.link_statement_line_id.clone();
+    rec.approved_vendor = approved_vendor;
+    rec.approved_total = approved_total;
+    rec.approved_splits = approved_splits;
 
     let ev = EventEnvelope::new(
         ws.company().clone(),
@@ -3245,5 +3321,108 @@ mod tests {
             beans_accrual.total_operating_expenses,
             "3200.00".parse::<Decimal>().unwrap()
         );
+    }
+
+    #[test]
+    fn approve_receipt_persists_edited_vendor_total_splits_and_je_dimensions() {
+        let (_dir, ws) = open_ag_farm_workspace();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+
+        let ingested = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "welding-ocr.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "B0B WELD1NG\nDate: 2026-05-14\nShop Repair\nTOTAL $100.00".into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(ingested.approved_vendor, None);
+        assert_eq!(ingested.approved_total, None);
+        assert_eq!(ingested.approved_splits, None);
+
+        let approved = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: ingested.receipt_id.clone(),
+                date: NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+                vendor: "Bob's Custom Welding LLC".into(),
+                paid_from_account: "1100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![
+                    ReceiptSplitLine {
+                        category_account: "6250".into(),
+                        amount: "1800.00".parse().unwrap(),
+                        job_or_wbs: Some("CORN-2026".into()),
+                        memo: "Planter frame weld".into(),
+                    },
+                    ReceiptSplitLine {
+                        category_account: "6280".into(),
+                        amount: "650.00".parse().unwrap(),
+                        job_or_wbs: None,
+                        memo: "Welding rod and steel".into(),
+                    },
+                ],
+                sign_off: owner,
+            },
+        )
+        .unwrap();
+        let je_id = approved.journal_entry_id.expect("receipt journal entry");
+
+        let replayed = list_receipts(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.receipt_id == ingested.receipt_id)
+            .expect("replayed receipt");
+        assert_eq!(
+            replayed.approved_vendor.as_deref(),
+            Some("Bob's Custom Welding LLC")
+        );
+        assert_eq!(
+            replayed.approved_total,
+            Some("2450.00".parse::<Decimal>().unwrap())
+        );
+        let splits = replayed.approved_splits.as_ref().expect("approved splits");
+        assert_eq!(splits.len(), 2);
+        assert_eq!(splits[0].category_account, "6250");
+        assert_eq!(splits[0].amount, "1800.00".parse::<Decimal>().unwrap());
+        assert_eq!(splits[0].job_or_wbs.as_deref(), Some("CORN-2026"));
+        assert_eq!(splits[1].category_account, "6280");
+        assert_eq!(splits[1].amount, "650.00".parse::<Decimal>().unwrap());
+
+        let json_val = serde_json::to_value(&replayed).unwrap();
+        assert_eq!(json_val["approved_vendor"], "Bob's Custom Welding LLC");
+        assert_eq!(json_val["approved_total"], "2450.00");
+        assert_eq!(json_val["approved_splits"].as_array().unwrap().len(), 2);
+
+        let posted = crate::accounts::find_existing_journal(&ws, &je_id)
+            .unwrap()
+            .expect("posted receipt JE");
+        for line in &posted.entry.lines {
+            let dims = line.dimensions.as_ref().expect("line dimensions");
+            assert_eq!(
+                dims.custom.get("vendor_name").map(String::as_str),
+                Some("Bob's Custom Welding LLC")
+            );
+            assert_eq!(
+                dims.custom.get("payee").map(String::as_str),
+                Some("Bob's Custom Welding LLC")
+            );
+        }
+        let tagged = posted
+            .entry
+            .lines
+            .iter()
+            .find(|l| l.account.as_str() == "6250")
+            .expect("6250 split line");
+        let tagged_dims = tagged.dimensions.as_ref().unwrap();
+        assert_eq!(tagged_dims.job_id.as_deref(), Some("CORN-2026"));
+        assert_eq!(tagged_dims.enterprise.as_deref(), Some("CORN-2026"));
     }
 }

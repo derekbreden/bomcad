@@ -882,25 +882,50 @@ pub fn render_eco_packet(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let before_file = before_file_id
+        .as_deref()
+        .and_then(|fid| db.get_tenant_file(fid).ok().flatten())
+        .filter(|f| f.company == company);
+    let after_file = after_file_id
+        .as_deref()
+        .and_then(|fid| db.get_tenant_file(fid).ok().flatten())
+        .filter(|f| f.company == company);
+
     let mut redline_file_ids: BTreeSet<String> = BTreeSet::new();
+    let mut linked_files_by_id: BTreeMap<String, TenantFileRow> = BTreeMap::new();
     if let Some(ref fid) = before_file_id {
         redline_file_ids.insert(fid.clone());
     }
     if let Some(ref fid) = after_file_id {
         redline_file_ids.insert(fid.clone());
     }
+    if let Some(ref f) = before_file {
+        linked_files_by_id.insert(f.file_id.clone(), f.clone());
+    }
+    if let Some(ref f) = after_file {
+        linked_files_by_id.insert(f.file_id.clone(), f.clone());
+    }
     if let Ok(part_files) = db.list_files(&company, Some(part_id.as_str())) {
         for f in part_files {
-            redline_file_ids.insert(f.file_id);
+            redline_file_ids.insert(f.file_id.clone());
+            linked_files_by_id.insert(f.file_id.clone(), f);
         }
     }
     if let Ok(all_files) = db.list_files(&company, None) {
         for f in all_files {
-            if f.eco_id.as_deref() == Some(eco_row.eco_id.as_str()) {
-                redline_file_ids.insert(f.file_id);
+            if f.eco_id.as_deref() == Some(eco_row.eco_id.as_str())
+                || (f
+                    .linked_entity_kind
+                    .as_deref()
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("eco"))
+                    && f.linked_entity_id.as_deref() == Some(eco_row.eco_id.as_str()))
+            {
+                redline_file_ids.insert(f.file_id.clone());
+                linked_files_by_id.insert(f.file_id.clone(), f);
             }
         }
     }
+    let drawing_pdf_file_ids = filter_2d_drawing_pdf_ids(linked_files_by_id.values());
 
     let mut seen_redline_ids: BTreeSet<String> = BTreeSet::new();
     let mut redlines: Vec<DrawingRedlineRecord> = Vec::new();
@@ -922,8 +947,16 @@ pub fn render_eco_packet(
             })
             .count();
         let resolved_redlines = redlines.len() - open_redlines;
+        let drawing_scope = if !drawing_pdf_file_ids.is_empty() {
+            format!(
+                " across {} linked 2D drawing file(s)",
+                drawing_pdf_file_ids.len()
+            )
+        } else {
+            String::new()
+        };
         packet_notes.push(format!(
-            "2D Drawing Redlines ({} total: {} open, {} resolved):",
+            "2D Drawing Redlines: {} recorded ({} open, {} resolved){drawing_scope}:",
             redlines.len(),
             open_redlines,
             resolved_redlines
@@ -975,21 +1008,13 @@ pub fn render_eco_packet(
                 eco_tag
             ));
         }
-    } else if !redline_file_ids.is_empty() {
+    } else if !drawing_pdf_file_ids.is_empty() {
         packet_notes.push(format!(
-            "2D Drawing Redlines: 0 recorded across {} linked drawing/model file(s).",
-            redline_file_ids.len()
+            "2D Drawing Redlines: 0 recorded across {} linked 2D drawing file(s).",
+            drawing_pdf_file_ids.len()
         ));
     }
 
-    let before_file = before_file_id
-        .as_deref()
-        .and_then(|fid| db.get_tenant_file(fid).ok().flatten())
-        .filter(|f| f.company == company);
-    let after_file = after_file_id
-        .as_deref()
-        .and_then(|fid| db.get_tenant_file(fid).ok().flatten())
-        .filter(|f| f.company == company);
     if before_file.is_some() || after_file.is_some() {
         let fmt_file_meta = |opt: Option<&TenantFileRow>, fallback_id: Option<&str>| -> String {
             match opt {
@@ -1459,9 +1484,67 @@ pub fn render_capa_8d(
     Ok(pdf_artifact(bytes, &format!("capa-8d-{}", capa_id.trim())))
 }
 
+fn is_2d_drawing_pdf(row: &TenantFileRow) -> bool {
+    row.filename.trim().to_ascii_lowercase().ends_with(".pdf")
+        || row.mime_type.trim().eq_ignore_ascii_case("application/pdf")
+}
+
+fn filter_2d_drawing_pdf_ids<'a>(
+    files: impl IntoIterator<Item = &'a TenantFileRow>,
+) -> BTreeSet<String> {
+    files
+        .into_iter()
+        .filter(|f| is_2d_drawing_pdf(f))
+        .map(|f| f.file_id.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_eco_stage_roles;
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_platform_db::TenantFileRow;
+
+    use super::{filter_2d_drawing_pdf_ids, format_eco_stage_roles};
+
+    fn stub_file(file_id: &str, filename: &str, mime_type: &str) -> TenantFileRow {
+        TenantFileRow {
+            file_id: file_id.to_string(),
+            company: CompanyCode::new("US01"),
+            filename: filename.to_string(),
+            mime_type: mime_type.to_string(),
+            sha256: format!("sha-{file_id}"),
+            size_bytes: 64,
+            storage_rel_path: format!("files/{file_id}"),
+            linked_entity_kind: Some("item".into()),
+            linked_entity_id: Some("BRK-100".into()),
+            uploaded_by: "eng-1".into(),
+            created_at: "2026-06-01T00:00:00Z".into(),
+            doc_number: None,
+            revision: Some("B".into()),
+            pdm_state: "released".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        }
+    }
+
+    #[test]
+    fn filter_2d_drawing_pdf_ids_counts_only_pdf_drawings() {
+        let files = vec![
+            stub_file("F-MESH", "BRK-100_RevB.mesh", "application/json"),
+            stub_file("F-STEP", "BRK-100_RevB.step", "application/octet-stream"),
+            stub_file("F-PDF-EXT", "BRK-100_RevB.PDF", "application/octet-stream"),
+            stub_file("F-PDF-MIME", "BRK-100_Drawing", "application/pdf"),
+            stub_file("F-NOTE", "notes.txt", "text/plain"),
+        ];
+        let ids = filter_2d_drawing_pdf_ids(files.iter());
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("F-PDF-EXT"));
+        assert!(ids.contains("F-PDF-MIME"));
+        assert!(!ids.contains("F-MESH"));
+        assert!(!ids.contains("F-STEP"));
+    }
 
     #[test]
     fn format_eco_stage_roles_lists_all_configured_roles() {

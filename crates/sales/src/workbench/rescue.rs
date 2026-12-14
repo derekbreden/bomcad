@@ -96,6 +96,23 @@ fn sync_sales_order_lines_to_event_store(
     Ok(())
 }
 
+fn ensure_sales_order_editable(so: &SalesOrderRecord, action: &str) -> WorkbenchResult<()> {
+    if matches!(
+        so.status,
+        SalesOrderStatus::Cancelled
+            | SalesOrderStatus::Closed
+            | SalesOrderStatus::Shipped
+            | SalesOrderStatus::Invoiced
+    ) {
+        return Err(WorkbenchError::Validation(format!(
+            "Cannot {action} on sales order '{}' because its status is '{}'.",
+            so.id,
+            so.status.as_str()
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SplitSalesOrderLineRequest {
     #[serde(default)]
@@ -526,6 +543,27 @@ pub fn swap_sales_order_line_sku(
         &company,
         Some(&stored.data.plant_id),
     )?;
+    ensure_sales_order_editable(&stored.data, "swap line SKUs")?;
+
+    let mut updated = stored.data;
+    let line_idx = updated
+        .lines
+        .iter()
+        .position(|l| l.line_no == line_no)
+        .ok_or_else(|| {
+            WorkbenchError::NotFound(format!(
+                "line {line_no} not found on sales order '{}'",
+                updated.id
+            ))
+        })?;
+    if updated.lines[line_idx].qty_shipped > Decimal::ZERO {
+        return Err(WorkbenchError::Validation(format!(
+            "Cannot swap SKU on line {line_no} of sales order '{}' because {} {} has already shipped. Split off the remaining unshipped quantity onto a new line or backorder first before swapping the SKU.",
+            updated.id,
+            updated.lines[line_idx].qty_shipped.normalize(),
+            updated.lines[line_idx].unit
+        )));
+    }
 
     let sub_raw = req.substitute_item_id.trim();
     if sub_raw.is_empty() {
@@ -561,18 +599,6 @@ pub fn swap_sales_order_line_sku(
             WorkbenchError::NotFound(format!(
                 "substitute item '{sub_raw}' not found in item catalog for company '{}'",
                 company.as_str()
-            ))
-        })?;
-
-    let mut updated = stored.data;
-    let line_idx = updated
-        .lines
-        .iter()
-        .position(|l| l.line_no == line_no)
-        .ok_or_else(|| {
-            WorkbenchError::NotFound(format!(
-                "line {line_no} not found on sales order '{}'",
-                updated.id
             ))
         })?;
 
@@ -719,6 +745,7 @@ pub fn override_sales_order_line_plant(
         &company,
         Some(&stored.data.plant_id),
     )?;
+    ensure_sales_order_editable(&stored.data, "override line fulfillment plant")?;
 
     let target_plant_raw = req.fulfillment_plant_id.trim();
     if target_plant_raw.is_empty() {
@@ -948,6 +975,7 @@ pub fn reconfigure_sales_order_line(
         &company,
         Some(&stored.data.plant_id),
     )?;
+    ensure_sales_order_editable(&stored.data, "reconfigure a line")?;
 
     let mut updated = stored.data;
     let line_idx = updated
@@ -960,20 +988,21 @@ pub fn reconfigure_sales_order_line(
                 updated.id
             ))
         })?;
+    if updated.lines[line_idx].qty_shipped > Decimal::ZERO {
+        return Err(WorkbenchError::Validation(format!(
+            "Cannot reconfigure line {line_no} of sales order '{}' because {} {} has already shipped. Split off the remaining unshipped quantity onto a new line or backorder first before reconfiguring the variant.",
+            updated.id,
+            updated.lines[line_idx].qty_shipped.normalize(),
+            updated.lines[line_idx].unit
+        )));
+    }
 
-    if let Some(q) = req.qty {
-        if q <= Decimal::ZERO {
-            return Err(WorkbenchError::Validation(
-                "qty must be greater than zero".into(),
-            ));
-        }
-        if q < updated.lines[line_idx].qty_shipped {
-            return Err(WorkbenchError::Validation(format!(
-                "qty ({}) cannot be less than already-shipped quantity ({})",
-                q.normalize(),
-                updated.lines[line_idx].qty_shipped.normalize()
-            )));
-        }
+    if let Some(q) = req.qty
+        && q <= Decimal::ZERO
+    {
+        return Err(WorkbenchError::Validation(
+            "qty must be greater than zero".into(),
+        ));
     }
 
     let requested_plant_override = match normalize_opt_text(req.plant_id) {
@@ -1390,5 +1419,306 @@ mod tests {
         );
         assert_eq!(persisted.data.credit_status.as_deref(), Some("blocked"));
         assert_eq!(persisted.data.lines[0].qty_ordered, Decimal::from(16));
+    }
+
+    #[test]
+    fn swap_sku_and_reconfigure_reject_partially_shipped_lines_and_terminal_orders() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let tmp_dir = tempfile::tempdir().expect("temp tenant dir");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-GUARD",
+            "company": "US01",
+            "code": "GUARD",
+            "name": "Northstar Heavy Equipment",
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            },
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let plant_p100: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Milwaukee Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "US-STD"
+        }))
+        .expect("p100");
+        let plant_p200: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P200",
+            "company": "US01",
+            "name": "Detroit Overflow Plant",
+            "country_iso2": "US",
+            "timezone": "America/Detroit",
+            "calendar_code": "US-STD"
+        }))
+        .expect("p200");
+        let item_orig: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-ORIG",
+            "company": "US01",
+            "sku": "PART-ORIG",
+            "name": "Standard Actuator",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "250.00"
+        }))
+        .expect("item_orig");
+        let item_sub: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-SUB",
+            "company": "US01",
+            "sku": "PART-SUB",
+            "name": "Heavy-Duty Substitute Actuator",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "110.00",
+            "default_sell_price": "265.00"
+        }))
+        .expect("item_sub");
+        let partial_so: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-PARTIAL-GUARD",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-GUARD",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::PartiallyShipped,
+            "lines": [
+                {
+                    "line_no": 1,
+                    "item_id": "PART-ORIG",
+                    "description": "Standard Actuator",
+                    "qty_ordered": "10",
+                    "qty_shipped": "4",
+                    "unit": Unit::Ea,
+                    "unit_price": "250.00"
+                },
+                {
+                    "line_no": 2,
+                    "item_id": "PART-ORIG",
+                    "description": "Standard Actuator",
+                    "qty_ordered": "5",
+                    "qty_shipped": "0",
+                    "unit": Unit::Ea,
+                    "unit_price": "250.00"
+                }
+            ]
+        }))
+        .expect("partial order");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &plant_p100)?;
+            MasterStore::create(tx, &plant_p200)?;
+            MasterStore::create(tx, &item_orig)?;
+            MasterStore::create(tx, &item_sub)?;
+            MasterStore::create(tx, &partial_so)?;
+            Ok(())
+        })
+        .expect("seed partial order");
+
+        let actor = Actor {
+            id: "user-shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+        let caller = WorkbenchCaller {
+            actor: &actor,
+            display_name: "Shari Sales",
+            is_agent: false,
+        };
+
+        let swap_err = swap_sales_order_line_sku(
+            &db,
+            &caller,
+            "SO-PARTIAL-GUARD",
+            1,
+            SwapSalesOrderLineSkuRequest {
+                company: Some("US01".to_string()),
+                substitute_item_id: "PART-SUB".to_string(),
+                unit_price: None,
+                description: None,
+                reason: Some("Try swapping shipped line".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect_err("partially shipped line cannot swap SKU");
+        match swap_err {
+            WorkbenchError::Validation(msg) => {
+                assert!(msg.contains("already shipped"), "{msg}");
+                assert!(msg.contains("Split off"), "{msg}");
+            }
+            other => panic!("expected Validation error, got {other:?}"),
+        }
+
+        let reconf_err = reconfigure_sales_order_line(
+            &db,
+            "test-tenant",
+            tmp_dir.path(),
+            &caller,
+            "SO-PARTIAL-GUARD",
+            1,
+            ReconfigureSalesOrderLineRequest {
+                company: Some("US01".to_string()),
+                family_id: Some("VT-MCR".to_string()),
+                selections: BTreeMap::new(),
+                options: None,
+                qty: None,
+                plant_id: None,
+                reason: Some("Try reconfiguring shipped line".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect_err("partially shipped line cannot reconfigure");
+        match reconf_err {
+            WorkbenchError::Validation(msg) => {
+                assert!(msg.contains("already shipped"), "{msg}");
+                assert!(msg.contains("Split off"), "{msg}");
+            }
+            other => panic!("expected Validation error, got {other:?}"),
+        }
+
+        // Plant override remains allowed on partially shipped orders for unshipped remainder.
+        let plant_ok = override_sales_order_line_plant(
+            &db,
+            &caller,
+            "SO-PARTIAL-GUARD",
+            1,
+            OverrideSalesOrderLinePlantRequest {
+                company: Some("US01".to_string()),
+                fulfillment_plant_id: "P200".to_string(),
+                reason: Some("Ship remaining 6 units from P200".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect("plant override succeeds on partially shipped line");
+        assert_eq!(plant_ok.payload["fulfillment_plant_id"], "P200");
+
+        // Unshipped line 2 on the same partially shipped order can still swap SKU.
+        let swap_l2 = swap_sales_order_line_sku(
+            &db,
+            &caller,
+            "SO-PARTIAL-GUARD",
+            2,
+            SwapSalesOrderLineSkuRequest {
+                company: Some("US01".to_string()),
+                substitute_item_id: "PART-SUB".to_string(),
+                unit_price: None,
+                description: None,
+                reason: Some("Substitute unshipped line".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect("unshipped line swaps cleanly");
+        assert_eq!(swap_l2.payload["swapped_to"], "PART-SUB");
+
+        // All terminal statuses reject swap, plant override, and reconfigure.
+        for status in [
+            SalesOrderStatus::Cancelled,
+            SalesOrderStatus::Closed,
+            SalesOrderStatus::Shipped,
+            SalesOrderStatus::Invoiced,
+        ] {
+            let so_id = format!("SO-TERM-{}", status.as_str());
+            let term_so: SalesOrderRecord = serde_json::from_value(json!({
+                "id": so_id,
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-GUARD",
+                "order_date": "2026-06-10",
+                "requested_date": "2026-06-25",
+                "currency": Currency::USD,
+                "status": status,
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-ORIG",
+                    "description": "Standard Actuator",
+                    "qty_ordered": "5",
+                    "qty_shipped": "0",
+                    "unit": Unit::Ea,
+                    "unit_price": "250.00"
+                }]
+            }))
+            .expect("terminal order");
+            db.with_writer_tx(|tx| MasterStore::create(tx, &term_so))
+                .expect("seed terminal order");
+
+            let err_swap = swap_sales_order_line_sku(
+                &db,
+                &caller,
+                &so_id,
+                1,
+                SwapSalesOrderLineSkuRequest {
+                    company: Some("US01".to_string()),
+                    substitute_item_id: "PART-SUB".to_string(),
+                    unit_price: None,
+                    description: None,
+                    reason: None,
+                },
+                Vec::new(),
+            )
+            .expect_err("terminal order rejects swap");
+            assert!(
+                matches!(err_swap, WorkbenchError::Validation(ref m) if m.contains(status.as_str())),
+                "unexpected swap error for {status:?}: {err_swap:?}"
+            );
+
+            let err_plant = override_sales_order_line_plant(
+                &db,
+                &caller,
+                &so_id,
+                1,
+                OverrideSalesOrderLinePlantRequest {
+                    company: Some("US01".to_string()),
+                    fulfillment_plant_id: "P200".to_string(),
+                    reason: None,
+                },
+                Vec::new(),
+            )
+            .expect_err("terminal order rejects plant override");
+            assert!(
+                matches!(err_plant, WorkbenchError::Validation(ref m) if m.contains(status.as_str())),
+                "unexpected plant error for {status:?}: {err_plant:?}"
+            );
+
+            let err_reconf = reconfigure_sales_order_line(
+                &db,
+                "test-tenant",
+                tmp_dir.path(),
+                &caller,
+                &so_id,
+                1,
+                ReconfigureSalesOrderLineRequest {
+                    company: Some("US01".to_string()),
+                    family_id: Some("VT-MCR".to_string()),
+                    selections: BTreeMap::new(),
+                    options: None,
+                    qty: None,
+                    plant_id: None,
+                    reason: None,
+                },
+                Vec::new(),
+            )
+            .expect_err("terminal order rejects reconfigure");
+            assert!(
+                matches!(err_reconf, WorkbenchError::Validation(ref m) if m.contains(status.as_str())),
+                "unexpected reconfigure error for {status:?}: {err_reconf:?}"
+            );
+        }
     }
 }

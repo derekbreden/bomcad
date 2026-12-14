@@ -1150,12 +1150,12 @@ fn resolve_so_authorized_signer(
     confirmed_by.or(account_owner).or(created_by)
 }
 
-pub fn render_sales_order_acknowledgement(
+fn build_sales_order_ack_doc(
     db: &TenantDb,
     caller: DocsCaller<'_>,
     order_id: &str,
     query: &HydratedPdfQuery,
-) -> DocsResult<PdfArtifact> {
+) -> DocsResult<SalesOrderAckDoc> {
     let company = resolve_and_enforce_read(db, caller, query.company.as_deref())?;
 
     let so: SalesOrderRecord = db
@@ -1362,13 +1362,12 @@ pub fn render_sales_order_acknowledgement(
             .blockers
             .iter()
             .any(|b| b.severity.eq_ignore_ascii_case("error"));
-    let has_any_blocker = has_error_blocker
-        || has_credit_blocker
+    let has_holds = has_credit_blocker
         || has_credit_hold_status
         || delivery_block.is_some()
-        || billing_block.is_some()
-        || !has_ship_to
-        || !has_bill_to;
+        || billing_block.is_some();
+    let has_missing_address = !has_ship_to || !has_bill_to;
+    let has_any_blocker = has_error_blocker || has_holds || has_missing_address;
 
     let is_cancelled = so.status == MasterSalesOrderStatus::Cancelled;
     let is_draft = so.status == MasterSalesOrderStatus::Draft;
@@ -1459,8 +1458,12 @@ pub fn render_sales_order_acknowledgement(
 
     let ack_status = if is_cancelled {
         "cancelled".to_string()
-    } else if is_draft || has_any_blocker {
+    } else if has_holds || has_missing_address {
         "draft_pending_holds_address".to_string()
+    } else if has_error_blocker {
+        "draft_pending_review".to_string()
+    } else if is_draft {
+        "draft_pending_confirmation".to_string()
     } else {
         so.status.as_str().to_string()
     };
@@ -1551,8 +1554,226 @@ pub fn render_sales_order_acknowledgement(
         page_size_a4: false,
     };
 
+    Ok(doc)
+}
+
+pub fn render_sales_order_acknowledgement(
+    db: &TenantDb,
+    caller: DocsCaller<'_>,
+    order_id: &str,
+    query: &HydratedPdfQuery,
+) -> DocsResult<PdfArtifact> {
+    let doc = build_sales_order_ack_doc(db, caller, order_id, query)?;
     let bytes = render_sales_order_ack_pdf(&doc).map_err(|e| {
         DocsError::Validation(format!("sales order acknowledgement PDF failed: {e}"))
     })?;
-    Ok(pdf_artifact(bytes, &format!("sales-order-ack-{}", so.id)))
+    Ok(pdf_artifact(bytes, &format!("sales-order-ack-{}", doc.order_id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, Role};
+    use bomcad_master::{BusinessProfile, ItemKind};
+    use serde_json::json;
+
+    fn seed_ack_fixture(so_json: Value) -> (TenantDb, Actor) {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let company: CompanyRecord = serde_json::from_value(json!({
+            "company_code": "US01",
+            "legal_name": "Midwest Hydraulic Components Inc.",
+            "business_profile": BusinessProfile::EnterpriseMfg,
+            "base_currency": Currency::USD,
+            "street": "900 Harbor Industrial Blvd",
+            "city": "Milwaukee",
+            "state": "WI",
+            "postal_code": "53204",
+            "country_iso2": "US"
+        }))
+        .expect("company");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Milwaukee Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "US-STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-ACK",
+            "company": "US01",
+            "code": "ACK",
+            "name": "Northstar Heavy Equipment Inc.",
+            "credit_limit": "50000.00",
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            },
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "SVC-CAL-01",
+            "company": "US01",
+            "sku": "SVC-CAL-01",
+            "name": "Hydraulic Bench Calibration",
+            "kind": ItemKind::NonInventory,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "250.00"
+        }))
+        .expect("item");
+        let so: SalesOrderRecord = serde_json::from_value(so_json).expect("sales order");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &company)?;
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &so)?;
+            Ok(())
+        })
+        .expect("seed ack fixture");
+
+        let actor = Actor {
+            id: "user-shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+        (db, actor)
+    }
+
+    #[test]
+    fn hold_free_approved_credit_draft_ack_marks_pending_confirmation() {
+        let (db, actor) = seed_ack_fixture(json!({
+            "id": "SO-DRAFT-CLEAN",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-ACK",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": MasterSalesOrderStatus::Draft,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "SVC-CAL-01",
+                "description": "Hydraulic Bench Calibration",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }));
+        let lookup = |_: &str| -> Option<(String, String)> { None };
+        let caller = DocsCaller {
+            actor: &actor,
+            display_name: "Shari Sales",
+            email: "shari@mhc.example",
+            resolve_user: &lookup,
+        };
+        let query = HydratedPdfQuery {
+            company: Some("US01".to_string()),
+            ..Default::default()
+        };
+
+        let doc = build_sales_order_ack_doc(&db, caller, "SO-DRAFT-CLEAN", &query)
+            .expect("build ack doc");
+        assert_eq!(doc.status, "draft_pending_confirmation");
+        assert_eq!(doc.credit_status.as_deref(), Some("Approved"));
+        assert!(doc.delivery_block.is_none());
+        assert!(doc.billing_block.is_none());
+        assert!(doc.promised_ship_date.is_none());
+        assert!(doc.authorized_by.is_none());
+        assert!(
+            doc.notes
+                .iter()
+                .any(|n| n.contains("complete final order confirmation")),
+            "{:?}",
+            doc.notes
+        );
+
+        let pdf = render_sales_order_acknowledgement(&db, caller, "SO-DRAFT-CLEAN", &query)
+            .expect("render ack pdf");
+        assert!(pdf.bytes.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn held_or_confirmed_sales_order_ack_preserves_distinct_status() {
+        let (db, actor) = seed_ack_fixture(json!({
+            "id": "SO-HELD-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-ACK",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": MasterSalesOrderStatus::Draft,
+            "delivery_block": "credit_review",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "SVC-CAL-01",
+                "description": "Hydraulic Bench Calibration",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }));
+        let confirmed: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-CONFIRMED-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-ACK",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": MasterSalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "SVC-CAL-01",
+                "description": "Hydraulic Bench Calibration",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }))
+        .expect("confirmed so");
+        db.with_writer_tx(|tx| MasterStore::create(tx, &confirmed))
+            .expect("seed confirmed");
+
+        let lookup = |_: &str| -> Option<(String, String)> { None };
+        let caller = DocsCaller {
+            actor: &actor,
+            display_name: "Shari Sales",
+            email: "shari@mhc.example",
+            resolve_user: &lookup,
+        };
+        let query = HydratedPdfQuery {
+            company: Some("US01".to_string()),
+            ..Default::default()
+        };
+
+        let held_doc = build_sales_order_ack_doc(&db, caller, "SO-HELD-1", &query)
+            .expect("build held ack doc");
+        assert_eq!(held_doc.status, "draft_pending_holds_address");
+
+        let conf_doc = build_sales_order_ack_doc(&db, caller, "SO-CONFIRMED-1", &query)
+            .expect("build confirmed ack doc");
+        assert_eq!(conf_doc.status, "confirmed");
+        assert_eq!(
+            conf_doc.promised_ship_date,
+            NaiveDate::from_ymd_opt(2026, 6, 25)
+        );
+    }
 }

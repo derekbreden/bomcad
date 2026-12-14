@@ -165,8 +165,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
     )
 }
 
-/// Unified JSON command dispatcher for native Mac FFI (`crates/ffi/src/books.rs`) and standalone
-/// vault callers.
+/// Unified JSON command dispatcher for server and standalone vault callers.
 ///
 /// Every request (except `books.vault.restore`) expects `"vault_path": "/abs/path/to/private/vault"`.
 /// All mutating ops require `"sign_off": { "confirmed": true, ... }` (or top-level `"confirmed": true`).

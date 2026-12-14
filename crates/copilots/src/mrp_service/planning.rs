@@ -133,6 +133,27 @@ fn compute_md04_shortage(list: &Md04List) -> Decimal {
     (target_floor - min_projected).max(Decimal::ZERO)
 }
 
+fn compute_sibling_rescue_availability(
+    unrestricted: Decimal,
+    reserved: Decimal,
+    firm_demand: Decimal,
+    safety_stock: Decimal,
+    active_shortage: Decimal,
+) -> (Decimal, bool, Decimal) {
+    let available_shelf = (unrestricted - reserved).max(Decimal::ZERO);
+    let net_available =
+        (available_shelf - firm_demand.max(Decimal::ZERO) - safety_stock.max(Decimal::ZERO))
+            .max(Decimal::ZERO);
+    let can_cover_shortage =
+        active_shortage > Decimal::ZERO && net_available >= active_shortage;
+    let recommended_expedite_qty = if active_shortage > Decimal::ZERO {
+        active_shortage.min(net_available)
+    } else {
+        Decimal::ZERO
+    };
+    (net_available, can_cover_shortage, recommended_expedite_qty)
+}
+
 pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResult<Value> {
     let company = resolve_company_code(db, &caller.actor, query.company.as_deref())?;
     enforce_tenant_read(caller, &company)?;
@@ -374,19 +395,24 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
                 .cloned()
                 .unwrap_or_default();
             let in_transit_in = agg.ledger_in_transit_in.max(agg.sto_in_transit_in);
-            let available_shelf = (agg.unrestricted - agg.reserved).max(Decimal::ZERO);
             let sib_demand = firm_demand_by_part_plant
                 .get(&(part_id.clone(), sib_plant.clone()))
                 .copied()
                 .unwrap_or(Decimal::ZERO);
-            let net_available = (available_shelf - sib_demand).max(Decimal::ZERO);
-            let can_cover_shortage =
-                active_shortage > Decimal::ZERO && net_available >= active_shortage;
-            let recommended_expedite_qty = if active_shortage > Decimal::ZERO {
-                active_shortage.min(net_available)
-            } else {
-                Decimal::ZERO
-            };
+            let sib_safety_stock = hydrated
+                .items_by_id
+                .get(part_id)
+                .and_then(|item| item.plant_mrp.get(sib_plant.as_str()))
+                .map(|cfg| cfg.safety_stock.max(Decimal::ZERO))
+                .unwrap_or(Decimal::ZERO);
+            let (net_available, can_cover_shortage, recommended_expedite_qty) =
+                compute_sibling_rescue_availability(
+                    agg.unrestricted,
+                    agg.reserved,
+                    sib_demand,
+                    sib_safety_stock,
+                    active_shortage,
+                );
 
             let row = json!({
                 "part_id": part_id.as_str(),
@@ -395,6 +421,7 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
                 "unrestricted_qty": agg.unrestricted.normalize().to_string(),
                 "quarantined_qty": agg.quarantined.normalize().to_string(),
                 "reserved_qty": agg.reserved.normalize().to_string(),
+                "safety_stock_qty": sib_safety_stock.normalize().to_string(),
                 "in_transit_in_qty": in_transit_in.normalize().to_string(),
                 "net_available_qty": net_available.normalize().to_string(),
                 "active_plant_id": active_plant.as_str(),
@@ -786,4 +813,245 @@ pub fn run_what_if(db: &TenantDb, caller: &MrpCaller, req: WhatIfRequest) -> Mrp
         "baseline_aps": what_if.baseline_aps,
         "scenario_aps": what_if.scenario_aps,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, CustomerId, Qty, StorageLocation, Unit};
+    use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
+    use bomcad_ledger::{LedgerService, MovementRequest};
+    use bomcad_master::{
+        BusinessProfile, CompanyRecord, ItemKind, ItemRecord, PlantMrpSettings, PlantRecord,
+        PostalAddress, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus,
+    };
+    use chrono::NaiveDate;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    #[test]
+    fn sibling_rescue_subtracts_donor_safety_stock() {
+        // Donor shelf 20, demand 4, safety stock 12 -> transferable surplus is 4.
+        let (net, can_cover, rec) = compute_sibling_rescue_availability(
+            Decimal::from(20),
+            Decimal::ZERO,
+            Decimal::from(4),
+            Decimal::from(12),
+            Decimal::from(10),
+        );
+        assert_eq!(net, Decimal::from(4));
+        assert!(!can_cover);
+        assert_eq!(rec, Decimal::from(4));
+
+        // Donor shelf 15, demand 4, safety stock 12 -> zero transferable surplus.
+        let (net_zero, can_cover_zero, rec_zero) = compute_sibling_rescue_availability(
+            Decimal::from(15),
+            Decimal::ZERO,
+            Decimal::from(4),
+            Decimal::from(12),
+            Decimal::from(10),
+        );
+        assert_eq!(net_zero, Decimal::ZERO);
+        assert!(!can_cover_zero);
+        assert_eq!(rec_zero, Decimal::ZERO);
+
+        // Donor shelf 30, demand 4, safety stock 12 -> 14 transferable covers 10 shortage.
+        let (net_full, can_cover_full, rec_full) = compute_sibling_rescue_availability(
+            Decimal::from(30),
+            Decimal::ZERO,
+            Decimal::from(4),
+            Decimal::from(12),
+            Decimal::from(10),
+        );
+        assert_eq!(net_full, Decimal::from(14));
+        assert!(can_cover_full);
+        assert_eq!(rec_full, Decimal::from(10));
+    }
+
+    #[test]
+    fn get_md04_sibling_rescue_preserves_donor_safety_stock() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("planner");
+        let caller = MrpCaller {
+            actor: actor.clone(),
+            is_agent: false,
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Multi-Plant Mfg".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            for (pid, name) in [("P100", "Milwaukee"), ("P200", "Stuttgart")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: co.clone(),
+                        name: name.into(),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "STD".into(),
+                    },
+                )?;
+            }
+            let mut plant_mrp = BTreeMap::new();
+            plant_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    lead_time_days: 5,
+                    safety_stock: Decimal::ZERO,
+                    ..Default::default()
+                },
+            );
+            plant_mrp.insert(
+                "P200".to_string(),
+                PlantMrpSettings {
+                    lead_time_days: 5,
+                    safety_stock: Decimal::from(12),
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("BOLT-X"),
+                    company: co.clone(),
+                    sku: "BOLT-X".into(),
+                    name: "High-Strength Bolt".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: Vec::new(),
+                    standard_unit_cost_6dp: Decimal::from(2),
+                    default_sell_price: Decimal::from(5),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp,
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+
+            for (so_id, plant, qty) in [("SO-P100", "P100", 10i64), ("SO-P200", "P200", 4i64)] {
+                MasterStore::create(
+                    tx,
+                    &SalesOrderRecord {
+                        id: so_id.to_string(),
+                        company: co.clone(),
+                        plant_id: PlantId::new(plant),
+                        customer_id: CustomerId::new("CUST-1"),
+                        customer_po: None,
+                        order_date: d(2026, 12, 14),
+                        requested_date: Some(d(2026, 12, 18)),
+                        currency: Currency::USD,
+                        payment_terms_days: 30,
+                        bill_to: None,
+                        ship_to: None,
+                        status: SalesOrderStatus::Confirmed,
+                        lines: vec![SalesOrderLineRecord {
+                            line_no: 1,
+                            item_id: PartId::new("BOLT-X"),
+                            description: "High-Strength Bolt".into(),
+                            qty_ordered: Decimal::from(qty),
+                            qty_shipped: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(5),
+                            requested_date: Some(d(2026, 12, 18)),
+                            wbs_id: None,
+                            configuration_json: None,
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        }],
+                        delivery_block: None,
+                        billing_block: None,
+                        credit_status: None,
+                        partners: None,
+                        notes: Vec::new(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed MD04 multi-plant fixture");
+
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("policy");
+        LedgerService::post_movement(
+            &db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                PlantId::new("P200"),
+                StorageLocation::new("WH-STG"),
+                PartId::new("BOLT-X"),
+                Qty::new(Decimal::from(20), Unit::Ea),
+                Decimal::from(2),
+                d(2026, 12, 14),
+                "PO-SEED-P200",
+            ),
+        )
+        .expect("seed P200 stock");
+
+        let resp = get_md04(
+            &db,
+            &caller,
+            &Md04Query {
+                company: Some("US01".into()),
+                plant: Some("P100".into()),
+                planning_date: Some("2026-12-14".into()),
+                part_id: Some("BOLT-X".into()),
+                limit: None,
+                offset: None,
+            },
+        )
+        .expect("get_md04");
+
+        let rows = resp["other_plants_availability"].as_array().unwrap();
+        let p200_row = rows
+            .iter()
+            .find(|r| r["plant_id"] == "P200")
+            .expect("P200 sibling availability row");
+        assert_eq!(p200_row["safety_stock_qty"], "12");
+        assert_eq!(p200_row["net_available_qty"], "4");
+        assert_eq!(p200_row["can_cover_shortage"], false);
+        assert_eq!(p200_row["recommended_expedite_qty"], "4");
+    }
 }

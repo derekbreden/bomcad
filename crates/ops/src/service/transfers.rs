@@ -1053,6 +1053,11 @@ pub fn receive_transfer(
         .trim()
         .parse::<Decimal>()
         .unwrap_or(Decimal::ZERO);
+    let qty_in_transit = sto
+        .qty_in_transit_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
     let qty_received = sto
         .qty_received_str
         .trim()
@@ -1065,10 +1070,17 @@ pub fn receive_transfer(
             sto.sto_id
         )));
     }
+    let sto_in_transit = qty_in_transit.max(Decimal::ZERO).min(remaining_open);
+    if sto_in_transit <= Decimal::ZERO {
+        return Err(OpsServiceError::Validation(format!(
+            "Stock Transfer Order '{}' has no shipped in-transit quantity ready to receive. Ship the transfer first before posting receipt.",
+            sto.sto_id
+        )));
+    }
 
     let receive_qty = match req.qty {
         Some(ref raw_qty) => raw_qty.parse("qty")?,
-        None => remaining_open,
+        None => sto_in_transit,
     };
     if receive_qty <= Decimal::ZERO {
         return Err(OpsServiceError::Validation(
@@ -1080,6 +1092,14 @@ pub fn receive_transfer(
             "Receive quantity ({}) exceeds remaining open transfer quantity ({}) for '{}'.",
             receive_qty.normalize(),
             remaining_open.normalize(),
+            sto.sto_id
+        )));
+    }
+    if receive_qty > sto_in_transit {
+        return Err(OpsServiceError::Validation(format!(
+            "Receive quantity ({}) exceeds in-transit quantity ({}) for Stock Transfer Order '{}'. Ship the remaining units first before posting receipt.",
+            receive_qty.normalize(),
+            sto_in_transit.normalize(),
             sto.sto_id
         )));
     }
@@ -1230,4 +1250,238 @@ pub fn receive_transfer(
             "actor": caller.actor.id,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, Unit};
+    use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore, PlantRecord, PostalAddress};
+    use chrono::NaiveDate;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn seed_sto_db(db: &TenantDb, co: &CompanyCode, actor: &Actor) {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Transfer Mfg".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            for (pid, name) in [("P100", "Milwaukee Plant"), ("P200", "Stuttgart Plant")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: co.clone(),
+                        name: name.into(),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "US".into(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed company");
+
+        let policy = build_tenant_ledger_policy(db, co, "test").expect("policy");
+        LedgerService::post_movement(
+            db,
+            actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                PlantId::new("P100"),
+                StorageLocation::new("WH-MKE"),
+                PartId::new("SHAFT-10"),
+                Qty::new(Decimal::from(30), Unit::Ea),
+                Decimal::from(12),
+                d(2026, 12, 14),
+                "PO-SEED-STO",
+            ),
+        )
+        .expect("seed P100 stock");
+    }
+
+    #[test]
+    fn receive_transfer_caps_to_specific_sto_in_transit_quantity() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+        seed_sto_db(&db, &co, &actor);
+
+        // STO-1: ordered 10, shipped only 4.
+        let exp1 = expedite_transfer(
+            &db,
+            caller,
+            ExpediteTransferBody {
+                company: Some("US01".into()),
+                from_plant_id: "P100".into(),
+                to_plant_id: "P200".into(),
+                part_id: "SHAFT-10".into(),
+                qty: FlexDec::Int(10),
+                required_date: Some("2026-12-20".into()),
+                posting_date: Some("2026-12-14".into()),
+                priority: None,
+                linked_work_order_id: None,
+                linked_sales_order_id: None,
+                notes: None,
+                storage_location: Some("WH-MKE".into()),
+                dest_storage_location: Some("WH-STG".into()),
+                dispatch_now: Some(false),
+            },
+        )
+        .expect("create STO-1");
+        let sto1_id = exp1.data["transfer_id"].as_str().unwrap().to_string();
+        ship_transfer(
+            &db,
+            caller,
+            &sto1_id,
+            ShipTransferBody {
+                company: Some("US01".into()),
+                source_storage_location: Some("WH-MKE".into()),
+                dest_storage_location: Some("WH-STG".into()),
+                qty: Some(FlexDec::Int(4)),
+                posting_date: Some("2026-12-14".into()),
+            },
+        )
+        .expect("ship 4 on STO-1");
+
+        // STO-2: ordered 10, dispatched all 10 immediately (same part/plants).
+        let exp2 = expedite_transfer(
+            &db,
+            caller,
+            ExpediteTransferBody {
+                company: Some("US01".into()),
+                from_plant_id: "P100".into(),
+                to_plant_id: "P200".into(),
+                part_id: "SHAFT-10".into(),
+                qty: FlexDec::Int(10),
+                required_date: Some("2026-12-20".into()),
+                posting_date: Some("2026-12-14".into()),
+                priority: None,
+                linked_work_order_id: None,
+                linked_sales_order_id: None,
+                notes: None,
+                storage_location: Some("WH-MKE".into()),
+                dest_storage_location: Some("WH-STG".into()),
+                dispatch_now: Some(true),
+            },
+        )
+        .expect("create and dispatch STO-2");
+        let sto2_id = exp2.data["transfer_id"].as_str().unwrap().to_string();
+
+        // STO-3: ordered 5, unshipped (qty_in_transit = 0).
+        let exp3 = expedite_transfer(
+            &db,
+            caller,
+            ExpediteTransferBody {
+                company: Some("US01".into()),
+                from_plant_id: "P100".into(),
+                to_plant_id: "P200".into(),
+                part_id: "SHAFT-10".into(),
+                qty: FlexDec::Int(5),
+                required_date: Some("2026-12-20".into()),
+                posting_date: Some("2026-12-14".into()),
+                priority: None,
+                linked_work_order_id: None,
+                linked_sales_order_id: None,
+                notes: None,
+                storage_location: Some("WH-MKE".into()),
+                dest_storage_location: Some("WH-STG".into()),
+                dispatch_now: Some(false),
+            },
+        )
+        .expect("create STO-3");
+        let sto3_id = exp3.data["transfer_id"].as_str().unwrap().to_string();
+
+        // Receiving 8 on STO-1 fails closed (422) even though P200 has 14 total in transit.
+        let over_err = receive_transfer(
+            &db,
+            caller,
+            &sto1_id,
+            ReceiveTransferBody {
+                company: Some("US01".into()),
+                storage_location: Some("WH-STG".into()),
+                qty: Some(FlexDec::Int(8)),
+                posting_date: Some("2026-12-15".into()),
+            },
+        )
+        .expect_err("over-receipt above STO-1 in-transit must fail");
+        assert!(matches!(over_err, OpsServiceError::Validation(_)));
+
+        // Receiving unshipped STO-3 fails closed (422) without touching STO-2's in-transit stock.
+        let unshipped_err = receive_transfer(
+            &db,
+            caller,
+            &sto3_id,
+            ReceiveTransferBody {
+                company: Some("US01".into()),
+                storage_location: Some("WH-STG".into()),
+                qty: Some(FlexDec::Int(2)),
+                posting_date: Some("2026-12-15".into()),
+            },
+        )
+        .expect_err("unshipped STO receipt must fail");
+        assert!(matches!(unshipped_err, OpsServiceError::Validation(_)));
+
+        // Default receipt on STO-1 receives only STO-1's 4 in-transit units.
+        let rcv1 = receive_transfer(
+            &db,
+            caller,
+            &sto1_id,
+            ReceiveTransferBody {
+                company: Some("US01".into()),
+                storage_location: Some("WH-STG".into()),
+                qty: None,
+                posting_date: Some("2026-12-15".into()),
+            },
+        )
+        .expect("receive STO-1 in-transit qty");
+        assert_eq!(rcv1.data["received_qty"], "4");
+        assert_eq!(rcv1.data["status"], "partially_received");
+
+        // STO-2 still has all 10 of its own in-transit units available to receive.
+        let rcv2 = receive_transfer(
+            &db,
+            caller,
+            &sto2_id,
+            ReceiveTransferBody {
+                company: Some("US01".into()),
+                storage_location: Some("WH-STG".into()),
+                qty: Some(FlexDec::Int(10)),
+                posting_date: Some("2026-12-15".into()),
+            },
+        )
+        .expect("receive full STO-2");
+        assert_eq!(rcv2.data["received_qty"], "10");
+        assert_eq!(rcv2.data["status"], "received");
+    }
 }

@@ -481,12 +481,7 @@ pub(crate) fn load_capa_meta(
                 action_types: BTreeMap::new(),
             });
             if let Some(linked) = meta.linked_eco_id {
-                let trimmed = linked.trim();
-                entry.linked_eco_id = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                };
+                entry.linked_eco_id = Some(linked.trim().to_string());
             }
             for (k, v) in meta.action_types {
                 entry.action_types.insert(k, v);
@@ -993,13 +988,14 @@ pub(crate) fn serialize_capa(
     opened_by_name: Option<String>,
 ) -> Value {
     let first_action = capa.corrective_actions.first();
-    let linked_eco_id = meta
-        .and_then(|m| m.linked_eco_id.as_deref())
-        .or_else(|| {
-            capa.corrective_actions
-                .iter()
-                .find_map(|a| a.linked_eco_id.as_deref())
-        });
+    let linked_eco_id = match meta.and_then(|m| m.linked_eco_id.as_deref()) {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s),
+        None => capa
+            .corrective_actions
+            .iter()
+            .find_map(|a| a.linked_eco_id.as_deref()),
+    };
     let actions_json: Vec<Value> = capa
         .corrective_actions
         .iter()

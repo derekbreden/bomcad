@@ -161,6 +161,8 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         vec![("CANCELLED", BadgeStyle::Fail)]
     } else if cleared_for_shipment {
         vec![("CONFIRMED", BadgeStyle::Pass)]
+    } else if !has_holds && !missing_ship_to && !missing_bill_to && !has_other_blocker {
+        vec![("DRAFT — PENDING CONFIRMATION", BadgeStyle::Warn)]
     } else {
         vec![(
             "DRAFT — PENDING HOLDS / ADDRESS",
@@ -258,7 +260,7 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
             reasons.push("schedule and technical review");
         }
         if reasons.is_empty() {
-            reasons.push("order review");
+            reasons.push("order confirmation");
         }
         let heading = if has_schedule_technical_blocker {
             if has_holds && (missing_ship_to || missing_bill_to) {
@@ -270,10 +272,15 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
             } else {
                 "DRAFT — PENDING SCHEDULE / TECHNICAL REVIEW"
             }
+        } else if !has_holds && !missing_ship_to && !missing_bill_to && !has_other_blocker {
+            "DRAFT — PENDING CONFIRMATION"
         } else {
             "DRAFT — PENDING HOLDS / ADDRESS"
         };
-        let detail = if has_other_blocker && !has_holds && !missing_ship_to && !missing_bill_to {
+        let detail = if !has_holds && !missing_ship_to && !missing_bill_to && !has_other_blocker {
+            "Pending order confirmation — not cleared for scheduled shipment until the sales order is confirmed."
+                .to_string()
+        } else if has_other_blocker && !has_holds && !missing_ship_to && !missing_bill_to {
             format!(
                 "Pending {} — not cleared for scheduled shipment until all schedule, technical, and order review items are finalized.",
                 reasons.join(" / ")
@@ -1002,5 +1009,24 @@ mod tests {
             "{tech_text}"
         );
         assert!(!tech_text.contains("CONFIRMED"));
+    }
+
+    #[test]
+    fn sales_order_ack_stamps_pending_confirmation_for_clean_draft() {
+        let mut doc = base_ack_doc();
+        doc.status = "draft_pending_confirmation".to_string();
+        doc.credit_status = Some("Approved".to_string());
+        doc.delivery_block = None;
+        doc.billing_block = None;
+
+        let bytes = render_sales_order_ack_pdf(&doc).expect("render clean draft SO ack");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("DRAFT \u{2014} PENDING CONFIRMATION"), "{text}");
+        assert!(
+            text.contains("Pending order confirmation"),
+            "{text}"
+        );
+        assert!(!text.contains("PENDING HOLDS / ADDRESS"), "{text}");
     }
 }

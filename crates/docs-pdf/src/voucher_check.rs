@@ -965,7 +965,7 @@ fn draw_voucher_stub(
                 col_amt_x,
                 row_y,
                 right - col_amt_x - 4.0,
-                &format!("${}", format_decimal_grouped(line.amount, 2)),
+                &format_usd_signed(line.amount),
                 Font::Courier,
                 7.4,
                 SLATE_DARK,
@@ -1009,6 +1009,15 @@ fn draw_voucher_stub(
             6.3,
             SLATE_MUTED,
         );
+    }
+}
+
+fn format_usd_signed(val: Decimal) -> String {
+    let rounded = val.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
+    if rounded.is_sign_negative() && !rounded.is_zero() {
+        format!("-${}", format_decimal_grouped(rounded.abs(), 2))
+    } else {
+        format!("${}", format_decimal_grouped(rounded.abs(), 2))
     }
 }
 
@@ -1160,5 +1169,53 @@ mod tests {
         assert!(blank_text.contains("Blank-stock layout omits the MICR encoding line"));
         assert!(blank_text.contains("pre-printed MICR check stock"));
         assert!(!blank_text.contains("certified magnetic MICR"));
+    }
+
+    #[test]
+    fn negative_stub_split_places_minus_before_currency_symbol() {
+        assert_eq!(format_usd_signed("2500.00".parse().unwrap()), "$2,500.00");
+        assert_eq!(format_usd_signed("-320.00".parse().unwrap()), "-$320.00");
+        assert_eq!(format_usd_signed("-1250.50".parse().unwrap()), "-$1,250.50");
+        assert_eq!(format_usd_signed("-0.00".parse().unwrap()), "$0.00");
+
+        let doc = VoucherCheckDoc {
+            check_number: "2052".into(),
+            date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            branding: CompanyBranding::minimal("Callahan Creek Farms LLC"),
+            bank_name: Some("Heartland State Bank".into()),
+            bank_account_label: Some("1100 Farm Checking".into()),
+            payee_name: "Heartland Farmers Co-op".into(),
+            payee_address_lines: vec!["800 Co-op Way".into(), "Boone, IA 50036".into()],
+            amount: "2180.00".parse().unwrap(),
+            currency: Currency::USD,
+            memo: "Custom spraying net of patronage credit".into(),
+            stub_lines: vec![
+                CheckStubLine {
+                    reference: "INV-501".into(),
+                    date: Some(NaiveDate::from_ymd_opt(2026, 5, 28).unwrap()),
+                    account_code: Some("6130".into()),
+                    description: "Custom spraying".into(),
+                    class_or_enterprise: Some("Corn-North80".into()),
+                    amount: "2500.00".parse().unwrap(),
+                },
+                CheckStubLine {
+                    reference: "CR-501".into(),
+                    date: Some(NaiveDate::from_ymd_opt(2026, 5, 28).unwrap()),
+                    account_code: Some("4130".into()),
+                    description: "Patronage credit".into(),
+                    class_or_enterprise: None,
+                    amount: "-320.00".parse().unwrap(),
+                },
+            ],
+            micr: None,
+            draw_form_guides: true,
+            is_void: false,
+        };
+
+        let pdf = render_voucher_check_pdf(&doc).expect("render negative split check");
+        let text = decompress_pdf_text(&pdf);
+        assert_eq!(text.matches("-$320.00").count(), 2);
+        assert!(!text.contains("$-320.00"));
+        assert_eq!(text.matches("$2,500.00").count(), 2);
     }
 }

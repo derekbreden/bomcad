@@ -5155,13 +5155,15 @@ pub(crate) fn collect_1099_summary_and_journals(
     // Source 4: Approved receipts (`books.receipt_approved`) matching a tracked vendor profile.
     // Sums only cash/bank/LOC settlement credits, excluding patronage credits (4130), unpaid AP (2100),
     // and IRC § 6050W credit-card/PSE payments.
-    let rcpt_events = ws.store().query(&EventFilter {
+    let mut rcpt_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_receipt_doc".to_string()),
         event_type: Some("books.receipt_approved".to_string()),
         ..Default::default()
     })?;
-    let mut receipt_vendor_by_je: BTreeMap<String, String> = BTreeMap::new();
+    rcpt_events.sort_by_key(|ev| ev.seq);
+    let mut receipt_approved_vendor_by_je: BTreeMap<String, String> = BTreeMap::new();
+    let mut receipt_extracted_vendor_by_je: BTreeMap<String, String> = BTreeMap::new();
     for ev in rcpt_events {
         let Some(je_id) = ev.payload.get("linked_journal_id").and_then(|v| v.as_str()) else {
             continue;
@@ -5175,16 +5177,40 @@ pub(crate) fn collect_1099_summary_and_journals(
         if je.posting_date.year() != tax_year {
             continue;
         }
+        let approved_vendor = ev
+            .payload
+            .get("approved_vendor")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let je_dim_vendor = je.lines.iter().find_map(|jl| {
+            jl.dimensions.as_ref().and_then(|d| {
+                d.custom
+                    .get("vendor_name")
+                    .or_else(|| d.custom.get("payee"))
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        });
         let extracted_vendor = ev
             .payload
             .get("extracted")
             .and_then(|e| e.get("vendor"))
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if !extracted_vendor.trim().is_empty() {
-            receipt_vendor_by_je.insert(je_id.to_string(), extracted_vendor.trim().to_string());
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(av) = approved_vendor {
+            receipt_approved_vendor_by_je.insert(je_id.to_string(), av.to_string());
         }
-        let Some(pkey) = resolve_profile_key("", extracted_vendor) else {
+        if let Some(ev_name) = extracted_vendor {
+            receipt_extracted_vendor_by_je.insert(je_id.to_string(), ev_name.to_string());
+        }
+        let resolved_vendor = approved_vendor
+            .or(je_dim_vendor)
+            .or(extracted_vendor)
+            .unwrap_or("");
+        let Some(pkey) = resolve_profile_key("", resolved_vendor) else {
             continue;
         };
         if counted_je_ids.contains(je_id) {
@@ -5286,16 +5312,34 @@ pub(crate) fn collect_1099_summary_and_journals(
                 .as_ref()
                 .and_then(|d| {
                     d.custom
-                        .get("payee")
-                        .or_else(|| d.custom.get("vendor_name"))
+                        .get("vendor_name")
+                        .or_else(|| d.custom.get("payee"))
                         .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    je.lines.iter().find_map(|jl| {
+                        jl.dimensions.as_ref().and_then(|d| {
+                            d.custom
+                                .get("vendor_name")
+                                .or_else(|| d.custom.get("payee"))
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                    })
                 })
                 .unwrap_or("");
             let (chk_vid, chk_name) = check_payee_by_je
                 .get(&je.id)
                 .map(|(v, n)| (v.as_str(), n.as_str()))
                 .unwrap_or(("", ""));
-            let rcpt_name = receipt_vendor_by_je
+            let rcpt_approved_name = receipt_approved_vendor_by_je
+                .get(&je.id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let rcpt_extracted_name = receipt_extracted_vendor_by_je
                 .get(&je.id)
                 .map(String::as_str)
                 .unwrap_or("");
@@ -5305,16 +5349,22 @@ pub(crate) fn collect_1099_summary_and_journals(
             } else {
                 chk_vid.trim()
             };
-            let raw_name = if !dim_name.trim().is_empty() {
+            let raw_name = if !rcpt_approved_name.trim().is_empty() {
+                rcpt_approved_name.trim()
+            } else if !dim_name.trim().is_empty() {
                 dim_name.trim()
             } else if !chk_name.trim().is_empty() {
                 chk_name.trim()
-            } else if !rcpt_name.trim().is_empty() {
-                rcpt_name.trim()
-            } else if !je.reference.trim().is_empty() {
+            } else if !rcpt_extracted_name.trim().is_empty() {
+                rcpt_extracted_name.trim()
+            } else if !je.reference.trim().is_empty()
+                && !je.reference.trim().starts_with("RCPT-")
+            {
                 je.reference.trim()
-            } else {
+            } else if !l.memo.trim().is_empty() {
                 l.memo.trim()
+            } else {
+                je.reference.trim()
             };
 
             let line_cash = l.functional_debit.min(remaining_cash);
@@ -8512,5 +8562,174 @@ mod tests {
         assert!(tb.is_balanced);
         assert_eq!(tb.account_debit_minus_credit("1360"), Decimal::ZERO);
         assert_eq!(tb.account_debit_minus_credit("6590"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn receipt_1099_prefers_approved_vendor_and_je_dimensions_over_ocr_and_receipt_hash() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_master::{BusinessProfile, MasterStore};
+        use bomcad_platform_db::TenantDb;
+
+        use crate::receipts::{
+            ApproveReceiptRequest, IngestReceiptRequest, ReceiptSplitLine, approve_receipt,
+            ingest_receipt,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("RCPT1099");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-RCPT1099".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-WELD".into(),
+                legal_name: "Prairie Custom Welding LLC".into(),
+                tin_or_ein: "47-8889991".into(),
+                entity_type: VendorEntityType::Llc,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: None,
+                w9_on_file: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Noisy OCR vendor overridden at approval matches the tracked vendor profile.
+        let r1 = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "garbled-weld.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "PR4IRIE W3LD\nDate: 2026-05-05\nCombine repair\nTOTAL $2,400.00".into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: r1.receipt_id,
+                date: d(2026, 5, 5),
+                vendor: "Prairie Custom Welding LLC".into(),
+                paid_from_account: "1100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6250".into(),
+                    amount: dec("2400.00"),
+                    job_or_wbs: None,
+                    memo: "Combine weld".into(),
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Missing OCR vendor overridden at approval surfaces the real payee name rather than RCPT-<hash>.
+        let r2 = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "blank-ocr-haying.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some("Date: 2026-06-10\nTOTAL $2,200.00".into()),
+                search_statement_account: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: r2.receipt_id,
+                date: d(2026, 6, 10),
+                vendor: "Miller Custom Haying".into(),
+                paid_from_account: "1100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6130".into(),
+                    amount: dec("2200.00"),
+                    job_or_wbs: None,
+                    memo: "Custom baling".into(),
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let summary = compute_1099_summary(&ws, 2026).unwrap();
+        let tracked = summary
+            .nec_vendors
+            .iter()
+            .find(|v| v.vendor_id == "V-WELD")
+            .expect("tracked vendor matched via approved_vendor");
+        assert_eq!(tracked.reportable_amount, dec("2400.00"));
+        assert!(tracked.reportable);
+
+        let unprofiled = summary
+            .nec_vendors
+            .iter()
+            .find(|v| v.legal_name == "Miller Custom Haying")
+            .expect("unprofiled vendor uses approved vendor name");
+        assert_eq!(unprofiled.vendor_id, "DIRECT-miller-custom-haying");
+        assert_eq!(unprofiled.reportable_amount, dec("2200.00"));
+        assert!(unprofiled.missing_w9);
+
+        for v in summary
+            .nec_vendors
+            .iter()
+            .chain(summary.below_threshold_vendors.iter())
+        {
+            assert!(
+                !v.vendor_id.contains("RCPT-") && !v.legal_name.contains("RCPT-"),
+                "synthetic receipt hash leaked into 1099 row: {v:?}"
+            );
+        }
     }
 }

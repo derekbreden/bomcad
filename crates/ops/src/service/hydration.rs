@@ -5,12 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use bomcad_erp_core::{
     Actor, BusinessCalendar, CompanyCode, PartId, PlantId, Qty, Revision, StorageLocation, Unit,
 };
-use bomcad_ledger::inventory_service::{company_currency, list_all_master};
+use bomcad_ledger::StockLedger;
+use bomcad_ledger::inventory_service::{
+    company_currency, list_all_master, resolve_plant_primary_storage_location,
+};
 use bomcad_master::{
-    BomRecord, ItemRecord, MasterStore, RoutingRecord, WorkCenterRecord, WorkOrderComponentRecord,
-    WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    BomLineRecord, BomRecord, ItemRecord, MasterStore, RoutingRecord, WorkCenterRecord,
+    WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
+use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -548,21 +552,143 @@ pub fn resolve_wo_priority_and_rush(
     }
 }
 
-pub fn build_wo_components_from_bom(
+fn alt_bom_priority(alt_bom: &str) -> u8 {
+    let trimmed = alt_bom.trim();
+    if trimmed.is_empty() || trimmed == "01" || trimmed == "1" {
+        1
+    } else {
+        0
+    }
+}
+
+fn bom_candidate_rank<'a>(
+    bom: &'a BomRecord,
+    preferred_revision: Option<&str>,
+) -> (bool, u8, bool, Option<NaiveDate>, &'a str, &'a str) {
+    let matches_rev =
+        preferred_revision.is_some_and(|r| bom.revision.as_str().eq_ignore_ascii_case(r));
+    (
+        matches_rev,
+        alt_bom_priority(&bom.alt_bom),
+        bom.valid_to.is_none(),
+        bom.valid_from,
+        bom.revision.as_str(),
+        bom.id.as_str(),
+    )
+}
+
+/// Returns true when a BOM line is effective on `ref_date` and represents a required
+/// physical component (skipping phantom, optional, by-product, and non-positive lines).
+pub fn is_bom_line_effective(line: &BomLineRecord, ref_date: NaiveDate) -> bool {
+    if line.is_phantom || line.is_optional || line.is_by_product || line.qty_per <= Decimal::ZERO {
+        return false;
+    }
+    if line.effective_from.is_some_and(|from| ref_date < from) {
+        return false;
+    }
+    if line.effective_to.is_some_and(|to| ref_date > to) {
+        return false;
+    }
+    true
+}
+
+/// Deterministically selects the active BOM for `(company, part_id)` at `plant_id` and `ref_date`.
+///
+/// Prefers an explicit `bom_id` in `company`, then plant-specific BOMs (falling back to company
+/// BOMs only when no plant-specific BOM exists), filters header `valid_from`/`valid_to` against
+/// `ref_date`, and ranks remaining candidates by `preferred_revision`, primary alternate BOM,
+/// open `valid_to`, latest `valid_from`, and latest `revision`.
+pub fn select_effective_bom<'a>(
+    boms: &'a [BomRecord],
+    company: &CompanyCode,
+    plant_id: Option<&PlantId>,
+    part_id: &PartId,
+    preferred_revision: Option<&Revision>,
+    bom_id: Option<&str>,
+    ref_date: NaiveDate,
+) -> Option<&'a BomRecord> {
+    if let Some(bid) = bom_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(explicit) = boms
+            .iter()
+            .find(|b| b.id == bid && b.company == *company)
+    {
+        return Some(explicit);
+    }
+
+    let parent_matches: Vec<&BomRecord> = boms
+        .iter()
+        .filter(|b| b.company == *company && b.parent_item_id == *part_id)
+        .collect();
+    if parent_matches.is_empty() {
+        return None;
+    }
+
+    let plant_pool: Vec<&BomRecord> = if let Some(pl) = plant_id {
+        let exact: Vec<&BomRecord> = parent_matches
+            .iter()
+            .copied()
+            .filter(|b| b.plant_id == *pl)
+            .collect();
+        if !exact.is_empty() {
+            exact
+        } else {
+            let company_wide: Vec<&BomRecord> = parent_matches
+                .iter()
+                .copied()
+                .filter(|b| b.plant_id.as_str().trim().is_empty())
+                .collect();
+            if !company_wide.is_empty() {
+                company_wide
+            } else {
+                parent_matches
+            }
+        }
+    } else {
+        parent_matches
+    };
+
+    let pref_rev = preferred_revision
+        .map(|r| r.as_str().trim())
+        .filter(|s| !s.is_empty());
+
+    plant_pool
+        .into_iter()
+        .filter(|b| {
+            b.valid_from.is_none_or(|from| ref_date >= from)
+                && b.valid_to.is_none_or(|to| ref_date <= to)
+        })
+        .max_by(|a, b| bom_candidate_rank(a, pref_rev).cmp(&bom_candidate_rank(b, pref_rev)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_wo_components_from_bom_for_order(
     db: &TenantDb,
     company: &CompanyCode,
+    plant_id: Option<&PlantId>,
     part_id: &PartId,
+    order_revision: Option<&Revision>,
     bom_id: Option<&str>,
     qty_ordered: Decimal,
+    ref_date: NaiveDate,
 ) -> OpsServiceResult<Vec<WorkOrderComponentRecord>> {
     let boms = list_all_master::<BomRecord>(db, company)?;
-    let chosen_bom = bom_id
-        .and_then(|bid| boms.iter().find(|b| b.id == bid))
-        .or_else(|| boms.iter().find(|b| &b.parent_item_id == part_id));
-    let Some(bom) = chosen_bom else {
+    let items = list_all_master::<ItemRecord>(db, company)?;
+    let preferred_rev = items
+        .iter()
+        .find(|i| &i.id == part_id)
+        .and_then(|i| i.revision.as_ref())
+        .or(order_revision);
+    let Some(bom) = select_effective_bom(
+        &boms,
+        company,
+        plant_id,
+        part_id,
+        preferred_rev,
+        bom_id,
+        ref_date,
+    ) else {
         return Ok(Vec::new());
     };
-    let items = list_all_master::<ItemRecord>(db, company)?;
     let item_names: BTreeMap<&str, String> = items
         .iter()
         .map(|i| {
@@ -584,10 +710,11 @@ pub fn build_wo_components_from_bom(
     };
     let mut components = Vec::new();
     for line in &bom.lines {
-        if line.is_phantom || line.qty_per <= Decimal::ZERO {
+        if !is_bom_line_effective(line, ref_date) {
             continue;
         }
-        let scrap_mult = Decimal::ONE + (line.component_scrap_pct / Decimal::from(100));
+        let scrap_mult =
+            Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
         let req_qty = ((line.qty_per / base) * qty_ordered * scrap_mult).round_dp(4);
         if req_qty <= Decimal::ZERO {
             continue;
@@ -607,25 +734,60 @@ pub fn build_wo_components_from_bom(
     Ok(components)
 }
 
-pub fn build_wo_reservations_from_bom(
+pub fn build_wo_components_from_bom(
     db: &TenantDb,
     company: &CompanyCode,
     part_id: &PartId,
     bom_id: Option<&str>,
     qty_ordered: Decimal,
+) -> OpsServiceResult<Vec<WorkOrderComponentRecord>> {
+    build_wo_components_from_bom_for_order(
+        db,
+        company,
+        None,
+        part_id,
+        None,
+        bom_id,
+        qty_ordered,
+        Utc::now().date_naive(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_wo_reservations_from_bom_for_order(
+    db: &TenantDb,
+    company: &CompanyCode,
+    plant_id: Option<&PlantId>,
+    part_id: &PartId,
+    order_revision: Option<&Revision>,
+    bom_id: Option<&str>,
+    qty_ordered: Decimal,
+    ref_date: NaiveDate,
 ) -> OpsServiceResult<Vec<ComponentReservation>> {
     let boms = list_all_master::<BomRecord>(db, company)?;
-    let chosen_bom = bom_id
-        .and_then(|bid| boms.iter().find(|b| b.id == bid))
-        .or_else(|| boms.iter().find(|b| &b.parent_item_id == part_id));
-    let Some(bom) = chosen_bom else {
+    let items = list_all_master::<ItemRecord>(db, company)?;
+    let preferred_rev = items
+        .iter()
+        .find(|i| &i.id == part_id)
+        .and_then(|i| i.revision.as_ref())
+        .or(order_revision);
+    let Some(bom) = select_effective_bom(
+        &boms,
+        company,
+        plant_id,
+        part_id,
+        preferred_rev,
+        bom_id,
+        ref_date,
+    ) else {
         return Ok(Vec::new());
     };
-    let items = list_all_master::<ItemRecord>(db, company)?;
     let item_costs: BTreeMap<&str, Decimal> = items
         .iter()
         .map(|i| (i.id.as_str(), i.standard_unit_cost_6dp))
         .collect();
+    let ledger = StockLedger::project(db, company).ok();
+    let sloc_plant = plant_id.unwrap_or(&bom.plant_id);
 
     let base = if bom.base_qty > Decimal::ZERO {
         bom.base_qty
@@ -634,10 +796,11 @@ pub fn build_wo_reservations_from_bom(
     };
     let mut reservations = Vec::new();
     for line in &bom.lines {
-        if line.is_phantom || line.qty_per <= Decimal::ZERO {
+        if !is_bom_line_effective(line, ref_date) {
             continue;
         }
-        let scrap_mult = Decimal::ONE + (line.component_scrap_pct / Decimal::from(100));
+        let scrap_mult =
+            Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
         let req_qty = ((line.qty_per / base) * qty_ordered * scrap_mult).round_dp(4);
         if req_qty <= Decimal::ZERO {
             continue;
@@ -646,16 +809,41 @@ pub fn build_wo_reservations_from_bom(
             .get(line.component_item_id.as_str())
             .copied()
             .unwrap_or(Decimal::ZERO);
+        let storage_location = ledger
+            .as_ref()
+            .map(|l| {
+                resolve_plant_primary_storage_location(l, sloc_plant, Some(&line.component_item_id))
+            })
+            .unwrap_or_else(|| StorageLocation::new("MAIN"));
         reservations.push(ComponentReservation {
             part_id: line.component_item_id.clone(),
             required_qty: Qty::new(req_qty, line.unit),
             issued_qty: Decimal::ZERO,
             unit_standard_cost: std_cost,
-            storage_location: StorageLocation::new("MAIN"),
+            storage_location,
             backflush: false,
         });
     }
     Ok(reservations)
+}
+
+pub fn build_wo_reservations_from_bom(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_id: &PartId,
+    bom_id: Option<&str>,
+    qty_ordered: Decimal,
+) -> OpsServiceResult<Vec<ComponentReservation>> {
+    build_wo_reservations_from_bom_for_order(
+        db,
+        company,
+        None,
+        part_id,
+        None,
+        bom_id,
+        qty_ordered,
+        Utc::now().date_naive(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -763,9 +951,10 @@ pub fn resolve_real_routing_for_wo(
     Ok(fallback_rid)
 }
 
-pub fn build_wo_reservations_from_components(
+pub fn build_wo_reservations_from_components_for_plant(
     db: &TenantDb,
     company: &CompanyCode,
+    plant_id: Option<&PlantId>,
     components: &[WorkOrderComponentRecord],
 ) -> OpsServiceResult<Vec<ComponentReservation>> {
     let items = list_all_master::<ItemRecord>(db, company)?;
@@ -773,6 +962,10 @@ pub fn build_wo_reservations_from_components(
         .iter()
         .map(|i| (i.id.as_str(), i.standard_unit_cost_6dp))
         .collect();
+    let ledger = plant_id
+        .is_some()
+        .then(|| StockLedger::project(db, company).ok())
+        .flatten();
 
     let mut reservations = Vec::new();
     let mut seen_parts = BTreeSet::new();
@@ -784,16 +977,30 @@ pub fn build_wo_reservations_from_components(
             .get(comp.part_id.as_str())
             .copied()
             .unwrap_or(Decimal::ZERO);
+        let storage_location = match (ledger.as_ref(), plant_id) {
+            (Some(l), Some(pl)) => {
+                resolve_plant_primary_storage_location(l, pl, Some(&comp.part_id))
+            }
+            _ => StorageLocation::new("MAIN"),
+        };
         reservations.push(ComponentReservation {
             part_id: comp.part_id.clone(),
             required_qty: Qty::new(comp.qty_required, comp.unit),
             issued_qty: Decimal::ZERO,
             unit_standard_cost: std_cost,
-            storage_location: StorageLocation::new("MAIN"),
+            storage_location,
             backflush: false,
         });
     }
     Ok(reservations)
+}
+
+pub fn build_wo_reservations_from_components(
+    db: &TenantDb,
+    company: &CompanyCode,
+    components: &[WorkOrderComponentRecord],
+) -> OpsServiceResult<Vec<ComponentReservation>> {
+    build_wo_reservations_from_components_for_plant(db, company, None, components)
 }
 
 pub fn ensure_wo_in_ops(
@@ -854,14 +1061,22 @@ pub fn ensure_wo_in_ops_with_release(
         op_seq_hint,
     )?;
     let reservations = if !rec.components.is_empty() {
-        build_wo_reservations_from_components(db, company, &rec.components)?
-    } else {
-        build_wo_reservations_from_bom(
+        build_wo_reservations_from_components_for_plant(
             db,
             company,
+            Some(&rec.plant_id),
+            &rec.components,
+        )?
+    } else {
+        build_wo_reservations_from_bom_for_order(
+            db,
+            company,
+            Some(&rec.plant_id),
             &rec.item_id,
+            Some(&rec.revision),
             rec.bom_id.as_deref(),
             rec.qty_ordered,
+            rec.start_date,
         )?
     };
     let item_std_cost = db.with_reader(|conn| {
@@ -898,5 +1113,280 @@ pub fn ensure_wo_in_ops_with_release(
         Ok(released.order)
     } else {
         Ok(created.order)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::Currency;
+    use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
+    use bomcad_ledger::{LedgerService, MovementRequest};
+    use bomcad_master::{BusinessProfile, CompanyRecord, ItemKind};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn make_bom_line(part: &str, qty: i64) -> BomLineRecord {
+        BomLineRecord {
+            component_item_id: PartId::new(part),
+            qty_per: Decimal::from(qty),
+            unit: Unit::Ea,
+            component_scrap_pct: Decimal::ZERO,
+            is_phantom: false,
+            operation_seq: Some(10),
+            is_optional: false,
+            effective_from: None,
+            effective_to: None,
+            alt_group: None,
+            usage_probability_pct: None,
+            is_co_product: false,
+            is_by_product: false,
+        }
+    }
+
+    fn make_item(company: &CompanyCode, id: &str, kind: ItemKind, rev: Option<&str>) -> ItemRecord {
+        ItemRecord {
+            id: PartId::new(id),
+            company: company.clone(),
+            sku: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            kind,
+            base_unit: Unit::Ea,
+            uom_conversions: Vec::new(),
+            standard_unit_cost_6dp: Decimal::from(10),
+            default_sell_price: Decimal::from(25),
+            revenue_account: None,
+            cogs_account: None,
+            inventory_account: None,
+            service_tax_category: None,
+            cad_part_id: None,
+            cad_file: None,
+            cad_digest: None,
+            min_remaining_shelf_life_days: None,
+            total_shelf_life_days: None,
+            valuation_method: None,
+            plant_mrp: BTreeMap::new(),
+            revision: rev.map(Revision::new),
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
+        }
+    }
+
+    #[test]
+    fn select_effective_bom_respects_plant_revision_and_effectivity() {
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let p200 = PlantId::new("P200");
+        let p300 = PlantId::new("P300");
+        let parent = PartId::new("ASM-DRIVE");
+
+        let boms = vec![
+            BomRecord {
+                id: "BOM-P100-A".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: parent.clone(),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: Some(d(2026, 1, 1)),
+                valid_to: Some(d(2026, 12, 10)),
+                base_qty: Decimal::ONE,
+                lines: vec![make_bom_line("COMP-OLD", 2)],
+            },
+            BomRecord {
+                id: "BOM-P100-B".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: parent.clone(),
+                revision: Revision::new("B"),
+                alt_bom: "01".into(),
+                valid_from: Some(d(2026, 12, 11)),
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![make_bom_line("COMP-NEW", 2)],
+            },
+            BomRecord {
+                id: "BOM-P200-A".into(),
+                company: co.clone(),
+                plant_id: p200.clone(),
+                parent_item_id: parent.clone(),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: Some(d(2026, 1, 1)),
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![make_bom_line("COMP-STG", 3)],
+            },
+        ];
+
+        let rev_b = Revision::new("B");
+        let chosen_p100_dec14 = select_effective_bom(
+            &boms,
+            &co,
+            Some(&p100),
+            &parent,
+            Some(&rev_b),
+            None,
+            d(2026, 12, 14),
+        )
+        .expect("active P100 rev B BOM");
+        assert_eq!(chosen_p100_dec14.id, "BOM-P100-B");
+
+        let chosen_p100_dec05 = select_effective_bom(
+            &boms,
+            &co,
+            Some(&p100),
+            &parent,
+            Some(&rev_b),
+            None,
+            d(2026, 12, 5),
+        )
+        .expect("historical P100 rev A BOM");
+        assert_eq!(chosen_p100_dec05.id, "BOM-P100-A");
+
+        let chosen_p200 = select_effective_bom(
+            &boms,
+            &co,
+            Some(&p200),
+            &parent,
+            Some(&rev_b),
+            None,
+            d(2026, 12, 14),
+        )
+        .expect("plant P200 BOM");
+        assert_eq!(chosen_p200.id, "BOM-P200-A");
+
+        let chosen_p300_fallback = select_effective_bom(
+            &boms,
+            &co,
+            Some(&p300),
+            &parent,
+            Some(&rev_b),
+            None,
+            d(2026, 12, 14),
+        )
+        .expect("company fallback prefers matching rev B");
+        assert_eq!(chosen_p300_fallback.id, "BOM-P100-B");
+    }
+
+    #[test]
+    fn build_wo_reservations_filters_lines_and_resolves_stocked_warehouse() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let parent = PartId::new("ASM-DRIVE");
+        let actor = Actor::system_admin("tester");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Test Mfg".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &make_item(&co, "ASM-DRIVE", ItemKind::Manufactured, Some("B")),
+            )?;
+            MasterStore::create(
+                tx,
+                &make_item(&co, "COMP-ACTIVE", ItemKind::Purchased, Some("A")),
+            )?;
+
+            let mut expired_line = make_bom_line("COMP-EXPIRED", 1);
+            expired_line.effective_to = Some(d(2026, 12, 10));
+            let mut optional_line = make_bom_line("COMP-OPT", 1);
+            optional_line.is_optional = true;
+            let mut by_product_line = make_bom_line("COMP-SCRAP", 1);
+            by_product_line.is_by_product = true;
+
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-DRIVE-B".into(),
+                    company: co.clone(),
+                    plant_id: p100.clone(),
+                    parent_item_id: parent.clone(),
+                    revision: Revision::new("B"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 12, 1)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![
+                        make_bom_line("COMP-ACTIVE", 2),
+                        expired_line,
+                        optional_line,
+                        by_product_line,
+                    ],
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed master records");
+
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("ledger policy");
+        let receipt = MovementRequest::goods_receipt_po(
+            co.clone(),
+            p100.clone(),
+            StorageLocation::new("WH-MKE"),
+            PartId::new("COMP-ACTIVE"),
+            Qty::new(Decimal::from(50), Unit::Ea),
+            Decimal::from(10),
+            d(2026, 12, 14),
+            "PO-INIT",
+        );
+        LedgerService::post_movement(&db, &actor, &policy, receipt).expect("seed WH-MKE stock");
+
+        let comps = build_wo_components_from_bom_for_order(
+            &db,
+            &co,
+            Some(&p100),
+            &parent,
+            None,
+            None,
+            Decimal::from(3),
+            d(2026, 12, 14),
+        )
+        .expect("components");
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0].part_id, PartId::new("COMP-ACTIVE"));
+        assert_eq!(comps[0].qty_required, Decimal::from(6));
+
+        let res = build_wo_reservations_from_bom_for_order(
+            &db,
+            &co,
+            Some(&p100),
+            &parent,
+            None,
+            None,
+            Decimal::from(3),
+            d(2026, 12, 14),
+        )
+        .expect("reservations");
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].part_id, PartId::new("COMP-ACTIVE"));
+        assert_eq!(res[0].storage_location, StorageLocation::new("WH-MKE"));
     }
 }

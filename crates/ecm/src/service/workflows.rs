@@ -63,6 +63,40 @@ pub struct UpsertEcoWorkflowRequest {
     pub is_default: bool,
 }
 
+fn is_read_only_workflow_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "auditor" | "viewer" | "read_only" | "readonly" | "read-only"
+    )
+}
+
+fn validate_workflow_stages(stages: &[EcoWorkflowStage]) -> EcmServiceResult<()> {
+    for stage in stages {
+        let stage_label = if stage.name.trim().is_empty() {
+            stage.stage_id.as_str()
+        } else {
+            stage.name.as_str()
+        };
+        for role in &stage.roles {
+            if is_read_only_workflow_role(role) {
+                return Err(EcmServiceError::Validation(format!(
+                    "Workflow stage '{stage_label}' cannot assign read-only role '{}' as an ECO reviewer; read-only roles (auditor, viewer) lack sign-off permission and would deadlock the approval workflow",
+                    role.trim()
+                )));
+            }
+        }
+        if let Some(ref esc_role) = stage.escalation_role
+            && is_read_only_workflow_role(esc_role)
+        {
+            return Err(EcmServiceError::Validation(format!(
+                "Workflow stage '{stage_label}' cannot assign read-only role '{}' as an escalation reviewer; read-only roles (auditor, viewer) lack sign-off permission",
+                esc_role.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_workflow_stages(
     mut stages: Vec<EcoWorkflowStage>,
     wf_mode: Option<&str>,
@@ -157,6 +191,7 @@ pub fn create_workflow(
             "workflow name must not be empty".into(),
         ));
     }
+    validate_workflow_stages(&req.stages)?;
     let workflow_id = match req
         .workflow_id
         .as_deref()
@@ -225,6 +260,7 @@ pub fn update_workflow(
             "workflow name must not be empty".into(),
         ));
     }
+    validate_workflow_stages(&req.stages)?;
     let existing = db.get_eco_workflow(workflow_id)?;
     if let Some(ref ex) = existing
         && ex.company != company
@@ -476,4 +512,243 @@ pub fn delete_workflow(
         "deleted": deleted,
         "workflow_id": workflow_id,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use bomcad_cad_bridge::service::CadHostRoots;
+    use bomcad_erp_core::{Actor, CompanyCode};
+    use bomcad_platform_db::{TenantDb, TenantFileRow};
+
+    use super::*;
+    use crate::service::governance::validate_eco_after_file_id;
+
+    fn test_roots() -> CadHostRoots {
+        CadHostRoots {
+            tenant_dir: PathBuf::from("/tmp/bomcad-ecm-wf-test"),
+            tenants_dir: PathBuf::from("/tmp/bomcad-ecm-wf-test"),
+            workspace_root: None,
+        }
+    }
+
+    fn test_caller<'a>(
+        actor: &'a Actor,
+        roots: &'a CadHostRoots,
+        names: &'a BTreeMap<String, String>,
+        resolver: &'a dyn Fn(&str) -> Option<(String, String)>,
+    ) -> EcmCaller<'a> {
+        EcmCaller {
+            tenant: "test-co",
+            user_id: actor.id.as_str(),
+            display_name: actor.display_name.as_str(),
+            actor,
+            is_agent: false,
+            is_local_owner: true,
+            active_member_count: 2,
+            host_roots: roots,
+            resolve_user: resolver,
+            member_names: names,
+        }
+    }
+
+    fn stage_with_roles(stage_id: &str, roles: &[&str]) -> EcoWorkflowStage {
+        EcoWorkflowStage {
+            stage_id: stage_id.to_string(),
+            name: "Review Stage".to_string(),
+            order: 1,
+            mode: "sequential".to_string(),
+            roles: roles.iter().map(|r| (*r).to_string()).collect(),
+            min_approvals: 1,
+            sla_hours: Some(24),
+            escalation_role: None,
+            escalation_user_id: None,
+        }
+    }
+
+    fn file_row(
+        company: &CompanyCode,
+        file_id: &str,
+        filename: &str,
+        mime_type: &str,
+        pdm_state: &str,
+        revision: Option<&str>,
+        linked_entity_kind: Option<&str>,
+        linked_entity_id: Option<&str>,
+    ) -> TenantFileRow {
+        TenantFileRow {
+            file_id: file_id.to_string(),
+            company: company.clone(),
+            filename: filename.to_string(),
+            mime_type: mime_type.to_string(),
+            sha256: format!("sha-{file_id}"),
+            size_bytes: 128,
+            storage_rel_path: format!("files/{file_id}"),
+            linked_entity_kind: linked_entity_kind.map(ToOwned::to_owned),
+            linked_entity_id: linked_entity_id.map(ToOwned::to_owned),
+            uploaded_by: "eng-1".to_string(),
+            created_at: "2026-06-01T00:00:00Z".to_string(),
+            doc_number: None,
+            revision: revision.map(ToOwned::to_owned),
+            pdm_state: pdm_state.to_string(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        }
+    }
+
+    #[test]
+    fn workflow_crud_rejects_read_only_stage_roles() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let actor = Actor::system_admin("admin-1");
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let caller = test_caller(&actor, &roots, &names, &resolver);
+
+        for bad_role in ["auditor", "Auditor", "viewer", " Viewer ", "read_only", "readonly"] {
+            let err = create_workflow(
+                &db,
+                &caller,
+                UpsertEcoWorkflowRequest {
+                    company: Some("US01".into()),
+                    workflow_id: None,
+                    name: "Blocked Read-Only CCB".into(),
+                    lane: "standard_ccb".into(),
+                    mode: None,
+                    sla_hours: Some(24),
+                    stages: vec![stage_with_roles("stg-1", &[bad_role])],
+                    required_checklist: Vec::new(),
+                    required_artifacts: Vec::new(),
+                    block_self_approval: true,
+                    is_default: false,
+                },
+            )
+            .expect_err("read-only role rejected on create");
+            assert!(matches!(err, EcmServiceError::Validation(_)), "role={bad_role} err={err}");
+        }
+
+        let created = create_workflow(
+            &db,
+            &caller,
+            UpsertEcoWorkflowRequest {
+                company: Some("US01".into()),
+                workflow_id: Some("WF-VALID-1".into()),
+                name: "Valid CCB".into(),
+                lane: "standard_ccb".into(),
+                mode: None,
+                sla_hours: Some(24),
+                stages: vec![stage_with_roles("stg-eng", &["engineer"])],
+                required_checklist: Vec::new(),
+                required_artifacts: Vec::new(),
+                block_self_approval: true,
+                is_default: false,
+            },
+        )
+        .expect("valid workflow created");
+        assert_eq!(created.data["workflow"]["workflow_id"], "WF-VALID-1");
+
+        let upd_err = update_workflow(
+            &db,
+            &caller,
+            "WF-VALID-1",
+            UpsertEcoWorkflowRequest {
+                company: Some("US01".into()),
+                workflow_id: None,
+                name: "Updated With Viewer".into(),
+                lane: "standard_ccb".into(),
+                mode: None,
+                sla_hours: Some(24),
+                stages: vec![stage_with_roles("stg-aud", &["engineer", "viewer"])],
+                required_checklist: Vec::new(),
+                required_artifacts: Vec::new(),
+                block_self_approval: true,
+                is_default: false,
+            },
+        )
+        .expect_err("read-only role rejected on update");
+        assert!(matches!(upd_err, EcmServiceError::Validation(_)));
+    }
+
+    #[test]
+    fn validate_eco_after_file_id_rejects_other_kind_older_released_other_part_and_missing() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+
+        let rows = [
+            file_row(
+                &company,
+                "F-TXT",
+                "notes.txt",
+                "text/plain",
+                "in_work",
+                Some("C"),
+                Some("item"),
+                Some("BRK-100"),
+            ),
+            file_row(
+                &company,
+                "F-OLD-REL",
+                "BRK-100_RevA.mesh",
+                "application/json",
+                "released",
+                Some("A"),
+                Some("item"),
+                Some("BRK-100"),
+            ),
+            file_row(
+                &company,
+                "F-OTHER-PART",
+                "OTHER_RevC.step",
+                "application/octet-stream",
+                "in_work",
+                Some("C"),
+                Some("item"),
+                Some("OTHER-999"),
+            ),
+            file_row(
+                &company,
+                "F-GOOD-CAD",
+                "BRK-100_RevC.mesh",
+                "application/json",
+                "in_work",
+                Some("C"),
+                Some("eco"),
+                Some("ECO-1"),
+            ),
+        ];
+        for row in &rows {
+            db.insert_tenant_file(row).expect("insert tenant file");
+        }
+
+        for bad_id in ["F-MISSING", "F-TXT", "F-OLD-REL", "F-OTHER-PART"] {
+            let err = validate_eco_after_file_id(
+                &db,
+                &company,
+                "BRK-100",
+                "B",
+                "C",
+                None,
+                Some(bad_id),
+            )
+            .expect_err("invalid after_file_id rejected");
+            assert!(
+                matches!(err, EcmServiceError::Validation(_)),
+                "file={bad_id} err={err}"
+            );
+        }
+
+        validate_eco_after_file_id(
+            &db,
+            &company,
+            "BRK-100",
+            "B",
+            "C",
+            None,
+            Some("F-GOOD-CAD"),
+        )
+        .expect("valid target CAD file accepted");
+    }
 }
