@@ -36,21 +36,21 @@ fn main() -> Result<()> {
 
     let report = run_simulation(&cfg)?;
 
-    let v2_root = report.out_dir.join(".bomcad").join("v2");
-    let existing_v2_tenant = v2_root.join("tenants").join("volttrack");
-    if let Ok(meta) = fs::symlink_metadata(&existing_v2_tenant)
+    let data_root = report.out_dir.join(".bomcad");
+    let existing_tenant = data_root.join("tenants").join("volttrack");
+    if let Ok(meta) = fs::symlink_metadata(&existing_tenant)
         && !meta.file_type().is_symlink()
         && meta.is_dir()
     {
-        fs::remove_dir_all(&existing_v2_tenant).with_context(|| {
+        fs::remove_dir_all(&existing_tenant).with_context(|| {
             format!(
-                "cleaning previous VoltTrack v2 tenant vault at {}",
-                existing_v2_tenant.display()
+                "cleaning previous VoltTrack tenant vault at {}",
+                existing_tenant.display()
             )
         })?;
     }
-    let v2_summary = seed_volttrack_v2_tenant(&VoltTrackV2SeedConfig::new(v2_root))
-        .context("seeding VoltTrack v2 tenant vault under .bomcad/v2")?;
+    let v2_summary = seed_volttrack_v2_tenant(&VoltTrackV2SeedConfig::new(data_root))
+        .context("seeding VoltTrack tenant vault under .bomcad/tenants")?;
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

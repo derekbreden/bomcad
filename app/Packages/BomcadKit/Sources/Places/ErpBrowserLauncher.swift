@@ -38,7 +38,7 @@ public enum ErpBrowserLauncher {
     }
 
     private static func probe(port: Int, workspace: String) async -> Server {
-        let url = URL(string: "http://127.0.0.1:\(port)/api/health")!
+        let url = URL(string: "http://127.0.0.1:\(port)/api/status")!
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.8)
         do {
             let (data, response) = try await URLSession.shared.data(for: request, delegate: LocalProbe())

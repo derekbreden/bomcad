@@ -47,13 +47,13 @@ struct ErpTests {
         #expect(model2.appearance == .dark)
     }
 
-    @Test func refreshStatusReadsHealthAndTenantsOverV2Request() async throws {
+    @Test func refreshStatusReadsStatusAndTenantsOverApiRequest() async throws {
         let requests = Requests { op, raw in
-            #expect(op == "v2.request")
+            #expect(op == "api.request")
             let body = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
             let path = body?["path"] as? String ?? ""
             let payload: String
-            if path == "/api/v2/health" {
+            if path == "/api/status" {
                 payload = #"{"ok":true,"data":{"status":"ok"}}"#
             } else {
                 payload = #"{"ok":true,"data":{"tenants":[{"slug":"pump-shop","companies":["US01"],"event_count":12}]}}"#

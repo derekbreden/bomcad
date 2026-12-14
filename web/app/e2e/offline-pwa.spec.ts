@@ -16,7 +16,7 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
       body: Record<string, unknown>;
     }> = [];
 
-    await page.route("**/api/v2/tenants/*/books/op/books.service.visits.record", async (route) => {
+    await page.route("**/api/tenants/*/books/op/books.service.visits.record", async (route) => {
       const req = route.request();
       visitPosts.push({
         url: req.url(),
@@ -33,7 +33,7 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
       });
     });
 
-    await page.route("**/api/v2/tenants/*/books/op/books.receipts.ingest", async (route) => {
+    await page.route("**/api/tenants/*/books/op/books.receipts.ingest", async (route) => {
       const req = route.request();
       receiptPosts.push({
         url: req.url(),
@@ -143,7 +143,7 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
     await expect.poll(() => visitPosts.length).toBe(1);
     await expect.poll(() => receiptPosts.length).toBe(1);
 
-    expect(visitPosts[0].url).toContain("/api/v2/tenants/");
+    expect(visitPosts[0].url).toContain("/api/tenants/");
     expect(visitPosts[0].url).toContain("/books/op/books.service.visits.record");
     expect(visitPosts[0].idempotencyKey).toMatch(/^VIS-/);
     expect(visitPosts[0].body.notes).toBe(

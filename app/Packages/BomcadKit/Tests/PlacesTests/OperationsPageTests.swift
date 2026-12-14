@@ -73,11 +73,11 @@ struct OperationsPageTests {
                 )
             )
             let payloadJSON: String
-            if path == "/api/v2/health" {
+            if path == "/api/status" {
                 payloadJSON = #"{"ok":true,"data":{"status":"ok"}}"#
-            } else if path == "/api/v2/auth/me" {
+            } else if path == "/api/auth/me" {
                 payloadJSON = #"{"ok":true,"data":{"user":{"user_id":"local-owner","email":"owner@localhost","display_name":"Local Owner"},"auth_mode":"local_single_owner","tenants":["acme-shop"]}}"#
-            } else if path == "/api/v2/tenants" {
+            } else if path == "/api/tenants" {
                 payloadJSON = #"{"ok":true,"data":{"tenants":[{"slug":"acme-shop","companies":["US01"],"event_count":3,"schema_version":1,"last_seq":3,"wal_mode":true,"reader_pool_size":2}]}}"#
             } else {
                 payloadJSON = #"{"ok":true,"data":{}}"#
@@ -137,8 +137,8 @@ struct OperationsPageTests {
         opsWebView.configuration.userContentController.removeScriptMessageHandler(forName: WebAppBridge.legacyHandler, contentWorld: .page)
 
         let calls = await recorded.calls
-        #expect(calls.allSatisfy { $0.op == "v2.request" && $0.workspace == "/Selected/Shop" && $0.useLocalOwner == true })
-        #expect(calls.contains { $0.path?.hasPrefix("/api/v2/") == true })
+        #expect(calls.allSatisfy { $0.op == "api.request" && $0.workspace == "/Selected/Shop" && $0.useLocalOwner == true })
+        #expect(calls.contains { $0.path?.hasPrefix("/api/") == true })
     }
 
     @Test func fallbackPageLoadsCleanlyOverBomcadAppSchemeForBooks() async throws {
@@ -164,7 +164,7 @@ struct OperationsPageTests {
                     useLocalOwner: fields?["use_local_owner"] as? Bool
                 )
             )
-            let payloadJSON = path == "/api/v2/health"
+            let payloadJSON = path == "/api/status"
                 ? #"{"ok":true,"data":{"status":"ok"}}"#
                 : #"{"ok":true,"data":{"tenants":[{"slug":"acme-books","companies":["US01"],"event_count":5}]}}"#
             let encoded = Data(payloadJSON.utf8).base64EncodedString()
@@ -207,7 +207,7 @@ struct OperationsPageTests {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: WebAppBridge.legacyHandler, contentWorld: .page)
 
         let calls = await recorded.calls
-        #expect(calls.contains { $0.op == "v2.request" && $0.dataDir == "/Private/AcmeBooks" && $0.path == "/api/v2/health" })
-        #expect(calls.contains { $0.op == "v2.request" && $0.dataDir == "/Private/AcmeBooks" && $0.path == "/api/v2/tenants" })
+        #expect(calls.contains { $0.op == "api.request" && $0.dataDir == "/Private/AcmeBooks" && $0.path == "/api/status" })
+        #expect(calls.contains { $0.op == "api.request" && $0.dataDir == "/Private/AcmeBooks" && $0.path == "/api/tenants" })
     }
 }

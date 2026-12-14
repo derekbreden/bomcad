@@ -299,23 +299,22 @@ async fn end_to_end_live_tunnel_assets_api_and_instant_revocation() {
     assert!(host_events.lock().unwrap().iter().any(|e| e["event"] == "remote.paired" && e["pair_id"] == created.id));
 
     let connection = manager.status().devices[0].connection_id.clone().unwrap();
-    let request = json!({"project": project_handle, "method":"GET", "path":"/api/engineering"});
-    assert_eq!(client.api_call("app.request", request.clone()).await["error"]["code"], "forbidden");
-    let state = bomcad_server::AppState::open_embedded(bomcad_server::ServerConfig::new(pump_mount_root())).unwrap();
+    let request = json!({"project": project_handle, "method":"GET", "path":"/api/status"});
+    assert_eq!(client.api_call("api.request", request.clone()).await["error"]["code"], "forbidden");
     let scope = bomcad_remote::ApplicationScope { operations:Some("auditor".into()), ..Default::default() };
-    assert!(manager.grant_application(&device_id, "stale", &project_handle, state.clone(), scope.clone()).is_err());
-    manager.grant_application(&device_id, &connection, &project_handle, state.clone(), scope.clone()).unwrap();
+    assert!(manager.grant_application(&device_id, "stale", &project_handle, scope.clone()).is_err());
+    manager.grant_application(&device_id, &connection, &project_handle, scope.clone()).unwrap();
     assert_eq!(manager.status().applications.len(), 1);
     assert_eq!(client.recv_event("app.changed").await["project"], project_handle);
     let access = client.api_call("app.access", json!({"project":project_handle})).await;
     assert_eq!(access["result"]["operations"], "auditor");
-    assert!(access["result"].get("revisions").is_none());
-    let view = client.api_call("app.request", request.clone()).await;
-    assert_eq!(view["result"]["body"]["data"]["project"], "Pump mount", "{view}");
+    let view = client.api_call("api.request", request.clone()).await;
+    assert_eq!(view["result"]["status"], 200, "{view}");
+    assert_eq!(view["result"]["body"]["ok"], true, "{view}");
     manager.revoke_application(&device_id, &connection, &project_handle).unwrap();
     assert!(manager.status().applications.is_empty());
-    assert_eq!(client.api_call("app.request", request.clone()).await["error"]["code"], "forbidden");
-    manager.grant_application(&device_id, &connection, &project_handle, state, scope).unwrap();
+    assert_eq!(client.api_call("api.request", request.clone()).await["error"]["code"], "forbidden");
+    manager.grant_application(&device_id, &connection, &project_handle, scope).unwrap();
 
     // 6. Fetch /app/boot.json and multi-chunk /app/remote.js over encrypted stream
     let (boot_hdr, boot_bytes) = client.asset_get("/app/boot.json", true).await;
@@ -440,12 +439,12 @@ async fn end_to_end_live_tunnel_assets_api_and_instant_revocation() {
         .await;
     assert_eq!(sess["ok"], true, "{sess}");
     assert_eq!(sess["result"]["device_id"], device_id);
-    assert_eq!(client2.api_call("app.request", request.clone()).await["error"]["code"], "forbidden");
-    assert_eq!(client.api_call("app.request", request.clone()).await["result"]["status"], 200);
+    assert_eq!(client2.api_call("api.request", request.clone()).await["error"]["code"], "forbidden");
+    assert_eq!(client.api_call("api.request", request.clone()).await["result"]["status"], 200);
     manager.notify_projects_changed(open_projects.remove(&project_handle).unwrap());
     open_projects.observe_open(&open_res).unwrap();
     assert!(manager.status().applications.is_empty());
-    assert_eq!(client.api_call("app.request", request).await["error"]["code"], "forbidden");
+    assert_eq!(client.api_call("api.request", request).await["error"]["code"], "forbidden");
     drop(client2);
 
     // 12. Instant revocation kicks live client AND blocks subsequent reconnect with "revoked"
@@ -569,12 +568,8 @@ async fn end_to_end_bare_pump_mount_and_multi_connection() {
     assert_eq!(no_grant_access["ok"], true, "{no_grant_access}");
     assert!(no_grant_access["result"].get("revisions").is_none());
 
-    // Bare Pump Mount opens in BareReadOnly mode (no server.sqlite or ledger/events/).
-    let state = bomcad_server::AppState::open_embedded(bomcad_server::ServerConfig::new(&project_dir)).unwrap();
-    assert_eq!(state.mode(), bomcad_server::WorkspaceMode::BareReadOnly);
-
-    // Engineer grant on bare Pump Mount serves read-only engineering endpoints, rejects removed
-    // legacy revisions endpoints, and keeps ERP mutations blocked.
+    // Engineer grant on bare Pump Mount serves read-only API endpoints without creating `.bomcad`
+    // in the bare CAD checkout, and blocks host-only security actions.
     let engineer_scope = bomcad_remote::ApplicationScope {
         operations: Some("engineer".into()),
         ..Default::default()
@@ -584,7 +579,6 @@ async fn end_to_end_bare_pump_mount_and_multi_connection() {
             &device_id,
             &connection,
             &project_handle,
-            state.clone(),
             engineer_scope.clone(),
         )
         .unwrap();
@@ -593,58 +587,36 @@ async fn end_to_end_bare_pump_mount_and_multi_connection() {
         .api_call("app.access", json!({ "project": project_handle }))
         .await;
     assert_eq!(eng_access["result"]["operations"], "engineer");
-    assert!(eng_access["result"].get("revisions").is_none());
 
-    let eng_get = json!({
+    let status_get = json!({
         "project": project_handle,
         "method": "GET",
-        "path": "/api/engineering",
+        "path": "/api/status",
     });
-    let initial = client.api_call("app.request", eng_get.clone()).await;
+    let initial = client.api_call("api.request", status_get.clone()).await;
     assert_eq!(initial["ok"], true, "{initial}");
     assert_eq!(initial["result"]["status"], 200, "{initial}");
-    assert_eq!(initial["result"]["body"]["data"]["project"], "Pump mount");
+    assert_eq!(initial["result"]["body"]["ok"], true);
 
-    let removed_rev = client
+    let blocked_token_op = client
         .api_call(
-            "app.request",
-            json!({
-                "project": project_handle,
-                "method": "GET",
-                "path": "/api/engineering/revisions?part=PM-0003",
-            }),
-        )
-        .await;
-    assert_eq!(removed_rev["error"]["code"], "forbidden");
-
-    // ERP mutations stay blocked on bare Pump Mount.
-    let blocked_erp = client
-        .api_call(
-            "app.request",
+            "api.request",
             json!({
                 "project": project_handle,
                 "method": "POST",
-                "path": "/api/finance/journal",
-                "request_id": "e2e-erp-blk-01",
-                "body": {
-                    "company": "US01",
-                    "posting_date": "2026-06-01",
-                    "description": "Blocked on bare project",
-                    "currency": "USD",
-                    "lines": [],
-                }
+                "path": "/api/auth/loopback-exchange",
+                "body": {}
             }),
         )
         .await;
-    assert_eq!(blocked_erp["ok"], false, "{blocked_erp}");
-    assert_eq!(blocked_erp["error"]["code"], "forbidden");
+    assert_eq!(blocked_token_op["error"]["code"], "forbidden");
 
     // Source CAD/catalog files stay byte-identical and no `.bomcad` storage is created.
     assert!(!project_dir.join(".bomcad").exists());
     assert_eq!(std::fs::read(project_dir.join("pump_mount.py")).unwrap(), pump_py_before);
     assert_eq!(std::fs::read(project_dir.join("parts.json")).unwrap(), parts_json_before);
 
-    // Pipelined app.request + app.access + api.call complete cleanly via spawned tasks.
+    // Pipelined api.request + app.access + projects.list complete cleanly via spawned tasks.
     let pipe_ids: Vec<u32> = (0..3)
         .map(|_| {
             let id = client.next_id;
@@ -656,8 +628,8 @@ async fn end_to_end_bare_pump_mount_and_multi_connection() {
         .send_json(&json!({
             "id": pipe_ids[0],
             "op": "api.call",
-            "method": "app.request",
-            "params": eng_get,
+            "method": "api.request",
+            "params": status_get,
         }))
         .await;
     client
@@ -721,13 +693,12 @@ async fn end_to_end_bare_pump_mount_and_multi_connection() {
             &device_id,
             &next_conn,
             &project_handle,
-            state.clone(),
             engineer_scope.clone(),
         )
         .unwrap();
     assert!(
         manager
-            .grant_application(&device_id, &connection, &project_handle, state, engineer_scope)
+            .grant_application(&device_id, &connection, &project_handle, engineer_scope)
             .is_err()
     );
     manager.revoke_application(&device_id, &connection, &project_handle).unwrap();

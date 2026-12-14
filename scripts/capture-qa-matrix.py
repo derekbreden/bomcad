@@ -630,12 +630,12 @@ def seed_pump_proposal_if_empty(
     api_token: str | None = None,
     no_slicer: bool = False,
 ) -> None:
-    """Seed an engineering ProposalBus entry for PM-0003 via ``/api/v2/tenants/{tenant}/proposals`` when authenticated."""
+    """Seed an engineering ProposalBus entry for PM-0003 via ``/api/tenants/{tenant}/proposals`` when authenticated."""
     if not api_token:
         return
     auth_headers = {"Authorization": f"Bearer {api_token}"}
     status, payload = http_json(
-        f"{base_url}/api/v2/tenants/{urllib.parse.quote(tenant, safe='')}/proposals?area=engineering",
+        f"{base_url}/api/tenants/{urllib.parse.quote(tenant, safe='')}/proposals?area=engineering",
         headers=auth_headers,
     )
     if status == 200 and payload.get("ok"):

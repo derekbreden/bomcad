@@ -5,19 +5,16 @@
 //! host events through the engine's `Gate`.
 
 use crate::Gate;
-use bomcad_erp_core::Role;
 use bomcad_remote::{
     DEFAULT_PAIR_TTL_SECONDS, DEFAULT_RELAY_URL, DEFAULT_WEB_URL, HostEventCallback, OpenProjects, RemoteManager, StartConfig,
 };
 use bomcad_render::model::Stage;
-use bomcad_server::{AppState, DefaultActorConfig, ServerConfig};
 use bomcad_service::Service;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
     io,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    path::PathBuf,
+    sync::Arc,
     time::Instant,
 };
 
@@ -26,7 +23,6 @@ type Answer = Result<Value, (&'static str, String)>;
 pub(crate) struct Remote {
     manager: Arc<RemoteManager>,
     open_projects: Arc<OpenProjects>,
-    app_states: Mutex<BTreeMap<PathBuf, Weak<bomcad_server::state::ServerState>>>,
 }
 
 impl Remote {
@@ -39,7 +35,7 @@ impl Remote {
                 mgr.forward_service_event(event_json);
             }
         });
-        Self { manager, open_projects, app_states: Mutex::new(BTreeMap::new()) }
+        Self { manager, open_projects }
     }
 
     /// Answers `remote.*` requests before `Service::call`; returns `None` for any other op.
@@ -185,51 +181,17 @@ impl Remote {
         Ok(json!(status))
     }
 
-    fn open_application_state(&self, root: &Path) -> anyhow::Result<AppState> {
-        let root = root.canonicalize()?;
-        anyhow::ensure!(root.is_dir(), "Choose an existing workspace folder.");
-        anyhow::ensure!(!root.join("vault.json").is_file(), "Open this company in Books.");
-        for file in [
-            "server.sqlite",
-            "server.sqlite-shm",
-            "server.sqlite-wal",
-            "server.sqlite-journal",
-        ] {
-            anyhow::ensure!(!root.join(file).is_symlink(), "Open the original workspace folder.");
-        }
-        let mut states = self
-            .app_states
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Workspace unavailable."))?;
-        if let Some(inner) = states.get(&root).and_then(Weak::upgrade) {
-            return Ok(AppState { inner });
-        }
-        states.retain(|_, state| state.strong_count() != 0);
-        let actor = DefaultActorConfig {
-            role: Role::Auditor,
-            actor_id: "mac-auditor".into(),
-            display_name: "Mac reader".into(),
-        };
-        let config = ServerConfig::new(&root)
-            .with_default_actor(actor)
-            .with_hsm_path(Some(root.to_owned()));
-        let state = AppState::open_embedded(config)?;
-        states.insert(root, Arc::downgrade(&state.inner));
-        Ok(state)
-    }
-
     fn application(&self, op: &str, fields: &Map<String, Value>) -> Answer {
         let project = required_text(fields, "project", op)?;
-        let state = || {
-            let root = self.open_projects.root_of(project)
+        let root = || {
+            self.open_projects
+                .root_of(project)
                 .filter(|root| root.canonicalize().ok().as_ref() == Some(root))
-                .ok_or(("forbidden", "Open this project on the Mac first.".to_owned()))?;
-            self.open_application_state(&root)
-                .map_err(|_| ("unavailable", "The project workspace could not be opened.".to_owned()))
+                .ok_or(("forbidden", "Open this project on the Mac first.".to_owned()))
         };
         if op == "remote.application.vaults" {
             allow(op, fields, &["project"])?;
-            return Ok(bomcad_remote::application_choices(&state()?));
+            return Ok(bomcad_remote::application_choices(&root()?));
         }
         let device = required_text(fields, "device_id", op)?;
         let connection = required_text(fields, "connection_id", op)?;
@@ -238,9 +200,10 @@ impl Remote {
             self.manager.revoke_application(device, connection, project)
         } else {
             allow(op, fields, &["device_id", "connection_id", "project", "scope"])?;
+            let _ = root()?;
             let scope = serde_json::from_value(fields.get("scope").cloned().unwrap_or(Value::Null))
                 .map_err(|_| ("bad_request", "Choose the access to share.".to_owned()))?;
-            self.manager.grant_application(device, connection, project, state()?, scope)
+            self.manager.grant_application(device, connection, project, scope)
         }
         .map_err(|e| ("forbidden", e.to_string()))?;
         Ok(json!(self.manager.status()))

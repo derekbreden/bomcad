@@ -14,7 +14,7 @@ This crate is intentionally a **standalone Cargo project** (`[workspace]` in `sr
    ```
    On exit, the shell sends `SIGTERM` (Unix) with a clean SQLite WAL grace period before falling back to force termination so no orphan processes remain.
 4. **IPC Bridge (Zero In-App LLM/Chat Chrome):**
-   - `get_local_server_info` — returns `{ origin, apiV2Base, port, workspaceDir, activeProjectDir, loopbackExchangeToken, exchangeEndpoint, ready }` so the WebView can exchange the loopback token via `POST /api/v2/auth/loopback-exchange` for an `HttpOnly; SameSite=Lax` session cookie.
+   - `get_local_server_info` — returns `{ origin, apiBase, port, workspaceDir, activeProjectDir, loopbackExchangeToken, exchangeEndpoint, ready }` so the WebView can exchange the loopback token via `POST /api/auth/loopback-exchange` for an `HttpOnly; SameSite=Lax` session cookie.
    - `open_project_folder` — opens the native OS folder dialog (`tauri-plugin-dialog`) and emits `bomcad://project-folder-selected`.
    - `get_pending_deep_link` + `bomcad://deep-link` event — routes OS-level `bomcad://...` URLs cleanly into the active window.
 

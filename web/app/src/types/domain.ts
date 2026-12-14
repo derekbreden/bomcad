@@ -8,7 +8,7 @@ export type DensityMode = "comfortable" | "dense";
 export type UnitDisplayMode = "dual" | "in" | "mm";
 
 /**
- * Server-computed per-tenant capabilities emitted by `GET /api/v2/auth/me`
+ * Server-computed per-tenant capabilities emitted by `GET /api/auth/me`
  * (mirrors `crates/erp-core/src/rbac.rs::CapabilityMap`).
  */
 export interface CapabilityMap {

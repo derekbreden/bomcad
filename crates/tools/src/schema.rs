@@ -469,20 +469,19 @@ pub(crate) fn app_tools() -> Vec<Tool> {
 pub(crate) fn erp_tools() -> Vec<Tool> {
     let reads = Annotations::reads();
     let tenant_dir = || {
-        text("Absolute path to a v2 Bomcad tenant directory containing workspace.sqlite. Pass either tenant_dir or workspace. Example: \"/path/to/tenants/acme\".")
+        text("Absolute path to a Bomcad tenant directory containing workspace.sqlite. Pass either tenant_dir or workspace. Example: \"/path/to/tenants/acme\".")
     };
     let workspace = || {
-        text("Absolute path to a v2 tenant directory (workspace.sqlite) or legacy BOMCAD Enterprise Workspace directory (server.sqlite / state/erp_state.json). Example: \"/path/to/volttrack-workspace\".")
+        text("Alias for tenant_dir: absolute path to a tenant directory containing workspace.sqlite. Example: \"/path/to/tenants/acme\".")
     };
     let company = || {
-        text("Optional company code (e.g. \"US01\") when querying a v2 TenantDb.")
+        text("Optional company code (e.g. \"US01\") when querying TenantDb.")
     };
     vec![
         Tool::new(
             "erp_overview",
-            "Executive KPIs replayed LIVE from a v2 TenantDb (`workspace.sqlite`: MasterStore, BooksWorkspace, StockLedger, \
-             RemnantLedger, live MRP II MD07, QualityEngine, ProposalBus, and HANA Sandbox) or a legacy Enterprise Workspace's \
-             EventStore and state/erp_state.json. Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"company\": \"US01\"}.",
+            "Executive KPIs replayed from TenantDb (`workspace.sqlite`: MasterStore, BooksWorkspace, StockLedger, \
+             RemnantLedger, MRP II MD07, QualityEngine, ProposalBus, and HANA Sandbox). Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"company\": \"US01\"}.",
             object(
                 vec![
                     ("tenant_dir", tenant_dir()),

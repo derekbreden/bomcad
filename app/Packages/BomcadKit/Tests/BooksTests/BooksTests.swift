@@ -34,12 +34,12 @@ struct BooksTests {
         }
         let recorded = RecordedPaths()
         let requests = Requests { op, raw in
-            #expect(op == "v2.request")
+            #expect(op == "api.request")
             let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
             let path = obj?["path"] as? String ?? ""
             await recorded.append(path)
-            let status = path == "/api/v2/tenants" ? 201 : 200
-            let json = path == "/api/v2/tenants"
+            let status = path == "/api/tenants" ? 201 : 200
+            let json = path == "/api/tenants"
                 ? #"{"ok":true,"data":{"slug":"us01-acme-hardware"}}"#
                 : #"{"ok":true,"data":{"event_count":4}}"#
             let encoded = Data(json.utf8).base64EncodedString()
@@ -68,7 +68,7 @@ struct BooksTests {
         #expect(model.vaultSummary?.value?.meta.companyCode == "US01")
         #expect(model.linkedProjectRoot == FolderPath.standard(projectDir.path(percentEncoded: false)))
         let seenPaths = await recorded.items
-        #expect(seenPaths.contains("/api/v2/tenants"))
+        #expect(seenPaths.contains("/api/tenants"))
 
         model.syncRoute("books/banking")
         #expect(model.section == .reconcile)

@@ -142,10 +142,10 @@ struct ServerURLPolicyTests {
     @Test("Enforces strict same-origin matching across scheme, host, and port")
     func sameOriginMatching() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com:8443/app")
-        #expect(ServerURLPolicy.isSameOrigin(URL(string: "https://bomcad.example.com:8443/api/v2/health")!, as: server))
-        #expect(!ServerURLPolicy.isSameOrigin(URL(string: "https://bomcad.example.com/api/v2/health")!, as: server))
-        #expect(!ServerURLPolicy.isSameOrigin(URL(string: "http://bomcad.example.com:8443/api/v2/health")!, as: server))
-        #expect(!ServerURLPolicy.isSameOrigin(URL(string: "https://evil.example.com:8443/api/v2/health")!, as: server))
+        #expect(ServerURLPolicy.isSameOrigin(URL(string: "https://bomcad.example.com:8443/api/status")!, as: server))
+        #expect(!ServerURLPolicy.isSameOrigin(URL(string: "https://bomcad.example.com/api/status")!, as: server))
+        #expect(!ServerURLPolicy.isSameOrigin(URL(string: "http://bomcad.example.com:8443/api/status")!, as: server))
+        #expect(!ServerURLPolicy.isSameOrigin(URL(string: "https://evil.example.com:8443/api/status")!, as: server))
 
         let defaultPortServer = try ServerURLPolicy.validate("https://bomcad.example.com")
         #expect(ServerURLPolicy.isSameOrigin(scheme: "https", host: "bomcad.example.com", port: 0, as: defaultPortServer))
@@ -156,12 +156,12 @@ struct ServerURLPolicyTests {
     func resolveEndpoints() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com/erp")
         let resolved = ServerURLPolicy.resolveEndpoint(
-            path: "/api/v2/tenants",
+            path: "/api/tenants",
             against: server
         )
-        #expect(resolved?.absoluteString == "https://bomcad.example.com/erp/api/v2/tenants")
-        #expect(ServerURLPolicy.resolveEndpoint(path: "//evil.com/api/v2/health", against: server) == nil)
-        #expect(ServerURLPolicy.resolveEndpoint(path: "https://evil.com/api/v2/health", against: server) == nil)
+        #expect(resolved?.absoluteString == "https://bomcad.example.com/erp/api/tenants")
+        #expect(ServerURLPolicy.resolveEndpoint(path: "//evil.com/api/status", against: server) == nil)
+        #expect(ServerURLPolicy.resolveEndpoint(path: "https://evil.com/api/status", against: server) == nil)
     }
 
     @Test("ServerProfileStore persists non-secret LAN trust and last connected ID")

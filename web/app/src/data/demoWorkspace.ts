@@ -1,6 +1,6 @@
 /**
  * Structured, mathematically balanced reference dataset for offline / preview boot.
- * Immediately superseded by live `/api/v2/*` TanStack Query responses whenever the
+ * Immediately superseded by live `/api/*` TanStack Query responses whenever the
  * Bomcad Rust backend responds.
  */
 

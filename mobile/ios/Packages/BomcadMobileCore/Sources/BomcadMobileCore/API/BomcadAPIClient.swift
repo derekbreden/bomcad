@@ -78,12 +78,12 @@ public struct DownloadedServerFile: Equatable, Sendable {
     }
 }
 
-/// Origin-confined HTTP client for a connected Bomcad `/api/v2/*` (and legacy `/api/*`) server.
+/// Origin-confined HTTP client for a connected Bomcad `/api/*` server.
 ///
 /// Security properties:
 /// - Rejects any path or redirect escaping the configured server's origin.
-/// - Sends `Authorization: Bearer <token>` and scoped cookies ONLY to exact same-origin requests.
-/// - Never sends legacy plaintext `X-Bomcad-Role`, `X-Bomcad-Actor`, or `X-Bomcad-Companies` headers.
+/// - Sends `Authorization: Bearer <token>` and scoped cookies only to exact same-origin requests.
+/// - Never sends plaintext `X-Bomcad-Role`, `X-Bomcad-Actor`, or `X-Bomcad-Companies` headers.
 public final class BomcadAPIClient: Sendable {
     public typealias CookieProvider = @Sendable (ValidatedServerURL) async -> [HTTPCookie]
     public typealias TokenProvider = @Sendable (ValidatedServerURL) async -> String?
@@ -123,53 +123,32 @@ public final class BomcadAPIClient: Sendable {
         session.invalidateAndCancel()
     }
 
-    // MARK: - `/api/v2/*` Control Plane
+    // MARK: - `/api/*` Control Plane
 
-    /// Probes `/api/v2/health` first and falls back cleanly to legacy `/api/health` on 404.
+    /// Probes `GET /api/status` on the configured Bomcad server.
     public func fetchHealth() async throws -> ServerHealth {
-        do {
-            return try await fetchV2Health()
-        } catch let error as BomcadAPIError where error.isNotFound {
-            return try await requestJSON(method: "GET", path: "/api/health")
-        }
+        try await requestJSON(method: "GET", path: "/api/status")
     }
 
-    public func fetchV2Health() async throws -> ServerHealth {
-        try await requestJSON(method: "GET", path: "/api/v2/health")
-    }
-
-    public func fetchV2AuthMe() async throws -> V2AuthMeResponse {
-        try await requestJSON(method: "GET", path: "/api/v2/auth/me")
+    public func fetchAuthMe() async throws -> V2AuthMeResponse {
+        try await requestJSON(method: "GET", path: "/api/auth/me")
     }
 
     /// Exchanges a local single-owner loopback token for an `HttpOnly` session cookie.
-    public func exchangeV2LoopbackToken(_ token: String) async throws -> (V2AuthSessionResponse, [HTTPCookie]) {
+    public func exchangeLoopbackToken(_ token: String) async throws -> (V2AuthSessionResponse, [HTTPCookie]) {
         let body = try JSONSerialization.data(withJSONObject: ["token": token], options: [])
         return try await requestJSONWithCookies(
             method: "POST",
-            path: "/api/v2/auth/loopback-exchange",
+            path: "/api/auth/loopback-exchange",
             body: body
         )
     }
 
-    public func fetchV2Tenants() async throws -> V2TenantListResponse {
-        try await requestJSON(method: "GET", path: "/api/v2/tenants")
+    public func fetchTenants() async throws -> V2TenantListResponse {
+        try await requestJSON(method: "GET", path: "/api/tenants")
     }
 
-    public func ingestReceiptV2(
-        tenant: String,
-        payload: BooksReceiptIngestRequest
-    ) async throws -> BooksReceiptRecord {
-        let encoded = try JSONEncoder().encode(payload)
-        let safeTenant = tenant.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tenant
-        return try await requestJSON(
-            method: "POST",
-            path: "/api/v2/tenants/\(safeTenant)/books/op/books.receipts.ingest",
-            body: encoded
-        )
-    }
-
-    // MARK: - Engineering & Books (v1/v2 Compatible)
+    // MARK: - Engineering & Books
 
     public func fetchEngineeringManifest() async throws -> EngineeringManifest {
         try await requestJSON(method: "GET", path: "/api/engineering")
@@ -225,17 +204,15 @@ public final class BomcadAPIClient: Sendable {
     }
 
     public func ingestReceipt(_ payload: BooksReceiptIngestRequest, tenantSlug: String? = nil) async throws -> BooksReceiptRecord {
-        if let slug = tenantSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !slug.isEmpty {
-            do {
-                return try await ingestReceiptV2(tenant: slug, payload: payload)
-            } catch let error as BomcadAPIError where error.isNotFound {
-                // Fall back to legacy single-vault route for v1 servers.
-            }
+        let rawSlug = tenantSlug?.trimmingCharacters(in: .whitespacesAndNewlines) ?? payload.vault.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawSlug.isEmpty else {
+            throw BomcadAPIError.invalidEndpoint("missing tenant slug for receipt ingest")
         }
         let encoded = try JSONEncoder().encode(payload)
+        let safeTenant = rawSlug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawSlug
         return try await requestJSON(
             method: "POST",
-            path: "/api/books/op/books.receipts.ingest",
+            path: "/api/tenants/\(safeTenant)/books/op/books.receipts.ingest",
             body: encoded
         )
     }
@@ -324,7 +301,7 @@ public final class BomcadAPIClient: Sendable {
             throw BomcadAPIError.unexpectedHTMLResponse(statusCode: status)
         }
 
-        // Handle both v2 `{ ok: false, error: { code, message } }` and legacy `{ ok: false, error: "..." }`.
+        // Handle structured `{ ok: false, error: { code, message } }` error envelopes.
         if let errEnvelope = try? JSONDecoder().decode(ErrorOnlyEnvelope.self, from: data),
            errEnvelope.ok == false
         {

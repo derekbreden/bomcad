@@ -37,7 +37,7 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
       }),
     );
 
-    const res = await apiRequest<{ status: string; version: string }>("/health");
+    const res = await apiRequest<{ status: string; version: string }>("/status");
     expect(res).toEqual({ status: "ok", version: "2.0" });
 
     const [, init] = fetchMock.mock.calls[0];
@@ -88,7 +88,7 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     });
   });
 
-  it("exchanges desktop loopback token via POST /api/v2/auth/loopback-exchange", async () => {
+  it("exchanges desktop loopback token via POST /api/auth/loopback-exchange", async () => {
     window.__BOMCAD_LOOPBACK_TOKEN__ = "lb_secret_xyz";
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
@@ -106,7 +106,7 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     const res = await attemptLoopbackExchange();
     expect(res.exchanged).toBe(true);
     expect(res.tenants).toEqual(["apex-precision"]);
-    expect(String(fetchMock.mock.calls[0][0])).toContain("/api/v2/auth/loopback-exchange");
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/api/auth/loopback-exchange");
   });
 
   it("detects Tauri v2, invokes get_local_server_info + get_pending_deep_link, configures base URL, and exchanges loopback token", async () => {
@@ -114,7 +114,7 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
       if (cmd === "get_local_server_info") {
         return {
           origin: "http://127.0.0.1:41999",
-          apiV2Base: "http://127.0.0.1:41999/api/v2",
+          apiBase: "http://127.0.0.1:41999/api",
           port: 41999,
           loopbackExchangeToken: "bcl_tauri_token_1234567890",
           ready: true,
@@ -148,11 +148,11 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     const res = await attemptLoopbackExchange();
     expect(invokeMock).toHaveBeenCalledWith("get_local_server_info", undefined);
     expect(invokeMock).toHaveBeenCalledWith("get_pending_deep_link", undefined);
-    expect(getApiBaseUrl()).toBe("http://127.0.0.1:41999/api/v2");
+    expect(getApiBaseUrl()).toBe("http://127.0.0.1:41999/api");
     expect(res.exchanged).toBe(true);
     expect(res.pendingDeepLink).toBe("bomcad://tenants/acme/books/invoices/INV-9001");
     expect(String(fetchMock.mock.calls[0][0])).toBe(
-      "http://127.0.0.1:41999/api/v2/auth/loopback-exchange",
+      "http://127.0.0.1:41999/api/auth/loopback-exchange",
     );
   });
 
@@ -192,24 +192,24 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
 
     const paths = calls.map((c) => `${c.method} ${new URL(c.url).pathname}`);
     expect(paths).toEqual([
-      "GET /api/v2/tenants/acme/integrations/status",
-      "POST /api/v2/tenants/acme/integrations/nacha",
-      "POST /api/v2/tenants/acme/integrations/nexus/evaluate",
-      "POST /api/v2/tenants/acme/integrations/1099/iris",
-      "POST /api/v2/tenants/acme/integrations/payments/link",
-      "POST /api/v2/tenants/acme/migrations/sap",
-      "GET /api/v2/tenants/acme/overview",
-      "POST /api/v2/tenants/acme/finance/consolidation",
-      "POST /api/v2/tenants/acme/maintenance/breakdowns",
-      "POST /api/v2/tenants/acme/docs/traveler",
-      "POST /api/v2/tenants/acme/docs/invoice",
-      "POST /api/v2/tenants/acme/proposals/batch-approve",
+      "GET /api/tenants/acme/integrations/status",
+      "POST /api/tenants/acme/integrations/nacha",
+      "POST /api/tenants/acme/integrations/nexus/evaluate",
+      "POST /api/tenants/acme/integrations/1099/iris",
+      "POST /api/tenants/acme/integrations/payments/link",
+      "POST /api/tenants/acme/migrations/sap",
+      "GET /api/tenants/acme/overview",
+      "POST /api/tenants/acme/finance/consolidation",
+      "POST /api/tenants/acme/maintenance/breakdowns",
+      "POST /api/tenants/acme/docs/traveler",
+      "POST /api/tenants/acme/docs/invoice",
+      "POST /api/tenants/acme/proposals/batch-approve",
     ]);
 
     expect(JSON.parse(calls[11].body!)).toEqual({ proposal_ids: ["PROP-1", "PROP-2"] });
   });
 
-  it("calls all 16 canonical /api/v2/tenants/{tenant}/hana/* sandbox endpoints", async () => {
+  it("calls all 16 canonical /api/tenants/{tenant}/hana/* sandbox endpoints", async () => {
     const calls: Array<{ method: string; path: string; search: string; body?: string }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -244,22 +244,22 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     await bomcadApi.resetHanaSnapshot(t);
 
     expect(calls.map((c) => `${c.method} ${c.path}${c.search}`)).toEqual([
-      `POST /api/v2/tenants/${t}/hana/import`,
-      `GET /api/v2/tenants/${t}/hana/coverage`,
-      `GET /api/v2/tenants/${t}/hana/lineage/material/BK-HSG-400`,
-      `GET /api/v2/tenants/${t}/hana/search-extensions?q=2B201`,
-      `GET /api/v2/tenants/${t}/hana/sales/orders`,
-      `POST /api/v2/tenants/${t}/hana/sales/orders/0000501422/simulate-release`,
-      `GET /api/v2/tenants/${t}/hana/mrp/special-stock`,
-      `GET /api/v2/tenants/${t}/hana/mrp/plan?plant=2010&as_of=2026-06-15`,
-      `GET /api/v2/tenants/${t}/hana/procure/orders`,
-      `GET /api/v2/tenants/${t}/hana/finance/ledgers?company=2000&ledger=2L&as_of=2026-06-15`,
-      `GET /api/v2/tenants/${t}/hana/finance/gr-ir?company=2000`,
-      `GET /api/v2/tenants/${t}/hana/finance/controlling?company=2000`,
-      `GET /api/v2/tenants/${t}/hana/engineering/plm`,
-      `POST /api/v2/tenants/${t}/hana/engineering/validate-order`,
-      `GET /api/v2/tenants/${t}/hana/compare-source`,
-      `POST /api/v2/tenants/${t}/hana/reset-snapshot`,
+      `POST /api/tenants/${t}/hana/import`,
+      `GET /api/tenants/${t}/hana/coverage`,
+      `GET /api/tenants/${t}/hana/lineage/material/BK-HSG-400`,
+      `GET /api/tenants/${t}/hana/search-extensions?q=2B201`,
+      `GET /api/tenants/${t}/hana/sales/orders`,
+      `POST /api/tenants/${t}/hana/sales/orders/0000501422/simulate-release`,
+      `GET /api/tenants/${t}/hana/mrp/special-stock`,
+      `GET /api/tenants/${t}/hana/mrp/plan?plant=2010&as_of=2026-06-15`,
+      `GET /api/tenants/${t}/hana/procure/orders`,
+      `GET /api/tenants/${t}/hana/finance/ledgers?company=2000&ledger=2L&as_of=2026-06-15`,
+      `GET /api/tenants/${t}/hana/finance/gr-ir?company=2000`,
+      `GET /api/tenants/${t}/hana/finance/controlling?company=2000`,
+      `GET /api/tenants/${t}/hana/engineering/plm`,
+      `POST /api/tenants/${t}/hana/engineering/validate-order`,
+      `GET /api/tenants/${t}/hana/compare-source`,
+      `POST /api/tenants/${t}/hana/reset-snapshot`,
     ]);
   });
 
@@ -305,8 +305,8 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
       content_base64: "U1RFUA==",
     });
     await bomcadApi.listTenantFiles(t, { linked_entity_id: "PRT-1" });
-    expect(bomcadApi.getTenantFileUrl(t, "FIL-1")).toBe(`/api/v2/tenants/${t}/files/FIL-1`);
-    expect(bomcadApi.getCadModelUrl(t, "FIL-1")).toBe(`/api/v2/tenants/${t}/cad/models/FIL-1`);
+    expect(bomcadApi.getTenantFileUrl(t, "FIL-1")).toBe(`/api/tenants/${t}/files/FIL-1`);
+    expect(bomcadApi.getCadModelUrl(t, "FIL-1")).toBe(`/api/tenants/${t}/cad/models/FIL-1`);
     await bomcadApi.postCadFit(t, { file_id: "FIL-1", part_a: "A", part_b: "B", min_clearance_mm: 0.25 });
     await bomcadApi.postCadPrint(t, { file_id: "FIL-1", material: "PETG", nozzle_mm: 0.4, layer_height_mm: 0.2 });
     await bomcadApi.getCadMaterialsOverlay(t, { file_id: "FIL-1", company: "US01" });
@@ -436,75 +436,75 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
 
     const observed = calls.map((c) => `${c.method} ${c.path}${c.search}`);
     expect(observed).toEqual([
-      `POST /api/v2/tenants/${t}/files`,
-      `GET /api/v2/tenants/${t}/files?linked_entity_id=PRT-1`,
-      `POST /api/v2/tenants/${t}/cad/fit`,
-      `POST /api/v2/tenants/${t}/cad/print`,
-      `GET /api/v2/tenants/${t}/cad/materials-stock-overlay?file_id=FIL-1&company=US01`,
-      `GET /api/v2/tenants/${t}/ecm/ecos`,
-      `POST /api/v2/tenants/${t}/ecm/ecos`,
-      `POST /api/v2/tenants/${t}/ecm/ecos/ECO-1/approve`,
-      `POST /api/v2/tenants/${t}/ecm/ecos/ECO-1/implement`,
-      `GET /api/v2/tenants/${t}/quality/gauges`,
-      `POST /api/v2/tenants/${t}/quality/gauges`,
-      `PUT /api/v2/tenants/${t}/quality/gauges/G-01`,
-      `GET /api/v2/tenants/${t}/quality/plans?part_id=PRT-1`,
-      `POST /api/v2/tenants/${t}/quality/plans`,
-      `GET /api/v2/tenants/${t}/quality/inspections?work_order_id=WO-1`,
-      `POST /api/v2/tenants/${t}/quality/inspections`,
-      `GET /api/v2/tenants/${t}/quality/ncrs`,
-      `POST /api/v2/tenants/${t}/quality/ncrs`,
-      `GET /api/v2/tenants/${t}/quality/capas`,
-      `POST /api/v2/tenants/${t}/quality/capas`,
-      `GET /api/v2/tenants/${t}/ops/work-orders/WO-1/fai.pdf?company=US01`,
-      `GET /api/v2/tenants/${t}/ops/work-orders/WO-1/coc.pdf`,
-      `GET /api/v2/tenants/${t}/ops/work-orders/WO-1/cert-packet.pdf`,
-      `GET /api/v2/tenants/${t}/books/checks/CHK-1001/pdf`,
-      `GET /api/v2/tenants/${t}/mes/executions?work_order_id=WO-1`,
-      `GET /api/v2/tenants/${t}/ops/work-orders`,
-      `POST /api/v2/tenants/${t}/ops/work-orders`,
-      `POST /api/v2/tenants/${t}/ops/work-orders/WO-1/kit`,
-      `POST /api/v2/tenants/${t}/ops/work-orders/WO-1/remnant-return`,
-      `POST /api/v2/tenants/${t}/ops/work-orders/WO-1/outside-process/send`,
-      `POST /api/v2/tenants/${t}/ops/work-orders/WO-1/outside-process/receive`,
-      `POST /api/v2/tenants/${t}/ops/work-orders/WO-1/complete`,
-      `POST /api/v2/tenants/${t}/ops/work-orders/WO-1/reschedule`,
-      `POST /api/v2/tenants/${t}/ops/work-orders/WO-1/cancel`,
-      `POST /api/v2/tenants/${t}/procure/purchase-orders/PO-1/receive`,
-      `POST /api/v2/tenants/${t}/procure/purchase-orders/PO-1/reschedule`,
-      `POST /api/v2/tenants/${t}/procure/purchase-orders/PO-1/cancel`,
-      `POST /api/v2/tenants/${t}/procure/requisitions/convert-to-po`,
-      `POST /api/v2/tenants/${t}/sales/orders/SO-1/ship`,
-      `GET /api/v2/tenants/${t}/sales/quotes`,
-      `POST /api/v2/tenants/${t}/sales/quotes`,
-      `POST /api/v2/tenants/${t}/sales/quotes/Q-1/award`,
-      `GET /api/v2/tenants/${t}/sales/quotes/Q-1/pdf`,
-      `POST /api/v2/tenants/${t}/mrp/run`,
-      `GET /api/v2/tenants/${t}/mrp/pegging/PLO-1`,
-      `GET /api/v2/tenants/${t}/mrp/exceptions/triage`,
-      `POST /api/v2/tenants/${t}/mrp/exceptions/triage`,
-      `POST /api/v2/tenants/${t}/mrp/exceptions/execute`,
-      `GET /api/v2/tenants/${t}/mrp/cm25?plant=P1`,
-      `POST /api/v2/tenants/${t}/mrp/cm25/dispatch`,
-      `POST /api/v2/tenants/${t}/mrp/planned-orders/PLO-1/firm`,
-      `POST /api/v2/tenants/${t}/mrp/planned-orders/PLO-1/unfirm`,
-      `POST /api/v2/tenants/${t}/mrp/planned-orders/PLO-1/split`,
-      `POST /api/v2/tenants/${t}/mrp/planned-orders/batch-convert`,
-      `POST /api/v2/tenants/${t}/proposals/batch-approve-and-execute`,
-      `POST /api/v2/tenants/${t}/analyzers/shortage`,
-      `POST /api/v2/tenants/${t}/analyzers/invoice-match`,
-      `POST /api/v2/tenants/${t}/analyzers/sap-audit`,
-      `GET /api/v2/tenants/${t}/finance/payroll-filing-summary?year=2026`,
-      `GET /api/v2/tenants/${t}/integrations/credentials`,
-      `PUT /api/v2/tenants/${t}/integrations/credentials/stripe`,
-      `DELETE /api/v2/tenants/${t}/integrations/credentials/stripe`,
-      `POST /api/v2/tenants/${t}/integrations/sync/plaid`,
-      `GET /api/v2/tenants/${t}/integrations/nexus/summary?year=2026`,
-      `POST /api/v2/tenants/${t}/hana/compare-source`,
-      `GET /api/v2/tenants/${t}/hana/custom-tables/ZNH_CUSTOM?limit=25&offset=0`,
-      `GET /api/v2/tenants/${t}/hana/finance/treasury?company=DE10`,
-      `GET /api/v2/tenants/${t}/hana/finance/change-audit?company=DE10&table=LFBK&limit=50`,
-      `GET /api/v2/tenants/${t}/hana/ops/wm-pm-qm?plant=DE11`,
+      `POST /api/tenants/${t}/files`,
+      `GET /api/tenants/${t}/files?linked_entity_id=PRT-1`,
+      `POST /api/tenants/${t}/cad/fit`,
+      `POST /api/tenants/${t}/cad/print`,
+      `GET /api/tenants/${t}/cad/materials-stock-overlay?file_id=FIL-1&company=US01`,
+      `GET /api/tenants/${t}/ecm/ecos`,
+      `POST /api/tenants/${t}/ecm/ecos`,
+      `POST /api/tenants/${t}/ecm/ecos/ECO-1/approve`,
+      `POST /api/tenants/${t}/ecm/ecos/ECO-1/implement`,
+      `GET /api/tenants/${t}/quality/gauges`,
+      `POST /api/tenants/${t}/quality/gauges`,
+      `PUT /api/tenants/${t}/quality/gauges/G-01`,
+      `GET /api/tenants/${t}/quality/plans?part_id=PRT-1`,
+      `POST /api/tenants/${t}/quality/plans`,
+      `GET /api/tenants/${t}/quality/inspections?work_order_id=WO-1`,
+      `POST /api/tenants/${t}/quality/inspections`,
+      `GET /api/tenants/${t}/quality/ncrs`,
+      `POST /api/tenants/${t}/quality/ncrs`,
+      `GET /api/tenants/${t}/quality/capas`,
+      `POST /api/tenants/${t}/quality/capas`,
+      `GET /api/tenants/${t}/ops/work-orders/WO-1/fai.pdf?company=US01`,
+      `GET /api/tenants/${t}/ops/work-orders/WO-1/coc.pdf`,
+      `GET /api/tenants/${t}/ops/work-orders/WO-1/cert-packet.pdf`,
+      `GET /api/tenants/${t}/books/checks/CHK-1001/pdf`,
+      `GET /api/tenants/${t}/mes/executions?work_order_id=WO-1`,
+      `GET /api/tenants/${t}/ops/work-orders`,
+      `POST /api/tenants/${t}/ops/work-orders`,
+      `POST /api/tenants/${t}/ops/work-orders/WO-1/kit`,
+      `POST /api/tenants/${t}/ops/work-orders/WO-1/remnant-return`,
+      `POST /api/tenants/${t}/ops/work-orders/WO-1/outside-process/send`,
+      `POST /api/tenants/${t}/ops/work-orders/WO-1/outside-process/receive`,
+      `POST /api/tenants/${t}/ops/work-orders/WO-1/complete`,
+      `POST /api/tenants/${t}/ops/work-orders/WO-1/reschedule`,
+      `POST /api/tenants/${t}/ops/work-orders/WO-1/cancel`,
+      `POST /api/tenants/${t}/procure/purchase-orders/PO-1/receive`,
+      `POST /api/tenants/${t}/procure/purchase-orders/PO-1/reschedule`,
+      `POST /api/tenants/${t}/procure/purchase-orders/PO-1/cancel`,
+      `POST /api/tenants/${t}/procure/requisitions/convert-to-po`,
+      `POST /api/tenants/${t}/sales/orders/SO-1/ship`,
+      `GET /api/tenants/${t}/sales/quotes`,
+      `POST /api/tenants/${t}/sales/quotes`,
+      `POST /api/tenants/${t}/sales/quotes/Q-1/award`,
+      `GET /api/tenants/${t}/sales/quotes/Q-1/pdf`,
+      `POST /api/tenants/${t}/mrp/run`,
+      `GET /api/tenants/${t}/mrp/pegging/PLO-1`,
+      `GET /api/tenants/${t}/mrp/exceptions/triage`,
+      `POST /api/tenants/${t}/mrp/exceptions/triage`,
+      `POST /api/tenants/${t}/mrp/exceptions/execute`,
+      `GET /api/tenants/${t}/mrp/cm25?plant=P1`,
+      `POST /api/tenants/${t}/mrp/cm25/dispatch`,
+      `POST /api/tenants/${t}/mrp/planned-orders/PLO-1/firm`,
+      `POST /api/tenants/${t}/mrp/planned-orders/PLO-1/unfirm`,
+      `POST /api/tenants/${t}/mrp/planned-orders/PLO-1/split`,
+      `POST /api/tenants/${t}/mrp/planned-orders/batch-convert`,
+      `POST /api/tenants/${t}/proposals/batch-approve-and-execute`,
+      `POST /api/tenants/${t}/analyzers/shortage`,
+      `POST /api/tenants/${t}/analyzers/invoice-match`,
+      `POST /api/tenants/${t}/analyzers/sap-audit`,
+      `GET /api/tenants/${t}/finance/payroll-filing-summary?year=2026`,
+      `GET /api/tenants/${t}/integrations/credentials`,
+      `PUT /api/tenants/${t}/integrations/credentials/stripe`,
+      `DELETE /api/tenants/${t}/integrations/credentials/stripe`,
+      `POST /api/tenants/${t}/integrations/sync/plaid`,
+      `GET /api/tenants/${t}/integrations/nexus/summary?year=2026`,
+      `POST /api/tenants/${t}/hana/compare-source`,
+      `GET /api/tenants/${t}/hana/custom-tables/ZNH_CUSTOM?limit=25&offset=0`,
+      `GET /api/tenants/${t}/hana/finance/treasury?company=DE10`,
+      `GET /api/tenants/${t}/hana/finance/change-audit?company=DE10&table=LFBK&limit=50`,
+      `GET /api/tenants/${t}/hana/ops/wm-pm-qm?plant=DE11`,
     ]);
   });
 

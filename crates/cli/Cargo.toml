@@ -37,5 +37,6 @@ bomcad-sap-bridge = { workspace = true, features = ["postgres"] }
 bomcad-procure.workspace = true
 bomcad-configurator.workspace = true
 bomcad-compliance.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 libc = "0.2"

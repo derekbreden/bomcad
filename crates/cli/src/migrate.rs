@@ -229,10 +229,13 @@ fn resolve_path(base: &Path, p: &Path) -> PathBuf {
 }
 
 fn resolve_registry_root(data_dir: &Path) -> PathBuf {
-    if data_dir.join("tenants").is_dir() && !data_dir.join("v2").is_dir() {
+    if data_dir.join("tenants").is_dir()
+        || data_dir.join("auth.sqlite").is_file()
+        || data_dir.file_name().and_then(|n| n.to_str()) == Some(".bomcad")
+    {
         data_dir.to_path_buf()
     } else {
-        data_dir.join("v2")
+        data_dir.join(".bomcad")
     }
 }
 
@@ -634,7 +637,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             data_root
-                .join("v2")
+                .join(".bomcad")
                 .join("tenants")
                 .join("voss-farms")
                 .join("workspace.sqlite")
@@ -694,7 +697,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             data_root
-                .join("v2")
+                .join(".bomcad")
                 .join("tenants")
                 .join("volttrack-us")
                 .join("workspace.sqlite")

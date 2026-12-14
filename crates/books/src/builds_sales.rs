@@ -3047,7 +3047,7 @@ pub fn create_payment_link(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             ErpError::Validation(
-                "INTEGRATION_NOT_CONFIGURED: configure Stripe or Square via /api/v2/tenants/{tenant}/integrations/payments/link".into(),
+                "INTEGRATION_NOT_CONFIGURED: configure Stripe or Square via /api/tenants/{tenant}/integrations/payments/link".into(),
             )
         })?;
     if !crate::pdf::is_live_payment_url(checkout_url) {

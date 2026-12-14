@@ -1,4 +1,4 @@
-//! Cross-platform Bomcad v2 desktop shell (Windows, Linux, macOS).
+//! Cross-platform Bomcad desktop shell (Windows, Linux, macOS).
 //!
 //! Responsibilities:
 //! - Spawn and supervise a local loopback `bomcad serve --host 127.0.0.1 --port <ephemeral> --workspace <app_data_dir>`
@@ -27,8 +27,8 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_dialog::DialogExt;
 
 const LOOPBACK_HOST: &str = "127.0.0.1";
-const EXCHANGE_ENDPOINT: &str = "/api/v2/auth/loopback-exchange";
-const HEALTH_ENDPOINT: &str = "/api/v2/health";
+const EXCHANGE_ENDPOINT: &str = "/api/auth/loopback-exchange";
+const HEALTH_ENDPOINT: &str = "/api/status";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const MAX_DEEP_LINK_LEN: usize = 4096;
@@ -38,7 +38,7 @@ const MAX_DEEP_LINK_LEN: usize = 4096;
 #[serde(rename_all = "camelCase")]
 pub struct LocalServerInfo {
     pub origin: String,
-    pub api_v2_base: String,
+    pub api_base: String,
     pub port: u16,
     pub workspace_dir: String,
     pub active_project_dir: Option<String>,
@@ -61,10 +61,10 @@ struct InnerServerState {
 impl InnerServerState {
     fn snapshot(&self) -> LocalServerInfo {
         let origin = format!("http://{LOOPBACK_HOST}:{}", self.port);
-        let api_v2_base = format!("{origin}/api/v2");
+        let api_base = format!("{origin}/api");
         LocalServerInfo {
             origin,
-            api_v2_base,
+            api_base,
             port: self.port,
             workspace_dir: self.workspace_dir.to_string_lossy().into_owned(),
             active_project_dir: self
@@ -417,7 +417,7 @@ fn resolve_bomcad_binary() -> PathBuf {
     PathBuf::from(exe_name)
 }
 
-/// Lightweight raw-TCP HTTP/1.1 probe against `GET /api/v2/health` on `127.0.0.1:<port>`.
+/// Lightweight raw-TCP HTTP/1.1 probe against `GET /api/status` on `127.0.0.1:<port>`.
 fn probe_loopback_health(port: u16) -> bool {
     let addr: SocketAddr = match format!("{LOOPBACK_HOST}:{port}").parse() {
         Ok(addr) => addr,

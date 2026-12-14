@@ -349,7 +349,7 @@ final class AppSession {
             // If connected to a v2 single-owner loopback server, exchange token for HttpOnly session cookie
             // inside the persistent WKWebsiteDataStore so WKWebView requests authenticate seamlessly.
             if !launchedOffline, initialHealth?.isV2 == true, initialHealth?.loopbackEnabled == true {
-                if let (_, cookies) = try? await client.exchangeV2LoopbackToken(token) {
+                if let (_, cookies) = try? await client.exchangeLoopbackToken(token) {
                     for cookie in cookies {
                         await dataStore.httpCookieStore.setCookie(cookie)
                     }
@@ -481,12 +481,12 @@ final class AppSession {
 
     func refreshV2TenantsAndIdentity() async {
         guard let apiClient else { return }
-        if let me = try? await apiClient.fetchV2AuthMe() {
+        if let me = try? await apiClient.fetchAuthMe() {
             v2User = me
             requiresServerSignIn = false
         }
         do {
-            let list = try await apiClient.fetchV2Tenants()
+            let list = try await apiClient.fetchTenants()
             v2Tenants = list.tenants
             isOfflineMode = false
             if let current = activeTenantSlug, list.tenants.contains(where: { $0.slug == current }) {

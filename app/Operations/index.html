@@ -109,7 +109,7 @@
   <main id="main-stage">
     <section class="card">
       <h1 id="heading">Opening workspace…</h1>
-      <p id="subtitle">Connecting to the in-process <code>/api/v2</code> engine.</p>
+      <p id="subtitle">Connecting to the in-process <code>/api</code> engine.</p>
       <div class="meta">
         <span class="pill" id="pill-area">area: —</span>
         <span class="pill" id="pill-route">route: —</span>
@@ -120,7 +120,7 @@
       <h2>Unified Web App Bundle</h2>
       <p>
         Operations and Books in Bomcad for Mac host the shared <code>web/app/dist</code> bundle
-        directly over the in-process <code>/api/v2/*</code> bridge with zero open ports.
+        directly over the in-process <code>/api/*</code> bridge with zero open ports.
       </p>
       <p>
         No prebuilt <code>web/app/dist/index.html</code> was found when staging resources.
@@ -157,7 +157,7 @@
           updateHeader(ctx.area, ctx.route);
           subtitle.textContent = ctx.workspace || ctx.dataDir || "Local in-process platform";
 
-          const healthResp = await fetch("/api/v2/health");
+          const healthResp = await fetch("/api/status");
           if (!healthResp.ok) throw new Error("HTTP " + healthResp.status);
           const health = await healthResp.json();
           const statusText = (health.data && health.data.status) || "ok";
@@ -165,7 +165,7 @@
           pillV2.className = "pill pill-ok";
           stage.dataset.v2Status = statusText;
 
-          const tenantsResp = await fetch("/api/v2/tenants");
+          const tenantsResp = await fetch("/api/tenants");
           if (tenantsResp.ok) {
             const body = await tenantsResp.json();
             const tenants = (body.data && body.data.tenants) || [];

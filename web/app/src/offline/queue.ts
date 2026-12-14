@@ -38,7 +38,7 @@ export interface OfflineQueuedMutation {
   tenantSlug?: string;
   /** Target books op, default `books.service.visits.record` */
   op: string;
-  /** Target HTTP endpoint path under `/api/v2` */
+  /** Target HTTP endpoint path under `/api` */
   endpoint: string;
   label: string;
   payload: Record<string, unknown>;

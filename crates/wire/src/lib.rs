@@ -9,8 +9,8 @@
 //!   with authentic `EDI_DC40` control records for `MATMAS05`, `BOMMAT04`, `ORDERS05`, and
 //!   `INVOIC02` (-> [`bomcad_erp_core::TaxInvoice`]).
 //! - [`odata`]: SAP S/4HANA OData v4 EDMX `$metadata`, recursive-descent `$filter`/`$orderby`/
-//!   `$top`/`$skip`/`$select`/`$count`/`$expand` query engine, and mountable Axum router
-//!   ([`odata_router`]) across all 5 core S/4HANA APIs.
+//!   `$top`/`$skip`/`$select`/`$count`/`$expand` query engine, and live dispatcher
+//!   ([`dispatch_live_odata`]) across all 5 core S/4HANA APIs.
 
 pub mod error;
 pub mod idoc;
@@ -21,9 +21,7 @@ pub mod x12;
 
 pub use error::{WireError, WireResult};
 pub use idoc::*;
-pub use live_odata::{
-    LiveODataProvider, TenantDbODataProvider, dispatch_live_odata, live_odata_router,
-};
+pub use live_odata::{LiveODataProvider, TenantDbODataProvider, dispatch_live_odata};
 pub use ltmc::{cutover_sap_to_master, cutover_sap_to_master_with_options};
 pub use odata::*;
 pub use x12::*;

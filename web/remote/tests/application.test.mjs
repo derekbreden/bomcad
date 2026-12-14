@@ -25,7 +25,7 @@ function transport(reply) {
 }
 
 describe("Paired application requests", () => {
-  it("binds legacy requests to the parent project and forwards only safe transport fields", async () => {
+  it("binds project requests to the parent project and forwards only safe transport fields", async () => {
     const envelope = { status: 200, body: { ok: true, data: { amount: 4 } } };
     const tunnel = transport(() => envelope);
     const extra = { project: "different", actor: "different", role: "admin", headers: { "x-bomcad-role": "admin" } };
@@ -33,12 +33,12 @@ describe("Paired application requests", () => {
     assert.deepEqual(read, envelope);
     await pairedRequest(tunnel, "p1", { ...post, ...extra }, active);
     assert.deepEqual(tunnel.calls, [
-      { name: "app.request", params: { project: "p1", ...get } },
-      { name: "app.request", params: { project: "p1", ...post } },
+      { name: "api.request", params: { project: "p1", ...get } },
+      { name: "api.request", params: { project: "p1", ...post } },
     ]);
   });
 
-  it("tunnels /api/v2/* requests cleanly without requiring a CAD project handle", async () => {
+  it("tunnels /api/* requests cleanly without requiring a CAD project handle", async () => {
     const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0xff, 0x00]);
     const tunnel = transport((name, params) => {
       if (params.path.includes("/docs/quote")) {
@@ -50,7 +50,7 @@ describe("Paired application requests", () => {
     const listRes = await pairedRequest(
       tunnel,
       null,
-      { method: "GET", path: "/api/v2/tenants/acme/finance/trial-balance?basis=accrual" },
+      { method: "GET", path: "/api/tenants/acme/finance/trial-balance?basis=accrual" },
       active,
       { standalone: true, tenant: "acme" },
     );
@@ -61,8 +61,8 @@ describe("Paired application requests", () => {
       null,
       {
         method: "PUT",
-        path: "/api/v2/tenants/acme/master/vendors/V-1",
-        request_id: "req-v2-update-001",
+        path: "/api/tenants/acme/master/vendors/V-1",
+        request_id: "req-update-001",
         body: { display_name: "McMaster-Carr", expected_version: 2 },
         headers: { "If-Match": '"2"', "X-Bomcad-Role": "admin" },
       },
@@ -76,8 +76,8 @@ describe("Paired application requests", () => {
       null,
       {
         method: "POST",
-        path: "/api/v2/tenants/acme/docs/quote",
-        request_id: "req-v2-pdf-001",
+        path: "/api/tenants/acme/docs/quote",
+        request_id: "req-pdf-001",
         body: { quote_id: "Q-42" },
       },
       active,
@@ -86,24 +86,23 @@ describe("Paired application requests", () => {
     assert.equal(pdfRes.content_type, "application/pdf");
     assert.equal(pdfRes.body_base64, encodeBase64(pdfBytes));
 
-    assert.equal(tunnel.calls[0].name, "api.v2.request");
+    assert.equal(tunnel.calls[0].name, "api.request");
     assert.equal(tunnel.calls[0].params.project, undefined);
     assert.equal(tunnel.calls[0].params.tenant, "acme");
     assert.deepEqual(tunnel.calls[1].params.headers, { "if-match": '"2"' });
   });
 
-  it("rejects unsupported methods, non-API paths, missing project on legacy project-bound calls, and malformed writes", async () => {
+  it("rejects unsupported methods, non-API paths, missing project on project-bound calls, and malformed writes", async () => {
     const tunnel = transport(() => null);
     for (const request of [
-      { ...get, method: "PUT" },
-      { ...get, method: "DELETE" },
+      { ...get, method: "TRACE" },
       { ...get, method: "get" },
       { ...get, path: "https://example.test/api/overview" },
       { ...get, path: "/other" },
       { ...get, path: "/api/" },
-      { ...get, path: "/api/v2/tenants/../secret" },
+      { ...get, path: "/api/tenants/../secret" },
       { ...get, path: [get.path] },
-      ...[undefined, null, 1, "bill", [], new Date()].map((body) => ({ ...post, body })),
+      ...[null, 1, "bill", [], new Date()].map((body) => ({ ...post, body })),
       ...[undefined, "", 42, "bad", "x".repeat(129), "abc defgh", " abcdefgh", "abcd..efgh"].map(
         (request_id) => ({ ...post, request_id }),
       ),
@@ -133,7 +132,7 @@ describe("Paired application requests", () => {
     const forbidden = { status: 403, body: { ok: false, error: "Access denied" } };
     const tunnel = transport(() => forbidden);
     assert.deepEqual(await pairedRequest(tunnel, "p1", post, active), forbidden);
-    assert.deepEqual(tunnel.calls, [{ name: "app.request", params: { project: "p1", ...post } }]);
+    assert.deepEqual(tunnel.calls, [{ name: "api.request", params: { project: "p1", ...post } }]);
   });
 });
 
@@ -189,11 +188,11 @@ describe("Live grants & standalone host/tenant access", () => {
     }
   });
 
-  it("discovers standalone Operations, Books, and /api/v2 tenants even when NO CAD project is open", async () => {
+  it("discovers standalone Operations, Books, and /api tenants even when no CAD project is open", async () => {
     const changes = [];
     const tunnel = transport((name) => {
       if (name === "app.access") throw new Error("No open CAD project");
-      if (name === "api.v2.request") {
+      if (name === "api.request") {
         return {
           status: 200,
           body: {
@@ -212,8 +211,7 @@ describe("Live grants & standalone host/tenant access", () => {
     const access = applicationAccess(tunnel, () => null, (value) => changes.push(value));
     await access.refresh();
 
-    assert.ok(access.scope, "standalone v2 scope resolved with zero open CAD projects");
-    assert.equal(access.scope.v2, true);
+    assert.ok(access.scope, "standalone scope resolved with zero open CAD projects");
     assert.equal(access.scope.operations, "tenant");
     assert.equal(access.scope.books, "tenant");
     assert.deepEqual(
@@ -323,8 +321,8 @@ describe("Paired workspace", () => {
     await frame.port.postMessage({ ...post, id: "msg1", project: "p2" });
     assert.deepEqual(frame.port.replies, [{ id: "msg1", error: "The host did not allow this change." }]);
     assert.deepEqual(
-      tunnel.calls.filter((call) => call.name === "app.request"),
-      [{ name: "app.request", params: { project: "p1", ...post } }],
+      tunnel.calls.filter((call) => call.name === "api.request"),
+      [{ name: "api.request", params: { project: "p1", ...post } }],
     );
     await frame.port.postMessage({ back: true });
     assert.equal(frame.isConnected, false);
@@ -333,12 +331,11 @@ describe("Paired workspace", () => {
   });
 
   it("opens unified web/app frame for standalone Books and Operations with zero open CAD projects", async (t) => {
-    const unifiedDoc = "<!doctype html><title>Unified Bomcad v2</title>";
+    const unifiedDoc = "<!doctype html><title>Unified Bomcad</title>";
     const { host, frames } = workspace(t, { unifiedHtml: unifiedDoc });
     const tunnel = transport((name, params) => {
       if (name === "app.access") {
         return {
-          v2: true,
           operations: "tenant",
           books: "tenant",
           tenants: [
@@ -362,13 +359,13 @@ describe("Paired workspace", () => {
     assert.equal(frame.payload.hostName, "Studio Server");
 
     await frame.port.postMessage({
-      id: "v2-1",
+      id: "req-1",
       method: "GET",
-      path: "/api/v2/tenants/beta/finance/statements?basis=cash",
+      path: "/api/tenants/beta/finance/statements?basis=cash",
     });
     assert.equal(frame.port.replies[0].reply.status, 200);
     assert.equal(frame.port.replies[0].reply.body.data.tenant, "beta");
-    assert.equal(tunnel.calls[1].name, "api.v2.request");
+    assert.equal(tunnel.calls[1].name, "api.request");
     assert.equal(tunnel.calls[1].params.project, undefined);
   });
 
@@ -393,8 +390,8 @@ describe("Paired workspace", () => {
     await frame.port.postMessage({ ...post, id: "late-write" });
     assert.equal(frame.port.replies.length, 0);
     assert.deepEqual(
-      tunnel.calls.filter((call) => call.name === "app.request"),
-      [{ name: "app.request", params: { project: "p1", ...get } }],
+      tunnel.calls.filter((call) => call.name === "api.request"),
+      [{ name: "api.request", params: { project: "p1", ...get } }],
     );
   });
 });

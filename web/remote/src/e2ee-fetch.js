@@ -1,12 +1,11 @@
 // Binary-safe E2EE Fetch Transport Shim for Bomcad Paired Remote Access.
 //
-// Intercepts `/api/v2/*` (and optional legacy `/api/*`) HTTP requests and tunnels them
-// over the audited P-256 ECDH + AES-256-GCM relay channel (or an isolated MessagePort).
-// Binary payloads (PDFs, CPA `.zip` exports, receipts, images, 3D meshes) travel as raw
-// base64-encoded bytes and are reconstructed as exact `Uint8Array` Responses — NEVER
-// passed through UTF-8 `.text()` decoding.
+// Intercepts `/api/*` HTTP requests and tunnels them over the audited P-256 ECDH + AES-256-GCM
+// relay channel (or an isolated MessagePort). Binary payloads (PDFs, CPA `.zip` exports, receipts,
+// images, 3D meshes) travel as raw base64-encoded bytes and are reconstructed as exact `Uint8Array`
+// Responses rather than passing through UTF-8 `.text()` decoding.
 
-export const V2_API_PREFIX = "/api/v2/";
+export const API_PREFIX = "/api/";
 export const SUPPORTED_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
@@ -132,7 +131,7 @@ function hasControlChars(str) {
  * Returns `null` when the URL is outside the intercepted API prefix.
  * Throws on path traversal, external origin spoofing, or malformed API URLs.
  */
-export function normalizeApiPath(input, { allowLegacyApi = false } = {}) {
+export function normalizeApiPath(input) {
   let rawUrl;
   if (typeof input === "string") {
     rawUrl = input;
@@ -169,9 +168,8 @@ export function normalizeApiPath(input, { allowLegacyApi = false } = {}) {
     relPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
   }
 
-  const isV2 = relPath === "/api/v2" || relPath.startsWith(V2_API_PREFIX) || relPath.startsWith("/api/v2?");
-  const isLegacy = allowLegacyApi && /^\/api\/[A-Za-z0-9_-]/.test(relPath);
-  if (!isV2 && !isLegacy) {
+  const isApi = relPath === "/api" || relPath.startsWith(API_PREFIX) || relPath.startsWith("/api?");
+  if (!isApi) {
     return null;
   }
 
@@ -462,8 +460,8 @@ function isUnknownMethodError(err) {
 }
 
 /**
- * Creates a drop-in Fetch implementation that intercepts `/api/v2/*` (and optional legacy
- * `/api/*`) calls and tunnels them over the encrypted E2EE relay channel (`tunnel.call`).
+ * Creates a drop-in Fetch implementation that intercepts `/api/*` calls and tunnels
+ * them over the encrypted E2EE relay channel (`tunnel.call`).
  */
 export function createE2eeFetch({
   tunnel,
@@ -471,8 +469,7 @@ export function createE2eeFetch({
   getTenant = () => null,
   isActive = () => true,
   timeoutMs = 60_000,
-  rpcMethod = "api.v2.request",
-  allowLegacyApi = false,
+  rpcMethod = "api.request",
   fallbackFetch = null,
 } = {}) {
   if (!tunnel || typeof tunnel.call !== "function") {
@@ -481,7 +478,7 @@ export function createE2eeFetch({
 
   return async function e2eeFetch(input, init = {}) {
     const isRequestObj = typeof Request !== "undefined" && input instanceof Request;
-    const path = normalizeApiPath(input, { allowLegacyApi });
+    const path = normalizeApiPath(input);
 
     if (path === null) {
       if (typeof fallbackFetch === "function") {
@@ -548,28 +545,9 @@ export function createE2eeFetch({
       payload.request_id = headers["idempotency-key"] || headers["x-idempotency-key"] || makeRequestId();
     }
 
-    const isV2Path = path === "/api/v2" || path.startsWith(V2_API_PREFIX) || path.startsWith("/api/v2?");
-    const targetRpc = isV2Path ? rpcMethod : "app.request";
-
     try {
       const reply = await withSignalAndTimeout(
-        async () => {
-          try {
-            return await tunnel.call(targetRpc, payload);
-          } catch (err) {
-            // Backwards-compatible fallback for older hosts that only expose `app.request`.
-            if (targetRpc === "api.v2.request" && isUnknownMethodError(err) && !WRITE_METHODS.has(method)) {
-              const fallbackPayload = {
-                method,
-                path,
-                ...(payload.project ? { project: payload.project } : {}),
-                ...(payload.tenant ? { tenant: payload.tenant } : {}),
-              };
-              return await tunnel.call("app.request", fallbackPayload);
-            }
-            throw err;
-          }
-        },
+        () => tunnel.call(rpcMethod, payload),
         { signal, timeoutMs },
       );
 
@@ -601,11 +579,11 @@ export function createE2eeFetch({
 
 /**
  * Creates a binary-safe Fetch implementation for an opaque-origin sandboxed iframe,
- * tunneling `/api/v2/*` (and optional legacy `/api/*`) calls over a private `MessagePort`.
+ * tunneling `/api/*` calls over a private `MessagePort`.
  */
 export function createPortE2eeFetch(
   port,
-  { allowLegacyApi = true, timeoutMs = 60_000, healthHandler = null } = {},
+  { timeoutMs = 60_000, healthHandler = null } = {},
 ) {
   const pending = new Map();
 
@@ -620,14 +598,14 @@ export function createPortE2eeFetch(
   return async function portE2eeFetch(input, init = {}) {
     const isRequestObj = typeof Request !== "undefined" && input instanceof Request;
     const rawPath = typeof input === "string" ? input : input?.url;
-    if (typeof healthHandler === "function" && (rawPath === "/api/health" || rawPath === "/api/v2/health")) {
+    if (typeof healthHandler === "function" && rawPath === "/api/status") {
       const handled = healthHandler(rawPath);
       if (handled) return handled;
     }
 
     let path;
     try {
-      path = normalizeApiPath(input, { allowLegacyApi });
+      path = normalizeApiPath(input);
     } catch (err) {
       return Response.json(
         { ok: false, error: { code: "bad_request", message: err.message } },
@@ -717,7 +695,7 @@ export function createPortE2eeFetch(
 }
 
 /**
- * Installs the E2EE `/api/v2/*` fetch shim on `target` (default `globalThis`) and returns
+ * Installs the E2EE `/api/*` fetch shim on `target` (default `globalThis`) and returns
  * an `uninstall()` cleanup function restoring the previous `fetch`.
  */
 export function installE2eeFetch(target = globalThis, options = {}) {

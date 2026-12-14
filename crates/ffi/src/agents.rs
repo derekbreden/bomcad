@@ -13,8 +13,8 @@
 //!
 //! Each tool call raises `{ "event": "agent.request", "tool", "at", "ms", "ok" }`: never its
 //! arguments. The server answers about a folder only when it lies inside a project the app has
-//! open (through `project.open`), an authorized Books/v2 workspace opened through the app's v2
-//! bridge (`v2.request` / `v2.info`), or the engine's own `v2-platform` state directory.
+//! open (through `project.open`), an authorized workspace opened through the app's API
+//! bridge (`api.request` / `api.info`), or the engine's own `platform` state directory.
 
 use crate::BCEngine;
 use bomcad_mcp::{AgentApp, HttpConfig, HttpServer, Limits, Paste, Server, setup_lines};
@@ -34,41 +34,41 @@ use std::{
 /// How many ports past the one asked for `next_free` tries.
 const NEXT_FREE: u16 = 20;
 
-/// The folders of the projects, Books vaults, and v2 workspaces the app has open, shared with `remote`.
+/// The folders of the projects, Books vaults, and workspaces the app has open, shared with `remote`.
 struct AppFolders {
     open: Arc<bomcad_remote::OpenProjects>,
-    v2_roots: Mutex<BTreeSet<PathBuf>>,
-    default_v2_root: Mutex<Option<PathBuf>>,
+    api_roots: Mutex<BTreeSet<PathBuf>>,
+    default_api_root: Mutex<Option<PathBuf>>,
 }
 
 impl AppFolders {
     fn new(open: Arc<bomcad_remote::OpenProjects>) -> Self {
         Self {
             open,
-            v2_roots: Mutex::new(BTreeSet::new()),
-            default_v2_root: Mutex::new(None),
+            api_roots: Mutex::new(BTreeSet::new()),
+            default_api_root: Mutex::new(None),
         }
     }
 
-    fn set_default_v2_root(&self, cache_dir: &Path) {
-        if let Some(root) = resolve_confined_candidate(&cache_dir.join("v2-platform")) {
-            *self.default_v2_root.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
+    fn set_default_api_root(&self, cache_dir: &Path) {
+        if let Some(root) = resolve_confined_candidate(&cache_dir.join("platform")) {
+            *self.default_api_root.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
         }
     }
 
-    fn observe_v2_request(&self, cache_dir: &Path, fields: &Map<String, Value>) {
-        self.set_default_v2_root(cache_dir);
+    fn observe_api_request(&self, cache_dir: &Path, fields: &Map<String, Value>) {
+        self.set_default_api_root(cache_dir);
         let Some(op) = fields.get("op").and_then(Value::as_str) else {
             return;
         };
         match op {
-            "v2.request" | "v2.info" => {
-                if op == "v2.request" {
+            "api.request" | "api.info" => {
+                if op == "api.request" {
                     let valid_path = fields
                         .get("path")
                         .and_then(Value::as_str)
                         .is_some_and(|p| {
-                            (p == "/api/v2" || p.starts_with("/api/v2/"))
+                            (p == "/api" || p.starts_with("/api/"))
                                 && !p.contains('\0')
                                 && !p.split('/').any(|seg| seg == "..")
                         });
@@ -85,22 +85,22 @@ impl AppFolders {
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
                 {
-                    if let Some(root) = validate_v2_root(Path::new(data_dir), false) {
-                        self.v2_roots.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
+                    if let Some(root) = validate_api_root(Path::new(data_dir), false) {
+                        self.api_roots.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
                     }
                 } else if let Some(workspace) = fields
                     .get("workspace")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
-                    && let Some(root) = validate_v2_root(Path::new(workspace), true)
+                    && let Some(root) = validate_api_root(Path::new(workspace), true)
                 {
-                    self.v2_roots.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
+                    self.api_roots.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
                 }
             }
-            "v2.close" => {
+            "api.close" => {
                 let data_dir = fields.get("data_dir").and_then(Value::as_str);
                 let workspace = fields.get("workspace").and_then(Value::as_str);
-                let mut guard = self.v2_roots.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.api_roots.lock().unwrap_or_else(|e| e.into_inner());
                 if data_dir.is_none() && workspace.is_none() {
                     guard.clear();
                     return;
@@ -125,12 +125,12 @@ impl AppFolders {
             return true;
         }
         {
-            let roots = self.v2_roots.lock().unwrap_or_else(|e| e.into_inner());
+            let roots = self.api_roots.lock().unwrap_or_else(|e| e.into_inner());
             if roots.iter().any(|root| is_safe_descendant(target, root)) {
                 return true;
             }
         }
-        let default_root = self.default_v2_root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let default_root = self.default_api_root.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(root) = default_root.as_deref()
             && is_safe_descendant(target, root)
         {
@@ -165,8 +165,8 @@ fn resolve_confined_candidate(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// Validates a `data_dir` or `workspace` root observed from a `v2.*` call before authorizing it.
-fn validate_v2_root(path: &Path, require_existing_workspace: bool) -> Option<PathBuf> {
+/// Validates a `data_dir` or `workspace` root observed from an `api.*` call before authorizing it.
+fn validate_api_root(path: &Path, require_existing_workspace: bool) -> Option<PathBuf> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
@@ -206,7 +206,7 @@ fn has_symlink_db_entry(root: &Path) -> bool {
         "workspace.sqlite-shm",
         "workspace.sqlite-journal",
         "vault.json",
-        "v2",
+        "tenants",
     ] {
         if let Ok(meta) = fs::symlink_metadata(root.join(name))
             && meta.file_type().is_symlink()
@@ -284,15 +284,15 @@ impl Agents {
     /// The reply to one of the connection's own requests; `None` for any other.
     pub(crate) fn answer(&self, engine: &BCEngine, request: &str) -> Option<String> {
         let maybe_agents = request.contains("agents.");
-        let maybe_v2 = request.contains("v2.");
-        if !maybe_agents && !maybe_v2 {
+        let maybe_api = request.contains("api.");
+        if !maybe_agents && !maybe_api {
             return None;
         }
         let parsed: Value = serde_json::from_str(request).ok()?;
         let fields = parsed.as_object()?;
         let op = fields.get("op")?.as_str()?;
-        if op.starts_with("v2.") {
-            self.folders.observe_v2_request(engine.service.cache_dir(), fields);
+        if op.starts_with("api.") {
+            self.folders.observe_api_request(engine.service.cache_dir(), fields);
             return None;
         }
         if !op.starts_with("agents.") {
@@ -330,7 +330,7 @@ impl Agents {
 
     fn start(&self, engine: &BCEngine, fields: &Map<String, Value>) -> Answer {
         allow("agents.start", fields, &["port", "token", "next_free"])?;
-        self.folders.set_default_v2_root(engine.service.cache_dir());
+        self.folders.set_default_api_root(engine.service.cache_dir());
         let port = fields
             .get("port")
             .and_then(Value::as_u64)
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(started["result"]["on"], true, "{started}");
         let port = started["result"]["port"].as_u64().unwrap() as u16;
 
-        // Provision a standalone Books / v2 tenant via v2.request (same flow as BooksModel.swift).
+        // Provision a standalone Books tenant via api.request (same flow as BooksModel.swift).
         let create_body = json!({
             "slug": "acme-books",
             "legal_name": "Acme Books LLC",
@@ -597,10 +597,10 @@ mod tests {
         let created = call(
             engine,
             json!({
-                "op": "v2.request",
+                "op": "api.request",
                 "data_dir": books_dir,
                 "method": "POST",
-                "path": "/api/v2/tenants",
+                "path": "/api/tenants",
                 "body": create_body,
                 "use_local_owner": true
             }),
@@ -608,9 +608,9 @@ mod tests {
         assert_eq!(created["ok"], true, "{created}");
         assert_eq!(created["result"]["status"], 201, "{created}");
 
-        let tenant_dir = books_dir.join("v2/tenants/acme-books").canonicalize().unwrap();
+        let tenant_dir = books_dir.join("tenants/acme-books").canonicalize().unwrap();
 
-        // Authorized standalone v2 tenant root succeeds over MCP even with ZERO open CAD projects.
+        // Authorized standalone tenant root succeeds over MCP even with no open CAD projects.
         let (status, summary) = post(
             port,
             &token,
@@ -620,7 +620,7 @@ mod tests {
         assert!(status.contains("200"), "{status}");
         assert_eq!(summary["result"]["isError"], false, "{summary}");
 
-        // Unopened sibling folder and parent traversal are strictly rejected.
+        // Unopened sibling folder and parent traversal are rejected.
         let (_, denied_sibling) = post(
             port,
             &token,
@@ -629,7 +629,7 @@ mod tests {
         );
         assert_eq!(denied_sibling["result"]["isError"], true, "{denied_sibling}");
 
-        let traversal = books_dir.join("v2/tenants/../../../unopened-secret");
+        let traversal = books_dir.join("tenants/../../unopened-secret");
         let (_, denied_traversal) = post(
             port,
             &token,
@@ -638,8 +638,8 @@ mod tests {
         );
         assert_eq!(denied_traversal["result"]["isError"], true, "{denied_traversal}");
 
-        // Closing the v2 root immediately revokes MCP access to that standalone Books folder.
-        let closed = call(engine, json!({ "op": "v2.close", "data_dir": books_dir }));
+        // Closing the API root revokes MCP access to that standalone Books folder.
+        let closed = call(engine, json!({ "op": "api.close", "data_dir": books_dir }));
         assert_eq!(closed["ok"], true, "{closed}");
         let (_, after_close) = post(
             port,

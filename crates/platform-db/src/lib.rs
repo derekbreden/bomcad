@@ -1,9 +1,7 @@
-//! Database-per-tenant SQLite WAL pool (and optional PostgreSQL adapter), versioned SQL
-//! migrations, atomic in-transaction CQRS materialized projections, and multi-tenant registry.
+//! Database-per-tenant SQLite WAL pool, versioned SQL migrations, atomic in-transaction CQRS
+//! materialized projections, and multi-tenant registry.
 
 pub mod migrations;
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod projections;
 pub mod registry;
 pub mod sqlite_pool;
@@ -13,8 +11,6 @@ pub use migrations::{
     MIGRATIONS, Migration, applied_migrations, apply_custom_migration, current_schema_version,
     run_migrations,
 };
-#[cfg(feature = "postgres")]
-pub use postgres::{POSTGRES_MIGRATION_V1, PostgresTenantDb};
 pub use projections::{
     BankLineRow, CadFitRuleRow, CadFitRunRow, CompanyProjectionRow, DocumentRow, DrawingBalloonRow,
     EcoChecklistItemRow, EcoCommentRow, EcoRow, EcoSignoffRow, EcoWorkflowRow, FilePdmFieldsUpdate,

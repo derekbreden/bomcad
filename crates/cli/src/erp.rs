@@ -5,14 +5,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use bomcad_compliance::{DeEuCompliancePack, MxCfdiPack, NexusConfig, UsSalesTaxPack};
-use bomcad_configurator::{soda_dispenser_model, volttrack_model};
+use bomcad_configurator::{run_cpq_configure, soda_dispenser_model, volttrack_model};
 use bomcad_erp_core::{
     ComplianceArtifact, CompliancePack, EventStore, JsonlSqliteStore, SqliteWalServerStore,
 };
 use bomcad_procure::reconcile_homesodamachine;
-use bomcad_server::{
-    DefaultActorConfig, ServerConfig, parse_role, run_cpq_configure, run_hsm_reconciliation, serve,
-};
+use bomcad_server::{ServerConfig, serve};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -20,12 +18,12 @@ use crate::Invocation;
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Enterprise workspace directory (with server.sqlite, ledger/events/, or bare project folder).
+    /// Workspace directory storing `.bomcad/auth.sqlite` and tenant databases.
     #[arg(long, default_value = ".")]
     pub workspace: PathBuf,
 
     /// TCP port to listen on.
-    #[arg(long, default_value_t = 3480)]
+    #[arg(long, default_value_t = bomcad_server::DEFAULT_PORT)]
     pub port: u16,
 
     /// Interface address to bind to.
@@ -35,14 +33,6 @@ pub struct ServeArgs {
     /// Optional explicit directory containing the unified Web Application bundle (`web/app/dist/`).
     #[arg(long)]
     pub web_dir: Option<PathBuf>,
-
-    /// Default RBAC role when HTTP requests omit X-Bomcad-Role.
-    #[arg(long, default_value = "admin")]
-    pub default_role: String,
-
-    /// Default actor ID when HTTP requests omit X-Bomcad-Actor.
-    #[arg(long, default_value = "local-admin")]
-    pub default_actor: String,
 }
 
 #[derive(Debug, Args)]
@@ -94,22 +84,19 @@ pub enum ErpCommand {
     },
 }
 
-/// Launches the live Axum HTTP + SSE ERP server (`bomcad serve`).
+/// Launches the live Axum HTTP + SSE server (`bomcad serve`).
 pub fn run_serve(args: ServeArgs, start: &Path) -> Result<i32> {
     let workspace = if args.workspace.is_absolute() {
         args.workspace
     } else {
         start.join(args.workspace)
     };
-    let web_dir = args.web_dir.map(|p| if p.is_absolute() { p } else { start.join(p) });
-    let role = parse_role(&args.default_role).map_err(|e| anyhow::anyhow!(e))?;
-    let cfg = ServerConfig::new(workspace)
-        .with_web_dir(web_dir)
-        .with_default_actor(DefaultActorConfig {
-            actor_id: args.default_actor.clone(),
-            display_name: args.default_actor,
-            role,
-        });
+    let web_dir = args
+        .web_dir
+        .map(|p| if p.is_absolute() { p } else { start.join(p) });
+    let cfg = ServerConfig::local(workspace, args.port)
+        .with_host(args.host.clone())
+        .with_web_dir(web_dir);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -117,6 +104,11 @@ pub fn run_serve(args: ServeArgs, start: &Path) -> Result<i32> {
         .context("starting tokio runtime for bomcad serve")?;
     rt.block_on(serve(cfg, &args.host, args.port))?;
     Ok(0)
+}
+
+fn run_hsm_reconciliation(hsm_path: &Path) -> Result<bomcad_procure::HsmReconciliationReport> {
+    let tmp = tempfile::tempdir().context("creating temporary reconciliation directory")?;
+    reconcile_homesodamachine(hsm_path, tmp.path()).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Executes `bomcad erp <subcommand>`.
@@ -446,10 +438,10 @@ fn parse_cli_scalar(raw: &str) -> Value {
     if let Ok(i) = raw.parse::<i64>() {
         return json!(i);
     }
-    if let Ok(f) = raw.parse::<f64>() {
-        if f.is_finite() {
-            return json!(f);
-        }
+    if let Ok(f) = raw.parse::<f64>()
+        && f.is_finite()
+    {
+        return json!(f);
     }
     Value::String(raw.to_string())
 }

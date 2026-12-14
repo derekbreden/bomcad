@@ -169,9 +169,9 @@ enum Action {
     Pick(bomcad_pick::cli::PickArgs),
     /// Serve the agent tools over MCP (newline-delimited JSON-RPC on stdin and stdout), in this process.
     Mcp,
-    /// Launch the Horizon 4 BOMCAD ERP HTTP + SSE server and browser workbench for a workspace.
+    /// Launch the Bomcad HTTP + SSE server and browser workbench for a workspace.
     Serve(erp::ServeArgs),
-    /// Run live Horizon 4 ERP operations from the command line (reconcile-hsm, configure, compliance, graduate).
+    /// Run live ERP operations from the command line (reconcile-hsm, configure, compliance, graduate).
     Erp(erp::ErpArgs),
     /// Import QuickBooks (.IIF/CSV/QBO JSON) or SAP LTMC extracts into a tenant vault with automatic tie-out.
     Migrate(migrate::MigrateArgs),

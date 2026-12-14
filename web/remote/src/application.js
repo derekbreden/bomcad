@@ -1,12 +1,11 @@
 // Paired application access and sandboxed workspace host over the E2EE relay channel.
 //
 // Supports both project-scoped grants and standalone host/tenant grants so Operations
-// and Books (and `/api/v2/*` tenants) work without requiring an open CAD project on the host.
+// and Books (`/api/*` tenants) work without requiring an open CAD project on the host.
 // Neither the sandboxed frame nor its MessageChannel ever receives pairing keys or raw tunnel credentials.
 
 import {
   SUPPORTED_METHODS,
-  V2_API_PREFIX,
   normalizeApiPath,
   sanitizeRequestHeaders,
 } from "./e2ee-fetch.js";
@@ -53,12 +52,8 @@ function normalizeTenantList(raw) {
   return out;
 }
 
-function isV2Path(path) {
-  return typeof path === "string" && (path === "/api/v2" || path.startsWith(V2_API_PREFIX) || path.startsWith("/api/v2?"));
-}
-
 /**
- * Validates and forwards a single API request from the sandboxed workspace frame
+ * Validates and forwards a single `/api/*` request from the sandboxed workspace frame
  * over the E2EE tunnel. Enforces strict path/method/payload checks and fails closed
  * if access disconnects or changes mid-flight.
  */
@@ -67,44 +62,38 @@ export async function pairedRequest(tunnel, project, request, active, { standalo
   if (!request || typeof request !== "object") throw new Error("Invalid operation.");
 
   const { method, path, body, body_base64, body_text, multipart, content_type, headers, request_id } = request;
-  if (typeof method !== "string") throw new Error("Unavailable on this connection.");
+  if (typeof method !== "string" || !SUPPORTED_METHODS.has(method)) {
+    throw new Error("Unavailable on this connection.");
+  }
 
-  const v2 = isV2Path(path);
   let normalizedPath;
   try {
-    normalizedPath = normalizeApiPath(path, { allowLegacyApi: true });
+    normalizedPath = normalizeApiPath(path);
   } catch {
     throw new Error("Unavailable on this connection.");
   }
-  if (!normalizedPath) throw new Error("Unavailable on this connection.");
+  if (!normalizedPath || normalizedPath === "/api/") {
+    throw new Error("Unavailable on this connection.");
+  }
 
-  if (v2) {
-    if (!SUPPORTED_METHODS.has(method)) {
-      throw new Error("Unavailable on this connection.");
-    }
-  } else {
-    if (!["GET", "POST"].includes(method)) {
-      throw new Error("Unavailable on this connection.");
-    }
-    if (!standalone) {
-      if (typeof project !== "string" || !project.trim()) {
-        throw new Error("Invalid operation.");
-      }
-    } else if (project !== null && project !== undefined && (typeof project !== "string" || !project.trim())) {
+  if (!standalone) {
+    if (typeof project !== "string" || !project.trim()) {
       throw new Error("Invalid operation.");
     }
+  } else if (project !== null && project !== undefined && (typeof project !== "string" || !project.trim())) {
+    throw new Error("Invalid operation.");
   }
 
   const params = { method, path: normalizedPath };
   if (typeof project === "string" && project.trim()) {
     params.project = project.trim();
   }
-  if (v2 && typeof tenant === "string" && tenant.trim()) {
+  if (typeof tenant === "string" && tenant.trim()) {
     params.tenant = tenant.trim();
   }
 
   const safeHeaders = sanitizeRequestHeaders(headers);
-  if (v2 && Object.keys(safeHeaders).length > 0) {
+  if (Object.keys(safeHeaders).length > 0) {
     params.headers = safeHeaders;
   }
 
@@ -113,66 +102,60 @@ export async function pairedRequest(tunnel, project, request, active, { standalo
     params.request_id = request_id;
 
     if (typeof body_base64 === "string") {
-      if (!v2) throw new Error("Invalid operation.");
       params.body_base64 = body_base64;
       if (typeof content_type === "string" && content_type.trim()) {
         params.content_type = content_type.trim();
       }
     } else if (Array.isArray(multipart)) {
-      if (!v2) throw new Error("Invalid operation.");
       params.multipart = multipart;
       params.content_type = "multipart/form-data";
     } else if (typeof body_text === "string") {
-      if (!v2) throw new Error("Invalid operation.");
       params.body_text = body_text;
       if (typeof content_type === "string" && content_type.trim()) {
         params.content_type = content_type.trim();
       }
-    } else if (v2 && body === undefined) {
-      // Allow bodyless DELETE/POST actions on /api/v2/*
+    } else if (body === undefined) {
+      // Allow bodyless DELETE/POST actions.
     } else {
       if (!isPlainObject(body)) throw new Error("Invalid operation.");
       params.body = body;
     }
   }
 
-  const rpcMethod = v2 ? "api.v2.request" : "app.request";
-  const result = await tunnel.call(rpcMethod, params);
+  const result = await tunnel.call("api.request", params);
   if (!active()) throw new Error("Access changed during this request.");
   return result;
 }
 
-function resolveWorkspaceHtml(preferUnifiedV2) {
-  // Reference each esbuild `define` macro at most once so large HTML bundles are never duplicated.
+function resolveWorkspaceHtml() {
   let unifiedRaw = "";
   try {
     unifiedRaw = PAIRED_WEB_APP_HTML;
   } catch {
     unifiedRaw = "";
   }
-  let legacyRaw = "";
+  let fallbackRaw = "";
   try {
-    legacyRaw = PAIRED_WORKSPACE_HTML;
+    fallbackRaw = PAIRED_WORKSPACE_HTML;
   } catch {
-    legacyRaw = "";
+    fallbackRaw = "";
   }
   const unified = typeof unifiedRaw === "string" && unifiedRaw.trim() ? unifiedRaw : "";
-  const legacy = typeof legacyRaw === "string" && legacyRaw.trim() ? legacyRaw : "";
-  if (preferUnifiedV2 && unified) return unified;
-  return legacy || unified || "<!doctype html>";
+  const fallback = typeof fallbackRaw === "string" && fallbackRaw.trim() ? fallbackRaw : "";
+  return unified || fallback || "<!doctype html>";
 }
 
-function buildScope(grant, v2Tenants = []) {
-  const tenants = normalizeTenantList(grant?.tenants?.length ? grant.tenants : v2Tenants);
-  const hasV2 = Boolean(grant?.v2 || tenants.length > 0);
-  const operations = grant?.operations || (hasV2 && tenants.some((t) => t.areas.includes("operations")) ? "tenant" : null);
-  const books = grant?.books && (grant?.vault || hasV2)
+function buildScope(grant, probedTenants = []) {
+  const tenants = normalizeTenantList(grant?.tenants?.length ? grant.tenants : probedTenants);
+  const hasTenants = tenants.length > 0;
+  const operations = grant?.operations || (hasTenants && tenants.some((t) => t.areas.includes("operations")) ? "tenant" : null);
+  const books = grant?.books && (grant?.vault || hasTenants)
     ? grant.books
-    : hasV2 && tenants.some((t) => t.areas.includes("books"))
+    : hasTenants && tenants.some((t) => t.areas.includes("books"))
       ? "tenant"
       : null;
 
-  if (!operations && !books && tenants.length === 0) {
+  if (!operations && !books && !hasTenants) {
     return null;
   }
 
@@ -183,7 +166,6 @@ function buildScope(grant, v2Tenants = []) {
     vault: grant?.vault || null,
     tenants,
     activeTenant: grant?.active_tenant || tenants[0]?.slug || null,
-    v2: hasV2,
   };
 }
 
@@ -204,11 +186,11 @@ export function applicationAccess(tunnel, current, onChange) {
     onChange(null);
   }
 
-  async function probeV2Tenants() {
+  async function probeTenants() {
     try {
-      const res = await tunnel.call("api.v2.request", {
+      const res = await tunnel.call("api.request", {
         method: "GET",
-        path: "/api/v2/tenants",
+        path: "/api/tenants",
       });
       if (!res || Number(res.status) >= 400) return [];
       const data = res.body?.data ?? res.body;
@@ -231,43 +213,41 @@ export function applicationAccess(tunnel, current, onChange) {
       try {
         grant = await tunnel.call("app.access", { project });
       } catch {
-        // Older or standalone hosts may not bind grants to a CAD project handle.
+        // Standalone hosts may not bind grants to a CAD project handle.
       }
       if (generation !== ticket || current() !== project) return;
     } else {
-      // Standalone mode: query host-level Operations / Books grants without requiring an open CAD project.
       try {
         grant = await tunnel.call("app.access", {});
         if (grant && typeof grant === "object") isStandalone = true;
       } catch {
-        // Host may expose /api/v2/tenants directly even without legacy app.access({}).
+        // Host may expose /api/tenants directly.
       }
       if (generation !== ticket || current() !== project) return;
     }
 
-    let v2Tenants = normalizeTenantList(grant?.tenants);
-    if (v2Tenants.length === 0 && !project) {
-      v2Tenants = await probeV2Tenants();
+    let tenants = normalizeTenantList(grant?.tenants);
+    if (tenants.length === 0 && !project) {
+      tenants = await probeTenants();
       if (generation !== ticket || current() !== project) return;
-      if (v2Tenants.length > 0) isStandalone = true;
+      if (tenants.length > 0) isStandalone = true;
     }
 
-    const resolved = buildScope(grant, v2Tenants);
+    const resolved = buildScope(grant, tenants);
     if (!resolved) return;
 
     scope = resolved;
     grantedProject = project || null;
-    standaloneGrant = !project || isStandalone || Boolean(resolved.v2 && !project);
+    standaloneGrant = !project || isStandalone;
     onChange(scope);
   }
 
   function open(host, area, projectNameOrOpts, themeArg, tenantArg) {
     const project = current();
     if (!scope) return;
-    // Never reuse a project-bound grant for a different project.
     if (grantedProject !== null && project !== grantedProject) return;
     if (!["engineering", "operations", "books"].includes(area)) return;
-    if (area === "engineering" && !scope.v2) return;
+    if (area === "engineering" && scope.tenants.length === 0 && !scope.operations) return;
     if (area !== "engineering" && !scope[area]) return;
 
     const opts =
@@ -345,7 +325,7 @@ export function applicationAccess(tunnel, current, onChange) {
       { once: true },
     );
 
-    frame.srcdoc = resolveWorkspaceHtml(Boolean(scope.v2));
+    frame.srcdoc = resolveWorkspaceHtml();
     host.inert = true;
     host.parentNode.appendChild(frame);
   }

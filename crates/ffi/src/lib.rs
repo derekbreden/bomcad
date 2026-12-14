@@ -19,8 +19,8 @@ use std::{
 };
 
 mod agents;
+mod api_bridge;
 mod remote;
-mod v2_bridge;
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -52,7 +52,7 @@ pub struct BCEngine {
     gate: Arc<Gate>,
     agents: agents::Agents,
     remote: remote::Remote,
-    v2: v2_bridge::V2Bridge,
+    api: api_bridge::ApiBridge,
 }
 
 pub struct BCView {
@@ -109,8 +109,8 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
                 let open_projects = Arc::new(bomcad_remote::OpenProjects::new());
                 let agents = agents::Agents::new(open_projects.clone());
                 let remote = remote::Remote::new(&service, stage.clone(), gate.clone(), open_projects);
-                let v2 = v2_bridge::V2Bridge::new(cache_dir);
-                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, remote, v2 }))
+                let api = api_bridge::ApiBridge::new(cache_dir);
+                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, remote, api }))
             }
             Err(_) => std::ptr::null_mut(),
         }
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn bc_call(engine: *mut BCEngine, request_json: *const c_c
         if let Some(reply) = engine.remote.answer(request) {
             return reply_text(reply);
         }
-        if let Some(reply) = engine.v2.answer(request) {
+        if let Some(reply) = engine.api.answer(request) {
             return reply_text(reply);
         }
         let reply = engine.service.call(request);

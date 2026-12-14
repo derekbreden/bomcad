@@ -160,10 +160,10 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       const path = url.pathname;
       const method = init?.method ?? "GET";
 
-      if (path === "/api/v2/health") {
+      if (path === "/api/status") {
         return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
       }
-      if (path === "/api/v2/auth/me") {
+      if (path === "/api/auth/me") {
         return jsonResp({
           ok: true,
           data: {
@@ -173,7 +173,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
           },
         });
       }
-      if (path === "/api/v2/tenants") {
+      if (path === "/api/tenants") {
         return jsonResp({
           ok: true,
           data: {
@@ -524,10 +524,10 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       const url = new URL(String(input), "http://localhost");
       const path = url.pathname;
 
-      if (path === "/api/v2/health") {
+      if (path === "/api/status") {
         return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
       }
-      if (path === "/api/v2/auth/me") {
+      if (path === "/api/auth/me") {
         return jsonResp({
           ok: true,
           data: {
@@ -537,7 +537,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
           },
         });
       }
-      if (path === "/api/v2/tenants") {
+      if (path === "/api/tenants") {
         return jsonResp({
           ok: true,
           data: {
@@ -621,10 +621,10 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       const url = new URL(String(input), "http://localhost");
       const path = url.pathname;
 
-      if (path === "/api/v2/health") {
+      if (path === "/api/status") {
         return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
       }
-      if (path === "/api/v2/auth/me") {
+      if (path === "/api/auth/me") {
         return jsonResp({
           ok: true,
           data: {
@@ -634,7 +634,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
           },
         });
       }
-      if (path === "/api/v2/tenants") {
+      if (path === "/api/tenants") {
         return jsonResp({
           ok: true,
           data: {
@@ -688,10 +688,10 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       requestedPaths.push(url.pathname);
-      if (url.pathname === "/api/v2/health") {
+      if (url.pathname === "/api/status") {
         return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0", needs_setup: true } });
       }
-      if (url.pathname === "/api/v2/auth/me") {
+      if (url.pathname === "/api/auth/me") {
         return jsonResp({ ok: false, error: { code: "UNAUTHORIZED", message: "auth required" } }, 401);
       }
       return jsonResp({ ok: true, data: {} });
@@ -717,13 +717,13 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
   });
 
-  it("enforces server-truth RBAC capabilities from /api/v2/auth/me (hides Developers/Agents dock for non-admin roles)", async () => {
+  it("enforces server-truth RBAC capabilities from /api/auth/me (hides Developers/Agents dock for non-admin roles)", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
-      if (url.pathname === "/api/v2/health") {
+      if (url.pathname === "/api/status") {
         return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
       }
-      if (url.pathname === "/api/v2/auth/me") {
+      if (url.pathname === "/api/auth/me") {
         return jsonResp({
           ok: true,
           data: {
@@ -749,7 +749,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
           },
         });
       }
-      if (url.pathname === "/api/v2/tenants") {
+      if (url.pathname === "/api/tenants") {
         return jsonResp({
           ok: true,
           data: {

@@ -4,7 +4,7 @@ mod application_access;
 
 use crate::{
     api::{self, ActiveMacView, ApiOutcome, OpenProjects},
-    application::{ApplicationSummary, Grant, Mutations},
+    application::{ApplicationSummary, Grant},
     assets,
     crypto::{FRAME_JSON, HostIdentity, MAX_CHUNK_PAYLOAD, server_handshake},
     relay::{CLOSE_REVOKED, LocalRelay, RELAY_CLOSE, RELAY_DATA, RELAY_OPEN, RELAY_PING, RELAY_PONG, decode_relay_frame, encode_relay_frame},
@@ -122,8 +122,7 @@ struct SharedState {
     on_event: HostEventCallback,
     meta: Mutex<RuntimeMeta>,
     clients: Mutex<HashMap<u32, ClientSlot>>,
-    mutations: Arc<Mutations>,
-    v2_instances: Mutex<HashMap<PathBuf, Arc<application_access::V2HostInstance>>>,
+    host_servers: Mutex<HashMap<PathBuf, Arc<application_access::HostServer>>>,
     requests: AtomicU64,
 }
 
@@ -311,7 +310,6 @@ pub struct RemoteManager {
     open_projects: Arc<OpenProjects>,
     on_event: HostEventCallback,
     inner: Mutex<ManagerInner>,
-    mutations: Arc<Mutations>,
 }
 
 struct ManagerInner {
@@ -327,7 +325,6 @@ impl RemoteManager {
             open_projects,
             on_event,
             inner: Mutex::new(ManagerInner { shared: None, running: None }),
-            mutations: Arc::default(),
         }
     }
 
@@ -401,8 +398,7 @@ impl RemoteManager {
                 since: Some(now_seconds()),
             }),
             clients: Mutex::new(HashMap::new()),
-            mutations: self.mutations.clone(),
-            v2_instances: Mutex::new(HashMap::new()),
+            host_servers: Mutex::new(HashMap::new()),
             requests: AtomicU64::new(0),
         });
 
@@ -435,7 +431,7 @@ impl RemoteManager {
                     meta.since = None;
                 }
                 shared.clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                shared.v2_instances.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                shared.host_servers.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 let _ = shared.store.lock().unwrap_or_else(|e| e.into_inner()).flush();
                 (shared.status_snapshot(), Some(shared.clone()))
             } else {
@@ -658,8 +654,7 @@ impl RemoteManager {
                 since: None,
             }),
             clients: Mutex::new(HashMap::new()),
-            mutations: self.mutations.clone(),
-            v2_instances: Mutex::new(HashMap::new()),
+            host_servers: Mutex::new(HashMap::new()),
             requests: AtomicU64::new(0),
         });
         guard.shared = Some(shared.clone());
@@ -1162,12 +1157,12 @@ async fn run_client_session(
                     "api.call" => {
                         let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_owned();
                         let params = req.get("params").cloned().unwrap_or(Value::Null);
-                        if matches!(method.as_str(), "app.access" | "app.request" | "api.v2.request") {
+                        if matches!(method.as_str(), "app.access" | "api.request") {
                             let shared_c = shared.clone();
                             let out_tx_c = out_tx.clone();
                             let permits = app_permits.clone();
                             tokio::spawn(async move {
-                                let _permit = if matches!(method.as_str(), "app.request" | "api.v2.request") {
+                                let _permit = if method == "api.request" {
                                     let Ok(p) = permits.acquire_owned().await else { return };
                                     Some(p)
                                 } else {

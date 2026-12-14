@@ -234,10 +234,13 @@ fn resolve_workspace_dir(
 }
 
 fn resolve_registry_root(data_dir: &Path) -> PathBuf {
-    if data_dir.join("tenants").is_dir() && !data_dir.join("v2").is_dir() {
+    if data_dir.join("tenants").is_dir()
+        || data_dir.join("auth.sqlite").is_file()
+        || data_dir.file_name().and_then(|n| n.to_str()) == Some(".bomcad")
+    {
         data_dir.to_path_buf()
     } else {
-        data_dir.join("v2")
+        data_dir.join(".bomcad")
     }
 }
 
@@ -1667,12 +1670,12 @@ mod tests {
         assert_eq!(commit_code, 0);
 
         let tenant_dir = data_root
-            .join("v2")
+            .join(".bomcad")
             .join("tenants")
             .join("brenner-kessler-bkq");
         assert!(tenant_dir.join("workspace.sqlite").is_file());
 
-        let db = TenantDb::open(&tenant_dir.join("workspace.sqlite")).expect("reopen committed tenant db");
+        let db = TenantDb::open(tenant_dir.join("workspace.sqlite")).expect("reopen committed tenant db");
         let run = HanaSandboxStore::latest_run(&db)
             .expect("load latest run")
             .expect("latest run persisted");
@@ -1716,8 +1719,8 @@ mod tests {
 
         // Verify zero raw PII leaked into committed SQLite mirror tenant!
         let tenant_db = TenantDb::open(
-            &data_root
-                .join("v2")
+            data_root
+                .join(".bomcad")
                 .join("tenants")
                 .join("bkq-sqlite")
                 .join("workspace.sqlite"),

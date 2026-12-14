@@ -11,16 +11,16 @@ struct WebNavigationPolicyTests {
         let home = URL(string: "https://bomcad.example.com/#overview")!
         #expect(WebNavigationPolicy.decideNavigation(url: home, isMainFrame: true, configuredServer: server) == .allow)
 
-        let v2Backup = URL(string: "https://bomcad.example.com/api/v2/tenants/shop/backup")!
+        let tenantBackup = URL(string: "https://bomcad.example.com/api/tenants/shop/backup")!
         #expect(
-            WebNavigationPolicy.decideNavigation(url: v2Backup, isMainFrame: true, configuredServer: server)
-                == .download(v2Backup)
+            WebNavigationPolicy.decideNavigation(url: tenantBackup, isMainFrame: true, configuredServer: server)
+                == .download(tenantBackup)
         )
 
-        let v2AccountantZip = URL(string: "https://bomcad.example.com/api/v2/tenants/shop/exports/accountant/download?from=2026-01-01")!
+        let accountantZip = URL(string: "https://bomcad.example.com/api/tenants/shop/exports/accountant/download?from=2026-01-01")!
         #expect(
-            WebNavigationPolicy.decideNavigation(url: v2AccountantZip, isMainFrame: true, configuredServer: server)
-                == .download(v2AccountantZip)
+            WebNavigationPolicy.decideNavigation(url: accountantZip, isMainFrame: true, configuredServer: server)
+                == .download(accountantZip)
         )
 
         let backup = URL(string: "https://bomcad.example.com/api/books/vault/download?vault=shop")!

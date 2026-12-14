@@ -87,7 +87,7 @@ public enum ErpSection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Summary of one `/api/v2/tenants` entry shown in the native Operations inspector.
+/// Summary of one `/api/tenants` entry shown in the native Operations inspector.
 public struct OperationsTenantSummary: Decodable, Hashable, Identifiable, Sendable {
     public let slug: String
     public let companies: [String]
@@ -107,7 +107,7 @@ public struct OperationsTenantSummary: Decodable, Hashable, Identifiable, Sendab
     }
 }
 
-/// Thin native state for the Operations area hosting the unified `web/app` bundle via `/api/v2/*`.
+/// Thin native state for the Operations area hosting the unified `web/app` bundle via `/api/*`.
 @MainActor
 @Observable
 public final class ErpWorkbenchModel {
@@ -157,7 +157,7 @@ public final class ErpWorkbenchModel {
         self.appearance = ErpAppearance(rawValue: userDefaults.string(forKey: Self.appearanceDefaultsKey) ?? "") ?? .system
     }
 
-    /// Reads `/api/v2/health` and `/api/v2/tenants` through the in-process `v2.request` FFI bridge.
+    /// Reads `/api/status` and `/api/tenants` through the in-process `api.request` FFI bridge.
     public func refreshStatus() async {
         struct BridgeReply: Decodable {
             let status: Int
@@ -173,20 +173,20 @@ public final class ErpWorkbenchModel {
         statusError = nil
         do {
             let health: BridgeReply = try await requests.call(
-                "v2.request",
+                "api.request",
                 [
                     "workspace": .string(workspacePath),
                     "method": .string("GET"),
-                    "path": .string("/api/v2/health"),
+                    "path": .string("/api/status"),
                 ]
             )
             v2Healthy = health.status == 200
             let list: BridgeReply = try await requests.call(
-                "v2.request",
+                "api.request",
                 [
                     "workspace": .string(workspacePath),
                     "method": .string("GET"),
-                    "path": .string("/api/v2/tenants"),
+                    "path": .string("/api/tenants"),
                     "use_local_owner": .bool(true),
                 ]
             )
@@ -268,7 +268,7 @@ public struct OperationsInspector: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 Divider()
-                LabeledContent("Transport", value: "In-process /api/v2")
+                LabeledContent("Transport", value: "In-process /api")
                 LabeledContent("Status", value: model.v2Healthy ? "Connected" : "Checking…")
                 if let error = model.statusError {
                     Text(error)

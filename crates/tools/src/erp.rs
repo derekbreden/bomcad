@@ -1,21 +1,16 @@
-//! Horizon 4 & v2 Unified ERP Agent Operator MCP tools (`erp_overview`, `erp_configure`,
-//! `erp_what_if`, `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`, `erp_copilot_shortage`,
+//! Read-only ERP agent operator MCP tools (`erp_overview`, `erp_configure`, `erp_what_if`,
+//! `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`, `erp_copilot_shortage`,
 //! `erp_copilot_invoice_match`, `erp_copilot_sap_repair`, `erp_approval_queue`).
 //!
-//! - When given a **v2 Tenant directory** (`tenant_dir` or `workspace` containing `workspace.sqlite`
-//!   without legacy `state/erp_state.json`), every tool queries LIVE v2 `TenantDb` + `MasterStore`
-//!   + `StockLedger` + `RemnantLedger` + `BooksWorkspace::open_on_tenant_db` + `ProposalBus` +
-//!   `bomcad-mrp` v2 directly.
-//! - When given a **legacy v1 Workspace directory** (`state/erp_state.json` / `server.sqlite`),
-//!   every tool falls back cleanly to legacy v1 `AppState` so existing v1 workflows stay 100% green.
-//! - Every tool is strictly read-only / non-mutating: simulations and copilots fork in-memory event
-//!   snapshots without mutating `workspace.sqlite` or `server.sqlite`.
+//! Each database-backed tool reads a tenant's `workspace.sqlite` (`TenantDb`) through the domain
+//! engines directly without mutating on-disk state.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use bomcad_books::owner_dashboard;
+use bomcad_configurator::run_cpq_configure;
 use bomcad_copilots::shortage::{
     DeterministicShortageV2Request, RealVendorSourcing, VerifiedCrossPlantExcess,
     analyze_shortages_deterministic_v2,
@@ -29,7 +24,6 @@ use bomcad_erp_core::{
     Actor, CompanyCode, Currency, EventFilter, EventStore, InMemoryEventStore, PartId, PlantId,
     Role, StorageLocation, Unit, VendorId,
 };
-use bomcad_field::preview_spare_from_3d_pick;
 use bomcad_ledger::{RemnantLedger, StockBucket, StockLedger};
 use bomcad_master::{
     BomRecord, CustomerRecord, ItemRecord, ListQuery, MasterEntity, MasterStore,
@@ -42,19 +36,13 @@ use bomcad_mrp::{
     build_md07_cockpit, run_what_if_v2_diff_with_aps,
 };
 use bomcad_ops::WorkCenterId;
-use bomcad_platform_db::{TENANT_DB_FILENAME, TenantDb};
-use bomcad_procure::{MatchTolerance, PoLine, PoStatus, PurchaseOrder};
+use bomcad_platform_db::TenantDb;
+use bomcad_procure::{MatchTolerance, PoLine, PoStatus, PurchaseOrder, reconcile_homesodamachine};
 use bomcad_quality::QualityEngine;
 use bomcad_sales::{
     AtpQuery, GlobalAtpNetwork, PlantInventorySnapshot, TransferLane, evaluate_atp_ctp,
 };
 use bomcad_sap_bridge::hana::HanaSandboxStore;
-use bomcad_server::{
-    AppState, AtpRequest, RunInvoiceMatchInput, RunShortageCopilotInput, ServerConfig,
-    WhatIfRequest, compute_overview, inspect_approval_queue, run_cpq_configure,
-    run_hsm_reconciliation, run_invoice_match_copilot_live, run_multi_plant_atp,
-    run_sap_repair_copilot_live, run_shortage_copilot_live, run_what_if,
-};
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -63,17 +51,20 @@ use crate::books_tools::{is_missing_master_table, opt_str, require_live_tenant_d
 use crate::cnc_mrp_hana_tools::{hydrate_live_mrp_v2, run_live_mrp_v2};
 use crate::{Out, Tools};
 
-/// Resolves an ERP directory from either `tenant_dir` or `workspace`, classifying whether it is
-/// a live v2 single-DB tenant (`workspace.sqlite`) or a legacy v1 workspace (`state/erp_state.json`).
-fn resolve_erp_dir(tools: &Tools, arguments: &Map<String, Value>) -> Out<(PathBuf, bool)> {
+/// Resolves the tenant directory from `tenant_dir` (or `workspace`) and normalizes arguments so
+/// `require_live_tenant_db_read` always finds `tenant_dir`.
+fn normalize_tenant_arguments(
+    tools: &Tools,
+    arguments: &Map<String, Value>,
+) -> Out<Map<String, Value>> {
     let (key, raw) = if let Some(s) = opt_str(arguments, "tenant_dir") {
         ("tenant_dir", s)
     } else if let Some(s) = opt_str(arguments, "workspace") {
         ("workspace", s)
     } else {
         return Err(ToolResult::error(
-            "missing required `tenant_dir` (or legacy `workspace`) path",
-            "Pass an absolute folder path to a v2 tenant directory (workspace.sqlite) or legacy ERP workspace.",
+            "missing required `tenant_dir` (or `workspace`) path",
+            "Pass an absolute folder path to a tenant directory containing workspace.sqlite.",
         ));
     };
 
@@ -81,7 +72,7 @@ fn resolve_erp_dir(tools: &Tools, arguments: &Map<String, Value>) -> Out<(PathBu
     if !path.is_absolute() {
         return Err(ToolResult::error(
             format!("{key} must be an absolute path, not {raw:?}"),
-            "Pass the full absolute path to the tenant or workspace folder.",
+            "Pass the full absolute path to the tenant directory.",
         ));
     }
     tools
@@ -91,35 +82,16 @@ fn resolve_erp_dir(tools: &Tools, arguments: &Map<String, Value>) -> Out<(PathBu
     if !path.is_dir() {
         return Err(ToolResult::error(
             format!("{raw} is not a folder"),
-            "Pass an existing Tenant or Enterprise Workspace directory.",
+            "Pass an existing tenant directory.",
         ));
     }
 
-    let has_tenant_db = path.join(TENANT_DB_FILENAME).is_file();
-    let has_legacy_state =
-        path.join("state").join("erp_state.json").is_file() || path.join("server.sqlite").is_file();
-    let is_v2 = has_tenant_db && (key == "tenant_dir" || !has_legacy_state);
-    Ok((path, is_v2))
-}
-
-/// Normalizes `arguments` so `resolve_tenant_db_read` always sees `tenant_dir` even when a caller
-/// passed a v2 tenant path via the legacy `workspace` key.
-fn normalized_tenant_args(arguments: &Map<String, Value>, dir: &Path) -> Map<String, Value> {
     let mut cloned = arguments.clone();
     cloned.insert(
         "tenant_dir".to_string(),
-        Value::String(dir.display().to_string()),
+        Value::String(path.display().to_string()),
     );
-    cloned
-}
-
-fn open_workspace(path: &Path) -> Out<AppState> {
-    AppState::open(ServerConfig::new(path)).map_err(|e| {
-        ToolResult::error(
-            format!("could not open ERP workspace {}: {e:#}", path.display()),
-            "Ensure the directory is a valid BOMCAD workspace (with workspace.sqlite, server.sqlite, ledger/events/, or state/erp_state.json).",
-        )
-    })
+    Ok(cloned)
 }
 
 fn count_master_safe<T: MasterEntity>(db: &TenantDb, company: &CompanyCode) -> usize {
@@ -200,47 +172,24 @@ fn to_json_result<T: serde::Serialize>(value: &T) -> Out<ToolResult> {
 fn mcp_agent_actor() -> Actor {
     Actor {
         id: "mcp-erp-copilot".to_string(),
-        display_name: "BOMCAD MCP ERP Copilot".to_string(),
+        display_name: "Bomcad MCP ERP Copilot".to_string(),
         roles: vec![Role::Agent],
         allowed_companies: Vec::new(),
         allowed_plants: Vec::new(),
     }
 }
 
-fn fork_workspace_store(state: &AppState) -> Out<InMemoryEventStore> {
-    let live = state.store();
-    InMemoryEventStore::fork_from(&*live).map_err(|e| {
-        ToolResult::error(
-            format!("failed forking workspace EventStore: {e}"),
-            "Ensure the workspace store is readable.",
-        )
-    })
+fn run_hsm_reconciliation(hsm_path: &Path) -> Result<bomcad_procure::HsmReconciliationReport, String> {
+    let tmp = tempfile::tempdir().map_err(|e| format!("creating temporary store dir: {e}"))?;
+    reconcile_homesodamachine(hsm_path, tmp.path()).map_err(|e| e.to_string())
 }
 
-// ============================================================================
 // 1. erp_overview
-// ============================================================================
 
-/// `erp_overview`: Executive KPIs replayed LIVE from v2 `TenantDb` (or legacy v1 `EventStore` +
-/// `state/erp_state.json`).
+/// `erp_overview`: Executive KPIs replayed from `TenantDb`.
 pub(crate) fn overview(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        return overview_v2(tools, &normalized_tenant_args(arguments, &dir));
-    }
-
-    let state = open_workspace(&dir)?;
-    let payload = compute_overview(&state).map_err(|e| {
-        ToolResult::error(
-            format!("failed computing ERP overview: {e}"),
-            "Check the workspace's EventStore and state/erp_state.json.",
-        )
-    })?;
-    to_json_result(&payload)
-}
-
-fn overview_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let resolved = require_live_tenant_db_read(tools, arguments)?;
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let resolved = require_live_tenant_db_read(tools, &args)?;
     let today = Utc::now().date_naive();
 
     let books_kpis = resolved
@@ -332,7 +281,7 @@ fn overview_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult>
         .unwrap_or(0);
 
     Ok(ToolResult::Json(json!({
-        "source_mode": "tenant_db_v2",
+        "source_mode": "tenant_db",
         "company": resolved.company.as_str(),
         "tenant_slug": resolved.tenant_slug,
         "as_of": today.to_string(),
@@ -376,11 +325,9 @@ fn overview_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult>
     })))
 }
 
-// ============================================================================
 // 2. erp_configure
-// ============================================================================
 
-/// `erp_configure`: Live 3D geometry-coupled CPQ solver + real `bomcad-fit` clearance verification.
+/// `erp_configure`: Live 3D geometry-coupled CPQ solver + `bomcad-fit` clearance verification.
 pub(crate) fn configure(_tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let family_id = arguments
         .get("family_id")
@@ -408,85 +355,28 @@ pub(crate) fn configure(_tools: &Tools, arguments: &Map<String, Value>) -> Out<T
     to_json_result(&resp)
 }
 
-// ============================================================================
 // 3. erp_what_if
-// ============================================================================
 
-/// `erp_what_if`: Live branchable MRP + Finite-Capacity APS What-If simulation.
+/// `erp_what_if`: Branchable MRP + Finite-Capacity APS what-if simulation over `TenantDb`.
 pub(crate) fn what_if(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        return what_if_v2(tools, &normalized_tenant_args(arguments, &dir));
-    }
-
-    let state = open_workspace(&dir)?;
-    let store = state.store();
-
-    let scenario_name = arguments
-        .get("scenario_name")
-        .and_then(Value::as_str)
-        .unwrap_or("MCP What-If Simulation")
-        .to_string();
-
-    let req = WhatIfRequest {
-        scenario_name,
-        rush_part_id: arguments
-            .get("rush_part_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        rush_qty: parse_opt_decimal(arguments, "rush_qty")?,
-        rush_due_date: parse_opt_date(arguments, "rush_due_date")?,
-        rush_plant: arguments
-            .get("rush_plant")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        lead_time_part_id: arguments
-            .get("lead_time_part_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        lead_time_delta_days: arguments
-            .get("lead_time_delta_days")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32),
-        outage_work_center: arguments
-            .get("outage_work_center")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        outage_start_date: parse_opt_date(arguments, "outage_start_date")?,
-        outage_end_date: parse_opt_date(arguments, "outage_end_date")?,
-        outage_capacity_minutes: arguments
-            .get("outage_capacity_minutes")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32),
-    };
-
-    let res = run_what_if(&state.inner.snapshot, &*store, &req).map_err(|e| {
-        ToolResult::error(
-            format!("MRP what-if failed: {e}"),
-            "Ensure the workspace contains a populated state/erp_state.json with mrp_input.",
-        )
-    })?;
-    to_json_result(&res)
-}
-
-fn what_if_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let resolved = require_live_tenant_db_read(tools, arguments)?;
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let resolved = require_live_tenant_db_read(tools, &args)?;
     let planning_date =
-        parse_opt_date(arguments, "planning_date")?.unwrap_or_else(|| Utc::now().date_naive());
-    let rush_plant = opt_str(arguments, "rush_plant");
+        parse_opt_date(&args, "planning_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let rush_plant = opt_str(&args, "rush_plant");
     let hydrated =
         hydrate_live_mrp_v2(&resolved.db, &resolved.company, rush_plant, planning_date, None)?;
 
-    let scenario_name = opt_str(arguments, "scenario_name")
-        .unwrap_or("MCP Live v2 What-If Simulation")
+    let scenario_name = opt_str(&args, "scenario_name")
+        .unwrap_or("MCP What-If Simulation")
         .to_string();
 
     let mut deltas = Vec::new();
     if let (Some(pid), Some(qty)) = (
-        opt_str(arguments, "rush_part_id"),
-        parse_opt_decimal(arguments, "rush_qty")?,
+        opt_str(&args, "rush_part_id"),
+        parse_opt_decimal(&args, "rush_qty")?,
     ) {
-        let due = parse_opt_date(arguments, "rush_due_date")?
+        let due = parse_opt_date(&args, "rush_due_date")?
             .unwrap_or_else(|| planning_date + chrono::Duration::days(14));
         let pl = rush_plant
             .map(PlantId::new)
@@ -501,9 +391,8 @@ fn what_if_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> 
         }));
     }
     if let (Some(pid), Some(extra)) = (
-        opt_str(arguments, "lead_time_part_id"),
-        arguments
-            .get("lead_time_delta_days")
+        opt_str(&args, "lead_time_part_id"),
+        args.get("lead_time_delta_days")
             .and_then(Value::as_u64)
             .map(|n| n as u32),
     ) {
@@ -513,11 +402,11 @@ fn what_if_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> 
         });
     }
     if let (Some(wc), Some(start), Some(end)) = (
-        opt_str(arguments, "outage_work_center"),
-        parse_opt_date(arguments, "outage_start_date")?,
-        parse_opt_date(arguments, "outage_end_date")?,
+        opt_str(&args, "outage_work_center"),
+        parse_opt_date(&args, "outage_start_date")?,
+        parse_opt_date(&args, "outage_end_date")?,
     ) {
-        let cap = arguments
+        let cap = args
             .get("outage_capacity_minutes")
             .and_then(Value::as_u64)
             .map(|n| n as u32)
@@ -538,13 +427,13 @@ fn what_if_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> 
     )
     .map_err(|e| {
         ToolResult::error(
-            format!("live v2 MRP what-if failed: {e}"),
+            format!("MRP what-if failed: {e}"),
             "Verify parts, BOMs, and dates in workspace.sqlite.",
         )
     })?;
 
     Ok(ToolResult::Json(json!({
-        "source_mode": "tenant_db_v2",
+        "source_mode": "tenant_db",
         "company": resolved.company.as_str(),
         "tenant_slug": resolved.tenant_slug,
         "planning_date": planning_date.to_string(),
@@ -561,98 +450,37 @@ fn what_if_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> 
     })))
 }
 
-// ============================================================================
 // 4. erp_atp
-// ============================================================================
 
-/// `erp_atp`: Live Multi-Plant Available-to-Promise / Finite-Capacity Capable-to-Promise.
+/// `erp_atp`: Multi-plant Available-to-Promise / Finite-Capacity Capable-to-Promise over `TenantDb`.
 pub(crate) fn atp(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        return atp_v2(tools, &normalized_tenant_args(arguments, &dir));
-    }
-
-    let state = open_workspace(&dir)?;
-    let store = state.store();
-
-    let requesting_plant = arguments
-        .get("requesting_plant")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ToolResult::error(
-                "missing required `requesting_plant`",
-                "Pass a plant code such as \"MX-01\", \"US-01\", or \"DE-01\".",
-            )
-        })?
-        .to_string();
-    let part_id = arguments
-        .get("part_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ToolResult::error("missing required `part_id`", "Pass the part ID to promise.")
-        })?
-        .to_string();
-    let quantity = parse_opt_decimal(arguments, "quantity")?.ok_or_else(|| {
-        ToolResult::error("missing required `quantity`", "Pass a positive numeric quantity.")
-    })?;
-    let requested_date = parse_req_date(arguments, "requested_date")?;
-
-    let req = AtpRequest {
-        requesting_plant,
-        requesting_company: arguments
-            .get("requesting_company")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        part_id,
-        quantity,
-        requested_date,
-        request_date: parse_opt_date(arguments, "request_date")?,
-        allow_split: arguments
-            .get("allow_split")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        allow_ctp: arguments
-            .get("allow_ctp")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-    };
-
-    let promise = run_multi_plant_atp(&state.inner.snapshot, &*store, &req).map_err(|e| {
-        ToolResult::error(
-            format!("multi-plant ATP/CTP failed: {e}"),
-            "Check requesting_plant and part_id against the workspace's plants and stock ledger.",
-        )
-    })?;
-    to_json_result(&promise)
-}
-
-fn atp_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let resolved = require_live_tenant_db_read(tools, arguments)?;
-    let requesting_plant_str = opt_str(arguments, "requesting_plant").ok_or_else(|| {
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let resolved = require_live_tenant_db_read(tools, &args)?;
+    let requesting_plant_str = opt_str(&args, "requesting_plant").ok_or_else(|| {
         ToolResult::error(
             "missing required `requesting_plant`",
             "Pass a plant code such as \"US-01\" or \"MAIN\".",
         )
     })?;
-    let part_id_str = opt_str(arguments, "part_id").ok_or_else(|| {
+    let part_id_str = opt_str(&args, "part_id").ok_or_else(|| {
         ToolResult::error("missing required `part_id`", "Pass the part ID to promise.")
     })?;
-    let quantity = parse_opt_decimal(arguments, "quantity")?.ok_or_else(|| {
+    let quantity = parse_opt_decimal(&args, "quantity")?.ok_or_else(|| {
         ToolResult::error("missing required `quantity`", "Pass a positive numeric quantity.")
     })?;
-    let requested_date = parse_req_date(arguments, "requested_date")?;
+    let requested_date = parse_req_date(&args, "requested_date")?;
     let request_date =
-        parse_opt_date(arguments, "request_date")?.unwrap_or_else(|| Utc::now().date_naive());
-    let allow_split = arguments
+        parse_opt_date(&args, "request_date")?.unwrap_or_else(|| Utc::now().date_naive());
+    let allow_split = args
         .get("allow_split")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let allow_ctp = arguments
+    let allow_ctp = args
         .get("allow_ctp")
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let requesting_company = opt_str(arguments, "requesting_company")
+    let requesting_company = opt_str(&args, "requesting_company")
         .map(CompanyCode::new)
         .unwrap_or_else(|| resolved.company.clone());
     let requesting_plant = PlantId::new(requesting_plant_str);
@@ -671,7 +499,6 @@ fn atp_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
         )
     })?;
 
-    // Collect every known plant across MasterStore, StockLedger, and the requesting plant.
     let mut plant_ids: BTreeSet<PlantId> = BTreeSet::new();
     plant_ids.insert(requesting_plant.clone());
     for pl in &hydrated.plants {
@@ -707,7 +534,7 @@ fn atp_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
                 plant: p.plant.clone(),
                 lead_days: p.lead_days,
                 safety_stock: p.safety_stock,
-                lot_sizing: p.lot_sizing.clone(),
+                lot_sizing: p.lot_sizing,
                 make_or_buy: match p.make_or_buy {
                     MakeOrBuyV2::Make => MakeOrBuy::Make,
                     MakeOrBuyV2::Buy | MakeOrBuyV2::Transfer { .. } => MakeOrBuy::Buy,
@@ -731,7 +558,6 @@ fn atp_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
         network.add_plant(snap);
     }
 
-    // Wire cross-plant transfer lanes from SOBSL=40 settings and between registered peer plants.
     let mut seen_lanes: BTreeSet<(PlantId, PlantId)> = BTreeSet::new();
     for item in hydrated.items_by_id.values() {
         for (to_pl_str, settings) in &item.plant_mrp {
@@ -787,89 +613,32 @@ fn atp_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
 
     let promise = evaluate_atp_ctp(&network, &query).map_err(|e| {
         ToolResult::error(
-            format!("live v2 ATP/CTP failed: {e}"),
+            format!("ATP/CTP evaluation failed: {e}"),
             "Check requesting_plant and part_id against workspace.sqlite.",
         )
     })?;
     let mut val = serde_json::to_value(&promise).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("source_mode".to_string(), json!("tenant_db_v2"));
+        obj.insert("source_mode".to_string(), json!("tenant_db"));
     }
     Ok(ToolResult::Json(val))
 }
 
-// ============================================================================
 // 5. erp_pick_spare
-// ============================================================================
 
-/// `erp_pick_spare`: Live read-only ECO-aware 3D-solid-pick spare-parts & adapter-kit resolver.
+/// `erp_pick_spare`: Reports that installed-base field asset snapshots are not yet stored in `TenantDb`.
 pub(crate) fn pick_spare(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        return Err(ToolResult::error(
-            "installed-base field asset snapshots (`field_assets`) are not seeded in this v2 TenantDb",
-            "Pass a workspace containing field installed-base state (`state/erp_state.json`) or inspect ECO revisions via `eco_blast_radius`.",
-        ));
-    }
-
-    let state = open_workspace(&dir)?;
-    let serial_no = arguments
-        .get("serial_no")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ToolResult::error(
-                "missing required `serial_no`",
-                "Pass the shipped asset serial number (e.g. \"SN-VT-2016-0042\").",
-            )
-        })?;
-    let picked_solid = arguments
-        .get("picked_solid")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ToolResult::error(
-                "missing required `picked_solid`",
-                "Pass a 3D solid name or pick selector from <bomcad-viewer> (e.g. \"slip_ring_brush_01@face:3\").",
-            )
-        })?;
-    let as_of = parse_opt_date(arguments, "as_of")?.unwrap_or_else(|| Utc::now().date_naive());
-
-    let assets = state.inner.field_assets.read().map_err(|e| {
-        ToolResult::error(format!("internal lock error: {e}"), "Retry the call.")
-    })?;
-    let asset = assets
-        .iter()
-        .find(|a| a.serial_no.as_str() == serial_no)
-        .ok_or_else(|| {
-            ToolResult::error(
-                format!("installed asset with serial '{serial_no}' not found"),
-                "Check field_assets in the workspace state.",
-            )
-        })?;
-
-    let catalog = state.inner.snapshot.build_spare_catalog();
-    let fx_table = state.inner.snapshot.fx_table();
-    let resolution = preview_spare_from_3d_pick(
-        asset,
-        picked_solid,
-        &state.inner.snapshot.supersessions,
-        &catalog,
-        as_of,
-        Some(&fx_table),
-    )
-    .map_err(|e| {
-        ToolResult::error(
-            format!("spare-part pick resolution failed: {e}"),
-            "Pass a solid name present in the asset's as-built BOM.",
-        )
-    })?;
-    to_json_result(&resolution)
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let _ = require_live_tenant_db_read(tools, &args)?;
+    Err(ToolResult::error(
+        "installed-base field asset snapshots (`field_assets`) are not yet stored in TenantDb",
+        "Inspect ECO revisions and supersession blast radius via `eco_blast_radius`.",
+    ))
 }
 
-// ============================================================================
 // 6. erp_reconcile_hsm
-// ============================================================================
 
-/// `erp_reconcile_hsm`: Live read-only `homesodamachine` hardware ledger reconciliation.
+/// `erp_reconcile_hsm`: Read-only `homesodamachine` hardware ledger reconciliation.
 pub(crate) fn reconcile_hsm(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let raw = arguments
         .get("path")
@@ -925,70 +694,24 @@ pub(crate) fn reconcile_hsm(tools: &Tools, arguments: &Map<String, Value>) -> Ou
     Ok(ToolResult::Json(val))
 }
 
-// ============================================================================
 // 7. erp_copilot_shortage
-// ============================================================================
 
-/// `erp_copilot_shortage`: Runs live Shortage / Reschedule + 3D Substitute Fit Copilot read-only.
+/// `erp_copilot_shortage`: Read-only deterministic shortage & reschedule analysis over `TenantDb`.
 pub(crate) fn copilot_shortage(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        return copilot_shortage_v2(tools, &normalized_tenant_args(arguments, &dir));
-    }
-
-    let state = open_workspace(&dir)?;
-    let forked = fork_workspace_store(&state)?;
-    let agent = mcp_agent_actor();
-
-    let input = RunShortageCopilotInput {
-        company: arguments
-            .get("company")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        plant: arguments
-            .get("plant")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        rush_part_id: arguments
-            .get("rush_part_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        rush_qty: parse_opt_decimal(arguments, "rush_qty")?,
-        rush_due_date: parse_opt_date(arguments, "rush_due_date")?,
-        lead_time_delta_days: arguments
-            .get("lead_time_delta_days")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32),
-        include_3d_substitutes: arguments
-            .get("include_3d_substitutes")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-    };
-
-    let report = run_shortage_copilot_live(&state, &forked, &agent, &input).map_err(|e| {
-        ToolResult::error(
-            format!("shortage copilot failed: {e}"),
-            "Ensure the workspace contains state/erp_state.json with mrp_input.",
-        )
-    })?;
-    to_json_result(&report)
-}
-
-fn copilot_shortage_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let resolved = require_live_tenant_db_read(tools, arguments)?;
-    let plant_arg = opt_str(arguments, "plant");
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let resolved = require_live_tenant_db_read(tools, &args)?;
+    let plant_arg = opt_str(&args, "plant");
     let planning_date =
-        parse_opt_date(arguments, "planning_date")?.unwrap_or_else(|| Utc::now().date_naive());
+        parse_opt_date(&args, "planning_date")?.unwrap_or_else(|| Utc::now().date_naive());
     let mut hydrated =
         hydrate_live_mrp_v2(&resolved.db, &resolved.company, plant_arg, planning_date, None)?;
     let baseline_mrp = run_live_mrp_v2(&hydrated, None)?;
 
-    // Optional rush demand or lead-time delta applied strictly in memory.
     if let (Some(pid), Some(qty)) = (
-        opt_str(arguments, "rush_part_id"),
-        parse_opt_decimal(arguments, "rush_qty")?,
+        opt_str(&args, "rush_part_id"),
+        parse_opt_decimal(&args, "rush_qty")?,
     ) {
-        let due = parse_opt_date(arguments, "rush_due_date")?
+        let due = parse_opt_date(&args, "rush_due_date")?
             .unwrap_or_else(|| planning_date + chrono::Duration::days(14));
         hydrated.mrp_v2.independent_demands.push(IndependentDemand {
             id: format!("SHORTAGE-RUSH-{pid}"),
@@ -999,7 +722,7 @@ fn copilot_shortage_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<Too
             qty,
         });
     }
-    if let Some(extra_days) = arguments
+    if let Some(extra_days) = args
         .get("lead_time_delta_days")
         .and_then(Value::as_u64)
         .map(|n| n as u32)
@@ -1010,7 +733,6 @@ fn copilot_shortage_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<Too
         }
     }
 
-    // Populate real per-part vendor sourcing from live MasterStore ItemRecord + PurchaseOrderRecord.
     let mut part_vendors: BTreeMap<PartId, RealVendorSourcing> = BTreeMap::new();
     for po in &hydrated.master_pos {
         for line in &po.lines {
@@ -1052,15 +774,16 @@ fn copilot_shortage_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<Too
         }
     }
 
-    // Verified cross-plant excess unrestricted stock (STRICTLY excluding ProjectQStock!).
+    // Verified cross-plant excess unrestricted stock, excluding ProjectQStock.
     let ledger = StockLedger::project(resolved.db.as_ref(), &resolved.company).map_err(|e| {
         ToolResult::error(
             format!("failed projecting StockLedger for shortage copilot: {e}"),
             "Ensure workspace.sqlite is healthy.",
         )
     })?;
-    let mut excess_by_key: BTreeMap<(PlantId, PartId), (Decimal, Decimal, Decimal, StorageLocation, Unit)> =
-        BTreeMap::new();
+    type ExcessStockKey = (PlantId, PartId);
+    type ExcessStockTally = (Decimal, Decimal, Decimal, StorageLocation, Unit);
+    let mut excess_by_key: BTreeMap<ExcessStockKey, ExcessStockTally> = BTreeMap::new();
     for pos in ledger.positions() {
         let entry = excess_by_key
             .entry((pos.key.plant.clone(), pos.key.part_id.clone()))
@@ -1129,88 +852,34 @@ fn copilot_shortage_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<Too
 
     let report = analyze_shortages_deterministic_v2(&req, &agent).map_err(|e| {
         ToolResult::error(
-            format!("live v2 deterministic shortage analysis failed: {e}"),
+            format!("deterministic shortage analysis failed: {e}"),
             "Check items, BOMs, and stock ledger in workspace.sqlite.",
         )
     })?;
     let mut val = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("source_mode".to_string(), json!("tenant_db_v2"));
+        obj.insert("source_mode".to_string(), json!("tenant_db"));
     }
     Ok(ToolResult::Json(val))
 }
 
-// ============================================================================
 // 8. erp_copilot_invoice_match
-// ============================================================================
 
-/// `erp_copilot_invoice_match`: Validates & 3-way-matches a raw XML / EDI X12 `810` / SAP IDoc
-/// `INVOIC02` supplier invoice against Purchase Orders in an isolated fork.
+/// `erp_copilot_invoice_match`: Validates and 3-way-matches an XML, EDI X12 `810`, or SAP IDoc
+/// `INVOIC02` supplier invoice against purchase orders in an isolated fork.
 pub(crate) fn copilot_invoice_match(
     tools: &Tools,
     arguments: &Map<String, Value>,
 ) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        return copilot_invoice_match_v2(tools, &normalized_tenant_args(arguments, &dir));
-    }
-
-    let state = open_workspace(&dir)?;
-    let forked = fork_workspace_store(&state)?;
-    let agent = mcp_agent_actor();
-
-    let input = RunInvoiceMatchInput {
-        format: arguments
-            .get("format")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        payload: arguments
-            .get("payload")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        sample_filename: arguments
-            .get("sample_filename")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        company: arguments
-            .get("company")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        plant: arguments
-            .get("plant")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        po_id_hint: arguments
-            .get("po_id_hint")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        vendor_id: arguments
-            .get("vendor_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        posting_date: parse_opt_date(arguments, "posting_date")?,
-        price_tolerance_pct: parse_opt_decimal(arguments, "price_tolerance_pct")?,
-        qty_tolerance_pct: parse_opt_decimal(arguments, "qty_tolerance_pct")?,
-    };
-
-    let report = run_invoice_match_copilot_live(&state, &forked, &agent, &input).map_err(|e| {
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let resolved = require_live_tenant_db_read(tools, &args)?;
+    let raw_payload = opt_str(&args, "payload").ok_or_else(|| {
         ToolResult::error(
-            format!("invoice 3-way match copilot failed: {e}"),
-            "Pass a raw XRechnung XML, CFDI 4.0 XML, EDI X12 810, or SAP IDoc INVOIC02 payload (or sample_filename).",
-        )
-    })?;
-    to_json_result(&report)
-}
-
-fn copilot_invoice_match_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let resolved = require_live_tenant_db_read(tools, arguments)?;
-    let raw_payload = opt_str(arguments, "payload").ok_or_else(|| {
-        ToolResult::error(
-            "missing `payload` for v2 invoice 3-way match",
+            "missing `payload` for invoice 3-way match",
             "Pass raw XML (XRechnung / CFDI 4.0), EDI X12 810, or SAP IDoc INVOIC02 content in `payload`.",
         )
     })?;
-    let format = opt_str(arguments, "format")
+    let format = opt_str(&args, "format")
         .unwrap_or_else(|| {
             if raw_payload.contains("cfdi:") || raw_payload.contains("Comprobante") {
                 "cfdi"
@@ -1253,7 +922,6 @@ fn copilot_invoice_match_v2(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         )
     })?;
 
-    // Hydrate live PurchaseOrders from EventStore + MasterStore.
     let mut purchase_orders = Vec::new();
     let mut seen_pos = BTreeSet::new();
     let po_events = resolved
@@ -1266,9 +934,11 @@ fn copilot_invoice_match_v2(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         .unwrap_or_default();
     let po_ids: BTreeSet<String> = po_events.into_iter().map(|e| e.aggregate_id).collect();
     for pid in po_ids {
-        if let Ok(po) =
-            PurchaseOrder::replay_from_store_for_company(resolved.db.as_ref(), &resolved.company, &pid)
-        {
+        if let Ok(po) = PurchaseOrder::replay_from_store_for_company(
+            resolved.db.as_ref(),
+            &resolved.company,
+            &pid,
+        ) {
             seen_pos.insert(po.id.clone());
             purchase_orders.push(po);
         }
@@ -1336,10 +1006,10 @@ fn copilot_invoice_match_v2(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         }
     }
 
-    let price_pct = parse_opt_decimal(arguments, "price_tolerance_pct")?
+    let price_pct = parse_opt_decimal(&args, "price_tolerance_pct")?
         .unwrap_or_else(|| Decimal::new(5, 2));
-    let qty_pct = parse_opt_decimal(arguments, "qty_tolerance_pct")?
-        .unwrap_or_else(|| Decimal::new(2, 2));
+    let qty_pct =
+        parse_opt_decimal(&args, "qty_tolerance_pct")?.unwrap_or_else(|| Decimal::new(2, 2));
     let tolerance = MatchTolerance::new(qty_pct, price_pct, Decimal::from(5)).map_err(|e| {
         ToolResult::error(
             format!("invalid 3-way match tolerance: {e}"),
@@ -1349,15 +1019,15 @@ fn copilot_invoice_match_v2(tools: &Tools, arguments: &Map<String, Value>) -> Ou
 
     let req = InvoiceMatchRequest {
         company: resolved.company.clone(),
-        plant: opt_str(arguments, "plant").map(PlantId::new),
+        plant: opt_str(&args, "plant").map(PlantId::new),
         functional_currency: Currency::USD,
-        posting_date: parse_opt_date(arguments, "posting_date")?
+        posting_date: parse_opt_date(&args, "posting_date")?
             .unwrap_or_else(|| Utc::now().date_naive()),
         tolerance,
         payload: incoming,
         purchase_orders,
-        po_id_hint: opt_str(arguments, "po_id_hint").map(ToOwned::to_owned),
-        vendor_id_override: opt_str(arguments, "vendor_id").map(VendorId::new),
+        po_id_hint: opt_str(&args, "po_id_hint").map(ToOwned::to_owned),
+        vendor_id_override: opt_str(&args, "vendor_id").map(VendorId::new),
         vendor_tax_id_map: BTreeMap::new(),
         fx_rate_override: None,
     };
@@ -1366,100 +1036,57 @@ fn copilot_invoice_match_v2(tools: &Tools, arguments: &Map<String, Value>) -> Ou
     let mut queue = ApprovalQueue::new();
     let report = run_invoice_match_copilot(&req, &mut queue, &forked, &agent).map_err(|e| {
         ToolResult::error(
-            format!("live v2 invoice 3-way match failed: {e}"),
+            format!("invoice 3-way match failed: {e}"),
             "Check XML/EDI payload syntax and PO references.",
         )
     })?;
     let mut val = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("source_mode".to_string(), json!("tenant_db_v2"));
+        obj.insert("source_mode".to_string(), json!("tenant_db"));
     }
     Ok(ToolResult::Json(val))
 }
 
-// ============================================================================
 // 9. erp_copilot_sap_repair
-// ============================================================================
 
-/// `erp_copilot_sap_repair`: Synthesizes SAP S/4HANA + Business One dirty-data repair proposals
-/// (or live HANA Sandbox reconciliation status on v2 tenants) in an isolated non-mutating view.
+/// `erp_copilot_sap_repair`: Reports SAP HANA sandbox reconciliation coverage on `TenantDb`.
 pub(crate) fn copilot_sap_repair(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        let resolved = require_live_tenant_db_read(tools, &normalized_tenant_args(arguments, &dir))?;
-        let run_meta = HanaSandboxStore::latest_run_meta(&resolved.db)
-            .ok()
-            .flatten();
-        let coverage = HanaSandboxStore::latest_coverage(&resolved.db)
-            .ok()
-            .flatten();
-        let compare = HanaSandboxStore::compare_vs_source(&resolved.db).ok();
-        return Ok(ToolResult::Json(json!({
-            "source_mode": "tenant_db_v2",
-            "company": resolved.company.as_str(),
-            "tenant_slug": resolved.tenant_slug,
-            "has_hana_run": run_meta.is_some(),
-            "run": run_meta,
-            "coverage": coverage,
-            "source_compare": compare,
-            "proposals": [],
-            "next_step": "Use `hana_coverage`, `hana_lineage`, `hana_search_extensions`, and `hana_compare_source` for deep SAP HANA sandbox inspection.",
-        })));
-    }
-
-    let state = open_workspace(&dir)?;
-    let forked = fork_workspace_store(&state)?;
-    let agent = mcp_agent_actor();
-
-    let report = run_sap_repair_copilot_live(&state, &forked, &agent).map_err(|e| {
-        ToolResult::error(
-            format!("SAP dirty-data repair copilot failed: {e}"),
-            "Ensure the workspace contains sap/s4/*.csv, sap/b1/*.csv, or state/erp_state.json sap_audit.",
-        )
-    })?;
-    to_json_result(&report)
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let resolved = require_live_tenant_db_read(tools, &args)?;
+    let run_meta = HanaSandboxStore::latest_run_meta(&resolved.db)
+        .ok()
+        .flatten();
+    let coverage = HanaSandboxStore::latest_coverage(&resolved.db)
+        .ok()
+        .flatten();
+    let compare = HanaSandboxStore::compare_vs_source(&resolved.db).ok();
+    Ok(ToolResult::Json(json!({
+        "source_mode": "tenant_db",
+        "company": resolved.company.as_str(),
+        "tenant_slug": resolved.tenant_slug,
+        "has_hana_run": run_meta.is_some(),
+        "run": run_meta,
+        "coverage": coverage,
+        "source_compare": compare,
+        "proposals": [],
+        "next_step": "Use `hana_coverage`, `hana_lineage`, `hana_search_extensions`, and `hana_compare_source` for deep SAP HANA sandbox inspection.",
+    })))
 }
 
-// ============================================================================
 // 10. erp_approval_queue
-// ============================================================================
 
-/// `erp_approval_queue`: Inspects pending, approved, executed, and rejected proposals replayed
-/// live from v2 `TenantDb`'s `ProposalBus` (or legacy v1 `ApprovalQueue`).
+/// `erp_approval_queue`: Inspects proposals replayed from `TenantDb`'s `ProposalBus`.
 pub(crate) fn approval_queue(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let (dir, is_v2) = resolve_erp_dir(tools, arguments)?;
-    if is_v2 {
-        return approval_queue_v2(tools, &normalized_tenant_args(arguments, &dir));
-    }
-
-    let state = open_workspace(&dir)?;
-    let store = state.store();
-
-    let view = inspect_approval_queue(
-        &*store,
-        arguments.get("status").and_then(Value::as_str),
-        arguments.get("copilot").and_then(Value::as_str),
-        arguments.get("company").and_then(Value::as_str),
-    )
-    .map_err(|e| {
-        ToolResult::error(
-            format!("failed inspecting ERP approval queue: {e}"),
-            "Check status/copilot/company filters and workspace EventStore.",
-        )
-    })?;
-    to_json_result(&view)
-}
-
-fn approval_queue_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let resolved = require_live_tenant_db_read(tools, arguments)?;
+    let args = normalize_tenant_arguments(tools, arguments)?;
+    let resolved = require_live_tenant_db_read(tools, &args)?;
     let bus = ProposalBus::replay(resolved.db.as_ref()).map_err(|e| {
         ToolResult::error(
-            format!("failed replaying live v2 ProposalBus: {e}"),
+            format!("failed replaying ProposalBus: {e}"),
             "Ensure workspace.sqlite is readable.",
         )
     })?;
 
-    let status_filter = opt_str(arguments, "status").and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+    let status_filter = opt_str(&args, "status").and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
         "draft" => Some(ProposalStatus::Draft),
         "verified" => Some(ProposalStatus::Verified),
         "pending" | "pending_approval" => Some(ProposalStatus::PendingApproval),
@@ -1468,16 +1095,16 @@ fn approval_queue_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolR
         "executed" => Some(ProposalStatus::Executed),
         _ => None,
     });
-    let area_filter = opt_str(arguments, "area").and_then(|a| match a.trim().to_ascii_lowercase().as_str() {
+    let area_filter = opt_str(&args, "area").and_then(|a| match a.trim().to_ascii_lowercase().as_str() {
         "books" => Some(WorkspaceArea::Books),
         "operations" | "ops" => Some(WorkspaceArea::Operations),
         "engineering" | "eng" => Some(WorkspaceArea::Engineering),
         _ => None,
     });
-    let kind_filter = opt_str(arguments, "copilot")
-        .or_else(|| opt_str(arguments, "kind"))
+    let kind_filter = opt_str(&args, "copilot")
+        .or_else(|| opt_str(&args, "kind"))
         .map(|s| s.trim().to_ascii_lowercase());
-    let company_filter = opt_str(arguments, "company").map(CompanyCode::new);
+    let company_filter = opt_str(&args, "company").map(CompanyCode::new);
 
     let agent = mcp_agent_actor();
     let summary = bus.summary_for_actor(&agent, company_filter.as_ref());
@@ -1494,7 +1121,7 @@ fn approval_queue_v2(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolR
         .collect();
 
     Ok(ToolResult::Json(json!({
-        "source_mode": "tenant_db_v2",
+        "source_mode": "tenant_db",
         "company": company_filter
             .as_ref()
             .map(CompanyCode::as_str)

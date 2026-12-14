@@ -33,7 +33,7 @@ export BOMCAD_TENANT="acme"
 export BOMCAD_TOKEN="bca_..."
 ```
 
-Pass `BOMCAD_URL`, `BOMCAD_TENANT`, and `BOMCAD_TOKEN` whenever your harness or scripts talk to `bomcad serve` over `/api/v2/tenants/$BOMCAD_TENANT/*`, or pass local `tenant_dir` (e.g. `/abs/path/to/workspace/.bomcad/v2/tenants/acme`) / `project` paths directly to `bomcad mcp` tools.
+Pass `BOMCAD_URL`, `BOMCAD_TENANT`, and `BOMCAD_TOKEN` whenever your harness or scripts talk to `bomcad serve` over `/api/tenants/$BOMCAD_TENANT/*`, or pass local `tenant_dir` (e.g. `/abs/path/to/workspace/.bomcad/tenants/acme`) / `project` paths directly to `bomcad mcp` tools.
 
 ## Setup by Agent Harness
 
@@ -95,7 +95,7 @@ Install the first-party plugin from a local checkout of the repository (adds 3D 
 agy plugin install ./plugin
 ```
 
-To connect to **Bomcad for Mac** over loopback HTTP, paste the `agy mcp add --header "Authorization: Bearer <token>" bomcad http://127.0.0.1:<port>/mcp` snippet from **Settings › Agents**. Export `BOMCAD_URL`, `BOMCAD_TENANT`, and `BOMCAD_TOKEN` in your shell or project `.env` if your agent also calls `/api/v2/*` directly with a `bca_...` token.
+To connect to **Bomcad for Mac** over loopback HTTP, paste the `agy mcp add --header "Authorization: Bearer <token>" bomcad http://127.0.0.1:<port>/mcp` snippet from **Settings › Agents**. Export `BOMCAD_URL`, `BOMCAD_TENANT`, and `BOMCAD_TOKEN` in your shell or project `.env` if your agent also calls `/api/*` directly with a `bca_...` token.
 
 ### 4. OpenCode
 

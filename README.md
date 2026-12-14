@@ -82,7 +82,7 @@ See the [Agent plugin guide](plugin/README.md) for full Claude Code, Codex, Anti
 
 ### Web Workbench (`web/app/`)
 
-Served automatically by `bomcad serve --workspace <dir>`. Unified offline-first PWA with `IndexedDB` field-mutation queuing, live Server-Sent Events (`/api/v2/tenants/{tenant}/stream`), embedded `<bomcad-viewer>` 3D stages, always-on Properties Inspector, and 2×2 display switches (**Comfortable | Dense** × **Light | Dark**).
+Served automatically by `bomcad serve --workspace <dir>`. Unified offline-first PWA with `IndexedDB` field-mutation queuing, live Server-Sent Events (`/api/tenants/{tenant}/events`), embedded `<bomcad-viewer>` 3D stages, always-on Properties Inspector, and 2×2 display switches (**Comfortable | Dense** × **Light | Dark**).
 
 ### Native Mac App (`Bomcad.app`)
 
@@ -164,8 +164,8 @@ Generates a complete, reconciled 12-month multi-entity workspace across `US01` (
 | `crates/compliance` `compliance-global` `docs-pdf` | 7-country statutory compliance (US, DE, MX, FR, IT, BR, IN) and pure-Rust PDF 1.7 / hybrid PDF/A-3b document generator (invoices, quotes, checks, POs, travelers, CoCs, FAI packets). |
 | `crates/ecm` `configurator` `eto` `sales` `field` `sap-bridge` | 3D ECO blast radius, `bomcad-fit` 3D Variant CPQ & qty-break matrices, ETO WBS/Q-stock/EVM, multi-plant ATP/CTP, serialized field twins, and read-only SAP HANA SQL sandbox + S/4HANA & B1 shadow audits. |
 | `crates/wms` `mes` `maintenance` `wire` `copilots` | Warehouse Management, 3D Shop-Floor MES, Plant Maintenance bridged to APS, EDI X12 / SAP IDoc / S/4 OData v4 wire adapters, deterministic `ProposalBus` approval inbox, and isolated read-only analyzers. |
-| `crates/volttrack-sim` `crates/server` | 3-plant US/DE/MX FY2026 digital twin generator and `bomcad serve` Axum `/api/v2/*` HTTP + SSE + OData v4 server. |
-| `contracts/` | Frozen OpenAPI 3.1.0 (`openapi_v2.yaml`), canonical event catalog (`events_v2.json`), and error envelope (`error_envelope.json`). |
+| `crates/volttrack-sim` `crates/server` | 3-plant US/DE/MX FY2026 digital twin generator and `bomcad serve` Axum `/api/*` HTTP + SSE + OData v4 server. |
+| `contracts/` | OpenAPI 3.1.0 (`openapi.yaml`), canonical event catalog (`events_v2.json`), and error envelope (`error_envelope.json`). |
 | `web/app` `web/viewer` `web/remote` `web/mcp-app` | Unified offline-first web workbench (`web/app/`), embeddable `<bomcad-viewer>`, E2EE paired remote PWA, and embedded MCP App 3D viewer. |
 | `app/` | Native macOS app (`Bomcad.app`) uniting Engineering (Metal 3D), Operations, and Books. |
 | `desktop/tauri/` | Cross-platform Tauri v2 desktop app for Windows, Linux, and macOS. |

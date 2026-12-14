@@ -97,14 +97,15 @@ export function AuthModal() {
     }
   }, [authModalOpen, liveAuthenticated]);
 
-  const tokensQueryEnabled = authModalOpen && liveAuthenticated && mode === "tokens";
+  const tokensQueryEnabled =
+    authModalOpen && liveAuthenticated && mode === "tokens" && Boolean(activeTenant);
 
   const tokensQuery = useQuery({
     queryKey: ["auth-tokens", activeTenant],
     queryFn: () =>
-      apiRequest<{ tokens: ApiTokenRecord[] }>("/auth/tokens", {
-        query: activeTenant ? { tenant: activeTenant } : undefined,
-      }),
+      apiRequest<{ tokens: ApiTokenRecord[] }>(
+        `/tenants/${encodeURIComponent(activeTenant)}/tokens`,
+      ),
     enabled: tokensQueryEnabled,
     retry: false,
   });
@@ -208,10 +209,13 @@ export function AuthModal() {
         payload.expires_in_days = Math.floor(parsedDays);
       }
 
-      const res = await apiRequest<MintTokenResponse>("/auth/tokens", {
-        method: "POST",
-        body: payload,
-      });
+      const res = await apiRequest<MintTokenResponse>(
+        `/tenants/${encodeURIComponent(activeTenant)}/tokens`,
+        {
+          method: "POST",
+          body: payload,
+        },
+      );
       const rawToken = res.raw_token || res.token || "";
       setNewlyMintedSecret({
         rawToken,
@@ -238,8 +242,8 @@ export function AuthModal() {
     setRevokingId(token.token_id);
     setError(null);
     try {
-      await apiRequest<{ token_id: string; revoked: boolean }>(
-        `/auth/tokens/${encodeURIComponent(token.token_id)}`,
+      await apiRequest<{ deleted?: boolean; token_id?: string; revoked?: boolean }>(
+        `/tenants/${encodeURIComponent(activeTenant)}/tokens/${encodeURIComponent(token.token_id)}`,
         { method: "DELETE" },
       );
       void queryClient.invalidateQueries({ queryKey: ["auth-tokens", activeTenant] });

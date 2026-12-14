@@ -295,11 +295,14 @@ pub(crate) fn fail_closed(tool_name: &str, checks: &[VerificationCheck]) -> Tool
     )
 }
 
+type MasterScopeMaps = (
+    Option<BTreeSet<String>>,
+    Option<BTreeMap<String, BTreeSet<String>>>,
+);
+
 /// Safely loads `valid_companies` and `valid_plants` from `MasterStore` if `master_entities`
 /// exists, returning `(None, None)` cleanly when a tenant DB has not seeded MasterStore tables yet.
-fn load_master_scope_maps(
-    resolved: &ResolvedTenantStage,
-) -> (Option<BTreeSet<String>>, Option<BTreeMap<String, BTreeSet<String>>>) {
+fn load_master_scope_maps(resolved: &ResolvedTenantStage) -> MasterScopeMaps {
     let companies: BTreeSet<String> = resolved
         .db
         .with_reader(|conn| {

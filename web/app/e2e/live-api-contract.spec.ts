@@ -6,7 +6,7 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
   }) => {
     const requestedUrls: string[] = [];
 
-    await page.route("**/api/v2/**", async (route) => {
+    await page.route("**/api/**", async (route) => {
       const req = route.request();
       const url = new URL(req.url());
       const path = url.pathname;
@@ -20,10 +20,10 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
           body: JSON.stringify(body),
         });
 
-      if (path === "/api/v2/health") {
+      if (path === "/api/status") {
         return replyJson({ ok: true, data: { status: "ok", version: "2.0.0" } });
       }
-      if (path === "/api/v2/auth/me") {
+      if (path === "/api/auth/me") {
         return replyJson({
           ok: true,
           data: {
@@ -33,7 +33,7 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
           },
         });
       }
-      if (path === "/api/v2/tenants") {
+      if (path === "/api/tenants") {
         return replyJson({
           ok: true,
           data: {
@@ -275,9 +275,9 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
     });
     await expect(page.getByText(/SAP LTMC pre-check completed for MARA\.csv/i)).toBeVisible();
 
-    expect(requestedUrls).toContain("GET /api/v2/tenants/live-cnc/integrations/status");
-    expect(requestedUrls).toContain("POST /api/v2/tenants/live-cnc/migrations/sap");
-    expect(requestedUrls).not.toContain("GET /api/v2/tenants/live-cnc/integrations/providers");
-    expect(requestedUrls).not.toContain("POST /api/v2/tenants/live-cnc/migrations/sap-ltmc");
+    expect(requestedUrls).toContain("GET /api/tenants/live-cnc/integrations/status");
+    expect(requestedUrls).toContain("POST /api/tenants/live-cnc/migrations/sap");
+    expect(requestedUrls).not.toContain("GET /api/tenants/live-cnc/integrations/providers");
+    expect(requestedUrls).not.toContain("POST /api/tenants/live-cnc/migrations/sap-ltmc");
   });
 });

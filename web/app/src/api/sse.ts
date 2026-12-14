@@ -1,5 +1,5 @@
 /**
- * Live Per-Tenant SSE Subscription (`/api/v2/tenants/{tenant}/stream`)
+ * Live Per-Tenant SSE Subscription (`/api/tenants/{tenant}/events`)
  *
  * - Invalidates exact TanStack Query keys used across Engineering, Operations, Books, Quality,
  *   ECM, MRP, Proposals, and SAP HANA views.
@@ -296,7 +296,7 @@ export function useTenantEventStream(
     }
 
     const base = getApiBaseUrl();
-    const url = `${base}/tenants/${encodeURIComponent(tenant)}/stream`;
+    const url = `${base}/tenants/${encodeURIComponent(tenant)}/events`;
     const bearerToken = getStoredBearerToken();
     let closed = false;
 

@@ -2,7 +2,6 @@ use super::{AuthedSession, ClientOutbound, RemoteManager, SharedState};
 use crate::{ApplicationScope, ApplicationSummary, api::ApiError, application::Grant};
 use anyhow::{Result, anyhow, ensure};
 use axum::{
-    Router,
     body::{Body, to_bytes},
     http::{
         HeaderName, HeaderValue, Method, Request, Uri,
@@ -11,8 +10,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bomcad_server::{
-    AppState,
-    v2::{DEFAULT_V2_PORT, V2State, v2_nested_router},
+    BootedServer, DEFAULT_PORT, InProcessServer, ServerConfig, boot_local_workspace,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -23,15 +21,14 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::mpsc::UnboundedSender;
-use tower::ServiceExt;
 
-const API_V2_PREFIX: &str = "/api/v2";
-const MAX_V2_REQUEST_BYTES: usize = 3_000_000;
-const MAX_V2_BINARY_RESPONSE_BYTES: usize = 3_000_000;
-const MAX_V2_JSON_RESPONSE_BYTES: usize = 3_750_000;
-const MAX_V2_RPC_RESULT_BYTES: usize = 4 * 1024 * 1024 - 64 * 1024;
+const API_PREFIX: &str = "/api";
+const MAX_API_REQUEST_BYTES: usize = 3_000_000;
+const MAX_API_BINARY_RESPONSE_BYTES: usize = 3_000_000;
+const MAX_API_JSON_RESPONSE_BYTES: usize = 3_750_000;
+const MAX_API_RPC_RESULT_BYTES: usize = 4 * 1024 * 1024 - 64 * 1024;
 
-const SAFE_V2_REQUEST_HEADERS: &[&str] = &[
+const SAFE_API_REQUEST_HEADERS: &[&str] = &[
     "accept",
     "content-type",
     "idempotency-key",
@@ -41,7 +38,7 @@ const SAFE_V2_REQUEST_HEADERS: &[&str] = &[
     "x-request-id",
 ];
 
-const SAFE_V2_RESPONSE_HEADERS: &[&str] = &[
+const SAFE_API_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     "content-disposition",
     "etag",
@@ -53,14 +50,14 @@ const SAFE_V2_RESPONSE_HEADERS: &[&str] = &[
     "odata-version",
 ];
 
-pub(super) struct V2HostInstance {
-    state: Arc<V2State>,
-    router: Router,
+pub(super) struct HostServer {
+    booted: BootedServer,
+    dispatcher: InProcessServer,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct V2RemoteRequest {
+struct RemoteApiRequest {
     method: String,
     path: String,
     #[serde(default)]
@@ -105,7 +102,6 @@ impl RemoteManager {
         device_id: &str,
         connection_id: &str,
         project: &str,
-        state: AppState,
         scope: ApplicationScope,
     ) -> Result<()> {
         let (root, lifetime) = self
@@ -119,7 +115,6 @@ impl RemoteManager {
                 project: project.into(),
                 scope,
             },
-            state,
             (&root, lifetime),
         )?;
         self.set_application(device_id, connection_id, project, Some(Arc::new(grant)))
@@ -252,89 +247,91 @@ impl SharedState {
             .cloned()
     }
 
-    fn resolve_standalone_v2_root(&self) -> PathBuf {
-        let data_v2 = self.data_dir.join("v2");
-        if is_real_dir(&data_v2) {
+    fn resolve_standalone_root(&self) -> PathBuf {
+        if is_real_dir(&self.data_dir.join("tenants")) || self.data_dir.join("auth.sqlite").is_file()
+        {
             return self.data_dir.clone();
         }
-        self.service.cache_dir().join("v2-platform")
+        self.service.cache_dir().join("platform")
     }
 
-    fn existing_v2_root_for_project(&self, project: &str) -> Option<PathBuf> {
+    fn existing_root_for_project(&self, project: &str) -> Option<PathBuf> {
         if let Some(project_root) = self.open_projects.root_of(project) {
             let dot_bomcad = project_root.join(".bomcad");
             if is_real_dir(&dot_bomcad)
-                && (is_real_dir(&dot_bomcad.join("v2")) || dot_bomcad.join("auth.sqlite").is_file())
+                && (is_real_dir(&dot_bomcad.join("tenants"))
+                    || dot_bomcad.join("auth.sqlite").is_file())
             {
                 return Some(dot_bomcad);
             }
         }
-        let standalone = self.resolve_standalone_v2_root();
-        if is_real_dir(&standalone.join("v2")) || standalone.join("auth.sqlite").is_file() {
+        let standalone = self.resolve_standalone_root();
+        if is_real_dir(&standalone.join("tenants")) || standalone.join("auth.sqlite").is_file() {
             return Some(standalone);
         }
         None
     }
 
-    fn resolve_v2_root_for_project(
+    fn resolve_root_for_project(
         &self,
         project: &str,
     ) -> Result<(PathBuf, Option<PathBuf>), ApiError> {
         let project_root = self
             .open_projects
             .root_of(project)
-            .ok_or_else(v2_denied)?;
+            .ok_or_else(api_denied)?;
         let dot_bomcad = project_root.join(".bomcad");
         if is_real_dir(&dot_bomcad)
-            && (is_real_dir(&dot_bomcad.join("v2")) || dot_bomcad.join("auth.sqlite").is_file())
+            && (is_real_dir(&dot_bomcad.join("tenants"))
+                || dot_bomcad.join("auth.sqlite").is_file())
         {
             return Ok((dot_bomcad, Some(project_root)));
         }
-        // Never mutate bare CAD project folders with a new `.bomcad/` directory;
-        // fall back to the host's standalone v2 platform store.
-        Ok((self.resolve_standalone_v2_root(), Some(project_root)))
+        // Keep bare CAD project folders untouched by storing state in the host's standalone root.
+        Ok((self.resolve_standalone_root(), Some(project_root)))
     }
 
-    fn open_v2_instance(
+    fn open_host_server(
         &self,
         root: &Path,
         workspace_root: Option<&Path>,
-    ) -> Result<Arc<V2HostInstance>, ApiError> {
-        let canon = prepare_confined_v2_dir(root)?;
+    ) -> Result<Arc<HostServer>, ApiError> {
+        let canon = prepare_confined_dir(root)?;
         let mut guard = self
-            .v2_instances
+            .host_servers
             .lock()
             .map_err(|_| ApiError::new("internal", "Workspace state unavailable."))?;
         if let Some(existing) = guard.get(&canon) {
             return Ok(existing.clone());
         }
-        let mut state = V2State::open(&canon, None, DEFAULT_V2_PORT)
+        let ws = workspace_root.unwrap_or(&canon);
+        let cfg = ServerConfig::local(ws, DEFAULT_PORT)
+            .with_data_root(&canon)
+            .with_serve_assets(false);
+        let booted = boot_local_workspace(&cfg)
             .map_err(|_| ApiError::new("internal", "Could not open workspace state."))?;
-        if let Some(ws) = workspace_root {
-            state = state.with_workspace_root(ws);
-        }
-        let state = Arc::new(state);
-        let router = v2_nested_router(state.clone());
-        let instance = Arc::new(V2HostInstance { state, router });
+        let dispatcher = booted.in_process();
+        let instance = Arc::new(HostServer { booted, dispatcher });
         guard.insert(canon, instance.clone());
         Ok(instance)
     }
 
-    fn list_v2_tenants_if_present(&self, root: &Path) -> Vec<Value> {
-        if !is_real_dir(&root.join("v2")) {
+    fn list_tenants_if_present(&self, root: &Path) -> Vec<Value> {
+        if !is_real_dir(&root.join("tenants")) {
             return Vec::new();
         }
-        let Ok(instance) = self.open_v2_instance(root, None) else {
+        let Ok(instance) = self.open_host_server(root, None) else {
             return Vec::new();
         };
-        let Ok(list) = instance.state.tenants.list_tenants() else {
-            return Vec::new();
-        };
-        list.into_iter()
-            .map(|t| {
+        instance
+            .booted
+            .app
+            .list_tenant_slugs()
+            .into_iter()
+            .map(|slug| {
                 json!({
-                    "slug": t.slug,
-                    "name": t.slug,
+                    "slug": slug,
+                    "name": slug,
                     "areas": ["engineering", "operations", "books"],
                 })
             })
@@ -349,8 +346,8 @@ impl SharedState {
         method: &str,
         params: Value,
     ) -> Result<Value, ApiError> {
-        if method == "api.v2.request" {
-            return self.v2_call(cid, out, session, params).await;
+        if method == "api.request" {
+            return self.api_call(cid, out, session, params).await;
         }
         let denied = || {
             ApiError::new(
@@ -358,133 +355,88 @@ impl SharedState {
                 "Ask the Mac to share this project with this device.",
             )
         };
-        if method == "app.access" {
+        if method != "app.access" {
+            return Err(denied());
+        }
+        if !self.is_session_active(cid, out, session) {
+            return Err(denied());
+        }
+        let project_opt = match &params {
+            Value::Null => None,
+            Value::Object(obj) => {
+                if obj.is_empty() {
+                    None
+                } else if obj.len() == 1 && obj.contains_key("project") {
+                    match &obj["project"] {
+                        Value::Null => None,
+                        Value::String(s) if s.is_empty() => None,
+                        Value::String(s) => Some(s.clone()),
+                        _ => return Err(denied()),
+                    }
+                } else {
+                    return Err(denied());
+                }
+            }
+            _ => return Err(denied()),
+        };
+
+        let Some(project) = project_opt else {
+            let shared = self.clone();
+            let tenants = tokio::task::spawn_blocking(move || {
+                let root = shared.resolve_standalone_root();
+                shared.list_tenants_if_present(&root)
+            })
+            .await
+            .map_err(|_| ApiError::new("internal", "Workspace status unavailable."))?;
             if !self.is_session_active(cid, out, session) {
                 return Err(denied());
             }
-            let project_opt = match &params {
-                Value::Null => None,
-                Value::Object(obj) => {
-                    if obj.is_empty() {
-                        None
-                    } else if obj.len() == 1 && obj.contains_key("project") {
-                        match &obj["project"] {
-                            Value::Null => None,
-                            Value::String(s) if s.is_empty() => None,
-                            Value::String(s) => Some(s.clone()),
-                            _ => return Err(denied()),
-                        }
-                    } else {
-                        return Err(denied());
-                    }
-                }
-                _ => return Err(denied()),
-            };
-
-            let Some(project) = project_opt else {
-                let shared = self.clone();
-                let tenants = tokio::task::spawn_blocking(move || {
-                    let root = shared.resolve_standalone_v2_root();
-                    shared.list_v2_tenants_if_present(&root)
-                })
-                .await
-                .map_err(|_| ApiError::new("internal", "Workspace status unavailable."))?;
-                if !self.is_session_active(cid, out, session) {
-                    return Err(denied());
-                }
-                let active_tenant = tenants
-                    .first()
-                    .and_then(|t| t["slug"].as_str())
-                    .map(str::to_owned);
-                let mut standalone = json!(ApplicationScope::default());
-                standalone["available_companies"] = json!([]);
-                standalone["v2"] = json!(true);
-                standalone["operations"] = json!("tenant");
-                standalone["books"] = json!("tenant");
-                standalone["tenants"] = json!(tenants);
-                if let Some(active) = active_tenant {
-                    standalone["active_tenant"] = json!(active);
-                }
-                return Ok(standalone);
-            };
-
-            if !self.open_projects.contains(&project) {
-                return Err(denied());
+            let active_tenant = tenants
+                .first()
+                .and_then(|t| t["slug"].as_str())
+                .map(str::to_owned);
+            let mut standalone = json!(ApplicationScope::default());
+            standalone["available_companies"] = json!([]);
+            standalone["operations"] = json!("tenant");
+            standalone["books"] = json!("tenant");
+            standalone["tenants"] = json!(tenants);
+            if let Some(active) = active_tenant {
+                standalone["active_tenant"] = json!(active);
             }
-            return Ok(match self.application(cid, out, session, &project) {
-                None => {
-                    let mut empty = json!(ApplicationScope::default());
-                    empty["available_companies"] = json!([]);
-                    empty
-                }
-                Some(grant) => {
-                    let mut access = grant.access();
-                    if let Some(root) = self.existing_v2_root_for_project(&project) {
-                        let shared = self.clone();
-                        if let Ok(tenants) = tokio::task::spawn_blocking(move || {
-                            shared.list_v2_tenants_if_present(&root)
-                        })
-                        .await
-                        {
-                            access["v2"] = json!(true);
-                            if !tenants.is_empty() {
-                                if let Some(first) = tenants[0]["slug"].as_str() {
-                                    access["active_tenant"] = json!(first);
-                                }
-                                access["tenants"] = json!(tenants);
-                            }
-                        }
-                    }
-                    access
-                }
-            });
-        }
+            return Ok(standalone);
+        };
 
-        let project = params["project"]
-            .as_str()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(denied)?
-            .to_owned();
-        let current = || self.application(cid, out, session, &project);
-        let grant = current().ok_or_else(denied)?;
-        let expected = grant.clone();
-        let shared = self.clone();
-        let connection = out.clone();
-        let client = session.clone();
-        let handle = tokio::runtime::Handle::current();
-        let action = params["method"].as_str().unwrap_or_default().to_owned();
-        let result = tokio::task::spawn_blocking(move || {
-            if !shared
-                .application(cid, &connection, &client, &grant.summary.project)
-                .is_some_and(|g| Arc::ptr_eq(&g, &grant))
-            {
-                return Err(denied());
-            }
-            handle.block_on(grant.request(params, &shared.mutations))
-        })
-        .await
-        .map_err(|_| ApiError::new("internal", "Project request failed."))?;
-        if !current().is_some_and(|g| Arc::ptr_eq(&g, &expected)) {
+        if !self.open_projects.contains(&project) {
             return Err(denied());
         }
-        if action == "POST" {
-            let ok = result.as_ref().is_ok_and(|v| {
-                v["status"]
-                    .as_u64()
-                    .is_some_and(|s| (200..300).contains(&s))
-            });
-            self.emit_activity(
-                &session.device_id,
-                &session.label,
-                "request",
-                "Project request",
-                ok,
-            );
-        }
-        result
+        Ok(match self.application(cid, out, session, &project) {
+            None => {
+                let mut empty = json!(ApplicationScope::default());
+                empty["available_companies"] = json!([]);
+                empty
+            }
+            Some(grant) => {
+                let mut access = grant.access();
+                if let Some(root) = self.existing_root_for_project(&project) {
+                    let shared = self.clone();
+                    if let Ok(tenants) = tokio::task::spawn_blocking(move || {
+                        shared.list_tenants_if_present(&root)
+                    })
+                    .await
+                        && !tenants.is_empty()
+                    {
+                        if let Some(first) = tenants[0]["slug"].as_str() {
+                            access["active_tenant"] = json!(first);
+                        }
+                        access["tenants"] = json!(tenants);
+                    }
+                }
+                access
+            }
+        })
     }
 
-    async fn v2_call(
+    async fn api_call(
         self: &Arc<Self>,
         cid: u32,
         out: &UnboundedSender<ClientOutbound>,
@@ -492,13 +444,13 @@ impl SharedState {
         params: Value,
     ) -> Result<Value, ApiError> {
         if !self.is_session_active(cid, out, session) {
-            return Err(v2_denied());
+            return Err(api_denied());
         }
-        let req: V2RemoteRequest = serde_json::from_value(params)
+        let req: RemoteApiRequest = serde_json::from_value(params)
             .map_err(|_| ApiError::new("bad_request", "Invalid request parameters."))?;
 
-        let http_method = parse_v2_method(&req.method)?;
-        let (nested_uri, nested_path) = parse_nested_v2_uri(&req.path)?;
+        let http_method = parse_api_method(&req.method)?;
+        let (api_uri, api_path) = parse_api_uri(&req.path)?;
 
         if let Some(tenant) = req.tenant.as_deref().filter(|t| !t.is_empty())
             && !safe_path_id(tenant)
@@ -515,24 +467,24 @@ impl SharedState {
         {
             let grant = self
                 .application(cid, out, session, project)
-                .ok_or_else(v2_denied)?;
+                .ok_or_else(api_denied)?;
             if is_auditor_only(&grant.summary.scope)
-                && !is_readonly_v2_request(&http_method, &nested_path)
+                && !is_readonly_api_request(&http_method, &api_path)
             {
-                return Err(v2_denied());
+                return Err(api_denied());
             }
             Some(grant)
         } else {
             None
         };
 
-        let (v2_root, workspace_root) = if let Some(ref grant) = project_grant {
-            self.resolve_v2_root_for_project(&grant.summary.project)?
+        let (data_root, workspace_root) = if let Some(ref grant) = project_grant {
+            self.resolve_root_for_project(&grant.summary.project)?
         } else {
-            (self.resolve_standalone_v2_root(), None)
+            (self.resolve_standalone_root(), None)
         };
 
-        let (body_bytes, inferred_content_type) = encode_v2_request_body(
+        let (body_bytes, inferred_content_type) = encode_api_request_body(
             &http_method,
             req.body,
             req.body_base64,
@@ -549,7 +501,8 @@ impl SharedState {
         if let Some(headers) = req.headers {
             for (name, value) in headers {
                 let lower = name.trim().to_ascii_lowercase();
-                if lower.starts_with("x-bomcad-") || !SAFE_V2_REQUEST_HEADERS.contains(&lower.as_str())
+                if lower.starts_with("x-bomcad-")
+                    || !SAFE_API_REQUEST_HEADERS.contains(&lower.as_str())
                 {
                     continue;
                 }
@@ -585,10 +538,9 @@ impl SharedState {
             }
         }
 
-        // Multipart always supplies its own boundary content-type.
         if let Some(ct) = inferred_content_type {
             if ct.starts_with("multipart/form-data;") {
-                safe_headers.retain(|(k, _)| k != &CONTENT_TYPE);
+                safe_headers.retain(|(k, _)| k != CONTENT_TYPE);
                 has_content_type = false;
             }
             if !has_content_type
@@ -611,19 +563,19 @@ impl SharedState {
                     .application(cid, &connection, &client, &grant.summary.project)
                     .is_some_and(|g| Arc::ptr_eq(&g, grant))
                 {
-                    return Err(v2_denied());
+                    return Err(api_denied());
                 }
             } else if !shared.is_session_active(cid, &connection, &client) {
-                return Err(v2_denied());
+                return Err(api_denied());
             }
 
-            let instance = shared.open_v2_instance(&v2_root, workspace_root.as_deref())?;
-            let mut builder = Request::builder().method(http_method.clone()).uri(nested_uri);
+            let instance = shared.open_host_server(&data_root, workspace_root.as_deref())?;
+            let mut builder = Request::builder().method(http_method.clone()).uri(api_uri);
             for (name, value) in safe_headers {
                 builder = builder.header(name, value);
             }
-            if let Some(token) = instance.state.loopback_token() {
-                let bearer = format!("Bearer {token}");
+            if !instance.booted.loopback_token.is_empty() {
+                let bearer = format!("Bearer {}", instance.booted.loopback_token);
                 let value = HeaderValue::from_str(&bearer)
                     .map_err(|_| ApiError::new("internal", "Could not authorize local request."))?;
                 builder = builder.header(AUTHORIZATION, value);
@@ -637,19 +589,14 @@ impl SharedState {
                 })
                 .map_err(|_| ApiError::new("bad_request", "Invalid workspace request."))?;
 
-            let scrub_root = v2_root.to_string_lossy().into_owned();
+            let scrub_root = data_root.to_string_lossy().into_owned();
             let scrub_ws = workspace_root
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned());
 
             handle.block_on(async move {
-                let response = instance
-                    .router
-                    .clone()
-                    .oneshot(request)
-                    .await
-                    .map_err(|_| ApiError::new("internal", "Workspace request failed."))?;
-                format_v2_response(
+                let response = instance.dispatcher.send(request).await;
+                format_api_response(
                     &http_method,
                     response,
                     &scrub_root,
@@ -661,16 +608,15 @@ impl SharedState {
         .await
         .map_err(|_| ApiError::new("internal", "Workspace request failed."))?;
 
-        // Fail closed if access or pairing was revoked while the request was running.
         if let Some(ref expected) = expected_grant {
             if !self
                 .application(cid, out, session, &expected.summary.project)
                 .is_some_and(|g| Arc::ptr_eq(&g, expected))
             {
-                return Err(v2_denied());
+                return Err(api_denied());
             }
         } else if !self.is_session_active(cid, out, session) {
-            return Err(v2_denied());
+            return Err(api_denied());
         }
 
         if is_write {
@@ -691,7 +637,7 @@ impl SharedState {
     }
 }
 
-fn v2_denied() -> ApiError {
+fn api_denied() -> ApiError {
     ApiError::new(
         "forbidden",
         "This action is not available for this device.",
@@ -728,18 +674,18 @@ fn is_auditor_only(scope: &ApplicationScope) -> bool {
     ops_ro && books_ro
 }
 
-fn is_readonly_v2_request(method: &Method, nested_path: &str) -> bool {
+fn is_readonly_api_request(method: &Method, api_path: &str) -> bool {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
     if *method == Method::POST {
-        if nested_path.ends_with("/mrp/what-if")
-            || nested_path.ends_with("/sales/quote-matrix")
-            || nested_path.ends_with("/finance/consolidation")
+        if api_path.ends_with("/mrp/what-if")
+            || api_path.ends_with("/sales/quote-matrix")
+            || api_path.ends_with("/finance/consolidation")
         {
             return true;
         }
-        if let Some((_, op)) = nested_path.rsplit_once("/books/op/") {
+        if let Some((_, op)) = api_path.rsplit_once("/books/op/") {
             return matches!(
                 op,
                 "books.vault.summary"
@@ -765,7 +711,7 @@ fn is_readonly_v2_request(method: &Method, nested_path: &str) -> bool {
     false
 }
 
-fn parse_v2_method(raw: &str) -> Result<Method, ApiError> {
+fn parse_api_method(raw: &str) -> Result<Method, ApiError> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "GET" => Ok(Method::GET),
         "HEAD" => Ok(Method::HEAD),
@@ -803,7 +749,24 @@ fn percent_decode_path(raw: &str) -> Result<String, ApiError> {
     String::from_utf8(out).map_err(|_| ApiError::new("bad_request", "Invalid request path."))
 }
 
-fn parse_nested_v2_uri(raw: &str) -> Result<(Uri, String), ApiError> {
+fn is_host_only_security_path(subpath: &str) -> bool {
+    if subpath == "/auth/tokens"
+        || subpath.starts_with("/auth/tokens/")
+        || subpath == "/auth/loopback-exchange"
+        || subpath == "/auth/register"
+    {
+        return true;
+    }
+    if let Some(rest) = subpath.strip_prefix("/tenants/")
+        && let Some((_, tail)) = rest.split_once('/')
+        && (tail == "tokens" || tail.starts_with("tokens/"))
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_api_uri(raw: &str) -> Result<(Uri, String), ApiError> {
     if raw.len() > 4096
         || raw.contains('\0')
         || raw.contains('\r')
@@ -823,7 +786,7 @@ fn parse_nested_v2_uri(raw: &str) -> Result<(Uri, String), ApiError> {
         ));
     }
     let path = uri.path();
-    let stripped = path.strip_prefix(API_V2_PREFIX).ok_or_else(|| {
+    let stripped = path.strip_prefix(API_PREFIX).ok_or_else(|| {
         ApiError::new("forbidden", "Only workspace API paths are allowed.")
     })?;
     if !stripped.is_empty() && !stripped.starts_with('/') {
@@ -840,34 +803,34 @@ fn parse_nested_v2_uri(raw: &str) -> Result<(Uri, String), ApiError> {
     {
         return Err(ApiError::new("forbidden", "Path traversal is not allowed."));
     }
-    let nested_path = if stripped.is_empty() { "/" } else { stripped };
-    if nested_path == "/stream" || nested_path.ends_with("/stream") {
+    let subpath = if stripped.is_empty() { "/" } else { stripped };
+    if subpath == "/events"
+        || subpath.ends_with("/events")
+        || subpath == "/stream"
+        || subpath.ends_with("/stream")
+    {
         return Err(ApiError::new(
             "bad_request",
             "Live event streams are not supported over single-request remote calls.",
         ));
     }
-    if nested_path == "/auth/tokens"
-        || nested_path.starts_with("/auth/tokens/")
-        || nested_path == "/auth/loopback-exchange"
-        || nested_path == "/auth/register"
-    {
+    if is_host_only_security_path(subpath) {
         return Err(ApiError::new(
             "forbidden",
             "This security action is only available on the host.",
         ));
     }
-    let nested = match uri.query() {
-        Some(q) => format!("{nested_path}?{q}"),
-        None => nested_path.to_owned(),
+    let full = match uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
     };
-    let parsed_nested = nested
+    let parsed_full = full
         .parse::<Uri>()
         .map_err(|_| ApiError::new("bad_request", "Invalid request path."))?;
-    Ok((parsed_nested, nested_path.to_owned()))
+    Ok((parsed_full, path.to_owned()))
 }
 
-fn encode_v2_request_body(
+fn encode_api_request_body(
     method: &Method,
     body: Option<Value>,
     body_base64: Option<String>,
@@ -928,7 +891,7 @@ fn encode_v2_request_body(
         (Vec::new(), clean_ct)
     };
 
-    if bytes.len() > MAX_V2_REQUEST_BYTES {
+    if bytes.len() > MAX_API_REQUEST_BYTES {
         return Err(ApiError::new(
             "too_large",
             "This upload is too large for paired remote access. Try again on the host.",
@@ -988,7 +951,7 @@ fn build_multipart_body(parts: Vec<MultipartPart>) -> Result<(Vec<u8>, String), 
             out.extend_from_slice(value.as_bytes());
             out.extend_from_slice(b"\r\n");
         }
-        if out.len() > MAX_V2_REQUEST_BYTES {
+        if out.len() > MAX_API_REQUEST_BYTES {
             return Err(ApiError::new(
                 "too_large",
                 "This upload is too large for paired remote access. Try again on the host.",
@@ -1019,7 +982,7 @@ fn is_binary_media_type(media_type: &str) -> bool {
         || media_type.starts_with("font/")
 }
 
-async fn format_v2_response(
+async fn format_api_response(
     method: &Method,
     response: axum::response::Response,
     scrub_root: &str,
@@ -1031,7 +994,7 @@ async fn format_v2_response(
     let mut safe_headers = Map::new();
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if SAFE_V2_RESPONSE_HEADERS.contains(&lower.as_str())
+        if SAFE_API_RESPONSE_HEADERS.contains(&lower.as_str())
             && let Ok(text) = value.to_str()
         {
             safe_headers.insert(lower, Value::String(text.to_owned()));
@@ -1053,9 +1016,9 @@ async fn format_v2_response(
     let is_null_body = matches!(status, 204 | 205 | 304) || *method == Method::HEAD;
     let is_binary = is_binary_media_type(&media_type);
     let max_body = if is_binary {
-        MAX_V2_BINARY_RESPONSE_BYTES
+        MAX_API_BINARY_RESPONSE_BYTES
     } else {
-        MAX_V2_JSON_RESPONSE_BYTES
+        MAX_API_JSON_RESPONSE_BYTES
     };
 
     let bytes = if is_null_body {
@@ -1083,7 +1046,7 @@ async fn format_v2_response(
     if !is_null_body {
         let is_json = media_type == "application/json" || media_type.ends_with("+json");
         if is_json && let Ok(mut parsed) = serde_json::from_slice::<Value>(&bytes) {
-            scrub_v2_payload(&mut parsed, scrub_root, scrub_ws);
+            scrub_api_payload(&mut parsed, scrub_root, scrub_ws);
             out.insert("body".to_owned(), parsed);
         } else if is_binary {
             out.insert(
@@ -1104,13 +1067,13 @@ async fn format_v2_response(
     let wire_size = serde_json::to_vec(&result)
         .map(|encoded| encoded.len())
         .unwrap_or(usize::MAX);
-    if wire_size > MAX_V2_RPC_RESULT_BYTES {
+    if wire_size > MAX_API_RPC_RESULT_BYTES {
         return Err(ApiError::new("too_large", "Open this item on the Mac."));
     }
     Ok(result)
 }
 
-fn scrub_v2_payload(value: &mut Value, root: &str, workspace: Option<&str>) {
+fn scrub_api_payload(value: &mut Value, root: &str, workspace: Option<&str>) {
     match value {
         Value::Object(map) => {
             map.retain(|key, _| {
@@ -1119,12 +1082,12 @@ fn scrub_v2_payload(value: &mut Value, root: &str, workspace: Option<&str>) {
                     && !matches!(key.as_str(), "db_path" | "root" | "linked_cad_project")
             });
             for v in map.values_mut() {
-                scrub_v2_payload(v, root, workspace);
+                scrub_api_payload(v, root, workspace);
             }
         }
         Value::Array(values) => values
             .iter_mut()
-            .for_each(|v| scrub_v2_payload(v, root, workspace)),
+            .for_each(|v| scrub_api_payload(v, root, workspace)),
         Value::String(s)
             if (!root.is_empty() && s.contains(root))
                 || workspace.is_some_and(|ws| !ws.is_empty() && s.contains(ws))
@@ -1138,7 +1101,7 @@ fn scrub_v2_payload(value: &mut Value, root: &str, workspace: Option<&str>) {
     }
 }
 
-fn prepare_confined_v2_dir(dir: &Path) -> Result<PathBuf, ApiError> {
+fn prepare_confined_dir(dir: &Path) -> Result<PathBuf, ApiError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1170,7 +1133,7 @@ fn prepare_confined_v2_dir(dir: &Path) -> Result<PathBuf, ApiError> {
         "auth.sqlite-wal",
         "auth.sqlite-shm",
         "auth.sqlite-journal",
-        "v2",
+        "tenants",
     ] {
         if let Ok(meta) = fs::symlink_metadata(canon.join(name))
             && meta.file_type().is_symlink()
@@ -1189,35 +1152,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v2_uri_parser_confines_paths_and_blocks_traversal_and_streams() {
+    fn api_uri_parser_confines_paths_and_blocks_traversal_and_streams() {
         let (uri, path) =
-            parse_nested_v2_uri("/api/v2/tenants/acme/finance/trial-balance?basis=accrual")
-                .unwrap();
-        assert_eq!(path, "/tenants/acme/finance/trial-balance");
+            parse_api_uri("/api/tenants/acme/finance/trial-balance?basis=accrual").unwrap();
+        assert_eq!(path, "/api/tenants/acme/finance/trial-balance");
         assert_eq!(
             uri.to_string(),
-            "/tenants/acme/finance/trial-balance?basis=accrual"
+            "/api/tenants/acme/finance/trial-balance?basis=accrual"
         );
 
-        let (root_uri, root_path) = parse_nested_v2_uri("/api/v2").unwrap();
-        assert_eq!(root_path, "/");
-        assert_eq!(root_uri.to_string(), "/");
+        let (root_uri, root_path) = parse_api_uri("/api").unwrap();
+        assert_eq!(root_path, "/api");
+        assert_eq!(root_uri.to_string(), "/api");
 
         for bad in [
-            "/api/overview",
-            "/api/v2evil/health",
-            "https://evil.test/api/v2/health",
-            "/api/v2/tenants/../auth/me",
-            "/api/v2/tenants/%2e%2e/auth/me",
-            "/api/v2/tenants/acme\\secret",
-            "/api/v2/tenants/acme/stream",
-            "/api/v2/auth/tokens",
-            "/api/v2/auth/tokens/tok_1",
-            "/api/v2/auth/loopback-exchange",
-            "/api/v2/auth/register",
+            "/overview",
+            "/apix/status",
+            "https://evil.test/api/status",
+            "/api/tenants/../auth/me",
+            "/api/tenants/%2e%2e/auth/me",
+            "/api/tenants/acme\\secret",
+            "/api/tenants/acme/events",
+            "/api/tenants/acme/stream",
+            "/api/auth/tokens",
+            "/api/auth/tokens/tok_1",
+            "/api/tenants/acme/tokens",
+            "/api/tenants/acme/tokens/tok_1",
+            "/api/auth/loopback-exchange",
+            "/api/auth/register",
         ] {
             assert!(
-                parse_nested_v2_uri(bad).is_err(),
+                parse_api_uri(bad).is_err(),
                 "expected rejection for {bad}"
             );
         }
@@ -1251,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_payload_scrubber_redacts_host_paths() {
+    fn api_payload_scrubber_redacts_host_paths() {
         let mut payload = json!({
             "ok": true,
             "data": {
@@ -1261,7 +1226,7 @@ mod tests {
                 "note": "stored in /Users/alice/projects/shop"
             }
         });
-        scrub_v2_payload(&mut payload, "/Users/alice/projects", None);
+        scrub_api_payload(&mut payload, "/Users/alice/projects", None);
         assert!(payload["data"].get("db_path").is_none());
         assert!(payload["data"].get("vault_dir").is_none());
         assert_eq!(payload["data"]["slug"], "acme");
@@ -1269,19 +1234,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_host_router_dispatches_tenants_and_json_responses_in_process() {
+    async fn host_server_dispatches_tenants_and_json_responses_in_process() {
         let nonce = crate::crypto::hex_encode(&crate::crypto::random_bytes::<8>().unwrap());
-        let root = std::env::temp_dir().join(format!("bomcad-remote-v2-unit-{nonce}"));
+        let root = std::env::temp_dir().join(format!("bomcad-remote-api-unit-{nonce}"));
         let _ = fs::remove_dir_all(&root);
-        let canon = prepare_confined_v2_dir(&root).unwrap();
-        let state = Arc::new(V2State::open(&canon, None, DEFAULT_V2_PORT).unwrap());
-        let router = v2_nested_router(state.clone());
-        let token = state.loopback_token().unwrap().to_owned();
+        let canon = prepare_confined_dir(&root).unwrap();
+        let cfg = ServerConfig::local(&canon, DEFAULT_PORT)
+            .with_data_root(&canon)
+            .with_serve_assets(false);
+        let booted = boot_local_workspace(&cfg).unwrap();
+        let dispatcher = booted.in_process();
+        let token = booted.loopback_token.clone();
 
-        // Create a tenant using the local owner principal.
         let create_req = Request::builder()
             .method(Method::POST)
-            .uri("/tenants")
+            .uri("/api/tenants")
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -1294,24 +1261,23 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        let create_res = router.clone().oneshot(create_req).await.unwrap();
+        let create_res = dispatcher.send(create_req).await;
         let formatted_create =
-            format_v2_response(&Method::POST, create_res, &canon.to_string_lossy(), None)
+            format_api_response(&Method::POST, create_res, &canon.to_string_lossy(), None)
                 .await
                 .unwrap();
         assert_eq!(formatted_create["status"], 201, "{formatted_create}");
         assert_eq!(formatted_create["body"]["ok"], true);
 
-        // List tenants and verify clean JSON envelope without host path leaks.
         let list_req = Request::builder()
             .method(Method::GET)
-            .uri("/tenants")
+            .uri("/api/tenants")
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
-        let list_res = router.clone().oneshot(list_req).await.unwrap();
+        let list_res = dispatcher.send(list_req).await;
         let formatted_list =
-            format_v2_response(&Method::GET, list_res, &canon.to_string_lossy(), None)
+            format_api_response(&Method::GET, list_res, &canon.to_string_lossy(), None)
                 .await
                 .unwrap();
         assert_eq!(formatted_list["status"], 200, "{formatted_list}");

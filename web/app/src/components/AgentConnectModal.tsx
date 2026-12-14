@@ -47,7 +47,7 @@ function buildSnippet(
   tenant: string,
   token: string,
 ): string {
-  const apiUrl = `${origin.replace(/\/+$/, "")}/api/v2`;
+  const apiUrl = `${origin.replace(/\/+$/, "")}/api`;
   switch (harness) {
     case "claude":
       return [
@@ -121,10 +121,10 @@ export function AgentConnectModal() {
   const tokensQuery = useQuery({
     queryKey: ["auth-tokens", activeTenant],
     queryFn: () =>
-      apiRequest<{ tokens: AgentTokenRecord[] }>("/auth/tokens", {
-        query: activeTenant ? { tenant: activeTenant } : undefined,
-      }),
-    enabled: agentConnectOpen && liveAuthenticated,
+      apiRequest<{ tokens: AgentTokenRecord[] }>(
+        `/tenants/${encodeURIComponent(activeTenant)}/tokens`,
+      ),
+    enabled: agentConnectOpen && liveAuthenticated && Boolean(activeTenant),
     retry: false,
   });
 
@@ -194,10 +194,13 @@ export function AgentConnectModal() {
         payload.expires_in_days = Math.floor(parsedDays);
       }
 
-      const res = await apiRequest<MintAgentTokenResponse>("/auth/tokens", {
-        method: "POST",
-        body: payload,
-      });
+      const res = await apiRequest<MintAgentTokenResponse>(
+        `/tenants/${encodeURIComponent(activeTenant)}/tokens`,
+        {
+          method: "POST",
+          body: payload,
+        },
+      );
       const rawToken = res.raw_token || res.token || "";
       setMintedToken({ rawToken, label: cleanLabel });
       void queryClient.invalidateQueries({ queryKey: ["auth-tokens", activeTenant] });
@@ -219,8 +222,8 @@ export function AgentConnectModal() {
     setRevokingId(tok.token_id);
     setError(null);
     try {
-      await apiRequest<{ token_id: string; revoked: boolean }>(
-        `/auth/tokens/${encodeURIComponent(tok.token_id)}`,
+      await apiRequest<{ deleted?: boolean; token_id?: string; revoked?: boolean }>(
+        `/tenants/${encodeURIComponent(activeTenant)}/tokens/${encodeURIComponent(tok.token_id)}`,
         { method: "DELETE" },
       );
       void queryClient.invalidateQueries({ queryKey: ["auth-tokens", activeTenant] });

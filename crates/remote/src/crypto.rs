@@ -53,12 +53,12 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(text: &str) -> Result<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         bail!("hex string has odd length");
     }
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);
@@ -211,28 +211,30 @@ fn nonce_for_seq(seq: u64) -> [u8; 12] {
     nonce
 }
 
-fn derive_keys(
-    host_id: &str,
-    host_pk: &[u8; 65],
-    c_eph_pk: &[u8; 65],
-    s_eph_pk: &[u8; 65],
-    c_nonce: &[u8; 16],
-    s_nonce: &[u8; 16],
-    ss_eph: &[u8; 32],
-    ss_id: &[u8; 32],
-) -> Result<([u8; 32], [u8; 32])> {
+struct KeyDerivationInput<'a> {
+    host_id: &'a str,
+    host_pk: &'a [u8; 65],
+    c_eph_pk: &'a [u8; 65],
+    s_eph_pk: &'a [u8; 65],
+    c_nonce: &'a [u8; 16],
+    s_nonce: &'a [u8; 16],
+    ss_eph: &'a [u8; 32],
+    ss_id: &'a [u8; 32],
+}
+
+fn derive_keys(input: KeyDerivationInput<'_>) -> Result<([u8; 32], [u8; 32])> {
     let mut ikm = [0u8; 64];
-    ikm[..32].copy_from_slice(ss_eph);
-    ikm[32..].copy_from_slice(ss_id);
+    ikm[..32].copy_from_slice(input.ss_eph);
+    ikm[32..].copy_from_slice(input.ss_id);
 
     let mut hasher = Sha256::new();
     hasher.update(PROTOCOL_DOMAIN);
-    hasher.update(host_id.as_bytes());
-    hasher.update(host_pk);
-    hasher.update(c_eph_pk);
-    hasher.update(s_eph_pk);
-    hasher.update(c_nonce);
-    hasher.update(s_nonce);
+    hasher.update(input.host_id.as_bytes());
+    hasher.update(input.host_pk);
+    hasher.update(input.c_eph_pk);
+    hasher.update(input.s_eph_pk);
+    hasher.update(input.c_nonce);
+    hasher.update(input.s_nonce);
     let salt: [u8; 32] = hasher.finalize().into();
 
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
@@ -288,7 +290,16 @@ pub fn server_handshake(
 
     let ss_eph = ecdh_raw_x(&s_eph_sk, &c_eph_pk);
     let ss_id = ecdh_raw_x(&host_secret, &c_eph_pk);
-    let (c2s_key, s2c_key) = derive_keys(host_id, host_pk, &c_eph_pk_bytes, &s_eph_pk_bytes, &c_nonce, &s_nonce, &ss_eph, &ss_id)?;
+    let (c2s_key, s2c_key) = derive_keys(KeyDerivationInput {
+        host_id,
+        host_pk,
+        c_eph_pk: &c_eph_pk_bytes,
+        s_eph_pk: &s_eph_pk_bytes,
+        c_nonce: &c_nonce,
+        s_nonce: &s_nonce,
+        ss_eph: &ss_eph,
+        ss_id: &ss_id,
+    })?;
 
     let s2c_cipher = Aes256Gcm::new(&s2c_key.into());
     let proof_nonce = nonce_for_seq(0);
@@ -362,16 +373,16 @@ pub fn client_handshake_finish(
     let host_pk = PublicKey::from_sec1_bytes(pinned_host_pk).map_err(|_| anyhow!("invalid pinned host public key"))?;
     let ss_eph = ecdh_raw_x(&state.c_eph_sk, &s_eph_pk);
     let ss_id = ecdh_raw_x(&state.c_eph_sk, &host_pk);
-    let (c2s_key, s2c_key) = derive_keys(
+    let (c2s_key, s2c_key) = derive_keys(KeyDerivationInput {
         host_id,
-        pinned_host_pk,
-        &state.c_eph_pk_bytes,
-        &s_eph_pk_bytes,
-        &state.c_nonce,
-        &s_nonce,
-        &ss_eph,
-        &ss_id,
-    )?;
+        host_pk: pinned_host_pk,
+        c_eph_pk: &state.c_eph_pk_bytes,
+        s_eph_pk: &s_eph_pk_bytes,
+        c_nonce: &state.c_nonce,
+        s_nonce: &s_nonce,
+        ss_eph: &ss_eph,
+        ss_id: &ss_id,
+    })?;
 
     let s2c_cipher = Aes256Gcm::new(&s2c_key.into());
     let proof_nonce = nonce_for_seq(0);

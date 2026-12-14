@@ -59,7 +59,7 @@ public enum WebAppAppearance: String, CaseIterable, Identifiable, Hashable, Send
     }
 }
 
-/// Configuration for hosting the unified `web/app` bundle over the in-process `/api/v2/*` bridge.
+/// Configuration for hosting the unified `web/app` bundle over the in-process `/api/*` bridge.
 public struct WebAppHostConfig: Equatable, Sendable {
     public let area: WebAppArea
     public let route: String
@@ -91,7 +91,7 @@ public struct WebAppHostConfig: Equatable, Sendable {
     }
 }
 
-/// Native PDF sheet rendered when `web/app` previews a generated `/api/v2` PDF document.
+/// Native PDF sheet rendered when `web/app` previews a generated `/api` PDF document.
 public struct WebAppPDFDocument: Identifiable {
     public let id = UUID()
     public let title: String
@@ -114,7 +114,7 @@ public struct WebAppPDFDocument: Identifiable {
 }
 
 /// Clean, thin WebKit host mounting the unified `web/app/dist` bundle (or its fallback) for both
-/// Operations and Books, forwarding `/api/v2/*` fetches (including base64 PDFs and ZIPs), theme,
+/// Operations and Books, forwarding `/api/*` fetches (including base64 PDFs and ZIPs), theme,
 /// density, and `bomcad://` deep links in-process with zero open TCP ports.
 public struct WebAppHostView: View {
     private let config: WebAppHostConfig
@@ -236,7 +236,7 @@ private struct WebAppRepresentable: NSViewRepresentable {
 }
 
 /// In-process WebKit bridge serving the staged `web/app` bundle over `bomcad-app://` and
-/// `bomcad-operations://` and dispatching `/api/v2/*` calls through `v2.request`.
+/// `bomcad-operations://` and dispatching `/api/*` calls through `api.request`.
 @MainActor
 public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKURLSchemeHandler, WKNavigationDelegate {
     public static let appScheme = "bomcad-app"
@@ -597,11 +597,11 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
             saveBinaryDownload(data: data, filename: filename, contentType: contentType)
             return [:]
 
-        case "v2Request":
+        case "apiRequest":
             guard let path = input["path"] as? String,
-                  path == "/api/v2" || path.hasPrefix("/api/v2/")
+                  path == "/api" || path.hasPrefix("/api/")
             else {
-                throw EngineError(code: "forbidden", message: "Only /api/v2/* requests are allowed.")
+                throw EngineError(code: "forbidden", message: "Only /api/* requests are allowed.")
             }
             let method = (input["method"] as? String ?? "GET").uppercased()
             var args: [String: JSONValue] = [
@@ -628,7 +628,7 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
                     args["headers"] = .object(clean)
                 }
             }
-            let reply: V2BridgeReply = try await requests.call("v2.request", args)
+            let reply: V2BridgeReply = try await requests.call("api.request", args)
             var out: [String: Any] = [
                 "status": reply.status,
                 "contentType": reply.contentType ?? "application/octet-stream",

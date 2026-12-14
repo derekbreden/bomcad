@@ -238,7 +238,7 @@ describe("SSE Invalidator, Parser & Bearer Fetch Stream Fallback", () => {
       expect(eventSourceSpy).not.toHaveBeenCalled();
 
       const [reqUrl, reqInit] = fetchSpy.mock.calls[0];
-      expect(String(reqUrl)).toBe("/api/v2/tenants/nordhavn/stream");
+      expect(String(reqUrl)).toBe("/api/tenants/nordhavn/events");
       expect((reqInit?.headers as Record<string, string>).Authorization).toBe(
         "Bearer bct_live_token_99",
       );
@@ -319,7 +319,7 @@ describe("SSE Invalidator, Parser & Bearer Fetch Stream Fallback", () => {
 
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(constructedUrls).toEqual([
-        { url: "/api/v2/tenants/ridgeway/stream", init: { withCredentials: true } },
+        { url: "/api/tenants/ridgeway/events", init: { withCredentials: true } },
       ]);
 
       await act(async () => {

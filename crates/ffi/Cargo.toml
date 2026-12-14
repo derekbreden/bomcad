@@ -17,7 +17,6 @@ axum.workspace = true
 base64.workspace = true
 bomcad-server.workspace = true
 tokio.workspace = true
-tower = { version = "0.5", features = ["util"] }
 chrono.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

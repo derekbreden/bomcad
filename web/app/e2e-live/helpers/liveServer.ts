@@ -3,7 +3,7 @@
  *
  * Spawns a compiled `bomcad` binary (`../../target/debug/bomcad` or `../../target/release/bomcad`,
  * built via `cargo build -p bomcad --offline` per C16) against an isolated temporary workspace
- * directory on a free ephemeral loopback port, waits for `/api/v2/health`, registers & logs in a
+ * directory on a free ephemeral loopback port, waits for `/api/status`, registers & logs in a
  * real authenticated owner session, and provides clean teardown + strict network/UI auditing.
  */
 
@@ -61,7 +61,7 @@ export interface LiveBomcadServer {
   readonly sessionCookieName: string;
   readonly sessionCookieValue: string;
   readonly cookieHeader: string;
-  /** Performs an authenticated JSON request to `/api/v2/*` and unwraps `{ ok: true, data }`. */
+  /** Performs an authenticated JSON request to `/api/*` and unwraps `{ ok: true, data }`. */
   apiFetch<T = Record<string, unknown>>(
     apiPath: string,
     init?: {
@@ -70,7 +70,7 @@ export interface LiveBomcadServer {
       headers?: Record<string, string>;
     },
   ): Promise<T>;
-  /** Provisions a fresh isolated tenant vault via `POST /api/v2/tenants`. */
+  /** Provisions a fresh isolated tenant vault via `POST /api/tenants`. */
   createTenant(input: LiveTenantCreateInput): Promise<{
     slug: string;
     coa_accounts_seeded: number;
@@ -159,7 +159,7 @@ async function waitForHealth(
       );
     }
     try {
-      const res = await fetch(`${url}/api/v2/health`, {
+      const res = await fetch(`${url}/api/status`, {
         headers: { Accept: "application/json" },
       });
       if (res.ok) {
@@ -176,7 +176,7 @@ async function waitForHealth(
   }
 
   throw new Error(
-    `Timed out waiting for ${url}/api/v2/health after ${timeoutMs}ms (last error: ${lastError}).\nLogs:\n${getLogs()}`,
+    `Timed out waiting for ${url}/api/status after ${timeoutMs}ms (last error: ${lastError}).\nLogs:\n${getLogs()}`,
   );
 }
 
@@ -197,7 +197,7 @@ function parseSetCookiePair(setCookieHeader: string | null): { name: string; val
 
 /**
  * Starts a fresh isolated `bomcad serve` instance backed by a temp workspace directory and
- * authenticates an owner session via `/api/v2/auth/register` + `/api/v2/auth/login`.
+ * authenticates an owner session via `/api/auth/register` + `/api/auth/login`.
  */
 export async function startLiveBomcadServer(
   options: LiveServerOptions = {},
@@ -213,7 +213,7 @@ export async function startLiveBomcadServer(
   const workspaceDir = await fsp.mkdtemp(path.join(os.tmpdir(), "bomcad-live-e2e-"));
   const port = await allocateFreePort();
   const url = `http://127.0.0.1:${port}`;
-  const apiBase = `${url}/api/v2`;
+  const apiBase = `${url}/api`;
 
   const logs: string[] = [];
   const child = spawn(
@@ -273,7 +273,7 @@ export async function startLiveBomcadServer(
     const ownerDisplayName = options.ownerDisplayName ?? "Live E2E Owner";
     const ownerPassword = options.ownerPassword ?? "BomcadLiveE2E!2026";
 
-    // Register real human owner account via `/api/v2/auth/register`.
+    // Register real human owner account via `/api/auth/register`.
     const regRes = await fetch(`${apiBase}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -285,10 +285,10 @@ export async function startLiveBomcadServer(
     });
     if (!regRes.ok && regRes.status !== 409) {
       const bodyText = await regRes.text();
-      throw new Error(`POST /api/v2/auth/register failed (${regRes.status}): ${bodyText}`);
+      throw new Error(`POST /api/auth/register failed (${regRes.status}): ${bodyText}`);
     }
 
-    // Sign in via `/api/v2/auth/login` to acquire real HttpOnly session cookie.
+    // Sign in via `/api/auth/login` to acquire real HttpOnly session cookie.
     const loginRes = await fetch(`${apiBase}/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -299,7 +299,7 @@ export async function startLiveBomcadServer(
     });
     if (!loginRes.ok) {
       const bodyText = await loginRes.text();
-      throw new Error(`POST /api/v2/auth/login failed (${loginRes.status}): ${bodyText}`);
+      throw new Error(`POST /api/auth/login failed (${loginRes.status}): ${bodyText}`);
     }
 
     const { name: sessionCookieName, value: sessionCookieValue } = parseSetCookiePair(

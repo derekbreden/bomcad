@@ -40,7 +40,7 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
 
     // Seed 2 plants (P100 Cedar Rapids / P200 Des Moines), vendors, customer, 2 work centers
     // (primary + alternate), 6 items (PD / VB+HB / SOBSL=30 / SOBSL=40 / BSTRF=10 / by-product),
-    // BOM, Routing, late open PO, and open customer SO strictly via real `/api/v2` routes!
+    // BOM, Routing, late open PO, and open customer SO strictly via real `/api` routes!
     for (const [plant_id, name] of [
       ["P100", "Cedar Rapids CNC & Assembly"],
       ["P200", "Des Moines Foundry"],

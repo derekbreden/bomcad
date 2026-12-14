@@ -77,21 +77,20 @@ describe("Binary-safe Base64 & content-type detection", () => {
 });
 
 describe("URL path normalization & header sanitization", () => {
-  it("intercepts /api/v2/* paths and blocks traversal or external origins", () => {
-    assert.equal(normalizeApiPath("/api/v2/tenants"), "/api/v2/tenants");
+  it("intercepts /api/* paths and blocks traversal or external origins", () => {
+    assert.equal(normalizeApiPath("/api/tenants"), "/api/tenants");
     assert.equal(
-      normalizeApiPath("/api/v2/tenants/acme/exports/accountant/download?year=2026"),
-      "/api/v2/tenants/acme/exports/accountant/download?year=2026",
+      normalizeApiPath("/api/tenants/acme/exports/accountant/download?year=2026"),
+      "/api/tenants/acme/exports/accountant/download?year=2026",
     );
-    assert.equal(normalizeApiPath("/api/overview"), null);
-    assert.equal(normalizeApiPath("/api/overview", { allowLegacyApi: true }), "/api/overview");
-    assert.equal(normalizeApiPath("https://evil.example/api/v2/tenants"), null);
+    assert.equal(normalizeApiPath("/static/logo.svg"), null);
+    assert.equal(normalizeApiPath("https://evil.example/api/tenants"), null);
 
-    assert.throws(() => normalizeApiPath("/api/v2/tenants/../secret"));
-    assert.throws(() => normalizeApiPath("/api/v2/tenants/%2e%2e/secret"));
-    assert.throws(() => normalizeApiPath("/api/v2/tenants\\secret"));
-    assert.throws(() => normalizeApiPath("/api/v2/tenants#fragment"));
-    assert.throws(() => normalizeApiPath("/api/v2/tenants\nX-Injected: 1"));
+    assert.throws(() => normalizeApiPath("/api/tenants/../secret"));
+    assert.throws(() => normalizeApiPath("/api/tenants/%2e%2e/secret"));
+    assert.throws(() => normalizeApiPath("/api/tenants\\secret"));
+    assert.throws(() => normalizeApiPath("/api/tenants#fragment"));
+    assert.throws(() => normalizeApiPath("/api/tenants\nX-Injected: 1"));
   });
 
   it("strips client-forged privilege headers and preserves safe transport headers", () => {
@@ -113,7 +112,7 @@ describe("URL path normalization & header sanitization", () => {
   });
 });
 
-describe("createE2eeFetch (/api/v2/* over E2EE tunnel)", () => {
+describe("createE2eeFetch (/api/* over E2EE tunnel)", () => {
   it("tunnels binary PDFs, CPA .zip exports, and receipts with zero UTF-8 corruption", async () => {
     const calls = [];
     const tunnel = {
@@ -151,7 +150,7 @@ describe("createE2eeFetch (/api/v2/* over E2EE tunnel)", () => {
     });
 
     // 1. CPA .zip binary download
-    const zipRes = await e2eeFetch("/api/v2/tenants/acme/exports/accountant/download?year=2026");
+    const zipRes = await e2eeFetch("/api/tenants/acme/exports/accountant/download?year=2026");
     assert.equal(zipRes.status, 200);
     assert.equal(zipRes.headers.get("content-type"), "application/zip");
     assert.equal(zipRes.headers.get("content-disposition"), 'attachment; filename="acme-cpa-2026.zip"');
@@ -159,7 +158,7 @@ describe("createE2eeFetch (/api/v2/* over E2EE tunnel)", () => {
     assert.deepEqual(zipBytes, SAMPLE_ZIP_BYTES);
 
     // 2. PDF binary generation/download
-    const pdfRes = await e2eeFetch("/api/v2/tenants/acme/docs/quote", {
+    const pdfRes = await e2eeFetch("/api/tenants/acme/docs/quote", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Bomcad-Role": "admin" },
       body: JSON.stringify({ quote_id: "Q-100" }),
@@ -173,7 +172,7 @@ describe("createE2eeFetch (/api/v2/* over E2EE tunnel)", () => {
 
     // 3. Binary receipt upload (Blob -> body_base64)
     const receiptBlob = new Blob([SAMPLE_RECEIPT_JPEG], { type: "image/jpeg" });
-    const uploadRes = await e2eeFetch("/api/v2/tenants/acme/books/receipts/upload", {
+    const uploadRes = await e2eeFetch("/api/tenants/acme/books/receipts/upload", {
       method: "POST",
       body: receiptBlob,
     });
@@ -213,21 +212,21 @@ describe("createE2eeFetch (/api/v2/* over E2EE tunnel)", () => {
     const e2eeFetch = createE2eeFetch({ tunnel, isActive: () => active });
 
     // 204 No Content must not throw on Response construction
-    const delRes = await e2eeFetch("/api/v2/tenants/acme/auth/tokens/tok-1", { method: "DELETE" });
+    const delRes = await e2eeFetch("/api/tenants/acme/tokens/tok-1", { method: "DELETE" });
     assert.equal(delRes.status, 204);
 
     // AbortSignal cancels cleanly
     const ac = new AbortController();
-    const slowPromise = e2eeFetch("/api/v2/tenants/acme/slow", { signal: ac.signal });
+    const slowPromise = e2eeFetch("/api/tenants/acme/slow", { signal: ac.signal });
     ac.abort();
     await assert.rejects(slowPromise, (err) => err?.name === "AbortError");
 
     // Disconnected tunnel fails closed with 503
     active = false;
-    const closedRes = await e2eeFetch("/api/v2/tenants");
+    const closedRes = await e2eeFetch("/api/tenants");
     assert.equal(closedRes.status, 503);
 
-    // installE2eeFetch intercepts /api/v2/* and restores previous fetch cleanly
+    // installE2eeFetch intercepts /api/* and restores previous fetch cleanly
     const fallbackCalls = [];
     const fakeGlobal = {
       fetch: async (url) => {
@@ -237,13 +236,13 @@ describe("createE2eeFetch (/api/v2/* over E2EE tunnel)", () => {
     };
     active = true;
     const uninstall = installE2eeFetch(fakeGlobal, { tunnel, isActive: () => active });
-    const v2Res = await fakeGlobal.fetch("/api/v2/tenants/acme/master/parts");
-    assert.equal(v2Res.status, 204);
+    const apiRes = await fakeGlobal.fetch("/api/tenants/acme/master/parts");
+    assert.equal(apiRes.status, 204);
     const otherRes = await fakeGlobal.fetch("/static/logo.svg");
     assert.deepEqual(await otherRes.json(), { fallback: true });
     assert.deepEqual(fallbackCalls, ["/static/logo.svg"]);
     uninstall();
-    await fakeGlobal.fetch("/api/v2/tenants");
+    await fakeGlobal.fetch("/api/tenants");
     assert.equal(fallbackCalls.length, 2);
   });
 
@@ -277,7 +276,7 @@ describe("createE2eeFetch (/api/v2/* over E2EE tunnel)", () => {
     };
 
     const portFetch = createPortE2eeFetch(channel.port2);
-    const res = await portFetch("/api/v2/tenants/acme/docs/fai", {
+    const res = await portFetch("/api/tenants/acme/docs/fai", {
       method: "POST",
       body: JSON.stringify({ part_id: "PM-0001" }),
     });

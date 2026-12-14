@@ -567,7 +567,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
       requests.some(
         (r) =>
           r.method === "GET" &&
-          r.path === "/api/v2/tenants/nordhavn-hana/hana/lineage/material/NH-PUMP-900",
+          r.path === "/api/tenants/nordhavn-hana/hana/lineage/material/NH-PUMP-900",
       ),
     ).toBe(true);
   });
@@ -754,7 +754,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
         mime_type: "model/step",
         size_bytes: 8192,
         sha256: "1234567890abcdef1234567890abcdef",
-        url: "/api/v2/tenants/ridgeway-cnc/files/FILE-LOCKED-1",
+        url: "/api/tenants/ridgeway-cnc/files/FILE-LOCKED-1",
         linked_entity_kind: "item",
         linked_entity_id: "PRT-SHF-1",
         pdm_state: "in_work",

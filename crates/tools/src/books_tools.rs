@@ -250,12 +250,11 @@ fn find_books_vault_under_tenant(
     let db_path = tenant_dir.join(TENANT_DB_FILENAME);
     if db_path.is_file()
         && let Ok(db) = TenantDb::open(&db_path)
+        && let Some(co) = infer_primary_company_from_db(&db)
     {
-        if let Some(co) = infer_primary_company_from_db(&db) {
-            let candidate = vaults_root.join(sanitize_company_dir_name(co.as_str()));
-            if is_standalone_books_vault(&candidate) {
-                return Ok(Some(candidate));
-            }
+        let candidate = vaults_root.join(sanitize_company_dir_name(co.as_str()));
+        if is_standalone_books_vault(&candidate) {
+            return Ok(Some(candidate));
         }
     }
 

@@ -1,16 +1,20 @@
 //! Built-in configurable product family registry and JSON selection parsers.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::str::FromStr;
 
-use bomcad_erp_core::{Currency, ErpError, ErpResult};
+use bomcad_erp_core::{Currency, ErpError, ErpResult, Money};
+use bomcad_ops::Routing;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    Characteristic, CharacteristicDef, CharacteristicValue, ConfigurationInput, ConstraintRule,
-    ParametricGeometryBuilder, ProductModel, soda_dispenser_family, soda_dispenser_model,
-    volttrack_family, volttrack_model,
+    Characteristic, CharacteristicDef, CharacteristicValue, ConfigurationInput, ConfiguratorError,
+    ConfiguredQuoteEngine, ConstraintRule, ConstraintViolation, ExplodedBom, FitCheckResult,
+    GeometryViolation, ParametricGeometryBuilder, ProductModel, QuotePricing, QuoteStatus,
+    SolvedConfiguration, soda_dispenser_family, soda_dispenser_model, volttrack_family,
+    volttrack_model,
 };
 
 /// Parses a JSON number or numeric string into a [`Decimal`].
@@ -239,4 +243,188 @@ pub fn parse_configuration_selections(
         input.set(key.clone(), parsed);
     }
     Ok(input)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpqConfigureResponse {
+    pub status: String,
+    pub family_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solid_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triangle_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<SolvedConfiguration>,
+    pub fit_results: Vec<FitCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom: Option<ExplodedBom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Routing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<QuotePricing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_cost: Option<Money>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selling_price: Option<Money>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub margin_pct: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_days: Option<u32>,
+    pub violations: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometry_violations: Vec<GeometryViolation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraint_violations: Vec<ConstraintViolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Runs constraint solving, Super-BOM and Super-Routing explosion, parametric 3D mesh generation,
+/// and clearance verification. Writes `.mesh` to `mesh_cache_dir` or `explicit_mesh_out`.
+pub fn run_cpq_configure(
+    family_id: &str,
+    selections: &BTreeMap<String, serde_json::Value>,
+    mesh_cache_dir: Option<&Path>,
+    explicit_mesh_out: Option<&Path>,
+) -> ErpResult<CpqConfigureResponse> {
+    let (model, builder) = resolve_family(family_id)?;
+    let input = parse_configuration_selections(&model, selections)?;
+    let engine = ConfiguredQuoteEngine::new();
+
+    match engine.configure_and_verify(&model, builder.as_ref(), &input) {
+        Ok(quote) => {
+            let status_str = match quote.status {
+                QuoteStatus::Verified => "verified",
+                QuoteStatus::BlockedByGeometry => "blocked_by_geometry",
+            };
+
+            let (mesh_url, mesh_path) = if let Some(out_path) = explicit_mesh_out {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                quote
+                    .write_mesh_file(out_path)
+                    .map_err(|e| ErpError::Storage(e.to_string()))?;
+                let fname = out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("configured.mesh");
+                (
+                    Some(format!("/cad/{fname}")),
+                    Some(out_path.display().to_string()),
+                )
+            } else if let Some(cache_dir) = mesh_cache_dir {
+                std::fs::create_dir_all(cache_dir)?;
+                let slug = model.family_code.to_ascii_lowercase().replace('-', "_");
+                let fname = format!("cpq-{slug}-{}.mesh", quote.quote_id);
+                let out_path = cache_dir.join(&fname);
+                quote
+                    .write_mesh_file(&out_path)
+                    .map_err(|e| ErpError::Storage(e.to_string()))?;
+                (
+                    Some(format!("/cad/{fname}")),
+                    Some(out_path.display().to_string()),
+                )
+            } else {
+                (None, None)
+            };
+
+            let violations_json: Vec<serde_json::Value> = quote
+                .violations
+                .iter()
+                .filter_map(|v| serde_json::to_value(v).ok())
+                .collect();
+
+            Ok(CpqConfigureResponse {
+                status: status_str.to_string(),
+                family_id: quote.family_code,
+                quote_id: Some(quote.quote_id.to_string()),
+                mesh_url,
+                mesh_path,
+                solid_count: Some(quote.scene.solids.len()),
+                triangle_count: Some(quote.scene.triangle_count()),
+                configuration: Some(quote.configuration),
+                fit_results: quote.fit_results,
+                bom: Some(quote.manufacturing.bom),
+                routing: Some(quote.manufacturing.routing),
+                unit_cost: Some(quote.manufacturing.pricing.total_cost),
+                selling_price: Some(quote.manufacturing.pricing.list_price),
+                margin_pct: Some(quote.manufacturing.pricing.margin_percent),
+                pricing: Some(quote.manufacturing.pricing),
+                lead_days: Some(quote.manufacturing.total_lead_days),
+                violations: violations_json,
+                geometry_violations: quote.violations,
+                constraint_violations: Vec::new(),
+                error: None,
+            })
+        }
+        Err(ConfiguratorError::ConstraintConflict(conflicts)) => {
+            let violations_json: Vec<serde_json::Value> = conflicts
+                .iter()
+                .filter_map(|c| serde_json::to_value(c).ok())
+                .collect();
+            Ok(CpqConfigureResponse {
+                status: "invalid_constraints".to_string(),
+                family_id: model.family_code,
+                quote_id: None,
+                mesh_url: None,
+                mesh_path: None,
+                solid_count: None,
+                triangle_count: None,
+                configuration: None,
+                fit_results: Vec::new(),
+                bom: None,
+                routing: None,
+                pricing: None,
+                unit_cost: None,
+                selling_price: None,
+                margin_pct: None,
+                lead_days: None,
+                violations: violations_json,
+                geometry_violations: Vec::new(),
+                constraint_violations: conflicts,
+                error: Some("Declarative configuration rules rejected this combination.".into()),
+            })
+        }
+        Err(
+            err @ (ConfiguratorError::DomainViolation { .. }
+            | ConfiguratorError::IncompleteConfiguration(_)
+            | ConfiguratorError::UnknownCharacteristic(_, _)),
+        ) => {
+            let msg = err.to_string();
+            Ok(CpqConfigureResponse {
+                status: "invalid_constraints".to_string(),
+                family_id: model.family_code,
+                quote_id: None,
+                mesh_url: None,
+                mesh_path: None,
+                solid_count: None,
+                triangle_count: None,
+                configuration: None,
+                fit_results: Vec::new(),
+                bom: None,
+                routing: None,
+                pricing: None,
+                unit_cost: None,
+                selling_price: None,
+                margin_pct: None,
+                lead_days: None,
+                violations: vec![serde_json::json!({ "rule_id": "DOMAIN", "explanation": msg })],
+                geometry_violations: Vec::new(),
+                constraint_violations: Vec::new(),
+                error: Some(msg),
+            })
+        }
+        Err(other) => Err(ErpError::Validation(other.to_string())),
+    }
 }

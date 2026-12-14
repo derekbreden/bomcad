@@ -1,23 +1,19 @@
-//! Live CQRS-Backed SAP S/4HANA OData v4 Provider & Router (`live_odata_router`).
+//! Live CQRS-Backed SAP S/4HANA OData v4 Provider & Dispatcher ([`dispatch_live_odata`]).
 //!
-//! Eliminates static boot-time split-brain between REST `/api/*`, `MasterStore`, `TenantDb`
-//! CQRS projections, `MD04`, and OData v4:
-//! - Every `GET` reads live from [`TenantDb`] (CQRS `events` / `proj_documents` + `MasterStore`).
-//! - `POST A_SalesOrder` atomically persists both `so.created` (into `TenantDb` so `/api/sales/orders`,
-//!   `SalesOrder::replay_from_store`, and `MD04` see it immediately) AND `SalesOrderRecord` (into
-//!   `MasterStore` so `/api/v2/master/sales_order` sees it immediately).
-//! - Reuses 100% of the recursive-descent `$metadata`, `$filter`, `$orderby`, `$top`, `$skip`,
+//! Keeps REST `/api/*`, `MasterStore`, `TenantDb` CQRS projections, `MD04`, and OData v4 on
+//! one backing store:
+//! - Every `GET` reads live from [`TenantDb`] (`events` / `proj_documents` + `MasterStore`).
+//! - `POST A_SalesOrder` atomically persists both `so.created` and `SalesOrderRecord`.
+//! - Reuses the recursive-descent `$metadata`, `$filter`, `$orderby`, `$top`, `$skip`,
 //!   `$select`, `$count`, and `$expand` engine from [`crate::odata`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::Json;
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -44,7 +40,7 @@ use crate::odata::{
     validate_create_sales_order_request,
 };
 
-/// Live backing data provider for [`live_odata_router`] across all 5 SAP S/4HANA OData v4 services.
+/// Live backing data provider for [`dispatch_live_odata`] across all 5 SAP S/4HANA OData v4 services.
 pub trait LiveODataProvider: Send + Sync {
     fn list_products(&self) -> WireResult<Vec<ProductEntity>>;
     fn list_boms(&self) -> WireResult<Vec<MaterialBomEntity>>;
@@ -525,58 +521,6 @@ impl LiveODataProvider for TenantDbODataProvider {
     }
 }
 
-// ============================================================================
-// Live Mountable Axum Router
-// ============================================================================
-
-/// Builds a live, mountable Axum [`Router`] exposing all 5 SAP S/4HANA OData v4 services + `$metadata`
-/// backed dynamically by any [`LiveODataProvider`] (e.g. [`TenantDbODataProvider`]).
-pub fn live_odata_router(provider: Arc<dyn LiveODataProvider>) -> Router {
-    Router::new()
-        .route("/sap/opu/odata4/bomcad/$metadata", get(handle_metadata))
-        .route(
-            "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product",
-            get(live_list_products),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/{segment}",
-            get(live_get_product_by_key),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_BILL_OF_MATERIAL_SRV/MaterialBOM",
-            get(live_list_boms),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_BILL_OF_MATERIAL_SRV/{segment}",
-            get(live_get_bom_by_key),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder",
-            get(live_list_sales_orders).post(live_create_sales_order),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/{segment}",
-            get(live_get_sales_order_by_key),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_PURCHASEORDER_PROCESS_SRV/PurchaseOrder",
-            get(live_list_purchase_orders),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_PURCHASEORDER_PROCESS_SRV/{segment}",
-            get(live_get_purchase_order_by_key),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader",
-            get(live_list_material_docs),
-        )
-        .route(
-            "/sap/opu/odata4/bomcad/API_MATERIAL_DOCUMENT_SRV/{segment}",
-            get(live_get_material_doc_by_key),
-        )
-        .with_state(provider)
-}
-
 /// Dispatches a live OData v4 request directly against `provider` without constructing an inner
 /// Axum router. Accepts both full `/sap/opu/odata4/bomcad/...` paths and short service-relative
 /// paths such as `API_SALES_ORDER_SRV/A_SalesOrder` or `$metadata`.
@@ -803,268 +747,6 @@ fn provider_error_response(err: WireError) -> Response {
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     odata_error(status, err.to_string())
-}
-
-async fn live_list_products(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    uri: Uri,
-) -> Response {
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_products() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    collection_response("A_Product", &items, &query, &["to_Plant"])
-}
-
-async fn live_get_product_by_key(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    AxumPath(segment): AxumPath<String>,
-    uri: Uri,
-) -> Response {
-    let Some(key) = parse_entity_key(&segment, "A_Product") else {
-        return odata_error(
-            StatusCode::NOT_FOUND,
-            format!("unknown OData resource segment '{segment}'"),
-        );
-    };
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_products() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    match items.iter().find(|p| p.product == key) {
-        Some(entity) => single_entity_response("A_Product", entity, &query, &["to_Plant"]),
-        None => odata_error(
-            StatusCode::NOT_FOUND,
-            format!("A_Product('{key}') not found"),
-        ),
-    }
-}
-
-async fn live_list_boms(State(provider): State<Arc<dyn LiveODataProvider>>, uri: Uri) -> Response {
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_boms() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    collection_response("MaterialBOM", &items, &query, &["to_BillOfMaterialItem"])
-}
-
-async fn live_get_bom_by_key(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    AxumPath(segment): AxumPath<String>,
-    uri: Uri,
-) -> Response {
-    let Some(key) = parse_entity_key(&segment, "MaterialBOM") else {
-        return odata_error(
-            StatusCode::NOT_FOUND,
-            format!("unknown OData resource segment '{segment}'"),
-        );
-    };
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_boms() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    match items.iter().find(|b| b.bill_of_material == key) {
-        Some(entity) => {
-            single_entity_response("MaterialBOM", entity, &query, &["to_BillOfMaterialItem"])
-        }
-        None => odata_error(
-            StatusCode::NOT_FOUND,
-            format!("MaterialBOM('{key}') not found"),
-        ),
-    }
-}
-
-async fn live_list_sales_orders(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    uri: Uri,
-) -> Response {
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_sales_orders() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    collection_response("A_SalesOrder", &items, &query, &["to_Item"])
-}
-
-async fn live_get_sales_order_by_key(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    AxumPath(segment): AxumPath<String>,
-    uri: Uri,
-) -> Response {
-    let Some(key) = parse_entity_key(&segment, "A_SalesOrder") else {
-        return odata_error(
-            StatusCode::NOT_FOUND,
-            format!("unknown OData resource segment '{segment}'"),
-        );
-    };
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_sales_orders() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    match items.iter().find(|o| o.sales_order == key) {
-        Some(entity) => single_entity_response("A_SalesOrder", entity, &query, &["to_Item"]),
-        None => odata_error(
-            StatusCode::NOT_FOUND,
-            format!("A_SalesOrder('{key}') not found"),
-        ),
-    }
-}
-
-async fn live_create_sales_order(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    Json(req): Json<CreateSalesOrderRequest>,
-) -> Response {
-    let created = match provider.create_sales_order(req) {
-        Ok(c) => c,
-        Err(e) => return provider_error_response(e),
-    };
-    let mut body = match serde_json::to_value(&created) {
-        Ok(Value::Object(m)) => m,
-        _ => return odata_error(StatusCode::INTERNAL_SERVER_ERROR, "serialization error".into()),
-    };
-    body.insert(
-        "@odata.context".to_string(),
-        Value::String(format!("{ODATA_BASE_PATH}/$metadata#A_SalesOrder/$entity")),
-    );
-
-    let location = format!(
-        "{ODATA_BASE_PATH}/API_SALES_ORDER_SRV/A_SalesOrder('{}')",
-        encode_odata_key_literal(&created.sales_order)
-    );
-    let mut headers = odata_json_headers();
-    if let Ok(loc_val) = HeaderValue::from_str(&location) {
-        headers.insert(header::LOCATION, loc_val);
-    }
-    (StatusCode::CREATED, headers, Json(Value::Object(body))).into_response()
-}
-
-async fn live_list_purchase_orders(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    uri: Uri,
-) -> Response {
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_purchase_orders() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    collection_response(
-        "PurchaseOrder",
-        &items,
-        &query,
-        &["to_PurchaseOrderItem"],
-    )
-}
-
-async fn live_get_purchase_order_by_key(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    AxumPath(segment): AxumPath<String>,
-    uri: Uri,
-) -> Response {
-    let Some(key) = parse_entity_key(&segment, "PurchaseOrder") else {
-        return odata_error(
-            StatusCode::NOT_FOUND,
-            format!("unknown OData resource segment '{segment}'"),
-        );
-    };
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_purchase_orders() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    match items.iter().find(|p| p.purchase_order == key) {
-        Some(entity) => single_entity_response(
-            "PurchaseOrder",
-            entity,
-            &query,
-            &["to_PurchaseOrderItem"],
-        ),
-        None => odata_error(
-            StatusCode::NOT_FOUND,
-            format!("PurchaseOrder('{key}') not found"),
-        ),
-    }
-}
-
-async fn live_list_material_docs(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    uri: Uri,
-) -> Response {
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_material_documents() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    collection_response(
-        "A_MaterialDocumentHeader",
-        &items,
-        &query,
-        &["to_MaterialDocumentItem"],
-    )
-}
-
-async fn live_get_material_doc_by_key(
-    State(provider): State<Arc<dyn LiveODataProvider>>,
-    AxumPath(segment): AxumPath<String>,
-    uri: Uri,
-) -> Response {
-    let Some(key) = parse_entity_key(&segment, "A_MaterialDocumentHeader") else {
-        return odata_error(
-            StatusCode::NOT_FOUND,
-            format!("unknown OData resource segment '{segment}'"),
-        );
-    };
-    let query = match ODataQuery::parse(uri.query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    let items = match provider.list_material_documents() {
-        Ok(v) => v,
-        Err(e) => return provider_error_response(e),
-    };
-    match items.iter().find(|d| d.material_document == key) {
-        Some(entity) => single_entity_response(
-            "A_MaterialDocumentHeader",
-            entity,
-            &query,
-            &["to_MaterialDocumentItem"],
-        ),
-        None => odata_error(
-            StatusCode::NOT_FOUND,
-            format!("A_MaterialDocumentHeader('{key}') not found"),
-        ),
-    }
 }
 
 // ============================================================================
@@ -1481,7 +1163,8 @@ fn stock_event_to_material_doc(ev: &EventEnvelope) -> Option<MaterialDocumentHea
                 manufacturing_order: order_id.clone(),
             });
         }
-    } else if let Some(part_id) = json_str(p, &["part_id"]) {
+    } else {
+        let part_id = json_str(p, &["part_id"])?;
         let qty = json_decimal(p, &["base_qty", "qty_delta", "qty", "quantity"])
             .unwrap_or(Decimal::ZERO);
         let value = json_decimal(p, &["total_value", "value_delta", "value"])
@@ -1505,8 +1188,6 @@ fn stock_event_to_material_doc(ev: &EventEnvelope) -> Option<MaterialDocumentHea
             purchase_order: po_ref,
             manufacturing_order: order_id,
         });
-    } else {
-        return None;
     }
 
     let header_plant = items
@@ -1646,39 +1327,37 @@ fn json_decimal(val: &Value, keys: &[&str]) -> Option<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{Body, to_bytes};
-    use axum::http::Request;
+    use axum::body::to_bytes;
     use bomcad_erp_core::{Actor, Currency, Role, VendorId};
     use bomcad_master::{BomLineRecord, PlantMrpSettings};
     use bomcad_procure::PoLine;
     use serde_json::json;
-    use tower::ServiceExt;
 
-    async fn get_json(router: &Router, uri: &str) -> (StatusCode, Value) {
-        let resp = router
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+    async fn dispatch_uri(
+        provider: &dyn LiveODataProvider,
+        method: Method,
+        uri: &str,
+        body: &[u8],
+    ) -> Response {
+        let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+        dispatch_live_odata(provider, &method, path, query, body).await
+    }
+
+    async fn get_json(provider: &Arc<TenantDbODataProvider>, uri: &str) -> (StatusCode, Value) {
+        let resp = dispatch_uri(provider.as_ref(), Method::GET, uri, &[]).await;
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, val)
     }
 
-    async fn post_json(router: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
-        let resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+    async fn post_json(
+        provider: &Arc<TenantDbODataProvider>,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let raw = body.to_string();
+        let resp = dispatch_uri(provider.as_ref(), Method::POST, uri, raw.as_bytes()).await;
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -1694,19 +1373,10 @@ mod tests {
                 .with_company("US01")
                 .with_default_plant("US-01"),
         );
-        let router = live_odata_router(provider);
+        let router = provider;
 
         // 1. Metadata works identically
-        let meta_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/sap/opu/odata4/bomcad/$metadata")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let meta_resp = dispatch_uri(router.as_ref(), Method::GET, "/sap/opu/odata4/bomcad/$metadata", &[]).await;
         assert_eq!(meta_resp.status(), StatusCode::OK);
         assert_eq!(
             meta_resp.headers().get("OData-Version").unwrap(),

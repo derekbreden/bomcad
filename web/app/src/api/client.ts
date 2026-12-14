@@ -1,11 +1,11 @@
 /**
- * Bomcad v2 Typed HTTP Client (`/api/v2/*`)
+ * Bomcad Typed HTTP Client (`/api/*`)
  *
  * - Consumes generated OpenAPI types from `src/api/generated/schema.d.ts`.
  * - Unwraps `{ ok: true, data }` and raises structured `BomcadApiError` for `{ ok: false, error }`.
- * - Supports HttpOnly session cookies (`credentials: "include"`), Bearer tokens, Tauri v2
+ * - Supports HttpOnly session cookies (`credentials: "include"`), Bearer tokens, Tauri
  *   `get_local_server_info` + `bomcad://deep-link` event listeners, and automatic local
- *   loopback-exchange (`/api/v2/auth/loopback-exchange`).
+ *   loopback-exchange (`/api/auth/loopback-exchange`).
  * - Handles binary PDF / ZIP / ACH downloads and binary ArrayBuffer->base64 uploads cleanly.
  */
 
@@ -280,8 +280,8 @@ const TOKEN_STORAGE_KEY = "bomcad.auth.token";
 
 export interface TauriLocalServerInfo {
   origin?: string;
-  apiV2Base?: string;
-  api_v2_base?: string;
+  apiBase?: string;
+  api_base?: string;
   port?: number;
   workspaceDir?: string;
   activeProjectDir?: string | null;
@@ -401,9 +401,9 @@ export async function bootstrapTauriDesktop(): Promise<{
     const info = await tauriInvoke<TauriLocalServerInfo>("get_local_server_info");
     if (info) {
       const candidateBase =
-        info.apiV2Base?.trim() ||
-        info.api_v2_base?.trim() ||
-        (info.origin ? `${info.origin.replace(/\/+$/, "")}/api/v2` : undefined);
+        info.apiBase?.trim() ||
+        info.api_base?.trim() ||
+        (info.origin ? `${info.origin.replace(/\/+$/, "")}/api` : undefined);
       if (candidateBase) {
         apiBase = candidateBase.replace(/\/+$/, "");
         window.__BOMCAD_API_BASE__ = apiBase;
@@ -441,7 +441,7 @@ export function getApiBaseUrl(): string {
   const envBase = (import.meta as unknown as { env?: Record<string, string | undefined> }).env
     ?.VITE_BOMCAD_API_BASE;
   if (envBase) return envBase.replace(/\/+$/, "");
-  return "/api/v2";
+  return "/api";
 }
 
 export function getStoredBearerToken(): string | null {
@@ -631,7 +631,7 @@ export async function apiDownloadBinary(
  * Discovers any desktop/local loopback token from Tauri v2 (`get_local_server_info`),
  * `window.__BOMCAD_LOOPBACK_TOKEN__`, query string (`?loopback_token=...`), or URL fragment
  * (`#loopback_token=...`), exchanges it for an HttpOnly session cookie via
- * `/api/v2/auth/loopback-exchange`, and scrubs the token from the browser URL bar.
+ * `/api/auth/loopback-exchange`, and scrubs the token from the browser URL bar.
  */
 export async function attemptLoopbackExchange(): Promise<{
   exchanged: boolean;
@@ -833,7 +833,7 @@ export interface HealthResponse {
 export const bomcadApi = {
   // Health & Auth
   health: async (): Promise<HealthResponse> => {
-    const res = await apiRequest<unknown>("/health");
+    const res = await apiRequest<unknown>("/status");
     if (
       !res ||
       typeof res !== "object" ||
@@ -888,11 +888,9 @@ export const bomcadApi = {
     let targetUrl: string;
     if (/^https?:\/\//i.test(pathOrUrl)) {
       targetUrl = pathOrUrl;
-    } else if (pathOrUrl.startsWith("/api/v2/")) {
-      const rest = pathOrUrl.slice("/api/v2".length);
-      targetUrl = new URL(`${base}${rest}`, originFallback).toString();
     } else if (pathOrUrl.startsWith("/api/")) {
-      targetUrl = new URL(pathOrUrl, originFallback).toString();
+      const rest = pathOrUrl.slice("/api".length);
+      targetUrl = new URL(`${base}${rest}`, originFallback).toString();
     } else if (pathOrUrl.startsWith("/")) {
       targetUrl = new URL(`${base}${pathOrUrl}`, originFallback).toString();
     } else {
@@ -2551,7 +2549,7 @@ export const bomcadApi = {
       { method: "POST", body: payload },
     ),
 
-  // Production HANA SQL Full-Copy Sandbox (`/api/v2/tenants/{tenant}/hana/*`)
+  // Production HANA SQL Full-Copy Sandbox (`/api/tenants/{tenant}/hana/*`)
   hanaImport: (tenant: string, payload: HanaImportRequest) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/hana/import`, {
       method: "POST",

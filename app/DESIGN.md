@@ -69,8 +69,8 @@ changes`), **Production** (`Planning`, `Inventory`, `Shop floor`, `Warehouse`), 
 
 All twelve destinations render inside the thin native `WebAppHostView` mounting the unified
 `web/app/dist` bundle over the in-process `bomcad-operations://` and `bomcad-app://` WebKit
-schemes — forwarding `/api/v2/*` requests (including base64 PDFs and `.zip` exports) directly to
-`bomcad_server::v2::v2_nested_router` via `crates/ffi/src/v2_bridge.rs` with zero open TCP ports.
+schemes — forwarding `/api/*` requests (including base64 PDFs and `.zip` exports) directly to
+`bomcad_server::InProcessServer` via `crates/ffi/src/api_bridge.rs` with zero open TCP ports.
 Appearance (`light`/`dark`), density (`comfortable`/`dense`), PDF previews, file saves, and
 `bomcad://` deep links back to native Metal 3D stay integrated with the Mac window.
 
@@ -79,7 +79,7 @@ Appearance (`light`/`dark`), density (`comfortable`/`dense`), PDF previews, file
 Books opens in a dedicated window scoped to a private per-company folder (**Company** menu to open,
 switch recent companies, or create a new company). Its five sidebar destinations are **Review**,
 **Money out**, **Money in**, **Banking**, and **Builds & close**, rendered by the same unified
-`web/app` host over the in-process `/api/v2/*` bridge. Parts referenced in builds link directly
+`web/app` host over the in-process `/api/*` bridge. Parts referenced in builds link directly
 back to the corresponding Engineering project in native 3D.
 
 ## The stage
@@ -213,7 +213,7 @@ the connection closes.
 app/
   project.yml            XcodeGen: the app target and the Quick Look extensions
   Bomcad/                windows, tabs, menus, links, settings, welcome
-  Operations/            staged unified web/app WebKit host and /api/v2 bridge for Operations & Books
+  Operations/            staged unified web/app WebKit host and /api bridge for Operations & Books
   Packages/BomcadKit/    one Swift package, one target per area
     CBomcad Engine Design Stage StepImport Catalog Part3D PartPrint PartFit Details Places Books Agents Remote
 ```

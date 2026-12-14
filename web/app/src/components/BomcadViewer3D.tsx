@@ -2,10 +2,10 @@
  * React wrapper for `<bomcad-viewer>` (`/viewer/bomcad-viewer.js`).
  *
  * - Local `.mesh`, `.glb`, `.stl` files load immediately in-browser via `el.loadBytes(bytes, { name })`.
- * - Authenticated `/api/v2/...` model URLs fetch converted `.mesh` bytes via `bomcadApi.fetchBinary(...)`
+ * - Authenticated `/api/...` model URLs fetch converted `.mesh` bytes via `bomcadApi.fetchBinary(...)`
  *   (sending HttpOnly cookies + Bearer Authorization) and feed `el.loadBytes(...)` directly so Tauri
  *   WebViews and Bearer-token sessions never hit 401 inside `<bomcad-viewer>`.
- * - Public non-`/api/v2/` URLs still pass through the `src` attribute directly.
+ * - Public non-`/api/` URLs still pass through the `src` attribute directly.
  * - Safely detects WebGL2 & browser runtime so Vitest / jsdom / headless software environments render
  *   a clean non-crashing fallback.
  */
@@ -92,11 +92,11 @@ export interface BomcadViewerElement extends HTMLElement {
 }
 
 export interface BomcadViewer3DProps {
-  /** Direct model URL (e.g. `/api/v2/tenants/{tenant}/cad/models/{fileId}`). */
+  /** Direct model URL (e.g. `/api/tenants/{tenant}/cad/models/{fileId}`). */
   src?: string;
   /** Convenience tenant slug used with `fileId` when `src` is not passed directly. */
   tenant?: string;
-  /** Convenience uploaded file id resolved to `/api/v2/tenants/{tenant}/cad/models/{fileId}`. */
+  /** Convenience uploaded file id resolved to `/api/tenants/{tenant}/cad/models/{fileId}`. */
   fileId?: string;
   /** Local binary bytes for immediate `.mesh` / `.glb` / `.stl` preview via `loadBytes`. */
   bytes?: Uint8Array | ArrayBuffer | null;
@@ -155,16 +155,16 @@ function isAuthenticatedApiUrl(url?: string): boolean {
   if (!url) return false;
   const trimmed = url.trim();
   if (!trimmed) return false;
-  if (trimmed.startsWith("/api/v2/")) return true;
+  if (trimmed.startsWith("/api/")) return true;
   try {
     const origin =
       typeof window !== "undefined" && window.location.origin && window.location.origin !== "null"
         ? window.location.origin
         : "http://localhost";
     const parsed = new URL(trimmed, origin);
-    return parsed.pathname.startsWith("/api/v2/");
+    return parsed.pathname.startsWith("/api/");
   } catch {
-    return trimmed.includes("/api/v2/");
+    return trimmed.includes("/api/");
   }
 }
 
@@ -515,7 +515,7 @@ export function BomcadViewer3D({
     };
   }, [bytes, fileName, scriptReady, useLocalBytes, webglReady]);
 
-  // Authenticated binary fetch for `/api/v2/...` CAD model endpoints so Bearer & Tauri sessions work cleanly.
+  // Authenticated binary fetch for `/api/...` CAD model endpoints so Bearer & Tauri sessions work cleanly.
   useEffect(() => {
     const el = viewerRef.current;
     if (!el || !webglReady || !scriptReady || !useAuthenticatedFetch || !resolvedSrc) {

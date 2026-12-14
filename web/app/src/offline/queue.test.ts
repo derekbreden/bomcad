@@ -185,10 +185,10 @@ describe("Offline IndexedDB PWA Queue (bomcad_offline_v1)", () => {
     await bomcadApi.deliverOfflineMutation(proofVisit);
 
     expect(calls.map((c) => new URL(c.url).pathname)).toEqual([
-      "/api/v2/tenants/greenline-lawn/books/op/books.service.visits.record",
-      "/api/v2/tenants/greenline-lawn/books/op/books.receipts.ingest",
-      "/api/v2/tenants/greenline-lawn/books/op/books.service.visits.record",
-      "/api/v2/tenants/greenline-lawn/books/op/books.service.visits.attach_photo",
+      "/api/tenants/greenline-lawn/books/op/books.service.visits.record",
+      "/api/tenants/greenline-lawn/books/op/books.receipts.ingest",
+      "/api/tenants/greenline-lawn/books/op/books.service.visits.record",
+      "/api/tenants/greenline-lawn/books/op/books.service.visits.attach_photo",
     ]);
     expect(calls[1].idempotencyKey).toBe("VIS-REC-1-receipt");
     expect(calls[3].body).toEqual({

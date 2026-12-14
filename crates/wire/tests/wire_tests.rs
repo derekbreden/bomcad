@@ -27,7 +27,7 @@ use bomcad_wire::{
     Edi856, EdiDc40, GsGroup, Invoic02Idoc, Matmas05Idoc, ODATA_VERSION_HEADER, ODataDataset,
     ODataQuery, Orders05Idoc, PoImportDefaults, SapIdoc, SoImportDefaults, StTransaction, WireError,
     X12CarrierDetail, X12DateTimeRef, X12Delimiters, X12EnvelopeConfig, X12Interchange, X12Party,
-    X12Reference, odata_router, tax_invoice_to_vendor_invoice,
+    X12Reference, dispatch_live_odata, tax_invoice_to_vendor_invoice,
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -1481,6 +1481,21 @@ fn build_s4_dataset() -> Arc<ODataDataset> {
     ];
 
     Arc::new(ODataDataset::from_s4_extract(&ext))
+}
+
+fn odata_router(dataset: Arc<ODataDataset>) -> axum::Router {
+    axum::Router::new().fallback(move |req: Request<Body>| {
+        let ds = Arc::clone(&dataset);
+        async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let query = req.uri().query().unwrap_or("").to_string();
+            let bytes = to_bytes(req.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            dispatch_live_odata(ds.as_ref(), &method, &path, &query, &bytes).await
+        }
+    })
 }
 
 async fn send_get(app: &axum::Router, uri: &str) -> (StatusCode, String, String) {
@@ -4855,13 +4870,15 @@ fn regression_rt4_p9_p1_05_x12_vp_before_bp_crlf_unit_sec_and_sotpi_856() {
     assert_eq!(docs[0].lines[0].part_id, PartId::new("VT-BOLT-M6"));
 
     // 2. CRLF X12 (segment: '\r', line_breaks: true) self-roundtrips cleanly.
-    let mut cfg = X12EnvelopeConfig::default();
-    cfg.delimiters = X12Delimiters {
-        element: '*',
-        component: ':',
-        segment: '\r',
-        repetition: '^',
-        line_breaks: true,
+    let cfg = X12EnvelopeConfig {
+        delimiters: X12Delimiters {
+            element: '*',
+            component: ':',
+            segment: '\r',
+            repetition: '^',
+            line_breaks: true,
+        },
+        ..Default::default()
     };
     let crlf_raw = docs[0].serialize(&cfg).unwrap();
     let (_, crlf_parsed) = Edi810::parse(&crlf_raw).expect("CRLF X12 must round-trip");

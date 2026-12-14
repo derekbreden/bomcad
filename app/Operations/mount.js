@@ -1,14 +1,14 @@
 // Unified native macOS WebKit bridge for Operations and Books (web/app + fallback).
-// Runs synchronously before ES module scripts so all /api/v2/* fetches route in-process
-// through Swift WebAppBridge -> Rust bomcad-ffi v2_bridge -> bomcad_server::v2::v2_nested_router.
+// Runs synchronously before ES module scripts so all /api/* fetches route in-process
+// through Swift WebAppBridge -> Rust bomcad-ffi api_bridge -> bomcad_server::InProcessServer.
 (() => {
   if (window.__BOMCAD_NATIVE_READY__) return;
   window.__BOMCAD_NATIVE_READY__ = true;
 
-  // Provide an explicit absolute /api/v2 base so URL resolution never relies on
+  // Provide an explicit absolute /api base so URL resolution never relies on
   // opaque custom-scheme window.location.origin ("null") in WebKit.
   if (location.protocol && location.host) {
-    window.__BOMCAD_API_BASE__ = location.protocol + "//" + location.host + "/api/v2";
+    window.__BOMCAD_API_BASE__ = location.protocol + "//" + location.host + "/api";
   }
 
   const postNative = (message) => {
@@ -96,8 +96,8 @@
       throw new DOMException("The request was aborted.", "AbortError");
     }
 
-    const isV2 = url.pathname === "/api/v2" || url.pathname.startsWith("/api/v2/");
-    if (!isV2) {
+    const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
+    if (!isApi) {
       return originalFetch(input, options);
     }
 
@@ -112,7 +112,7 @@
     const { body, bodyBase64 } = await encodeBody(rawBody);
 
     const payload = {
-      type: "v2Request",
+      type: "apiRequest",
       method,
       path: url.pathname + url.search,
       headers,
@@ -193,7 +193,7 @@
 
   const nativeApi = {
     host: "macos",
-    apiPrefix: "/api/v2",
+    apiPrefix: "/api",
     getContext: () => postNative({ type: "context" }),
     navigate: (route, area) => postNative({ type: "navigate", route: String(route || ""), area: String(area || "") }),
     openDeepLink: (url) => postNative({ type: "deepLink", url: String(url || "") }),

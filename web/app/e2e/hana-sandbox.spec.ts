@@ -13,9 +13,9 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
       pageErrors.push(err.message);
     });
 
-    // Simulate static SPA hosting (HTML fallback on /api/v2/health -> stays cleanly in Local Studio Preview
+    // Simulate static SPA hosting (HTML fallback on /api/status -> stays cleanly in Local Studio Preview
     // without Vite dev proxy logging an upstream 500 error in browser console).
-    await page.route("**/api/v2/health", (route) =>
+    await page.route("**/api/status", (route) =>
       route.fulfill({
         status: 200,
         contentType: "text/html",
@@ -302,12 +302,12 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     expect(pageErrors).toEqual([]);
   });
 
-  test("wires live /api/v2/tenants/{tenant}/hana/* endpoints and surfaces honest red error toast on HTTP 422", async ({
+  test("wires live /api/tenants/{tenant}/hana/* endpoints and surfaces honest red error toast on HTTP 422", async ({
     page,
   }) => {
     const hanaRequests: string[] = [];
 
-    await page.route("**/api/v2/**", async (route) => {
+    await page.route("**/api/**", async (route) => {
       const req = route.request();
       const url = new URL(req.url());
       const path = url.pathname;
@@ -323,10 +323,10 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
           body: JSON.stringify(body),
         });
 
-      if (path === "/api/v2/health") {
+      if (path === "/api/status") {
         return replyJson({ ok: true, data: { status: "ok", version: "2.0.0" } });
       }
-      if (path === "/api/v2/auth/me") {
+      if (path === "/api/auth/me") {
         return replyJson({
           ok: true,
           data: {
@@ -336,7 +336,7 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
           },
         });
       }
-      if (path === "/api/v2/tenants") {
+      if (path === "/api/tenants") {
         return replyJson({
           ok: true,
           data: {
@@ -419,7 +419,7 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await expect(page.getByTestId("hana-extension-search")).toContainText("Live HANA match for 2B201");
 
     await page.getByTestId("hana-reset-snapshot-btn").click();
-    await expect.poll(() => hanaRequests.some((r) => r.startsWith("POST /api/v2/tenants/brenner-kessler-bkq/hana/reset-snapshot"))).toBe(true);
+    await expect.poll(() => hanaRequests.some((r) => r.startsWith("POST /api/tenants/brenner-kessler-bkq/hana/reset-snapshot"))).toBe(true);
 
     // Navigate to Engineering -> Parts & 3D -> trigger real HTTP 422 from live server
     await page.getByRole("tab", { name: "Engineering" }).click();
@@ -427,8 +427,8 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await expect(page.getByTestId("toast-error").first()).toContainText("422 PLANT_MATERIAL_BLOCKED");
     await expect(page.getByTestId("toast-error").first()).toContainText("MARC.MMSTA = '04'");
 
-    expect(hanaRequests).toContain("GET /api/v2/tenants/brenner-kessler-bkq/hana/coverage");
-    expect(hanaRequests).toContain("GET /api/v2/tenants/brenner-kessler-bkq/hana/compare-source");
-    expect(hanaRequests).toContain("POST /api/v2/tenants/brenner-kessler-bkq/hana/engineering/validate-order");
+    expect(hanaRequests).toContain("GET /api/tenants/brenner-kessler-bkq/hana/coverage");
+    expect(hanaRequests).toContain("GET /api/tenants/brenner-kessler-bkq/hana/compare-source");
+    expect(hanaRequests).toContain("POST /api/tenants/brenner-kessler-bkq/hana/engineering/validate-order");
   });
 });

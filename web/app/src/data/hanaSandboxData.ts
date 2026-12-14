@@ -3,7 +3,7 @@
  *
  * Deterministic fallback dataset matching every exact H6-01..H6-21 value from `customer_scenarios.md`
  * for Local Studio Preview mode. When `isLiveServerConnected === true`, views query the live
- * `/api/v2/tenants/{tenant}/hana/*` endpoints directly and surface honest red error toasts on 4xx/5xx.
+ * `/api/tenants/{tenant}/hana/*` endpoints directly and surface honest red error toasts on 4xx/5xx.
  */
 
 import type { EngineeringPart } from "./demoWorkspace";

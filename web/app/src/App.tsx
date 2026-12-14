@@ -194,8 +194,8 @@ function WorkspaceShell() {
 
   // One-shot startup bootstrap:
   // 1. Discover Tauri v2 local server info / loopback token & pending deep link.
-  // 2. Probe `/api/v2/health` to set authoritative `isLiveServerConnected` and `needsSetup`.
-  // 3. Hydrate `/api/v2/auth/me` and `/api/v2/tenants` when live; NEVER leave DEMO_TENANTS active on a live server.
+  // 2. Probe `/api/status` to set authoritative `isLiveServerConnected` and `needsSetup`.
+  // 3. Hydrate `/api/auth/me` and `/api/tenants` when live; NEVER leave DEMO_TENANTS active on a live server.
   useEffect(() => {
     let cancelled = false;
     const bootstrap = async () => {

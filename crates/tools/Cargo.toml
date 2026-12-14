@@ -21,8 +21,7 @@ bomcad-render.workspace = true
 bomcad-stage-print.workspace = true
 bomcad-stage-fit.workspace = true
 bomcad-stage-compare.workspace = true
-bomcad-server.workspace = true
-bomcad-field.workspace = true
+bomcad-configurator.workspace = true
 bomcad-query.workspace = true
 bomcad-print.workspace = true
 bomcad-erp-core.workspace = true
@@ -42,8 +41,8 @@ bomcad-copilots.workspace = true
 bomcad-cad-bridge.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 png = "0.18.1"
-tempfile.workspace = true
 bomcad-wire.workspace = true

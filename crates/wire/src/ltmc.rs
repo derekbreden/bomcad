@@ -336,14 +336,13 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode};
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
     use bomcad_erp_core::VendorId;
     use rust_decimal::Decimal;
     use serde_json::Value;
-    use tower::ServiceExt;
 
-    use crate::live_odata::{TenantDbODataProvider, live_odata_router};
+    use crate::live_odata::{TenantDbODataProvider, dispatch_live_odata};
 
     #[tokio::test]
     async fn cutover_sap_to_master_persists_full_mrp_records_and_exposes_live_odata() {
@@ -484,22 +483,18 @@ mod tests {
         })
         .expect("verify MasterStore");
 
-        // Verify cutover records are IMMEDIATELY visible via live CQRS OData v4 router!
-        let provider = Arc::new(
-            TenantDbODataProvider::new(Arc::clone(&db))
-                .expect("provider")
-                .with_company("US01"),
-        );
-        let router = live_odata_router(provider);
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .uri("/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product('VT-MCR-800')?$expand=to_Plant")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        // Verify cutover records are visible via live CQRS OData v4 dispatcher.
+        let provider = TenantDbODataProvider::new(Arc::clone(&db))
+            .expect("provider")
+            .with_company("US01");
+        let resp = dispatch_live_odata(
+            &provider,
+            &axum::http::Method::GET,
+            "API_PRODUCT_SRV/A_Product('VT-MCR-800')",
+            "$expand=to_Plant",
+            &[],
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())

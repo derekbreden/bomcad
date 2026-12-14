@@ -206,7 +206,7 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     // 2a. Messy QuickBooks Desktop GL CSV Dry-Run -> Commit
     const csvDryRunResp = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/migrations/quickbooks") &&
+        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
         res.request().method() === "POST",
     );
     await qbFileInput.setInputFiles({
@@ -222,7 +222,7 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
 
     const csvCommitResp = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/migrations/quickbooks") &&
+        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("commit-migration-btn").click();
@@ -236,7 +236,7 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     // 2b. QuickBooks Online JSON Dry-Run -> Commit
     const qboDryRunResp = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/migrations/quickbooks") &&
+        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
         res.request().method() === "POST",
     );
     await qbFileInput.setInputFiles({
@@ -250,7 +250,7 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
 
     const qboCommitResp = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/migrations/quickbooks") &&
+        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("commit-migration-btn").click();
@@ -288,7 +288,7 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
 
     const postBillResp = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/books/op/books.bills.record") &&
+        res.url().includes("/api/tenants/callahan-farm/books/op/books.bills.record") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("submit-vendor-bill-btn").click();
@@ -312,14 +312,14 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
 
     const checkWritePromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/books/op/books.checks.write") &&
+        res.url().includes("/api/tenants/callahan-farm/books/op/books.checks.write") &&
         res.request().method() === "POST",
     );
     const checkPdfPromise = page.waitForResponse(
       (res) =>
-        (res.url().includes("/api/v2/tenants/callahan-farm/books/checks/") &&
+        (res.url().includes("/api/tenants/callahan-farm/books/checks/") &&
           res.url().includes("/pdf")) ||
-        res.url().includes("/api/v2/tenants/callahan-farm/docs/check"),
+        res.url().includes("/api/tenants/callahan-farm/docs/check"),
     );
     const checkDownloadPromise = page.waitForEvent("download");
 
@@ -511,7 +511,7 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     // Toggle to Cash Basis P&L -> real backend Cash Basis statements!
     const cashStmtPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/finance/statements") &&
+        res.url().includes("/api/tenants/callahan-farm/finance/statements") &&
         res.url().includes("basis=cash"),
     );
     await page.getByTestId("basis-cash-btn").click();
@@ -528,7 +528,7 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     // Download auto-Schedule-F CPA .zip and verify real PK zip bytes + profile=ag_farm
     const cpaZipPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/callahan-farm/exports/accountant/download") &&
+        res.url().includes("/api/tenants/callahan-farm/exports/accountant/download") &&
         res.url().includes("profile=ag_farm"),
     );
     const cpaDownloadPromise = page.waitForEvent("download");

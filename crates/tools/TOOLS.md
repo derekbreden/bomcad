@@ -29,10 +29,8 @@ Different tool groups take different location arguments — every path argument 
      - **Custom data root (`BOMCAD_DATA_DIR`)**: `$BOMCAD_DATA_DIR/v2/tenants/<slug>` (database file is `$BOMCAD_DATA_DIR/v2/tenants/<slug>/workspace.sqlite`).
      - **Read-only bare CAD Git checkouts** (where Bomcad writes zero files inside the CAD repo): `$HOME/.local/share/bomcad/v2-workspaces/<hash>/v2/tenants/<slug>`.
 3. **Standalone Books vaults (`vault_path`)**:
-   - Books read tools (`books_*`) also accept `vault_path` pointing to a standalone Books company directory containing `vault.json` + `server.sqlite` (or a legacy `<tenant_dir>/books_vaults/<company>/` directory when `workspace.sqlite` has no domain events).
-4. **Legacy v1 workspaces (`workspace`)**:
-   - `erp_*` tools prefer a v2 `tenant_dir` (`workspace.sqlite`) and fall back cleanly to legacy v1 ERP workspaces (`server.sqlite`, `ledger/events/`, or `state/erp_state.json`) when passed `workspace`.
-5. **Stateless calculation & reference tools**:
+   - Books read tools (`books_*`) also accept `vault_path` pointing to a standalone Books company directory containing `vault.json` + `server.sqlite`.
+4. **Stateless calculation & reference tools**:
    - `quote_matrix_evaluate`, `erp_configure`, and `reference` require no database directory.
 
 ## Engineering & 3D CAD tools (13 CLI + MCP tools)
@@ -80,7 +78,7 @@ Different tool groups take different location arguments — every path argument 
 | `mrp_md04` | Live SAP-grade multi-plant MRP II (`run_mrp_v2`) Stock/Requirements (`MD04`) lists, planned orders, and OMDU exceptions hydrated directly from `TenantDb`. |
 | `mrp_md07` | Live `MD07` Collective MRP Controller Exception Cockpit (`build_md07_cockpit`) and persisted exception triage records from `TenantDb`, filterable by plant and `mrp_controller`. |
 | `mrp_pegging` | Multi-level upward pegging (`trace_supply_to_root_demands`) tracing any PO, WO, STO, or planned order document up to its root Sales Orders, WBS projects, or PIR forecasts. |
-| `erp_overview` | Executive KPIs replayed live from a v2 `TenantDb` (`workspace.sqlite`) or legacy Enterprise Workspace: stock valuation & `0.00` GL reconciliation, multi-entity financials, MRP exceptions, ETO earned value, ECOs, SAP anomalies, and compliance pass rate. |
+| `erp_overview` | Executive KPIs replayed from `TenantDb` (`workspace.sqlite`): stock valuation, master counts, Books KPIs, MRP exceptions, quality counts, proposals, and HANA sandbox status. |
 | `erp_configure` | Live 3D geometry-coupled CPQ configurator (`VT-MCR`, `HSM-CFG`): declarative constraint solving, Super-BOM/Super-Routing explosion, parametric 3D assembly generation, and live `bomcad-fit` clearance verification. |
 | `erp_what_if` | Isolated branchable MRP II + finite-capacity APS what-if simulation (`InMemoryEventStore::fork_from`) returning exact `MrpDiff` shortages, delayed root orders, spend delta, and work-center bottlenecks. |
 | `erp_atp` | Live multi-plant Available-to-Promise / Capable-to-Promise (`evaluate_atp_ctp`) across plants, live unrestricted stock, scheduled receipts, and intercompany STO transfer lanes. |

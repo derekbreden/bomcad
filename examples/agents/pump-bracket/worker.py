@@ -891,7 +891,7 @@ def _proposal_bus_request(
     """Call the unified Bomcad v2 ProposalBus HTTP API via stdlib ``urllib.request``."""
     base = api_url.rstrip("/")
     tenant_seg = urllib.parse.quote(tenant, safe="")
-    url = f"{base}/api/v2/tenants/{tenant_seg}{path_suffix}"
+    url = f"{base}/api/tenants/{tenant_seg}{path_suffix}"
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"

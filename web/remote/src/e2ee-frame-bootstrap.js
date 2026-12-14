@@ -1,9 +1,9 @@
 // Bootstrapper injected into the sandboxed unified `web/app` iframe when hosted
 // inside the E2EE paired remote PWA.
 //
-// Installs the binary-safe E2EE `/api/v2/*` fetch shim over the transferred MessagePort
-// BEFORE booting the unified `web/app` bundle, so zero requests ever escape to the
-// public relay origin and binary PDFs / CPA `.zip` exports / receipts arrive intact.
+// Installs the binary-safe E2EE `/api/*` fetch shim over the transferred MessagePort
+// before booting the unified `web/app` bundle, so no requests escape to the public
+// relay origin and binary PDFs / CPA `.zip` exports / receipts arrive intact.
 
 import { createPortE2eeFetch } from "./e2ee-fetch.js";
 
@@ -38,9 +38,8 @@ export function bootstrapUnifiedRemoteFrame(loadWebApp) {
       document.documentElement.style.colorScheme = resolvedTheme;
 
       window.fetch = createPortE2eeFetch(port, {
-        allowLegacyApi: true,
         healthHandler: (path) => {
-          if (path === "/api/health" || path === "/api/v2/health") {
+          if (path === "/api/status") {
             return Response.json({
               ok: true,
               data: {
@@ -58,7 +57,7 @@ export function bootstrapUnifiedRemoteFrame(loadWebApp) {
       const back = () => port.postMessage({ back: true });
 
       window.bomcadPaired = {
-        mode: "e2ee-v2",
+        mode: "e2ee",
         area: area || "operations",
         tenant: tenant || scope?.activeTenant || scope?.tenants?.[0]?.slug || null,
         projectName: projectName || null,
@@ -90,7 +89,7 @@ export function bootstrapUnifiedRemoteFrame(loadWebApp) {
           clickEvent.preventDefault();
           clickEvent.stopPropagation();
 
-          if (href.startsWith("/api/v2/") || href.startsWith("/api/")) {
+          if (href.startsWith("/api/")) {
             try {
               const response = await fetch(href);
               if (response.ok) {

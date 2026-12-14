@@ -1227,7 +1227,7 @@ pub(crate) fn hydrate_live_mrp_v2(
         if open_qty <= Decimal::ZERO {
             continue;
         }
-        let wo_segment = if let Some(ref wbs) = wo
+        let wo_segment = if let Some(wbs) = wo
             .wbs_id
             .as_ref()
             .or_else(|| master_stored.and_then(|m| m.data.wbs_id.as_ref()))

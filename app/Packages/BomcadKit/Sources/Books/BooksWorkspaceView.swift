@@ -273,7 +273,7 @@ public struct BooksInspectorPane: View {
                     }
                     Divider()
                     LabeledContent("Records", value: summary.eventCount.formatted())
-                    LabeledContent("Transport", value: "In-process /api/v2")
+                    LabeledContent("Transport", value: "In-process /api")
                 } else {
                     Text("Open a company to see its records and folder.").foregroundStyle(.secondary)
                 }

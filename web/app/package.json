@@ -1,9 +1,9 @@
 {
   "name": "@bomcad/web-app",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
-  "description": "Bomcad v2 unified React 19 + TypeScript + Vite + TanStack Query/Table + Offline IndexedDB PWA",
+  "description": "Bomcad unified React 19 + TypeScript + Vite + TanStack Query/Table + Offline IndexedDB PWA",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
@@ -13,7 +13,7 @@
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "test:e2e:live": "playwright test --config=playwright.live.config.ts",
-    "codegen:openapi": "openapi-typescript ../../contracts/openapi_v2.yaml -o src/api/generated/schema.d.ts --alphabetize --export-type"
+    "codegen:openapi": "openapi-typescript ../../contracts/openapi.yaml -o src/api/generated/schema.d.ts --alphabetize --export-type"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.76.0",

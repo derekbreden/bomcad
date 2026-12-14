@@ -1,6 +1,6 @@
 /* Bomcad v2 Offline Service Worker
  * - Precaches static shell assets for instant offline boot on field phones/tablets.
- * - NEVER caches authenticated /api/v2/* responses across tenants (fail-closed privacy invariant).
+ * - Never caches authenticated /api/* responses across tenants (fail-closed privacy invariant).
  * - Network-first for navigation; stale-while-revalidate for static bundles.
  */
 const CACHE_NAME = "bomcad-app-shell-v2";

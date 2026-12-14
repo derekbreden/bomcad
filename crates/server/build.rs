@@ -36,7 +36,7 @@ fn mime_for_path(rel: &str) -> &'static str {
     }
 }
 
-fn is_excluded_lgpl_or_junk(rel: &str) -> bool {
+fn is_excluded_asset(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     lower.starts_with("step/occt-import-js")
         || lower.contains("/occt-import-js")
@@ -65,7 +65,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
             && let Ok(rel_path) = path.strip_prefix(root)
         {
             let rel = rel_path.to_string_lossy().replace('\\', "/");
-            if !is_excluded_lgpl_or_junk(&rel) {
+            if !is_excluded_asset(&rel) {
                 println!("cargo:rerun-if-changed={}", path.display());
                 out.push((rel, path));
             }

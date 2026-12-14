@@ -5,7 +5,7 @@ import Foundation
 import Observation
 
 /// Thin native Books window state hosting the unified `web/app` bundle against a private
-/// per-company `/api/v2` vault folder with macOS App Sandbox bookmark persistence.
+/// per-company `/api` vault folder with macOS App Sandbox bookmark persistence.
 @MainActor
 @Observable
 public final class BooksModel {
@@ -136,11 +136,11 @@ public final class BooksModel {
         }
 
         let reply: BridgeReply = try await requests.call(
-            "v2.request",
+            "api.request",
             [
                 "data_dir": .string(stdPath),
                 "method": .string("POST"),
-                "path": .string("/api/v2/tenants"),
+                "path": .string("/api/tenants"),
                 "body": .string(bodyText),
                 "use_local_owner": .bool(true),
             ]
@@ -287,11 +287,11 @@ public final class BooksModel {
             let data: DataBody
         }
         guard let reply: BridgeReply = try? await requests.call(
-            "v2.request",
+            "api.request",
             [
                 "data_dir": .string(dataDir),
                 "method": .string("GET"),
-                "path": .string("/api/v2/tenants/\(slug)"),
+                "path": .string("/api/tenants/\(slug)"),
                 "use_local_owner": .bool(true),
             ]
         ),

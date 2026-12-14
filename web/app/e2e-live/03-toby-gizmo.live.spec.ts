@@ -427,7 +427,7 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     });
     const fileUploadPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/driftsense-labs/files") &&
+        res.url().includes("/api/tenants/driftsense-labs/files") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("cad-file-upload-input").setInputFiles({
@@ -479,7 +479,7 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
 
     const fitRespPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/driftsense-labs/cad/fit") &&
+        res.url().includes("/api/tenants/driftsense-labs/cad/fit") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("run-cad-fit-btn").click();
@@ -497,7 +497,7 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
 
     const printRespPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/driftsense-labs/cad/print") &&
+        res.url().includes("/api/tenants/driftsense-labs/cad/print") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("run-cad-print-btn").click();
@@ -529,7 +529,7 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
 
     const landedRespPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/driftsense-labs/procure/landed-cost") &&
+        res.url().includes("/api/tenants/driftsense-labs/procure/landed-cost") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("capitalize-landed-cost-btn").click();
@@ -573,7 +573,7 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
 
     const saveCredPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/driftsense-labs/integrations/credentials/stripe") &&
+        res.url().includes("/api/tenants/driftsense-labs/integrations/credentials/stripe") &&
         res.request().method() === "PUT",
     );
     await page.getByTestId("save-credential-btn").click();
@@ -604,7 +604,7 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
 
     const shortageRespPromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/driftsense-labs/analyzers/shortage") &&
+        res.url().includes("/api/tenants/driftsense-labs/analyzers/shortage") &&
         res.request().method() === "POST",
     );
     await page.getByTestId("run-shortage-analyzer-btn").click();
@@ -668,12 +668,12 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     // Execute Batch Approve & Execute (POST /proposals/batch-approve -> POST /proposals/{id}/execute)
     const batchApprovePromise = page.waitForResponse(
       (res) =>
-        res.url().includes("/api/v2/tenants/driftsense-labs/proposals/batch-approve") &&
+        res.url().includes("/api/tenants/driftsense-labs/proposals/batch-approve") &&
         res.request().method() === "POST",
     );
     const executePromise = page.waitForResponse(
       (res) =>
-        res.url().includes(`/api/v2/tenants/driftsense-labs/proposals/${propId}/execute`) &&
+        res.url().includes(`/api/tenants/driftsense-labs/proposals/${propId}/execute`) &&
         res.request().method() === "POST",
     );
     await page.getByTestId("batch-approve-btn").click();
