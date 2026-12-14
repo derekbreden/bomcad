@@ -864,4 +864,37 @@ mod tests {
             assert!(msg.contains(filename), "filename missing: {msg}");
         }
     }
+
+    #[test]
+    fn resolve_default_plant_orders_by_plant_id_ascending() {
+        use bomcad_master::{MasterStore, PlantRecord, PostalAddress};
+
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            for (id, name) in [("P100", "Primary Plant"), ("P200", "Secondary Plant")] {
+                let rec = PlantRecord {
+                    plant_id: PlantId::new(id),
+                    company: company.clone(),
+                    name: name.to_string(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".to_string(),
+                    timezone: "America/Chicago".to_string(),
+                    calendar_code: "US".to_string(),
+                };
+                MasterStore::create(tx, &rec)?;
+            }
+            tx.execute(
+                "UPDATE master_entities SET updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE entity_kind = 'plant' AND id = 'P200'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed plants");
+
+        let resolved = resolve_default_plant(&db, &company, None).expect("default plant");
+        assert_eq!(resolved, PlantId::new("P100"));
+    }
 }

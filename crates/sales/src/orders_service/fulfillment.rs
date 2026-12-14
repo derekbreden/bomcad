@@ -503,7 +503,7 @@ pub fn ship_order(
         SalesOrderStatus::Closed => MasterSalesOrderStatus::Closed,
         SalesOrderStatus::Cancelled => MasterSalesOrderStatus::Cancelled,
     };
-    let _ = db.with_writer_tx(|tx| {
+    db.with_writer_tx(|tx| {
         if let Some(mut stored) = MasterStore::get::<SalesOrderRecord>(tx, &so.id)? {
             for sl in &mut stored.data.lines {
                 if let Some(updated) = so.lines.iter().find(|l| l.line_no == sl.line_no) {
@@ -511,10 +511,10 @@ pub fn ship_order(
                 }
             }
             stored.data.status = master_status;
-            let _ = MasterStore::update(tx, &stored.data, stored.version);
+            MasterStore::update(tx, &stored.data, stored.version)?;
         }
         Ok(())
-    });
+    })?;
 
     let primary_shipment = shipments.first().cloned().ok_or_else(|| {
         SalesOrdersError::Internal("shipment execution produced no shipment record".into())
@@ -560,6 +560,11 @@ pub fn reschedule_order(
         return Err(SalesOrdersError::NotFound(format!(
             "sales order '{so_id}' not found in company '{}'",
             company.as_str()
+        )));
+    }
+    if stored.status.eq_ignore_ascii_case("archived") {
+        return Err(SalesOrdersError::NotFound(format!(
+            "sales order '{so_id}' is archived"
         )));
     }
     enforce_write_any(
@@ -644,6 +649,11 @@ pub fn cancel_order(
         return Err(SalesOrdersError::NotFound(format!(
             "sales order '{so_id}' not found in company '{}'",
             company.as_str()
+        )));
+    }
+    if stored.status.eq_ignore_ascii_case("archived") {
+        return Err(SalesOrdersError::NotFound(format!(
+            "sales order '{so_id}' is archived"
         )));
     }
     enforce_write_any(

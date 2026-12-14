@@ -190,12 +190,12 @@ pub fn list_exception_triage(
                 "plant '{plant_filter}' is outside caller scope"
             )));
         }
-        let mut known_plants_upper: BTreeSet<String> =
-            list_all_master::<PlantRecord>(db, &company)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.plant_id.as_str().trim().to_ascii_uppercase())
-                .collect();
+        let mut plant_recs = list_all_master::<PlantRecord>(db, &company).unwrap_or_default();
+        plant_recs.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
+        let mut known_plants_upper: BTreeSet<String> = plant_recs
+            .into_iter()
+            .map(|p| p.plant_id.as_str().trim().to_ascii_uppercase())
+            .collect();
         known_plants_upper.insert(plant_filter.to_ascii_uppercase());
         triage.retain(|row| {
             triage_key_matches_plant(&row.exception_key, plant_filter, &known_plants_upper)
@@ -786,103 +786,7 @@ pub fn execute_exception(
                     "Purchase order '{base_po_id}' already exists; create_order applies to shortages or planned orders"
                 )));
             }
-            "expedite" => {
-                enforce_tenant_write_any(
-                    caller,
-                    &company,
-                    Some(&plant_id),
-                    &[
-                        Permission::EditPlanningParams,
-                        Permission::ApprovePo,
-                        Permission::ManageProcurementMaster,
-                    ],
-                )?;
-                let new_date = target_date.ok_or_else(|| {
-                    MrpError::Validation(format!(
-                        "expedite on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
-                    ))
-                })?;
-                let is_terminal = master_po.as_ref().is_some_and(|m| {
-                    matches!(
-                        m.data.status,
-                        PurchaseOrderStatus::Closed | PurchaseOrderStatus::Cancelled
-                    )
-                }) || event_po
-                    .as_ref()
-                    .is_some_and(|p| matches!(p.status, PoStatus::Closed | PoStatus::Cancelled));
-                if is_terminal {
-                    return Err(MrpError::Validation(format!(
-                        "Purchase order '{base_po_id}' cannot be expedited because it is already closed or cancelled."
-                    )));
-                }
-
-                let ev = EventEnvelope::new(
-                    company.clone(),
-                    Some(plant_id.clone()),
-                    &caller.actor.id,
-                    "mrp-exception",
-                    "po",
-                    base_po_id,
-                    "po.expedite_requested",
-                    json!({
-                        "po_id": base_po_id,
-                        "line_no": line_no_opt,
-                        "required_date": new_date.to_string(),
-                        "vendor_ack_status": "expedite_requested",
-                        "requested_by": caller.actor.id,
-                        "reason": reason,
-                    }),
-                );
-                let appended = db.append(&[ev])?;
-                let ev_id = appended.first().map(|e| e.id.to_string());
-
-                let author = if !caller.actor.display_name.trim().is_empty() {
-                    caller.actor.display_name.trim().to_string()
-                } else {
-                    caller.actor.id.clone()
-                };
-                let scope_label = match line_no_opt {
-                    Some(ln) => format!("line {ln}"),
-                    None => "open lines".to_string(),
-                };
-
-                let doc = if let Some(stored) = master_po {
-                    let mut updated = stored.data;
-                    updated.required_date = Some(new_date);
-                    updated.vendor_ack_status = Some("expedite_requested".to_string());
-                    for line in &mut updated.lines {
-                        let open = line.qty_ordered > line.qty_received;
-                        let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
-                        if open && matches_line {
-                            line.required_date = Some(new_date);
-                        }
-                    }
-                    let note_seq = updated.expedite_notes.len() + 1;
-                    updated.expedite_notes.push(PoExpediteNoteRecord {
-                        id: format!("EXP-{}-{note_seq:03}", updated.id),
-                        created_at: Utc::now().to_rfc3339(),
-                        author,
-                        note: format!(
-                            "Expedite requested for {scope_label} to {new_date} ({reason}) — awaiting supplier confirmation."
-                        ),
-                        confirmed_date: None,
-                        status: Some("expedite_requested".to_string()),
-                    });
-                    db.with_writer_tx(|tx| {
-                        MasterStore::update(tx, &updated, stored.version)?;
-                        Ok(())
-                    })?;
-                    serde_json::to_value(&updated).unwrap_or(Value::Null)
-                } else {
-                    json!({
-                        "id": base_po_id,
-                        "required_date": new_date,
-                        "vendor_ack_status": "expedite_requested",
-                    })
-                };
-                ("purchase_order", base_po_id.to_string(), ev_id, doc)
-            }
-            "defer" | "reschedule" => {
+            "expedite" | "defer" | "reschedule" => {
                 enforce_tenant_write_any(
                     caller,
                     &company,
@@ -898,42 +802,177 @@ pub fn execute_exception(
                         "{action_norm} on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
                     ))
                 })?;
-                let (mut po, _) = ensure_po_in_event_store(db, &caller.actor, &company, base_po_id)?;
-                let ev = if let Some(ln) = line_no_opt
-                    && po.lines.iter().any(|l| l.line_no == ln)
-                {
-                    po.reschedule(&[(ln, new_date)], &reason, &caller.actor, db, "mrp-exception")?
-                } else {
-                    po.reschedule_all_lines(new_date, &reason, &caller.actor, db, "mrp-exception")?
-                };
-                let ev_id = Some(ev.id.to_string());
-                let doc = if let Some(stored) = master_po {
-                    let mut updated = stored.data;
-                    updated.expected_date = Some(new_date);
-                    updated.vendor_confirmed_date = None;
-                    updated.vendor_ack_status = Some("unconfirmed".to_string());
-                    for line in &mut updated.lines {
-                        let open = line.qty_ordered > line.qty_received;
-                        let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
-                        if open && matches_line {
-                            line.vendor_promise_date = Some(new_date);
-                            line.vendor_confirmed_date = None;
-                        }
-                    }
-                    db.with_writer_tx(|tx| {
-                        MasterStore::update(tx, &updated, stored.version)?;
-                        Ok(())
-                    })?;
-                    serde_json::to_value(&updated).unwrap_or(Value::Null)
-                } else {
-                    json!({
-                        "id": base_po_id,
-                        "expected_date": new_date,
-                        "vendor_confirmed_date": Value::Null,
-                        "vendor_ack_status": "unconfirmed",
+                let current_expected = master_po
+                    .as_ref()
+                    .and_then(|m| {
+                        line_no_opt
+                            .and_then(|ln| m.data.lines.iter().find(|l| l.line_no == ln))
+                            .and_then(|l| l.vendor_confirmed_date.or(l.vendor_promise_date))
+                            .or(m.data.vendor_confirmed_date)
+                            .or(m.data.expected_date)
+                            .or_else(|| {
+                                m.data
+                                    .lines
+                                    .iter()
+                                    .filter(|l| l.qty_ordered > l.qty_received)
+                                    .filter_map(|l| l.vendor_confirmed_date.or(l.vendor_promise_date))
+                                    .min()
+                            })
                     })
-                };
-                ("purchase_order", base_po_id.to_string(), ev_id, doc)
+                    .or_else(|| {
+                        event_po.as_ref().and_then(|p| {
+                            line_no_opt
+                                .and_then(|ln| p.lines.iter().find(|l| l.line_no == ln))
+                                .and_then(|l| l.expected_delivery)
+                                .or_else(|| {
+                                    p.lines
+                                        .iter()
+                                        .filter(|l| l.open_qty() > Decimal::ZERO)
+                                        .filter_map(|l| l.expected_delivery)
+                                        .min()
+                                })
+                        })
+                    });
+                if action_norm == "defer"
+                    && let Some(cur) = current_expected
+                    && new_date < cur
+                {
+                    return Err(MrpError::Validation(format!(
+                        "Deferring PO '{base_po_id}' requires target_date ({new_date}) on or after current expected delivery date ({cur})."
+                    )));
+                }
+                let is_pull_in = current_expected.is_some_and(|cur| new_date < cur);
+                if action_norm == "expedite" || (action_norm == "reschedule" && is_pull_in) {
+                    let is_terminal = master_po.as_ref().is_some_and(|m| {
+                        matches!(
+                            m.data.status,
+                            PurchaseOrderStatus::Closed | PurchaseOrderStatus::Cancelled
+                        )
+                    }) || event_po.as_ref().is_some_and(|p| {
+                        matches!(p.status, PoStatus::Closed | PoStatus::Cancelled)
+                    });
+                    if is_terminal {
+                        return Err(MrpError::Validation(format!(
+                            "Purchase order '{base_po_id}' cannot be expedited because it is already closed or cancelled."
+                        )));
+                    }
+                    let ev = EventEnvelope::new(
+                        company.clone(),
+                        Some(plant_id.clone()),
+                        &caller.actor.id,
+                        "mrp-exception",
+                        "po",
+                        base_po_id,
+                        "po.expedite_requested",
+                        json!({
+                            "po_id": base_po_id,
+                            "line_no": line_no_opt,
+                            "required_date": new_date.to_string(),
+                            "vendor_ack_status": "expedite_requested",
+                            "requested_by": caller.actor.id,
+                            "reason": reason,
+                        }),
+                    );
+                    let appended = db.append(&[ev])?;
+                    let ev_id = appended.first().map(|e| e.id.to_string());
+                    let author = if !caller.actor.display_name.trim().is_empty() {
+                        caller.actor.display_name.trim().to_string()
+                    } else {
+                        caller.actor.id.clone()
+                    };
+                    let scope_label = match line_no_opt {
+                        Some(ln) => format!("line {ln}"),
+                        None => "open lines".to_string(),
+                    };
+                    let doc = if let Some(stored) = master_po {
+                        let mut updated = stored.data;
+                        updated.required_date = Some(new_date);
+                        updated.vendor_confirmed_date = None;
+                        updated.vendor_ack_status = Some("expedite_requested".to_string());
+                        for line in &mut updated.lines {
+                            let open = line.qty_ordered > line.qty_received;
+                            let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
+                            if open && matches_line {
+                                line.required_date = Some(new_date);
+                                line.vendor_confirmed_date = None;
+                            }
+                        }
+                        let note_seq = updated.expedite_notes.len() + 1;
+                        updated.expedite_notes.push(PoExpediteNoteRecord {
+                            id: format!("EXP-{}-{note_seq:03}", updated.id),
+                            created_at: Utc::now().to_rfc3339(),
+                            author,
+                            note: format!(
+                                "Expedite requested for {scope_label} to {new_date} ({reason}) — awaiting supplier confirmation."
+                            ),
+                            confirmed_date: None,
+                            status: Some("expedite_requested".to_string()),
+                        });
+                        db.with_writer_tx(|tx| {
+                            MasterStore::update(tx, &updated, stored.version)?;
+                            Ok(())
+                        })?;
+                        serde_json::to_value(&updated).unwrap_or(Value::Null)
+                    } else {
+                        json!({
+                            "id": base_po_id,
+                            "required_date": new_date,
+                            "vendor_confirmed_date": Value::Null,
+                            "vendor_ack_status": "expedite_requested",
+                        })
+                    };
+                    ("purchase_order", base_po_id.to_string(), ev_id, doc)
+                } else {
+                    let (mut po, _) =
+                        ensure_po_in_event_store(db, &caller.actor, &company, base_po_id)?;
+                    let ev = if let Some(ln) = line_no_opt
+                        && po.lines.iter().any(|l| l.line_no == ln)
+                    {
+                        po.reschedule(
+                            &[(ln, new_date)],
+                            &reason,
+                            &caller.actor,
+                            db,
+                            "mrp-exception",
+                        )?
+                    } else {
+                        po.reschedule_all_lines(
+                            new_date,
+                            &reason,
+                            &caller.actor,
+                            db,
+                            "mrp-exception",
+                        )?
+                    };
+                    let ev_id = Some(ev.id.to_string());
+                    let doc = if let Some(stored) = master_po {
+                        let mut updated = stored.data;
+                        updated.expected_date = Some(new_date);
+                        updated.vendor_confirmed_date = None;
+                        updated.vendor_ack_status = Some("unconfirmed".to_string());
+                        for line in &mut updated.lines {
+                            let open = line.qty_ordered > line.qty_received;
+                            let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
+                            if open && matches_line {
+                                line.vendor_promise_date = Some(new_date);
+                                line.vendor_confirmed_date = None;
+                            }
+                        }
+                        db.with_writer_tx(|tx| {
+                            MasterStore::update(tx, &updated, stored.version)?;
+                            Ok(())
+                        })?;
+                        serde_json::to_value(&updated).unwrap_or(Value::Null)
+                    } else {
+                        json!({
+                            "id": base_po_id,
+                            "expected_date": new_date,
+                            "vendor_confirmed_date": Value::Null,
+                            "vendor_ack_status": "unconfirmed",
+                        })
+                    };
+                    ("purchase_order", base_po_id.to_string(), ev_id, doc)
+                }
             }
             "cancel" => {
                 let is_draft_po = master_po

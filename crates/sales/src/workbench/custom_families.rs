@@ -716,7 +716,8 @@ fn parse_custom_family_payload(
         .unwrap_or("")
         .to_string();
 
-    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let mut plants = list_all_master::<PlantRecord>(db, company)?;
+    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     let plant = obj
         .get("plant")
         .or_else(|| obj.get("plant_id"))

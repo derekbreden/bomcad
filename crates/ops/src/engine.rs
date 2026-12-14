@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
     accounts, Actor, Authorizer, CompanyCode, CostCenter, Currency, ErpError, ErpResult,
-    EventEnvelope, EventFilter, EventStore, FiscalPeriod, JournalEntry, JournalLine, PartId,
-    Permission, PlantId, Qty, Revision, StorageLocation, Unit, WbsId,
+    EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
+    PartId, Permission, PlantId, Qty, Revision, StorageLocation, Unit, WbsId,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -276,6 +276,7 @@ pub struct OpsEngine {
     scrap_remake_records: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>>,
     remnant_returns: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>>,
     outside_process_records: BTreeMap<WorkOrderId, Vec<OutsideProcessRecord>>,
+    non_stock_wip_cost: BTreeMap<WorkOrderId, Decimal>,
     wip_at_subcontractor: BTreeMap<WorkOrderId, Decimal>,
     quoted_revenues: BTreeMap<WorkOrderId, (Decimal, Option<Decimal>)>,
     journal_seq: u64,
@@ -297,6 +298,7 @@ impl OpsEngine {
             scrap_remake_records: BTreeMap::new(),
             remnant_returns: BTreeMap::new(),
             outside_process_records: BTreeMap::new(),
+            non_stock_wip_cost: BTreeMap::new(),
             wip_at_subcontractor: BTreeMap::new(),
             quoted_revenues: BTreeMap::new(),
             journal_seq: 0,
@@ -518,6 +520,48 @@ impl OpsEngine {
             .get(id)
             .copied()
             .unwrap_or(Decimal::ZERO)
+    }
+
+    pub fn non_stock_wip_cost(&self, id: &WorkOrderId) -> Decimal {
+        self.non_stock_wip_cost
+            .get(id)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    pub fn actual_outside_cost(&self, id: &WorkOrderId) -> Decimal {
+        let sub_cost = self
+            .outside_process_records
+            .get(id)
+            .map(|recs| {
+                recs.iter()
+                    .fold(Decimal::ZERO, |acc, r| acc.saturating_add(r.outside_service_cost))
+            })
+            .unwrap_or(Decimal::ZERO);
+        sub_cost.saturating_add(self.non_stock_wip_cost(id))
+    }
+
+    pub fn current_wip_balance(&self, id: &WorkOrderId) -> Decimal {
+        self.orders
+            .get(id)
+            .map(|o| {
+                o.current_wip_balance()
+                    .saturating_add(self.non_stock_wip_cost(id))
+            })
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    fn checked_order_wip_tx(&self, order: &WorkOrder) -> ErpResult<Decimal> {
+        let extra = self.non_stock_wip_cost(&order.id);
+        order
+            .checked_current_wip_balance()?
+            .checked_add(extra)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' WIP balance numeric overflow",
+                    order.id
+                ))
+            })
     }
 
     /// Computes the Quoted-vs-Actual [`JobCostingSheet`] for `work_order_id` from live `store` events.
@@ -1569,7 +1613,7 @@ impl OpsEngine {
         }
 
         let (completion_scrap_tx, completion_scrap_je_id) = if scrap_qty > Decimal::ZERO {
-            let pre_scrap_wip_tx = updated.checked_current_wip_balance()?;
+            let pre_scrap_wip_tx = self.checked_order_wip_tx(&updated)?;
             let scrap_tx = if updated.standard_unit_cost > Decimal::ZERO {
                 let raw = scrap_qty
                     .checked_mul(updated.standard_unit_cost)
@@ -1728,7 +1772,7 @@ impl OpsEngine {
         .with_part(Some(updated.part_id.clone()), None);
         let fg_fn = fg_line.functional_debit;
 
-        let wip_tx = updated.checked_current_wip_balance()?;
+        let wip_tx = self.checked_order_wip_tx(&updated)?;
         let wip_fn = updated.wip_functional_balance;
 
         let variance_tx = wip_tx.checked_sub(fg_tx).ok_or_else(|| {
@@ -1799,7 +1843,7 @@ impl OpsEngine {
                 ))
             })?;
         updated.wip_functional_balance = Decimal::ZERO;
-        updated.checked_current_wip_balance()?;
+        self.checked_order_wip_tx(&updated)?;
 
         let mut cmp_je = if !lines.is_empty() {
             let id = Self::allocate_journal_id(&mut next_seq, &updated.id, "CMP")?;
@@ -2818,7 +2862,7 @@ impl OpsEngine {
                 order.status
             )));
         }
-        let wip_tx = order.checked_current_wip_balance()?;
+        let wip_tx = self.checked_order_wip_tx(order)?;
         if !wip_tx.is_zero() || !order.wip_functional_balance.is_zero() {
             return Err(ErpError::Validation(format!(
                 "work order '{work_order_id}' has unsettled WIP balance ({wip_tx} tx / {} fn)",
@@ -2956,7 +3000,7 @@ impl OpsEngine {
                 order.status
             )));
         }
-        let wip_tx = order.checked_current_wip_balance()?;
+        let wip_tx = self.checked_order_wip_tx(order)?;
         if !wip_tx.is_zero() || !order.wip_functional_balance.is_zero() {
             return Err(ErpError::Validation(format!(
                 "work order '{work_order_id}' has unsettled WIP balance ({wip_tx} tx / {} fn); return material or relieve WIP before cancelling",
@@ -3114,11 +3158,26 @@ impl OpsEngine {
         store: &dyn EventStore,
         company: Option<&CompanyCode>,
     ) -> ErpResult<usize> {
-        let events = store.query(&EventFilter {
+        let mut events = store.query(&EventFilter {
             company: company.cloned(),
             aggregate_type: Some("wo".into()),
             ..Default::default()
         })?;
+        let ns_events = store.query(&EventFilter {
+            company: company.cloned(),
+            event_type: Some("procure.non_stock_received".into()),
+            ..Default::default()
+        })?;
+        if !ns_events.is_empty() {
+            let reversed_ns_ids: BTreeSet<EventId> =
+                ns_events.iter().filter_map(|e| e.reverses).collect();
+            for ev in ns_events {
+                if !reversed_ns_ids.contains(&ev.id) && ev.reverses.is_none() {
+                    events.push(ev);
+                }
+            }
+            events.sort_by_key(|ev| (ev.seq.unwrap_or(u64::MAX), ev.recorded_at));
+        }
         let mut replayed_orders: BTreeMap<WorkOrderId, WorkOrder> = BTreeMap::new();
         let mut replayed_cancelled: BTreeMap<WorkOrderId, WorkOrderCancellation> = BTreeMap::new();
         let mut replayed_reschedules: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>> =
@@ -3131,6 +3190,7 @@ impl OpsEngine {
             BTreeMap::new();
         let mut replayed_outside_ops: BTreeMap<WorkOrderId, Vec<OutsideProcessRecord>> =
             BTreeMap::new();
+        let mut replayed_non_stock_wip: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
         let mut replayed_sub_wip: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
         let mut replayed_quotes: BTreeMap<WorkOrderId, (Decimal, Option<Decimal>)> =
             BTreeMap::new();
@@ -3143,7 +3203,10 @@ impl OpsEngine {
             {
                 continue;
             }
-            if ev.event_type != "wo.components_updated" && ev.event_type != "wo.split" {
+            if ev.aggregate_type == "wo"
+                && ev.event_type != "wo.components_updated"
+                && ev.event_type != "wo.split"
+            {
                 last_components_update_writer.remove(&WorkOrderId::new(&ev.aggregate_id));
             }
             match ev.event_type.as_str() {
@@ -3753,6 +3816,86 @@ impl OpsEngine {
                         replayed_eco_holds.remove(&o.id);
                     }
                 }
+                "procure.non_stock_received" => {
+                    let Some(wo_id_str) = ev
+                        .payload
+                        .get("work_order_id")
+                        .or_else(|| ev.payload.get("linked_wo_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let acct = ev
+                        .payload
+                        .get("expense_account")
+                        .or_else(|| ev.payload.get("debit_account"))
+                        .or_else(|| ev.payload.get("gl_account"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim);
+                    if acct != Some(accounts::INVENTORY_WIP) {
+                        continue;
+                    }
+                    let Some(raw_amt) = parse_payload_decimal(
+                        ev.payload
+                            .get("amount")
+                            .or_else(|| ev.payload.get("total_cost")),
+                    ) else {
+                        continue;
+                    };
+                    if raw_amt <= Decimal::ZERO {
+                        continue;
+                    }
+                    let wo_id = WorkOrderId::new(wo_id_str);
+                    let Some(o) = replayed_orders.get_mut(&wo_id) else {
+                        continue;
+                    };
+                    if ev.company != o.company {
+                        continue;
+                    }
+                    let ev_ccy = ev
+                        .payload
+                        .get("currency")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<Currency>().ok());
+                    let explicit_fn = parse_payload_decimal(ev.payload.get("functional_amount"));
+                    let (tx_amt, fn_amt) = if ev_ccy == Some(o.functional_currency)
+                        && o.currency != o.functional_currency
+                        && o.fx_rate > Decimal::ZERO
+                    {
+                        let fn_v =
+                            Self::round_ccy(explicit_fn.unwrap_or(raw_amt), o.functional_currency);
+                        let tx_v = Self::round_ccy(raw_amt / o.fx_rate, o.currency);
+                        (tx_v, fn_v)
+                    } else {
+                        let tx_v = Self::round_ccy(raw_amt, o.currency);
+                        let fn_v = match explicit_fn {
+                            Some(v) => Self::round_ccy(v, o.functional_currency),
+                            None if o.currency == o.functional_currency => tx_v,
+                            None => Self::round_ccy(tx_v * o.fx_rate, o.functional_currency),
+                        };
+                        (tx_v, fn_v)
+                    };
+                    let entry = replayed_non_stock_wip
+                        .entry(o.id.clone())
+                        .or_insert(Decimal::ZERO);
+                    *entry = entry.checked_add(tx_amt).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "replay overflow on work order '{}' non_stock_wip_cost",
+                            o.id
+                        ))
+                    })?;
+                    o.wip_functional_balance = o
+                        .wip_functional_balance
+                        .checked_add(fn_amt)
+                        .ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "replay overflow on work order '{}' wip_functional_balance",
+                                o.id
+                            ))
+                        })?;
+                }
                 _ => {}
             }
         }
@@ -3764,6 +3907,7 @@ impl OpsEngine {
         self.scrap_remake_records = replayed_scrap_remakes;
         self.remnant_returns = replayed_remnants;
         self.outside_process_records = replayed_outside_ops;
+        self.non_stock_wip_cost = replayed_non_stock_wip;
         self.wip_at_subcontractor = replayed_sub_wip;
         self.quoted_revenues = replayed_quotes;
         self.journal_seq = replayed_journal_seq;

@@ -13,10 +13,10 @@ use serde_json::{Value, json};
 use crate::workbench::diagnostics::is_engineering_block_text;
 use crate::workbench::notes::normalize_escalation_department;
 use crate::workbench::{
-    SALES_WORKBENCH_WRITER_ID, SalesProposalStageInput, SalesWorkbenchHooks, WorkbenchCaller,
-    WorkbenchError, WorkbenchResult, check_permission, deserialize_tri_state_opt_string,
-    ensure_human_actor, ensure_sales_order_editable, load_sales_order_for_company,
-    normalize_opt_text, resolve_company_code,
+    SALES_WORKBENCH_WRITER_ID, SalesProposalStageInput, SalesWorkbenchHooks, StagedProposalSummary,
+    WorkbenchCaller, WorkbenchError, WorkbenchResult, check_permission,
+    deserialize_tri_state_opt_string, ensure_human_actor, ensure_sales_order_editable,
+    load_sales_order_for_company, normalize_opt_text, resolve_company_code,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -219,11 +219,18 @@ pub fn update_sales_order_blocks(
     let reason_clean = normalize_opt_text(req.reason);
 
     if needs_finance_approval || needs_eng_approval {
+        struct StagedBlockProposal {
+            summary: StagedProposalSummary,
+            department: &'static str,
+            block_scope: &'static str,
+            block_kind: &'static str,
+        }
+
         let mut updated = stored.data;
         let note_seq = db.next_sequence(&format!("NOTE-{}", company.as_str()))?;
         let note_id = format!("NOTE-{note_seq:04}");
 
-        let mut staged_proposals = Vec::new();
+        let mut staged_entries: Vec<StagedBlockProposal> = Vec::new();
         let reason_text = reason_clean.clone().unwrap_or_else(|| {
             format!(
                 "Release requested by {} for sales order {}",
@@ -257,32 +264,66 @@ pub fn update_sales_order_blocks(
                     tenant_slug: tenant.to_string(),
                 },
             )?;
-            staged_proposals.push(rec);
+            staged_entries.push(StagedBlockProposal {
+                summary: rec,
+                department: "Finance",
+                block_scope: "finance",
+                block_kind: "credit",
+            });
         }
 
-        if needs_finance_billing_approval
-            || needs_eng_delivery_approval
-            || needs_finance_delivery_approval
-        {
-            let clear_del = needs_eng_delivery_approval || needs_finance_delivery_approval;
+        if needs_eng_delivery_approval {
+            let mut payload_val = json!({
+                "sales_order_id": &updated.id,
+                "block_kind": "delivery",
+                "clear_delivery_block": true,
+                "clear_billing_block": false,
+                "reason": &reason_text,
+                "note_id": &note_id,
+                "department": "Engineering",
+                "block_scope": "engineering",
+            });
+            if let Some(ref current_del_block) = updated.delivery_block
+                && let Some(obj) = payload_val.as_object_mut()
+            {
+                obj.insert(
+                    "delivery_block_code".to_string(),
+                    Value::String(current_del_block.clone()),
+                );
+            }
+            let rec = hooks.stage_proposal(
+                db,
+                caller.actor,
+                SalesProposalStageInput {
+                    area: WorkspaceArea::Operations,
+                    kind: "block_release".to_string(),
+                    company: company.clone(),
+                    plant: Some(updated.plant_id.clone()),
+                    title: format!("Block release request (delivery) for {}", updated.id),
+                    summary: reason_text.clone(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: payload_val,
+                    tenant_slug: tenant.to_string(),
+                },
+            )?;
+            staged_entries.push(StagedBlockProposal {
+                summary: rec,
+                department: "Engineering",
+                block_scope: "engineering",
+                block_kind: "delivery",
+            });
+        }
+
+        if needs_finance_billing_approval || needs_finance_delivery_approval {
+            let clear_del = needs_finance_delivery_approval;
             let clear_bill = needs_finance_billing_approval;
             let block_kind = match (clear_del, clear_bill) {
                 (true, true) => "both",
                 (true, false) => "delivery",
                 (false, true) => "billing",
-                (false, false) => "delivery",
+                (false, false) => "billing",
             };
-            let block_scope = if clear_del && is_eng_delivery_block {
-                "engineering"
-            } else {
-                "finance"
-            };
-            let (area, dept_label) = if block_scope == "engineering" {
-                (WorkspaceArea::Operations, "Engineering")
-            } else {
-                (WorkspaceArea::Books, "Finance")
-            };
-
             let mut payload_val = json!({
                 "sales_order_id": &updated.id,
                 "block_kind": block_kind,
@@ -290,8 +331,8 @@ pub fn update_sales_order_blocks(
                 "clear_billing_block": clear_bill,
                 "reason": &reason_text,
                 "note_id": &note_id,
-                "department": dept_label,
-                "block_scope": block_scope,
+                "department": "Finance",
+                "block_scope": "finance",
             });
             if clear_del
                 && let Some(ref current_del_block) = updated.delivery_block
@@ -306,7 +347,7 @@ pub fn update_sales_order_blocks(
                 db,
                 caller.actor,
                 SalesProposalStageInput {
-                    area,
+                    area: WorkspaceArea::Books,
                     kind: "block_release".to_string(),
                     company: company.clone(),
                     plant: Some(updated.plant_id.clone()),
@@ -318,18 +359,49 @@ pub fn update_sales_order_blocks(
                     tenant_slug: tenant.to_string(),
                 },
             )?;
-            staged_proposals.push(rec);
+            staged_entries.push(StagedBlockProposal {
+                summary: rec,
+                department: "Finance",
+                block_scope: "finance",
+                block_kind,
+            });
         }
 
-        let primary = staged_proposals
+        let primary = staged_entries
             .first()
             .ok_or_else(|| {
                 WorkbenchError::Internal("failed staging release approval proposal".into())
             })?
+            .summary
             .clone();
-        let proposal_ids: Vec<String> = staged_proposals.iter().map(|p| p.id.clone()).collect();
+        let proposal_ids: Vec<String> = staged_entries
+            .iter()
+            .map(|e| e.summary.id.clone())
+            .collect();
+        let staged_proposals_json: Vec<Value> = staged_entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "proposal_id": &e.summary.id,
+                    "id": &e.summary.id,
+                    "area": &e.summary.area,
+                    "kind": &e.summary.kind,
+                    "department": e.department,
+                    "block_scope": e.block_scope,
+                    "block_kind": e.block_kind,
+                    "status": &e.summary.status,
+                    "proposal": &e.summary.proposal_json,
+                })
+            })
+            .collect();
 
-        let (target_dept, linked_code, msg) = if needs_eng_approval && !needs_finance_approval {
+        let (target_dept, linked_code, msg) = if needs_eng_approval && needs_finance_approval {
+            (
+                "Engineering & Finance".to_string(),
+                "ORDER_DELIVERY_BLOCK",
+                "Routed to Engineering and Finance Approvals queues for independent sign-off",
+            )
+        } else if needs_eng_approval {
             (
                 "Engineering".to_string(),
                 "ORDER_DELIVERY_BLOCK",
@@ -349,6 +421,12 @@ pub fn update_sales_order_blocks(
             )
         };
 
+        let staged_refs = staged_entries
+            .iter()
+            .map(|e| format!("{} ({})", e.summary.id, e.department))
+            .collect::<Vec<_>>()
+            .join(", ");
+
         let escalation_note = SalesOrderNoteRecord {
             id: note_id,
             created_at: Utc::now().to_rfc3339(),
@@ -356,8 +434,7 @@ pub fn update_sales_order_blocks(
             department: Some(target_dept.clone()),
             kind: "escalation".to_string(),
             body: format!(
-                "Release request staged for {target_dept} approval ({}) — {}",
-                primary.id, reason_text
+                "Release request staged for {target_dept} approval ({staged_refs}) — {reason_text}"
             ),
             resolved: false,
             status: "open".to_string(),
@@ -372,7 +449,8 @@ pub fn update_sales_order_blocks(
         db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
 
         let mut events = Vec::new();
-        for rec in &staged_proposals {
+        for entry in &staged_entries {
+            let rec = &entry.summary;
             events.push(json!({
                 "kind": "proposal.created",
                 "proposal_id": &rec.id,
@@ -398,7 +476,9 @@ pub fn update_sales_order_blocks(
             payload: json!({
                 "staged_for_approval": true,
                 "proposal_id": &primary.id,
-                "proposal_ids": proposal_ids,
+                "proposal_ids": &proposal_ids,
+                "staged_proposal_ids": &proposal_ids,
+                "staged_proposals": staged_proposals_json,
                 "proposal": &primary.proposal_json,
                 "order": &updated,
                 "sales_order": &updated,
@@ -540,27 +620,43 @@ pub fn request_pricing_approval(
     )?;
     ensure_sales_order_editable(&stored.data, "request pricing approval")?;
 
-    let target_line = req
-        .line_no
-        .and_then(|ln| stored.data.lines.iter().find(|l| l.line_no == ln))
-        .or_else(|| {
-            req.item_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|id| {
-                    stored
-                        .data
-                        .lines
+    let target_line = if let Some(ln) = req.line_no {
+        stored.data.lines.iter().find(|l| l.line_no == ln)
+    } else if let Some(id) = req
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        stored
+            .data
+            .lines
+            .iter()
+            .find(|l| l.item_id.as_str().eq_ignore_ascii_case(id))
+    } else {
+        let diag_below_floor_line =
+            crate::workbench::diagnostics::evaluate_sales_order_diagnostics(
+                db,
+                company.as_str(),
+                &stored.data,
+            )
+            .ok()
+            .and_then(|diag| {
+                stored.data.lines.iter().find(|l| {
+                    let prefix = format!("Line {} (", l.line_no);
+                    diag.blockers
                         .iter()
-                        .find(|l| l.item_id.as_str().eq_ignore_ascii_case(id))
+                        .any(|b| b.code == "BELOW_MARGIN_FLOOR" && b.title.starts_with(&prefix))
                 })
-        })
-        .or_else(|| stored.data.lines.first());
+            });
+        diag_below_floor_line.or_else(|| stored.data.lines.first())
+    };
 
-    let resolved_line_no = req.line_no.or_else(|| target_line.map(|l| l.line_no));
-    let resolved_item_id = normalize_opt_text(req.item_id)
-        .or_else(|| target_line.map(|l| l.item_id.as_str().to_string()));
+    let resolved_line_no = target_line.map(|l| l.line_no).or(req.line_no);
+    let resolved_item_id = target_line
+        .map(|l| l.item_id.as_str().to_string())
+        .or_else(|| normalize_opt_text(req.item_id));
+    let approved_unit_price = target_line.map(|l| l.unit_price.normalize().to_string());
 
     let mut updated = stored.data;
     let note_seq = db.next_sequence(&format!("NOTE-{}", company.as_str()))?;
@@ -584,6 +680,7 @@ pub fn request_pricing_approval(
         "customer_id": updated.customer_id.as_str(),
         "line_no": resolved_line_no,
         "item_id": &resolved_item_id,
+        "approved_unit_price": &approved_unit_price,
         "approved_margin_pct": req.approved_margin_pct,
         "reason": &reason_text,
         "note_id": &note_id,
@@ -664,14 +761,75 @@ pub fn request_pricing_approval(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use bomcad_erp_core::{Actor, CompanyCode, Currency, Role, Unit};
     use bomcad_master::{SalesOrderRecord, SalesOrderStatus};
     use chrono::NaiveDate;
 
     use super::*;
-    use crate::workbench::{BooksCustomerInvoiceRow, StagedProposalSummary};
+    use crate::workbench::diagnostics::evaluate_sales_order_diagnostics;
+    use crate::workbench::{BooksCustomerInvoiceRow, UpsertPriceListRequest, upsert_price_list};
+
+    struct RecordingHooks {
+        staged: Mutex<Vec<SalesProposalStageInput>>,
+    }
+
+    impl RecordingHooks {
+        fn new() -> Self {
+            Self {
+                staged: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_staged(&self) -> Vec<SalesProposalStageInput> {
+            self.staged.lock().expect("lock staged").clone()
+        }
+    }
+
+    impl SalesWorkbenchHooks for RecordingHooks {
+        fn stage_proposal(
+            &self,
+            _db: &TenantDb,
+            _actor: &Actor,
+            input: SalesProposalStageInput,
+        ) -> WorkbenchResult<StagedProposalSummary> {
+            let mut guard = self.staged.lock().expect("lock staged");
+            let idx = guard.len() + 1;
+            let id = format!("PROP-TEST-{idx}");
+            let area = input.area.as_str().to_string();
+            let kind = input.kind.clone();
+            let company = input.company.as_str().to_string();
+            let proposal_json = json!({
+                "id": &id,
+                "area": &area,
+                "kind": &kind,
+                "payload": &input.payload,
+            });
+            guard.push(input);
+            Ok(StagedProposalSummary {
+                id,
+                area,
+                kind,
+                company,
+                status: "pending".to_string(),
+                proposal_json,
+                verification_json: Value::Null,
+                deep_link_json: Value::Null,
+            })
+        }
+
+        fn list_customer_ar_invoices(
+            &self,
+            _db: &Arc<TenantDb>,
+            _tenant_slug: &str,
+            _tenant_dir: &Path,
+            _company: &CompanyCode,
+            _as_of: NaiveDate,
+        ) -> Vec<BooksCustomerInvoiceRow> {
+            Vec::new()
+        }
+    }
 
     struct NoopHooks;
 
@@ -999,5 +1157,261 @@ mod tests {
         .expect("admin can set credit_status ok");
         assert!(!admin_ok.accepted_for_approval);
         assert_eq!(admin_ok.payload["order"]["credit_status"], "ok");
+    }
+
+    #[test]
+    fn per_line_pricing_approval_scopes_to_line_and_minimum_unit_price() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let admin = Actor::system_admin("admin-1");
+        let admin_caller = WorkbenchCaller {
+            actor: &admin,
+            display_name: "Admin",
+            is_agent: false,
+        };
+        let rep = actor_with_role("shari", Role::SalesRep);
+        let rep_caller = WorkbenchCaller {
+            actor: &rep,
+            display_name: "Shari Sales",
+            is_agent: false,
+        };
+
+        upsert_price_list(
+            &db,
+            &admin_caller,
+            UpsertPriceListRequest {
+                company: Some("US01".to_string()),
+                id: "PL-FLOOR".to_string(),
+                name: "Standard Floor".to_string(),
+                currency: Some("USD".to_string()),
+                valid_from: None,
+                valid_to: None,
+                entries: json!([
+                    { "part_id": "PART-A", "base_unit_price": "100.00", "max_discount_pct": "10" },
+                    { "part_id": "PART-B", "base_unit_price": "100.00", "max_discount_pct": "10" }
+                ]),
+                discount_rules: Vec::new(),
+            },
+        )
+        .expect("seed price list");
+
+        let mut so: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-PRC-LINE-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [
+                {
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve A",
+                    "qty_ordered": "5",
+                    "qty_shipped": "0",
+                    "unit": Unit::Ea,
+                    "unit_price": "80.00"
+                },
+                {
+                    "line_no": 2,
+                    "item_id": "PART-B",
+                    "description": "Valve B",
+                    "qty_ordered": "5",
+                    "qty_shipped": "0",
+                    "unit": Unit::Ea,
+                    "unit_price": "75.00"
+                }
+            ]
+        }))
+        .expect("sales order");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &so)?;
+            Ok(())
+        })
+        .expect("seed order");
+
+        let hooks = RecordingHooks::new();
+        let staged = request_pricing_approval(
+            &db,
+            "test-tenant",
+            &rep_caller,
+            "SO-PRC-LINE-1",
+            RequestPricingApprovalRequest {
+                company: Some("US01".to_string()),
+                line_no: Some(1),
+                item_id: None,
+                approved_margin_pct: Some(Decimal::from(12)),
+                reason: Some("Strategic discount on line 1".to_string()),
+            },
+            &hooks,
+        )
+        .expect("stage pricing approval");
+        assert_eq!(staged.payload["staged_for_approval"], true);
+
+        let recorded = hooks.take_staged();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].payload["line_no"], 1);
+        assert_eq!(recorded[0].payload["item_id"], "PART-A");
+        assert_eq!(recorded[0].payload["approved_unit_price"], "80");
+
+        let approved_ev = EventEnvelope::new(
+            CompanyCode::new("US01"),
+            Some(so.plant_id.clone()),
+            "diane",
+            "proposal-bus",
+            "so",
+            "SO-PRC-LINE-1",
+            "so.pricing_approved",
+            json!({
+                "sales_order_id": "SO-PRC-LINE-1",
+                "line_no": 1,
+                "item_id": "PART-A",
+                "approved_unit_price": "80",
+                "approved_margin_pct": "12",
+            }),
+        );
+        db.append(&[approved_ev]).expect("append pricing approval");
+
+        let diag = evaluate_sales_order_diagnostics(&db, "US01", &so).expect("diag at $80");
+        assert!(
+            diag.blockers.iter().any(|b| {
+                b.code == "PRICING_OVERRIDE_APPROVED" && b.title.contains("line 1 (PART-A)")
+            }),
+            "line 1 at $80 should clear under approval: {:?}",
+            diag.blockers
+        );
+        assert!(
+            !diag.blockers.iter().any(|b| {
+                b.code == "BELOW_MARGIN_FLOOR" && b.title.starts_with("Line 1 (")
+            }),
+            "line 1 at $80 should not raise BELOW_MARGIN_FLOOR"
+        );
+        assert!(
+            diag.blockers.iter().any(|b| {
+                b.code == "BELOW_MARGIN_FLOOR" && b.title.starts_with("Line 2 (PART-B)")
+            }),
+            "line 2 below floor remains blocked on same order: {:?}",
+            diag.blockers
+        );
+
+        so.lines[0].unit_price = Decimal::from(70);
+        let diag_discounted =
+            evaluate_sales_order_diagnostics(&db, "US01", &so).expect("diag at $70");
+        assert!(
+            diag_discounted.blockers.iter().any(|b| {
+                b.code == "BELOW_MARGIN_FLOOR" && b.title.starts_with("Line 1 (PART-A)")
+            }),
+            "line 1 discounted below approved $80 must re-block: {:?}",
+            diag_discounted.blockers
+        );
+    }
+
+    #[test]
+    fn dual_hold_engineering_delivery_and_finance_billing_stages_two_independent_proposals() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let so: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-DUAL-HOLD-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "02 - Engineering Hold",
+            "billing_block": "01 - Finance Billing Hold",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-A",
+                "description": "Valve",
+                "qty_ordered": "5",
+                "qty_shipped": "0",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("sales order");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &so)?;
+            Ok(())
+        })
+        .expect("seed dual-hold order");
+
+        let rep = actor_with_role("shari", Role::SalesRep);
+        let rep_caller = WorkbenchCaller {
+            actor: &rep,
+            display_name: "Shari Sales",
+            is_agent: false,
+        };
+        let hooks = RecordingHooks::new();
+
+        let outcome = update_sales_order_blocks(
+            &db,
+            "test-tenant",
+            &rep_caller,
+            "SO-DUAL-HOLD-1",
+            UpdateSalesOrderBlocksRequest {
+                company: Some("US01".to_string()),
+                delivery_block: Some(None),
+                billing_block: Some(None),
+                credit_status: None,
+                reason: Some("Ready for release sign-off".to_string()),
+                department: None,
+                request_approval: false,
+            },
+            &hooks,
+        )
+        .expect("dual-hold release stages two proposals");
+        assert!(outcome.accepted_for_approval);
+
+        let recorded = hooks.take_staged();
+        assert_eq!(recorded.len(), 2, "expected two separate proposals");
+
+        assert_eq!(recorded[0].area, WorkspaceArea::Operations);
+        assert_eq!(recorded[0].kind, "block_release");
+        assert_eq!(recorded[0].payload["block_kind"], "delivery");
+        assert_eq!(recorded[0].payload["block_scope"], "engineering");
+        assert_eq!(recorded[0].payload["clear_delivery_block"], true);
+        assert_eq!(recorded[0].payload["clear_billing_block"], false);
+        assert_eq!(
+            recorded[0].payload["delivery_block_code"],
+            "02 - Engineering Hold"
+        );
+
+        assert_eq!(recorded[1].area, WorkspaceArea::Books);
+        assert_eq!(recorded[1].kind, "block_release");
+        assert_eq!(recorded[1].payload["block_kind"], "billing");
+        assert_eq!(recorded[1].payload["block_scope"], "finance");
+        assert_eq!(recorded[1].payload["clear_delivery_block"], false);
+        assert_eq!(recorded[1].payload["clear_billing_block"], true);
+
+        assert_eq!(outcome.payload["proposal_id"], "PROP-TEST-1");
+        assert_eq!(
+            outcome.payload["staged_proposal_ids"],
+            json!(["PROP-TEST-1", "PROP-TEST-2"])
+        );
+        assert_eq!(
+            outcome.payload["proposal_ids"],
+            json!(["PROP-TEST-1", "PROP-TEST-2"])
+        );
+        let staged_list = outcome.payload["staged_proposals"]
+            .as_array()
+            .expect("staged_proposals array");
+        assert_eq!(staged_list.len(), 2);
+        assert_eq!(staged_list[0]["department"], "Engineering");
+        assert_eq!(staged_list[0]["area"], "operations");
+        assert_eq!(staged_list[1]["department"], "Finance");
+        assert_eq!(staged_list[1]["area"], "books");
+
+        let note_body = outcome.payload["audit_note"]["body"]
+            .as_str()
+            .expect("audit note body");
+        assert!(note_body.contains("PROP-TEST-1"), "{note_body}");
+        assert!(note_body.contains("PROP-TEST-2"), "{note_body}");
+        assert!(note_body.contains("Engineering"), "{note_body}");
+        assert!(note_body.contains("Finance"), "{note_body}");
     }
 }

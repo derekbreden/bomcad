@@ -1070,4 +1070,193 @@ mod tests {
             .expect("unshipped order archives cleanly");
         assert_eq!(archived["archived"], true);
     }
+
+    #[test]
+    fn create_rejects_duplicate_released_bom_and_routing_but_allows_new_revision_or_plant() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let eng = Actor {
+            id: "eng-create".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: vec![],
+        };
+
+        MasterEngine::create_entity(
+            &db,
+            &eng,
+            "items",
+            json!({
+                "id": "VLV-100",
+                "company": "US01",
+                "sku": "VLV-100",
+                "name": "Control Valve",
+                "kind": "manufactured",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "40.000000",
+                "default_sell_price": "95.00",
+                "revision": "A"
+            }),
+        )
+        .expect("create released item");
+
+        MasterEngine::create_entity(
+            &db,
+            &eng,
+            "boms",
+            json!({
+                "id": "BOM-P100-VLV-A",
+                "company": "US01",
+                "plant_id": "P100",
+                "parent_item_id": "VLV-100",
+                "revision": "A",
+                "alt_bom": "",
+                "base_qty": "1",
+                "lines": []
+            }),
+        )
+        .expect("create initial released bom");
+
+        for (dup_id, rev) in [("BOM-P100-VLV-A-DUP", "A"), ("BOM-P100-VLV-REVA", "Rev A")] {
+            let err = MasterEngine::create_entity(
+                &db,
+                &eng,
+                "boms",
+                json!({
+                    "id": dup_id,
+                    "company": "US01",
+                    "plant_id": "P100",
+                    "parent_item_id": "VLV-100",
+                    "revision": rev,
+                    "alt_bom": "",
+                    "base_qty": "1",
+                    "lines": []
+                }),
+            )
+            .expect_err("duplicate released bom rejected");
+            assert!(
+                matches!(err, MasterError::ReleasedRevisionConflict { ref message, .. } if message.contains("ECO")),
+                "expected ReleasedRevisionConflict mentioning ECO for {dup_id}, got {err:?}"
+            );
+        }
+
+        // New revision, alternate BOM, and different plant remain allowed.
+        for (id, plant, rev, alt_bom) in [
+            ("BOM-P100-VLV-B", "P100", "B", ""),
+            ("BOM-P100-VLV-DRAFT", "P100", "DRAFT", ""),
+            ("BOM-P200-VLV-A", "P200", "A", ""),
+            ("BOM-P100-VLV-A-ALT2", "P100", "A", "02"),
+        ] {
+            MasterEngine::create_entity(
+                &db,
+                &eng,
+                "boms",
+                json!({
+                    "id": id,
+                    "company": "US01",
+                    "plant_id": plant,
+                    "parent_item_id": "VLV-100",
+                    "revision": rev,
+                    "alt_bom": alt_bom,
+                    "base_qty": "1",
+                    "lines": []
+                }),
+            )
+            .unwrap_or_else(|e| panic!("expected BOM {id} to succeed: {e:?}"));
+        }
+
+        MasterEngine::create_entity(
+            &db,
+            &eng,
+            "routings",
+            json!({
+                "id": "RTG-P100-VLV-A",
+                "company": "US01",
+                "plant_id": "P100",
+                "item_id": "VLV-100",
+                "revision": "A",
+                "ops": []
+            }),
+        )
+        .expect("create initial released routing");
+
+        for (dup_id, rev) in [("RTG-P100-VLV-A-DUP", "A"), ("RTG-P100-VLV-REVA", "Rev A")] {
+            let err = MasterEngine::create_entity(
+                &db,
+                &eng,
+                "routings",
+                json!({
+                    "id": dup_id,
+                    "company": "US01",
+                    "plant_id": "P100",
+                    "item_id": "VLV-100",
+                    "revision": rev,
+                    "ops": []
+                }),
+            )
+            .expect_err("duplicate released routing rejected");
+            assert!(
+                matches!(err, MasterError::ReleasedRevisionConflict { ref message, .. } if message.contains("ECO")),
+                "expected ReleasedRevisionConflict mentioning ECO for {dup_id}, got {err:?}"
+            );
+        }
+
+        for (id, plant, rev) in [
+            ("RTG-P100-VLV-B", "P100", "B"),
+            ("RTG-P100-VLV-DRAFT", "P100", "DRAFT"),
+            ("RTG-P200-VLV-A", "P200", "A"),
+        ] {
+            MasterEngine::create_entity(
+                &db,
+                &eng,
+                "routings",
+                json!({
+                    "id": id,
+                    "company": "US01",
+                    "plant_id": plant,
+                    "item_id": "VLV-100",
+                    "revision": rev,
+                    "ops": []
+                }),
+            )
+            .unwrap_or_else(|e| panic!("expected Routing {id} to succeed: {e:?}"));
+        }
+
+        // Unreleased BOM (effective date in the past releases it even without item.revision).
+        MasterEngine::create_entity(
+            &db,
+            &eng,
+            "boms",
+            json!({
+                "id": "BOM-P100-UNREL-1",
+                "company": "US01",
+                "plant_id": "P100",
+                "parent_item_id": "PROTO-9",
+                "revision": "A",
+                "valid_from": "2026-01-01",
+                "base_qty": "1",
+                "lines": []
+            }),
+        )
+        .expect("create dated released bom");
+        let dated_dup = MasterEngine::create_entity(
+            &db,
+            &eng,
+            "boms",
+            json!({
+                "id": "BOM-P100-UNREL-2",
+                "company": "US01",
+                "plant_id": "P100",
+                "parent_item_id": "PROTO-9",
+                "revision": "A",
+                "base_qty": "1",
+                "lines": []
+            }),
+        )
+        .expect_err("duplicate of effective-dated released bom rejected");
+        assert!(matches!(
+            dated_dup,
+            MasterError::ReleasedRevisionConflict { .. }
+        ));
+    }
 }

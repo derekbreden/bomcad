@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::schema::has_master_schema;
-use crate::store::MasterStore;
+use crate::store::{ListQuery, MasterStore};
 use crate::types::{
-    BomRecord, CustomerRecord, EntityKind, ItemRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    RoutingRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, WorkOrderRecord,
-    WorkOrderStatus,
+    BomRecord, CustomerRecord, EntityKind, ItemRecord, MasterEntity, PurchaseOrderRecord,
+    PurchaseOrderStatus, RoutingRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus,
+    WorkOrderRecord, WorkOrderStatus,
 };
 
 /// Live shop-floor WIP state projected from the operations engine for master-data integrity checks.
@@ -475,21 +475,46 @@ fn is_draft_revision_label(rev: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let upper = trimmed.to_ascii_uppercase();
-    upper == "0"
-        || upper == "00"
-        || upper == "DRAFT"
-        || upper == "WIP"
-        || upper == "PRELIM"
-        || upper == "PRELIMINARY"
-        || upper.starts_with("DRAFT-")
-        || upper.starts_with("DRAFT_")
-        || upper.starts_with("WIP-")
-        || upper.starts_with("WIP_")
-        || upper.ends_with("-DRAFT")
-        || upper.ends_with("_DRAFT")
-        || upper.ends_with("-WIP")
-        || upper.ends_with("_WIP")
+    let u = trimmed.to_ascii_uppercase();
+    matches!(u.as_str(), "0" | "00" | "DRAFT" | "WIP" | "PRELIM" | "PRELIMINARY")
+        || ["DRAFT-", "DRAFT_", "WIP-", "WIP_"].into_iter().any(|p| u.starts_with(p))
+        || ["-DRAFT", "_DRAFT", "-WIP", "_WIP"].into_iter().any(|s| u.ends_with(s))
+}
+
+fn revision_eq(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let lo = s.trim().to_ascii_lowercase();
+        ["rev.", "rev ", "rev-"].into_iter().find_map(|p| lo.strip_prefix(p)).unwrap_or(&lo).trim().to_ascii_uppercase()
+    };
+    let na = norm(a);
+    !na.is_empty() && na == norm(b)
+}
+
+fn list_active_by_parent<T: MasterEntity>(db: &TenantDb, company: &CompanyCode, parent_id: &str) -> MasterResult<Vec<T>> {
+    db.with_reader(|conn| {
+        if !has_master_schema(conn)? {
+            return Ok(Vec::new());
+        }
+        let q = ListQuery {
+            company: Some(company.as_str().to_string()),
+            parent_id: Some(parent_id.to_string()),
+            include_archived: false,
+            limit: Some(1_000),
+            ..Default::default()
+        };
+        Ok(MasterStore::list::<T>(conn, &q)?.items.into_iter().map(|e| e.data).collect())
+    })
+    .map_err(Into::into)
+}
+
+fn released_duplicate_err(kind: &str, label: &str, id: &str, existing_id: &str, part_id: &str, plant_id: &str, rev: &str) -> MasterError {
+    MasterError::ReleasedRevisionConflict {
+        message: format!("Released {label} '{existing_id}' already exists for part '{part_id}' revision '{rev}' at plant '{plant_id}'; create an ECO or a new Draft revision"),
+        details: json!({
+            "entity_kind": kind, "id": id, "existing_id": existing_id,
+            "part_id": part_id, "plant_id": plant_id, "revision": rev,
+        }),
+    }
 }
 
 pub(crate) fn is_bom_or_routing_released(
@@ -512,26 +537,25 @@ pub(crate) fn is_bom_or_routing_released(
         Ok(MasterStore::get::<ItemRecord>(conn, part_id)?
             .filter(|s| s.data.company == *company)
             .and_then(|s| s.data.revision)
-            .is_some_and(|r| r.as_str().trim().eq_ignore_ascii_case(rev)))
+            .is_some_and(|r| revision_eq(r.as_str(), rev)))
     })?;
     if item_matches_rev {
         return Ok(true);
     }
 
     let implemented_ecos = db.list_ecos(company, Some(part_id), Some("implemented"))?;
-    if implemented_ecos.iter().any(|e| {
-        e.from_rev.trim().eq_ignore_ascii_case(rev) || e.to_rev.trim().eq_ignore_ascii_case(rev)
-    }) {
+    if implemented_ecos
+        .iter()
+        .any(|e| revision_eq(&e.from_rev, rev) || revision_eq(&e.to_rev, rev))
+    {
         return Ok(true);
     }
 
     let part_files = db.list_tenant_files(company, Some(part_id))?;
-    if part_files.iter().any(|f| {
-        f.pdm_state.trim().eq_ignore_ascii_case("released")
-            && f.revision
-                .as_deref()
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case(rev))
-    }) {
+    if part_files
+        .iter()
+        .any(|f| f.pdm_state.trim().eq_ignore_ascii_case("released") && f.revision.as_deref().is_some_and(|r| revision_eq(r, rev)))
+    {
         return Ok(true);
     }
 
@@ -634,6 +658,34 @@ pub(crate) fn validate_master_create_governance(
         EntityKind::WorkOrder => {
             if let Ok(wo) = serde_json::from_value::<WorkOrderRecord>(payload.clone()) {
                 check_item_mmsta_block_db(db, wo.item_id.as_str(), wo.plant_id.as_str(), "WO")?;
+            }
+        }
+        EntityKind::Bom => {
+            if let Ok(bom) = serde_json::from_value::<BomRecord>(payload.clone()) {
+                let part = bom.parent_item_id.as_str();
+                for cur in list_active_by_parent::<BomRecord>(db, &bom.company, part)? {
+                    if cur.plant_id.as_str().trim() == bom.plant_id.as_str().trim()
+                        && cur.alt_bom.trim().eq_ignore_ascii_case(bom.alt_bom.trim())
+                        && revision_eq(cur.revision.as_str(), bom.revision.as_str())
+                        && (is_bom_or_routing_released(db, &cur.company, part, cur.revision.as_str(), cur.valid_from, cur.valid_to)?
+                            || is_bom_or_routing_released(db, &bom.company, part, bom.revision.as_str(), bom.valid_from, bom.valid_to)?)
+                    {
+                        return Err(released_duplicate_err("bom", "BOM", &bom.id, &cur.id, part, bom.plant_id.as_str(), bom.revision.as_str()));
+                    }
+                }
+            }
+        }
+        EntityKind::Routing => {
+            if let Ok(rtg) = serde_json::from_value::<RoutingRecord>(payload.clone()) {
+                let part = rtg.item_id.as_str();
+                for cur in list_active_by_parent::<RoutingRecord>(db, &rtg.company, part)? {
+                    if cur.plant_id.as_str().trim() == rtg.plant_id.as_str().trim()
+                        && revision_eq(cur.revision.as_str(), rtg.revision.as_str())
+                        && is_bom_or_routing_released(db, &cur.company, part, cur.revision.as_str(), None, None)?
+                    {
+                        return Err(released_duplicate_err("routing", "Routing", &rtg.id, &cur.id, part, rtg.plant_id.as_str(), rtg.revision.as_str()));
+                    }
+                }
             }
         }
         _ => {}

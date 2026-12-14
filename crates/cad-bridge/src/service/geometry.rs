@@ -1309,4 +1309,255 @@ mod tests {
         })
         .expect("read boms");
     }
+
+    #[test]
+    fn sync_project_protects_custom_id_released_bom_without_creating_duplicates() {
+        use bomcad_master::{BomRecord, ItemRecord, ListQuery};
+        use rust_decimal::Decimal;
+
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            let item: ItemRecord = serde_json::from_value(json!({
+                "id": "ASM-100",
+                "company": "US01",
+                "sku": "ASM-100",
+                "name": "Valve Assembly",
+                "kind": "manufactured",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "1.000000",
+                "default_sell_price": "20.00",
+                "revision": "A"
+            }))
+            .expect("item fixture");
+            MasterStore::create(tx, &item)?;
+            let custom_bom: BomRecord = serde_json::from_value(json!({
+                "id": "BOM-MH-001",
+                "company": "US01",
+                "plant_id": "P100",
+                "parent_item_id": "ASM-100",
+                "revision": "A",
+                "base_qty": "1",
+                "lines": [{
+                    "component_item_id": "BOLT-M6",
+                    "qty_per": "2",
+                    "unit": "ea",
+                    "component_scrap_pct": "0"
+                }]
+            }))
+            .expect("custom bom fixture");
+            MasterStore::create(tx, &custom_bom)?;
+            Ok(())
+        })
+        .expect("seed custom released bom");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj = tmp.path().join("valve-custom-bom");
+        write_sync_fixture(&proj, 2, 1);
+
+        let roots = CadHostRoots {
+            tenant_dir: tmp.path().to_path_buf(),
+            tenants_dir: tmp.path().to_path_buf(),
+            workspace_root: Some(tmp.path().to_path_buf()),
+        };
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let eng_actor = Actor {
+            id: "eng-custom".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company],
+            allowed_plants: vec![],
+        };
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        let make_req = || CadSyncRequest {
+            project_root: proj.to_string_lossy().into_owned(),
+            company: Some("US01".into()),
+            plant: Some("P100".into()),
+        };
+
+        // Matching lines reuse BOM-MH-001 as unchanged without creating a duplicate BOM.
+        let matching = sync_project(&db, &eng, make_req()).expect("matching lines stay unchanged");
+        assert_eq!(matching.data["boms_unchanged"], 1);
+        assert_eq!(matching.data["boms_created"], 1);
+
+        // Mutating lines against the custom-ID released BOM returns 409 Conflict and creates no duplicates.
+        write_sync_fixture(&proj, 5, 1);
+        let err = sync_project(&db, &eng, make_req())
+            .expect_err("custom-ID released BOM overwrite rejected");
+        assert!(
+            matches!(err, CadServiceError::Conflict(ref msg) if msg.contains("BOM-MH-001") && msg.contains("ECO")),
+            "expected Conflict naming BOM-MH-001 and ECO, got {err:?}"
+        );
+
+        db.with_reader(|conn| {
+            let page = MasterStore::list::<BomRecord>(
+                conn,
+                &ListQuery {
+                    company: Some("US01".to_string()),
+                    parent_id: Some("ASM-100".to_string()),
+                    include_archived: false,
+                    limit: Some(100),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].data.id, "BOM-MH-001");
+            assert_eq!(page.items[0].data.lines[0].qty_per, Decimal::from(2));
+            Ok(())
+        })
+        .expect("verify single untouched bom");
+    }
+
+    #[test]
+    fn sync_project_preserves_released_item_revision_until_eco_implements_bump() {
+        use bomcad_erp_core::Revision;
+        use bomcad_master::{BomRecord, ItemRecord};
+        use bomcad_platform_db::{EcoRow, TenantFileRow};
+
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj = tmp.path().join("valve-rev-protect");
+        std::fs::create_dir_all(&proj).expect("create project dir");
+        std::fs::write(
+            proj.join("bomcad.toml"),
+            "name = \"Rev Protect\"\nid = \"valve-rev-protect\"\n[costs]\ncurrency = \"USD\"\n",
+        )
+        .expect("write bomcad.toml");
+        let write_parts = |asm_rev: &str, housing_rev: &str, bolt_qty: i64| {
+            let doc = json!({
+                "schema": 1,
+                "roots": ["ASM-100"],
+                "parts": [
+                    {
+                        "id": "ASM-100",
+                        "name": "Valve Assembly",
+                        "kind": "assembly",
+                        "revision": asm_rev,
+                        "bom": [{ "part": "BOLT-M6", "quantity": bolt_qty }]
+                    },
+                    {
+                        "id": "HOUSING-1",
+                        "name": "Machined Housing",
+                        "kind": "made",
+                        "revision": housing_rev
+                    },
+                    {
+                        "id": "BOLT-M6",
+                        "name": "M6 Socket Bolt",
+                        "kind": "bought",
+                        "buy": [{ "from": "Hardware Co", "price": 0.5 }]
+                    }
+                ]
+            });
+            std::fs::write(
+                proj.join("parts.json"),
+                serde_json::to_string_pretty(&doc).expect("serialize parts"),
+            )
+            .expect("write parts.json");
+        };
+        write_parts("A", "A", 2);
+
+        let company = CompanyCode::new("US01");
+        let roots = CadHostRoots {
+            tenant_dir: tmp.path().to_path_buf(),
+            tenants_dir: tmp.path().to_path_buf(),
+            workspace_root: Some(tmp.path().to_path_buf()),
+        };
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let eng_actor = Actor {
+            id: "eng-rev".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        let make_req = || CadSyncRequest {
+            project_root: proj.to_string_lossy().into_owned(),
+            company: Some("US01".into()),
+            plant: Some("P100".into()),
+        };
+
+        sync_project(&db, &eng, make_req()).expect("initial rev A sync");
+
+        // Release a PDM file on HOUSING-1 Rev A so the leaf part is also on a released revision.
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-HOUSING-A".to_string(),
+            company: company.clone(),
+            filename: "housing_rev_a.step".to_string(),
+            mime_type: "application/step".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 1024,
+            storage_rel_path: "files/housing_rev_a.step".to_string(),
+            linked_entity_kind: Some("item".to_string()),
+            linked_entity_id: Some("HOUSING-1".to_string()),
+            uploaded_by: "eng-rev".to_string(),
+            created_at: "2026-06-01T00:00:00Z".to_string(),
+            doc_number: Some("DWG-H1".to_string()),
+            revision: Some("A".to_string()),
+            pdm_state: "released".to_string(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        })
+        .expect("insert released pdm file");
+
+        // Bumping both revisions to B in parts.json without an ECO preserves Rev A on both items.
+        write_parts("B", "B", 4);
+        let bumped = sync_project(&db, &eng, make_req()).expect("sync preserves released revisions");
+        let warnings = bumped.data["warnings"].as_array().expect("warnings array");
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("ASM-100") && s.contains("ECO"))),
+            "expected ECO warning for ASM-100: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("HOUSING-1") && s.contains("ECO"))),
+            "expected ECO warning for HOUSING-1: {warnings:?}"
+        );
+
+        db.with_reader(|conn| {
+            let asm = MasterStore::get::<ItemRecord>(conn, "ASM-100")?.expect("asm item");
+            assert_eq!(asm.data.revision, Some(Revision::new("A")));
+            let housing = MasterStore::get::<ItemRecord>(conn, "HOUSING-1")?.expect("housing item");
+            assert_eq!(housing.data.revision, Some(Revision::new("A")));
+            let rel_bom = MasterStore::get::<BomRecord>(conn, "BOM-P100-ASM-100-A")?.expect("rev A bom");
+            assert_eq!(rel_bom.version, 1);
+            Ok(())
+        })
+        .expect("verify released revisions preserved");
+
+        // Implementing an ECO from A to B for ASM-100 authorizes advancing ASM-100 to Rev B only.
+        db.upsert_eco(&EcoRow {
+            eco_id: "ECO-2026-0001".to_string(),
+            company,
+            part_id: "ASM-100".to_string(),
+            from_rev: "A".to_string(),
+            to_rev: "B".to_string(),
+            title: "Release Valve Assembly Rev B".to_string(),
+            status: "implemented".to_string(),
+            process_kind: None,
+            before_file_id: None,
+            after_file_id: None,
+            payload_json: "{}".to_string(),
+            created_at: "2026-06-10T00:00:00Z".to_string(),
+            updated_at: "2026-06-10T00:00:00Z".to_string(),
+        })
+        .expect("insert implemented eco");
+
+        sync_project(&db, &eng, make_req()).expect("sync after implemented eco");
+        db.with_reader(|conn| {
+            let asm = MasterStore::get::<ItemRecord>(conn, "ASM-100")?.expect("asm item");
+            assert_eq!(asm.data.revision, Some(Revision::new("B")));
+            let housing = MasterStore::get::<ItemRecord>(conn, "HOUSING-1")?.expect("housing item");
+            assert_eq!(housing.data.revision, Some(Revision::new("A")));
+            Ok(())
+        })
+        .expect("verify eco-authorized revision advance");
+    }
 }

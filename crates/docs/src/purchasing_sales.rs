@@ -1163,10 +1163,9 @@ fn build_sales_order_ack_doc(
     let company = resolve_and_enforce_read(db, caller, query.company.as_deref())?;
 
     let so: SalesOrderRecord = db
-        .with_reader(|conn| {
-            Ok(MasterStore::get::<SalesOrderRecord>(conn, order_id.trim())?.map(|s| s.data))
-        })?
-        .filter(|s| s.company == company)
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, order_id.trim()))?
+        .filter(|s| s.data.company == company && !s.status.eq_ignore_ascii_case("archived"))
+        .map(|s| s.data)
         .ok_or_else(|| DocsError::NotFound(format!("sales order '{order_id}' not found")))?;
 
     if !caller.actor.can_access_scope(&company, Some(&so.plant_id)) {

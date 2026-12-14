@@ -47,6 +47,7 @@ struct PlantPartMetrics {
     sto_in_transit_in: Decimal,
     sto_in_transit_out: Decimal,
     open_po_qty: Decimal,
+    open_wo_qty: Decimal,
     open_demand_qty: Decimal,
 }
 
@@ -120,7 +121,8 @@ pub fn get_multi_plant_stock(
     let part_filter = trim_non_empty(query.part_id.as_deref());
     let shortages_only = query.shortages_only.unwrap_or(false);
 
-    let plant_records = list_all_master::<PlantRecord>(db, &company)?;
+    let mut plant_records = list_all_master::<PlantRecord>(db, &company)?;
+    plant_records.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     let mut plant_names: BTreeMap<String, String> = BTreeMap::new();
     for pl in &plant_records {
         if caller.actor.can_access_scope(&company, Some(&pl.plant_id)) {
@@ -302,8 +304,12 @@ pub fn get_multi_plant_stock(
     let mut seen_wos: BTreeSet<String> = BTreeSet::new();
     for wo in &wos {
         seen_wos.insert(wo.id.clone());
+        let ops_wo_opt = ops_replay.work_orders().get(&WorkOrderId::new(&wo.id));
+        let eff_status = ops_wo_opt
+            .map(|o| map_ops_wo_status_to_master(&ops_replay, o))
+            .unwrap_or(wo.status);
         if !matches!(
-            wo.status,
+            eff_status,
             MasterWorkOrderStatus::Planned
                 | MasterWorkOrderStatus::Released
                 | MasterWorkOrderStatus::InProgress
@@ -315,6 +321,26 @@ pub fn get_multi_plant_stock(
             continue;
         }
         let pl_id = wo.plant_id.as_str().to_string();
+        let fg_pid = wo.item_id.as_str().to_string();
+        if part_filter.as_deref().is_none_or(|f| f == fg_pid) {
+            let qty_completed = ops_wo_opt
+                .map(|o| o.completed_qty.max(wo.qty_completed))
+                .unwrap_or(wo.qty_completed);
+            let qty_scrapped = ops_wo_opt
+                .map(|o| o.scrapped_qty.max(wo.qty_scrapped))
+                .unwrap_or(wo.qty_scrapped);
+            let open_wo = (wo.qty_ordered - qty_completed - qty_scrapped).max(Decimal::ZERO);
+            if open_wo > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(fg_pid.clone());
+                metrics
+                    .entry((fg_pid, pl_id.clone()))
+                    .or_default()
+                    .open_wo_qty += open_wo;
+            }
+        }
         if !wo.components.is_empty() {
             for comp in &wo.components {
                 let pid = comp.part_id.as_str().to_string();
@@ -333,7 +359,7 @@ pub fn get_multi_plant_stock(
                         .open_demand_qty += open_req;
                 }
             }
-        } else if let Some(ops_wo) = ops_replay.work_orders().get(&WorkOrderId::new(&wo.id)) {
+        } else if let Some(ops_wo) = ops_wo_opt {
             for res in &ops_wo.reservations {
                 let pid = res.part_id.as_str().to_string();
                 if part_filter.as_deref().is_some_and(|f| f != pid) {
@@ -369,6 +395,20 @@ pub fn get_multi_plant_stock(
             continue;
         }
         let pl_id = ops_wo.plant.as_str().to_string();
+        let fg_pid = ops_wo.part_id.as_str().to_string();
+        if part_filter.as_deref().is_none_or(|f| f == fg_pid) {
+            let open_wo = ops_wo.remaining_qty_to_produce();
+            if open_wo > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(fg_pid.clone());
+                metrics
+                    .entry((fg_pid, pl_id.clone()))
+                    .or_default()
+                    .open_wo_qty += open_wo;
+            }
+        }
         for res in &ops_wo.reservations {
             let pid = res.part_id.as_str().to_string();
             if part_filter.as_deref().is_some_and(|f| f != pid) {
@@ -398,26 +438,36 @@ pub fn get_multi_plant_stock(
         ) {
             continue;
         }
-        if !caller.actor.can_access_scope(&company, Some(&so.plant_id)) {
-            continue;
-        }
-        let pl_id = so.plant_id.as_str().to_string();
         for line in &so.lines {
             let pid = line.item_id.as_str().to_string();
             if part_filter.as_deref().is_some_and(|f| f != pid) {
                 continue;
             }
             let open_qty = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
-            if open_qty > Decimal::ZERO {
-                plant_names
-                    .entry(pl_id.clone())
-                    .or_insert_with(|| pl_id.clone());
-                part_ids.insert(pid.clone());
-                metrics
-                    .entry((pid, pl_id.clone()))
-                    .or_default()
-                    .open_demand_qty += open_qty;
+            if open_qty <= Decimal::ZERO {
+                continue;
             }
+            let line_plant = line
+                .configuration_json
+                .as_ref()
+                .and_then(|v| v.get("fulfillment_plant_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PlantId::new)
+                .unwrap_or_else(|| so.plant_id.clone());
+            if !caller.actor.can_access_scope(&company, Some(&line_plant)) {
+                continue;
+            }
+            let pl_id = line_plant.as_str().to_string();
+            plant_names
+                .entry(pl_id.clone())
+                .or_insert_with(|| pl_id.clone());
+            part_ids.insert(pid.clone());
+            metrics
+                .entry((pid, pl_id))
+                .or_default()
+                .open_demand_qty += open_qty;
         }
     }
 
@@ -448,7 +498,12 @@ pub fn get_multi_plant_stock(
                 .unwrap_or(Decimal::ZERO);
             let in_transit_in = m.ledger_in_transit_in.max(m.sto_in_transit_in);
             let available = (m.unrestricted - m.reserved).max(Decimal::ZERO);
-            let net_atp = available + in_transit_in + m.open_po_qty - m.open_demand_qty - safety_stock;
+            let net_atp = available
+                + in_transit_in
+                + m.open_po_qty
+                + m.open_wo_qty
+                - m.open_demand_qty
+                - safety_stock;
 
             total_unrestricted += m.unrestricted;
             total_quarantined += m.quarantined;
@@ -474,6 +529,7 @@ pub fn get_multi_plant_stock(
                 "in_transit_in": in_transit_in.normalize().to_string(),
                 "in_transit_out": m.sto_in_transit_out.normalize().to_string(),
                 "open_po_qty": m.open_po_qty.normalize().to_string(),
+                "open_wo_qty": m.open_wo_qty.normalize().to_string(),
                 "open_demand_qty": m.open_demand_qty.normalize().to_string(),
                 "available": available.normalize().to_string(),
                 "net_atp": net_atp.normalize().to_string(),
@@ -580,7 +636,8 @@ pub fn expedite_transfer(
     enforce_write_any(lcaller, &company, Some(&from_plant), PERMS_EXPEDITE_TRANSFER)?;
     enforce_write_any(lcaller, &company, Some(&to_plant), PERMS_EXPEDITE_TRANSFER)?;
 
-    let plants = list_all_master::<PlantRecord>(db, &company)?;
+    let mut plants = list_all_master::<PlantRecord>(db, &company)?;
+    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     let plant_id_set: BTreeSet<&str> = plants.iter().map(|p| p.plant_id.as_str()).collect();
     if !plant_id_set.contains(from_plant_str.as_str()) {
         return Err(OpsServiceError::Validation(format!(
@@ -1483,5 +1540,175 @@ mod tests {
         .expect("receive full STO-2");
         assert_eq!(rcv2.data["received_qty"], "10");
         assert_eq!(rcv2.data["status"], "received");
+    }
+
+    #[test]
+    fn multi_plant_stock_includes_open_wo_supply_and_so_line_plant_overrides() {
+        use bomcad_erp_core::{CustomerId, Revision};
+        use bomcad_master::SalesOrderLineRecord;
+
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("planner");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+        seed_sto_db(&db, &co, &actor);
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: "WO-OPEN-P200".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P200"),
+                    item_id: PartId::new("PUMP-200"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(20),
+                    qty_completed: Decimal::from(5),
+                    qty_scrapped: Decimal::from(2),
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: d(2026, 12, 14),
+                    due_date: d(2026, 12, 20),
+                    status: MasterWorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".into(),
+                    is_rush: false,
+                    components: Vec::new(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: "WO-DONE-P200".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P200"),
+                    item_id: PartId::new("PUMP-200"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(10),
+                    qty_completed: Decimal::from(10),
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: d(2026, 12, 1),
+                    due_date: d(2026, 12, 5),
+                    status: MasterWorkOrderStatus::Completed,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".into(),
+                    is_rush: false,
+                    components: Vec::new(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-OVR-1".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P100"),
+                    customer_id: CustomerId::new("CUST-1"),
+                    customer_po: None,
+                    order_date: d(2026, 12, 10),
+                    requested_date: Some(d(2026, 12, 22)),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: MasterSalesOrderStatus::Confirmed,
+                    lines: vec![
+                        SalesOrderLineRecord {
+                            line_no: 1,
+                            item_id: PartId::new("PUMP-200"),
+                            description: "Pump line routed to P200".into(),
+                            qty_ordered: Decimal::from(10),
+                            qty_shipped: Decimal::from(2),
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(250),
+                            requested_date: Some(d(2026, 12, 22)),
+                            wbs_id: None,
+                            configuration_json: Some(json!({ "fulfillment_plant_id": "P200" })),
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        },
+                        SalesOrderLineRecord {
+                            line_no: 2,
+                            item_id: PartId::new("PUMP-200"),
+                            description: "Pump line at header plant P100".into(),
+                            qty_ordered: Decimal::from(4),
+                            qty_shipped: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(250),
+                            requested_date: Some(d(2026, 12, 22)),
+                            wbs_id: None,
+                            configuration_json: None,
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        },
+                    ],
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: None,
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed WO and SO");
+
+        let res = get_multi_plant_stock(
+            &db,
+            caller,
+            &MultiPlantStockQuery {
+                company: Some("US01".into()),
+                part_id: Some("PUMP-200".into()),
+                shortages_only: None,
+            },
+        )
+        .expect("multi plant stock");
+
+        let part = res["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["part_id"] == "PUMP-200")
+            .expect("PUMP-200 row");
+        let by_plant = part["by_plant"].as_array().unwrap();
+        let p100 = by_plant.iter().find(|p| p["plant_id"] == "P100").unwrap();
+        let p200 = by_plant.iter().find(|p| p["plant_id"] == "P200").unwrap();
+
+        assert_eq!(p100["open_wo_qty"], "0");
+        assert_eq!(p100["open_demand_qty"], "4");
+        assert_eq!(p100["net_atp"], "-4");
+
+        // P200 has 20 - 5 - 2 = 13 open WO supply and 10 - 2 = 8 overridden SO demand -> net_atp 5.
+        assert_eq!(p200["open_wo_qty"], "13");
+        assert_eq!(p200["open_demand_qty"], "8");
+        assert_eq!(p200["net_atp"], "5");
     }
 }

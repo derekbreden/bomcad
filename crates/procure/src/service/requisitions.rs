@@ -213,8 +213,24 @@ pub fn convert_requisitions_to_po(
         req_records.push(stored);
     }
 
+    let mut distinct_plants: BTreeSet<String> = BTreeSet::new();
+    for stored in &req_records {
+        enforce_write(
+            lc,
+            &company,
+            Some(&stored.data.plant_id),
+            Permission::ApprovePo,
+        )?;
+        distinct_plants.insert(stored.data.plant_id.as_str().to_string());
+    }
+    if distinct_plants.len() > 1 {
+        let list: Vec<&str> = distinct_plants.iter().map(String::as_str).collect();
+        return Err(ProcureServiceError::Validation(format!(
+            "Cannot combine requisitions from multiple plants ({}) into a single purchase order.",
+            list.join(", ")
+        )));
+    }
     let plant = req_records[0].data.plant_id.clone();
-    enforce_write(lc, &company, Some(&plant), Permission::ApprovePo)?;
 
     let otv_map = load_one_time_vendor_requests(db, &company)?;
     let ns_meta_map = load_non_stock_pr_meta_map(db, &company)?;
@@ -418,7 +434,7 @@ pub fn convert_requisitions_to_po(
         db,
         "procure",
     )?;
-    let _ = po.approve(caller.actor, db, "procure");
+    po.approve(caller.actor, db, "procure")?;
 
     let master_po = PurchaseOrderRecord {
         id: po_id.clone(),
@@ -1529,4 +1545,223 @@ pub fn get_non_stock_trace(
         "work_order": work_order,
         "status_summary": status_summary,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PoStatus;
+    use bomcad_erp_core::{Actor, CompanyCode, ErpError, Role};
+    use bomcad_master::{BusinessProfile, CompanyRecord, PlantRecord, PostalAddress};
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn seed_pr_batch_db() -> (TenantDb, CompanyCode) {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let mk_pr = |id: &str, plant: &str, item: &str, qty: i64| PurchaseRequisitionRecord {
+            id: id.into(),
+            company: co.clone(),
+            plant_id: PlantId::new(plant),
+            item_id: PartId::new(item),
+            qty: Decimal::from(qty),
+            unit: Unit::Ea,
+            needed_date: d(2026, 7, 15),
+            source_planned_order_id: None,
+            preferred_vendor_id: Some(VendorId::new("V-1")),
+            buyer: Some("buyer".into()),
+            status: PurchaseRequisitionStatus::Open,
+            converted_po_id: None,
+            item_category: "stock".into(),
+            description: Some(format!("{item} stock")),
+            expense_account: None,
+            cost_center: None,
+            work_order_id: None,
+            estimated_unit_cost: Some(Decimal::from(5)),
+            currency: Some("USD".into()),
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Procure Test Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            for (pid, name) in [("P100", "Plant 100"), ("P200", "Plant 200")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: co.clone(),
+                        name: name.into(),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "US".into(),
+                    },
+                )?;
+            }
+            MasterStore::create(
+                tx,
+                &VendorRecord {
+                    id: VendorId::new("V-1"),
+                    company: co.clone(),
+                    code: "V-1".into(),
+                    name: "Fastener Supply".into(),
+                    email: None,
+                    phone: None,
+                    address: None,
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    tax_id_tin: None,
+                    legal_entity_type: None,
+                    track_1099: false,
+                    form_1099_type: Form1099Type::None,
+                    default_expense_account: None,
+                    is_subcontractor: false,
+                    intercompany_partner: None,
+                },
+            )?;
+            MasterStore::create(tx, &mk_pr("PR-P100-A", "P100", "BOLT-M8", 10))?;
+            MasterStore::create(tx, &mk_pr("PR-P100-B", "P100", "NUT-M8", 20))?;
+            MasterStore::create(tx, &mk_pr("PR-P200-A", "P200", "WASHER-M8", 30))?;
+            Ok(())
+        })
+        .expect("seed PR batch db");
+        (db, co)
+    }
+
+    #[test]
+    fn convert_requisitions_enforces_rbac_per_plant_and_rejects_mixed_plants() {
+        let (db, co) = seed_pr_batch_db();
+
+        let p100_buyer = Actor {
+            id: "buyer-p100".into(),
+            display_name: "P100 Buyer".into(),
+            roles: vec![Role::Buyer],
+            allowed_companies: vec![co.clone()],
+            allowed_plants: vec![PlantId::new("P100")],
+        };
+        let p100_caller = ProcureCaller {
+            actor: &p100_buyer,
+            display_name: "P100 Buyer",
+            is_agent: false,
+        };
+
+        // P100-scoped buyer converting [PR-P100-A, PR-P200-A] is rejected with 403 Unauthorized.
+        let rbac_err = convert_requisitions_to_po(
+            &db,
+            p100_caller,
+            ConvertRequisitionsRequest {
+                company: Some("US01".into()),
+                requisition_ids: vec!["PR-P100-A".into(), "PR-P200-A".into()],
+                vendor_id: Some("V-1".into()),
+                order_date: Some("2026-07-01".into()),
+                expected_date: Some("2026-07-15".into()),
+                currency: Some("USD".into()),
+            },
+        )
+        .expect_err("P100 buyer converting P200 PR must be forbidden");
+        assert!(matches!(
+            rbac_err,
+            ProcureServiceError::Forbidden(_)
+                | ProcureServiceError::Erp(ErpError::Unauthorized { .. })
+        ));
+
+        // Multi-plant buyer converting mixed-plant PRs is rejected with 422 Validation.
+        let multi_buyer = Actor {
+            id: "buyer-all".into(),
+            display_name: "Multi-Plant Buyer".into(),
+            roles: vec![Role::Buyer],
+            allowed_companies: vec![co.clone()],
+            allowed_plants: vec![PlantId::new("P100"), PlantId::new("P200")],
+        };
+        let multi_caller = ProcureCaller {
+            actor: &multi_buyer,
+            display_name: "Multi-Plant Buyer",
+            is_agent: false,
+        };
+        let mixed_err = convert_requisitions_to_po(
+            &db,
+            multi_caller,
+            ConvertRequisitionsRequest {
+                company: Some("US01".into()),
+                requisition_ids: vec!["PR-P100-A".into(), "PR-P200-A".into()],
+                vendor_id: Some("V-1".into()),
+                order_date: Some("2026-07-01".into()),
+                expected_date: Some("2026-07-15".into()),
+                currency: Some("USD".into()),
+            },
+        )
+        .expect_err("mixed-plant batch must fail validation");
+        assert!(matches!(mixed_err, ProcureServiceError::Validation(_)));
+
+        // Same-plant batch conversion succeeds and approves the PO cleanly in EventStore.
+        let ok = convert_requisitions_to_po(
+            &db,
+            p100_caller,
+            ConvertRequisitionsRequest {
+                company: Some("US01".into()),
+                requisition_ids: vec!["PR-P100-A".into(), "PR-P100-B".into()],
+                vendor_id: Some("V-1".into()),
+                order_date: Some("2026-07-01".into()),
+                expected_date: Some("2026-07-15".into()),
+                currency: Some("USD".into()),
+            },
+        )
+        .expect("same-plant batch conversion succeeds");
+
+        let po_id = ok.data["purchase_order"]["id"]
+            .as_str()
+            .expect("po id")
+            .to_string();
+        let replayed = PurchaseOrder::replay_from_store_for_company(&db, &co, &po_id)
+            .expect("replay converted PO");
+        assert_eq!(replayed.status, PoStatus::Approved);
+        assert_eq!(replayed.plant, PlantId::new("P100"));
+        assert_eq!(replayed.lines.len(), 2);
+
+        let master_po = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, &po_id))
+            .expect("read master PO")
+            .expect("master PO exists")
+            .data;
+        assert_eq!(master_po.status, PurchaseOrderStatus::Issued);
+        for pr_id in ["PR-P100-A", "PR-P100-B"] {
+            let pr = db
+                .with_reader(|conn| MasterStore::get::<PurchaseRequisitionRecord>(conn, pr_id))
+                .expect("read PR")
+                .expect("PR exists")
+                .data;
+            assert_eq!(pr.status, PurchaseRequisitionStatus::Converted);
+            assert_eq!(pr.converted_po_id.as_deref(), Some(po_id.as_str()));
+        }
+        let untouched = db
+            .with_reader(|conn| MasterStore::get::<PurchaseRequisitionRecord>(conn, "PR-P200-A"))
+            .expect("read P200 PR")
+            .expect("P200 PR exists")
+            .data;
+        assert_eq!(untouched.status, PurchaseRequisitionStatus::Open);
+    }
 }

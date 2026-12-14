@@ -250,10 +250,11 @@ impl CrmEngine {
         let next_rev = max_rev + 1;
         let new_quote_id = format!("{base_id}-R{next_rev}");
 
+        let today = today_utc();
         let mut new_quote = source.data.clone();
         new_quote.id = new_quote_id;
         new_quote.status = QuoteStatus::Draft;
-        new_quote.quote_date = today_utc();
+        new_quote.quote_date = today;
         new_quote.approved_at = None;
         new_quote.converted_so_id = None;
         new_quote.converted_invoice_ids.clear();
@@ -266,6 +267,8 @@ impl CrmEngine {
         }
         if let Some(vu_raw) = trim_opt(req.valid_until.as_deref()) {
             new_quote.valid_until = Some(parse_naive_date(&vu_raw, "valid_until")?);
+        } else if new_quote.valid_until.is_some_and(|d| d < today) {
+            new_quote.valid_until = Some(today + chrono::Duration::days(30));
         }
         if let Some(tax) = req.tax_amount {
             if tax < Decimal::ZERO {
@@ -658,8 +661,16 @@ fn effective_quote_lifecycle_status<'a>(
     if q.status == QuoteStatus::Converted || q.converted_so_id.is_some() {
         return "converted";
     }
-    meta.and_then(|m| m.lifecycle_status.as_deref())
-        .unwrap_or_else(|| fallback_lifecycle_status(q.status))
+    let base = meta
+        .and_then(|m| m.lifecycle_status.as_deref())
+        .unwrap_or_else(|| fallback_lifecycle_status(q.status));
+    if matches!(base, "converted" | "superseded" | "declined") {
+        return base;
+    }
+    if q.valid_until.is_some_and(|d| d < today_utc()) {
+        return "expired";
+    }
+    base
 }
 
 fn load_quote_stored(
@@ -807,5 +818,102 @@ mod tests {
                 "unexpected expire error for {qid}: {expire_err:?}"
             );
         }
+    }
+
+    #[test]
+    fn accepted_then_expired_quote_reports_expired_and_revises_with_fresh_default_validity() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let admin = Actor::system_admin("admin-1");
+        let ctx = CrmContext {
+            actor: &admin,
+            members: &[],
+        };
+        let company = CompanyCode::new("US01");
+        let today = today_utc();
+        let expired_date = today - chrono::Duration::days(5);
+        let expected_fresh_valid = (today + chrono::Duration::days(30)).to_string();
+
+        let expired_accepted: QuoteEstimateRecord = serde_json::from_value(json!({
+            "id": "QT-ACC-EXP",
+            "company": "US01",
+            "customer_id": "CUST-01",
+            "quote_date": today - chrono::Duration::days(35),
+            "valid_until": expired_date,
+            "title": "Expired Accepted Quote",
+            "status": QuoteStatus::Approved,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-01",
+                "description": "Machined Housing",
+                "qty": "5",
+                "unit": Unit::Ea,
+                "unit_price": "150.00",
+                "line_total": "750.00"
+            }]
+        }))
+        .expect("expired accepted quote");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &expired_accepted)?;
+            Ok(())
+        })
+        .expect("seed expired accepted quote");
+
+        append_quote_lifecycle_event(
+            &db,
+            &company,
+            &admin.id,
+            QuoteLifecycleEventPayload {
+                quote_id: "QT-ACC-EXP".to_string(),
+                from_status: "sent".to_string(),
+                to_status: "accepted".to_string(),
+                recipient_email: None,
+                notes: None,
+                actor_id: admin.id.clone(),
+                occurred_at: Utc::now(),
+            },
+        )
+        .expect("append accepted lifecycle event");
+
+        let chain_before = CrmEngine::get_quote_revisions(&db, &ctx, "QT-ACC-EXP", Some("US01"))
+            .expect("load revisions before revise");
+        assert_eq!(chain_before["revisions"][0]["lifecycle_status"], "expired");
+
+        let revised = CrmEngine::revise_quote(
+            &db,
+            &ctx,
+            "QT-ACC-EXP",
+            ReviseQuoteRequest {
+                company: Some("US01".to_string()),
+                reason: Some("Refresh expired accepted quote".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("expired accepted quote can be revised");
+        assert_eq!(revised["quote"]["id"], "QT-ACC-EXP-R2");
+        assert_eq!(revised["lifecycle_status"], "draft");
+        assert_eq!(revised["quote"]["valid_until"], expected_fresh_valid);
+
+        // Superseded revision stays superseded even when its valid_until is in the past.
+        let chain_after = CrmEngine::get_quote_revisions(&db, &ctx, "QT-ACC-EXP-R2", Some("US01"))
+            .expect("load revisions after revise");
+        assert_eq!(chain_after["revisions"][0]["lifecycle_status"], "superseded");
+        assert_eq!(chain_after["revisions"][1]["lifecycle_status"], "draft");
+        let sup_err = CrmEngine::revise_quote(&db, &ctx, "QT-ACC-EXP", ReviseQuoteRequest::default())
+            .expect_err("superseded revision rejects revise");
+        assert!(
+            matches!(sup_err, ErpError::Validation(ref m) if m.contains("superseded")),
+            "unexpected superseded error: {sup_err:?}"
+        );
+
+        // Active accepted quote with future valid_until remains accepted and cannot be revised.
+        seed_quote(&db, "QT-ACC-LIVE", QuoteStatus::Approved, None);
+        let live_err =
+            CrmEngine::revise_quote(&db, &ctx, "QT-ACC-LIVE", ReviseQuoteRequest::default())
+                .expect_err("non-expired accepted quote rejects revise");
+        assert!(
+            matches!(live_err, ErpError::Validation(ref m) if m.contains("accepted")),
+            "unexpected live accepted error: {live_err:?}"
+        );
     }
 }

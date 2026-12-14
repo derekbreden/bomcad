@@ -107,7 +107,8 @@ struct DiagnosticsCompanySnapshot {
     all_orders: Vec<SalesOrderRecord>,
     invoice_docs: Vec<DocumentRow>,
     price_catalog: SalesMasterCatalog,
-    pricing_approved_orders: BTreeSet<String>,
+    pricing_approved_lines: BTreeMap<(String, u32, String), Decimal>,
+    pricing_approved_unscoped_orders: BTreeSet<String>,
 }
 
 impl DiagnosticsCompanySnapshot {
@@ -168,7 +169,9 @@ impl DiagnosticsCompanySnapshot {
             .unwrap_or_default();
         let price_catalog =
             SalesMasterCatalog::rebuild_from_store(db, Some(company)).unwrap_or_default();
-        let pricing_approved_orders: BTreeSet<String> = db
+        let mut pricing_approved_lines: BTreeMap<(String, u32, String), Decimal> = BTreeMap::new();
+        let mut pricing_approved_unscoped_orders: BTreeSet<String> = BTreeSet::new();
+        for ev in db
             .query(&EventFilter {
                 company: Some(company.clone()),
                 aggregate_type: Some("so".to_string()),
@@ -176,18 +179,46 @@ impl DiagnosticsCompanySnapshot {
                 ..Default::default()
             })
             .unwrap_or_default()
-            .into_iter()
-            .filter_map(|ev| {
-                let id = ev
-                    .payload
-                    .get("sales_order_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| ev.aggregate_id.trim());
-                (!id.is_empty()).then(|| id.to_string())
-            })
-            .collect();
+        {
+            let order_id = ev
+                .payload
+                .get("sales_order_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ev.aggregate_id.trim());
+            if order_id.is_empty() {
+                continue;
+            }
+            let line_no = ev
+                .payload
+                .get("line_no")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let item_id = ev
+                .payload
+                .get("item_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let unit_price = ev.payload.get("approved_unit_price").and_then(|v| match v {
+                Value::String(s) => s.trim().parse::<Decimal>().ok(),
+                Value::Number(n) => n.to_string().parse::<Decimal>().ok(),
+                _ => None,
+            });
+            if let (Some(ln), Some(item), Some(price)) = (line_no, item_id, unit_price) {
+                pricing_approved_lines
+                    .entry((order_id.to_string(), ln, item.to_ascii_uppercase()))
+                    .and_modify(|cur| {
+                        if price < *cur {
+                            *cur = price;
+                        }
+                    })
+                    .or_insert(price);
+            } else if line_no.is_none() && item_id.is_none() && unit_price.is_none() {
+                pricing_approved_unscoped_orders.insert(order_id.to_string());
+            }
+        }
 
         Ok(Self {
             company: company.clone(),
@@ -202,7 +233,8 @@ impl DiagnosticsCompanySnapshot {
             all_orders,
             invoice_docs,
             price_catalog,
-            pricing_approved_orders,
+            pricing_approved_lines,
+            pricing_approved_unscoped_orders,
         })
     }
 
@@ -1125,9 +1157,6 @@ fn evaluate_order_with_snapshot(
                 .find(|pl| pl.is_effective_on(today))
         });
 
-    // Pricing overrides come only from executed `so.pricing_approved` events in the event store.
-    let pricing_override_approved = snap.pricing_approved_orders.contains(&order.id);
-
     let mut seen_eco_holds: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_item_blocks: BTreeSet<String> = BTreeSet::new();
     let mut remaining_available_by_part_plant: BTreeMap<(String, String), Decimal> =
@@ -1176,7 +1205,16 @@ fn evaluate_order_with_snapshot(
                 / Decimal::from(100))
             .round_dp(2);
             if line.unit_price < floor_price {
-                if pricing_override_approved {
+                let line_pricing_approved = snap
+                    .pricing_approved_lines
+                    .get(&(
+                        order.id.clone(),
+                        line.line_no,
+                        line.item_id.as_str().to_ascii_uppercase(),
+                    ))
+                    .is_some_and(|min_price| line.unit_price >= *min_price)
+                    || snap.pricing_approved_unscoped_orders.contains(&order.id);
+                if line_pricing_approved {
                     push_blocker(
                         &mut blockers,
                         "PRICING_OVERRIDE_APPROVED",

@@ -26,7 +26,8 @@ use bomcad_erp_core::{
 };
 use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::{
-    BomLineRecord, BomRecord, ItemKind, ItemRecord, MasterStore, PlantMrpSettings,
+    BomLineRecord, BomRecord, ItemKind, ItemRecord, ListQuery, MasterStore, PlantMrpSettings,
+    StoredEntity,
 };
 use bomcad_platform_db::{ReadConnGuard, TenantDb};
 use bomcad_project::{Kind as ProjectPartKind, Options as ProjectOptions, Part, Project, Stock, StockEntry};
@@ -304,6 +305,15 @@ pub(crate) struct ReleasedBomConflict {
 }
 
 impl ReleasedBomConflict {
+    fn from_bom(bom: &BomRecord, version: u64) -> Self {
+        Self {
+            bom_id: bom.id.clone(),
+            part_id: bom.parent_item_id.as_str().to_string(),
+            revision: bom.revision.as_str().to_string(),
+            version,
+        }
+    }
+
     fn conflict_message(&self) -> String {
         format!(
             "Released BOM '{}' for part '{}' revision '{}' cannot be overwritten by CAD sync; open an ECO to revise this BOM",
@@ -336,21 +346,10 @@ fn is_draft_revision_label(rev: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let upper = trimmed.to_ascii_uppercase();
-    upper == "0"
-        || upper == "00"
-        || upper == "DRAFT"
-        || upper == "WIP"
-        || upper == "PRELIM"
-        || upper == "PRELIMINARY"
-        || upper.starts_with("DRAFT-")
-        || upper.starts_with("DRAFT_")
-        || upper.starts_with("WIP-")
-        || upper.starts_with("WIP_")
-        || upper.ends_with("-DRAFT")
-        || upper.ends_with("_DRAFT")
-        || upper.ends_with("-WIP")
-        || upper.ends_with("_WIP")
+    let u = trimmed.to_ascii_uppercase();
+    matches!(u.as_str(), "0" | "00" | "DRAFT" | "WIP" | "PRELIM" | "PRELIMINARY")
+        || ["DRAFT-", "DRAFT_", "WIP-", "WIP_"].into_iter().any(|p| u.starts_with(p))
+        || ["-DRAFT", "_DRAFT", "-WIP", "_WIP"].into_iter().any(|s| u.ends_with(s))
 }
 
 fn revision_matches(a: &str, b: &str) -> bool {
@@ -364,6 +363,82 @@ fn revision_matches(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
+fn list_active_part_boms(conn: &SqliteConnection, company: &CompanyCode, part_id: &str) -> ErpResult<Vec<StoredEntity<BomRecord>>> {
+    let q = ListQuery {
+        company: Some(company.as_str().to_string()),
+        parent_id: Some(part_id.to_string()),
+        include_archived: false,
+        limit: Some(1_000),
+        ..Default::default()
+    };
+    Ok(MasterStore::list::<BomRecord>(conn, &q)?.items.into_iter().filter(|b| b.data.company == *company).collect())
+}
+
+fn has_implemented_eco_on_conn(conn: &SqliteConnection, company: &CompanyCode, part_id: &str, rev: &str, match_from: bool) -> ErpResult<bool> {
+    Ok(MasterStore::list_ecos(conn, company.as_str())?.iter().any(|e| {
+        e.part_id.as_str() == part_id
+            && e.status.trim().eq_ignore_ascii_case("implemented")
+            && (revision_matches(e.to_rev.as_str(), rev) || (match_from && revision_matches(e.from_rev.as_str(), rev)))
+    }))
+}
+
+fn has_released_pdm_file_on_conn(conn: &SqliteConnection, company: &CompanyCode, part_id: &str, rev: &str) -> ErpResult<bool> {
+    let has_table: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenant_files')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_table == 0 {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT revision FROM tenant_files WHERE company = ?1 AND linked_entity_id = ?2 AND LOWER(TRIM(pdm_state)) = 'released'",
+    )?;
+    let rows = stmt.query_map([company.as_str(), part_id], |row| row.get::<_, Option<String>>(0))?;
+    for row in rows {
+        if let Some(file_rev) = row? && revision_matches(&file_rev, rev) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_item_revision_released_on_conn(conn: &SqliteConnection, company: &CompanyCode, part_id: &str, rev: &str) -> ErpResult<bool> {
+    let rev = rev.trim();
+    if is_draft_revision_label(rev) {
+        return Ok(false);
+    }
+    let has_bom = list_active_part_boms(conn, company, part_id)?.iter().any(|b| revision_matches(b.data.revision.as_str(), rev));
+    Ok(has_bom || has_implemented_eco_on_conn(conn, company, part_id, rev, true)? || has_released_pdm_file_on_conn(conn, company, part_id, rev)?)
+}
+
+fn find_matching_boms_on_conn(
+    conn: &SqliteConnection,
+    company: &CompanyCode,
+    plant_id: &PlantId,
+    part_id: &str,
+    rev: &str,
+    preferred_id: &str,
+) -> ErpResult<Vec<StoredEntity<BomRecord>>> {
+    let mut matched: Vec<_> = list_active_part_boms(conn, company, part_id)?
+        .into_iter()
+        .filter(|b| b.data.plant_id.as_str().trim() == plant_id.as_str().trim() && revision_matches(b.data.revision.as_str(), rev))
+        .collect();
+    matched.sort_by(|a, b| {
+        (
+            u8::from(a.data.id != preferred_id),
+            u8::from(!a.data.alt_bom.trim().is_empty()),
+            a.data.id.as_str(),
+        )
+            .cmp(&(
+                u8::from(b.data.id != preferred_id),
+                u8::from(!b.data.alt_bom.trim().is_empty()),
+                b.data.id.as_str(),
+            ))
+    });
+    Ok(matched)
+}
+
 fn is_bom_released_on_conn(
     conn: &SqliteConnection,
     bom: &BomRecord,
@@ -373,50 +448,20 @@ fn is_bom_released_on_conn(
     if is_draft_revision_label(rev) {
         return Ok(false);
     }
-
-    let item_rev = match pre_sync_item_revisions.get(bom.parent_item_id.as_str()) {
+    let part_id = bom.parent_item_id.as_str();
+    let item_rev = match pre_sync_item_revisions.get(part_id) {
         Some(cached) => cached.as_ref().map(|r| r.as_str().to_string()),
-        None => MasterStore::get::<ItemRecord>(conn, bom.parent_item_id.as_str())?
+        None => MasterStore::get::<ItemRecord>(conn, part_id)?
             .filter(|s| s.data.company == bom.company)
             .and_then(|s| s.data.revision)
             .map(|r| r.as_str().to_string()),
     };
-    if item_rev.as_deref().is_some_and(|r| revision_matches(r, rev)) {
+    if item_rev.as_deref().is_some_and(|r| revision_matches(r, rev))
+        || has_implemented_eco_on_conn(conn, &bom.company, part_id, rev, true)?
+        || has_released_pdm_file_on_conn(conn, &bom.company, part_id, rev)?
+    {
         return Ok(true);
     }
-
-    let ecos = MasterStore::list_ecos(conn, bom.company.as_str())?;
-    if ecos.iter().any(|e| {
-        e.part_id == bom.parent_item_id
-            && e.status.trim().eq_ignore_ascii_case("implemented")
-            && (revision_matches(e.from_rev.as_str(), rev)
-                || revision_matches(e.to_rev.as_str(), rev))
-    }) {
-        return Ok(true);
-    }
-
-    let has_tenant_files: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenant_files')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_tenant_files != 0 {
-        let mut stmt = conn.prepare(
-            "SELECT revision FROM tenant_files \
-             WHERE company = ?1 AND linked_entity_id = ?2 AND LOWER(TRIM(pdm_state)) = 'released'",
-        )?;
-        let rows = stmt.query_map([bom.company.as_str(), bom.parent_item_id.as_str()], |row| {
-            row.get::<_, Option<String>>(0)
-        })?;
-        for row in rows {
-            if let Some(file_rev) = row?
-                && revision_matches(&file_rev, rev)
-            {
-                return Ok(true);
-            }
-        }
-    }
-
     let today = chrono::Utc::now().date_naive();
     Ok(bom.valid_to.is_some() || bom.valid_from.is_some_and(|d| d <= today))
 }
@@ -609,7 +654,30 @@ fn sync_cad_project_to_master_inner(
             .cloned();
         let incoming_rev = explicit_part_revision(part);
         let resolved_revision = match (existing_rev, incoming_rev) {
-            (Some(ex), Some(inc)) if is_revision_newer(&inc, &ex) => Some(inc),
+            (Some(ex), Some(inc))
+                if !is_draft_revision_label(inc.as_str()) && is_revision_newer(&inc, &ex) =>
+            {
+                if is_item_revision_released_on_conn(conn, &company_code, &part.id, ex.as_str())?
+                    && !has_implemented_eco_on_conn(
+                        conn,
+                        &company_code,
+                        &part.id,
+                        inc.as_str(),
+                        false,
+                    )?
+                {
+                    warnings.push(format!(
+                        "part '{}' is on released revision '{}'; preserving revision '{}' until an ECO implements '{}'",
+                        part.id,
+                        ex.as_str(),
+                        ex.as_str(),
+                        inc.as_str(),
+                    ));
+                    Some(ex)
+                } else {
+                    Some(inc)
+                }
+            }
             (Some(ex), _) => Some(ex),
             (None, inc) => inc,
         };
@@ -697,7 +765,7 @@ fn sync_cad_project_to_master_inner(
 
         let (bom_id, bom_action) = if !part.bom.is_empty() {
             let rev = part_revision(part);
-            let id = format!("BOM-{}-{}-{}", plant, part.id, rev.as_str());
+            let default_id = format!("BOM-{}-{}-{}", plant, part.id, rev.as_str());
             let mut lines = Vec::with_capacity(part.bom.len());
             for line in &part.bom {
                 let qty_per = f64_to_decimal(
@@ -728,49 +796,59 @@ fn sync_cad_project_to_master_inner(
                 });
             }
 
-            let existing_bom = MasterStore::get::<BomRecord>(conn, &id)?;
-            let candidate_bom = BomRecord {
-                id: id.clone(),
-                company: company_code.clone(),
-                plant_id: plant_id.clone(),
-                parent_item_id: PartId::new(part.id.clone()),
-                revision: rev,
-                alt_bom: existing_bom
-                    .as_ref()
-                    .map(|b| b.data.alt_bom.clone())
-                    .unwrap_or_default(),
-                valid_from: existing_bom.as_ref().and_then(|b| b.data.valid_from),
-                valid_to: existing_bom.as_ref().and_then(|b| b.data.valid_to),
-                base_qty: Decimal::ONE,
-                lines,
-            };
-
-            let act = match existing_bom {
-                None => {
-                    MasterStore::create(conn, &candidate_bom)?;
-                    boms_created += 1;
-                    SyncAction::Created
+            let matched_boms = find_matching_boms_on_conn(conn, &company_code, &plant_id, &part.id, rev.as_str(), &default_id)?;
+            let mut released_conflict: Option<ReleasedBomConflict> = None;
+            let mut unchanged_id: Option<String> = None;
+            for existing in &matched_boms {
+                if is_bom_released_on_conn(conn, &existing.data, &pre_sync_item_revisions)? {
+                    if existing.data.lines == lines && existing.data.base_qty == Decimal::ONE {
+                        unchanged_id = Some(existing.data.id.clone());
+                        break;
+                    }
+                    released_conflict.get_or_insert_with(|| ReleasedBomConflict::from_bom(&existing.data, existing.version));
                 }
-                Some(stored) => {
-                    if stored.data == candidate_bom {
+            }
+            if let Some(id) = unchanged_id {
+                boms_unchanged += 1;
+                (Some(id), Some(SyncAction::Unchanged))
+            } else if let Some(conflict) = released_conflict {
+                return Err(SyncMasterError::ReleasedBom(conflict));
+            } else {
+                let existing = matched_boms.into_iter().next();
+                let bom_id = existing.as_ref().map(|b| b.data.id.clone()).unwrap_or(default_id);
+                let candidate_bom = BomRecord {
+                    id: bom_id.clone(),
+                    company: company_code.clone(),
+                    plant_id: plant_id.clone(),
+                    parent_item_id: PartId::new(part.id.clone()),
+                    revision: existing.as_ref().map(|b| b.data.revision.clone()).unwrap_or(rev),
+                    alt_bom: existing.as_ref().map(|b| b.data.alt_bom.clone()).unwrap_or_default(),
+                    valid_from: existing.as_ref().and_then(|b| b.data.valid_from),
+                    valid_to: existing.as_ref().and_then(|b| b.data.valid_to),
+                    base_qty: Decimal::ONE,
+                    lines,
+                };
+                let act = match existing {
+                    Some(stored) if stored.data == candidate_bom => {
                         boms_unchanged += 1;
                         SyncAction::Unchanged
-                    } else {
-                        if is_bom_released_on_conn(conn, &stored.data, &pre_sync_item_revisions)? {
-                            return Err(SyncMasterError::ReleasedBom(ReleasedBomConflict {
-                                bom_id: stored.data.id.clone(),
-                                part_id: stored.data.parent_item_id.as_str().to_string(),
-                                revision: stored.data.revision.as_str().to_string(),
-                                version: stored.version,
-                            }));
-                        }
+                    }
+                    Some(stored) => {
                         MasterStore::update(conn, &candidate_bom, stored.version)?;
                         boms_updated += 1;
                         SyncAction::Updated
                     }
-                }
-            };
-            (Some(id), Some(act))
+                    None => {
+                        if is_bom_released_on_conn(conn, &candidate_bom, &pre_sync_item_revisions)? {
+                            return Err(SyncMasterError::ReleasedBom(ReleasedBomConflict::from_bom(&candidate_bom, 0)));
+                        }
+                        MasterStore::create(conn, &candidate_bom)?;
+                        boms_created += 1;
+                        SyncAction::Created
+                    }
+                };
+                (Some(bom_id), Some(act))
+            }
         } else {
             (None, None)
         };

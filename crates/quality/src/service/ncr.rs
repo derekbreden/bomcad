@@ -5,7 +5,7 @@ use bomcad_erp_core::{
     Actor, CompanyCode, EventEnvelope, EventStore, FiscalPeriod, JournalEntry, JournalLine, LotId,
     PartId, PlantId, Qty, Revision, SerialNo, Unit, WbsId, accounts,
 };
-use bomcad_ledger::{LedgerService, MovementRequest, StockBucket, StockLedger};
+use bomcad_ledger::{LedgerService, MovementRequest, StockBucket, StockLedger, StockPosition};
 use bomcad_master::{
     EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemKind, ItemRecord, MasterStore,
     WorkOrderRecord, WorkOrderStatus, capture_eco_workflow_snapshot, ensure_default_eco_workflows,
@@ -169,6 +169,69 @@ pub fn list_ncrs(
     }))
 }
 
+fn resolve_stock_plant_for_ncr(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_id: &str,
+    lot_id: Option<&str>,
+    serial_no: Option<&str>,
+    storage_location: Option<&str>,
+    qty_val: Decimal,
+) -> Option<PlantId> {
+    fn position_rank<'a>(
+        p: &'a StockPosition,
+        lot_id: Option<&str>,
+        serial_no: Option<&str>,
+        storage_location: Option<&str>,
+        qty_val: Decimal,
+    ) -> (u8, u8, u8, u8, &'a str) {
+        let lot_rank = match lot_id {
+            Some(lot) => u8::from(p.key.lot_id.as_ref().map(LotId::as_str) != Some(lot)),
+            None => 0u8,
+        };
+        let serial_rank = match serial_no {
+            Some(sn) => u8::from(p.key.serial_no.as_ref().map(SerialNo::as_str) != Some(sn)),
+            None => u8::from(p.key.serial_no.is_some()),
+        };
+        let sloc_rank = match storage_location {
+            Some(sl) => u8::from(p.key.storage_location.as_str() != sl),
+            None => 0u8,
+        };
+        let qty_rank = u8::from(p.available() < qty_val);
+        (
+            lot_rank,
+            serial_rank,
+            sloc_rank,
+            qty_rank,
+            p.key.plant.as_str(),
+        )
+    }
+
+    if part_id.is_empty() {
+        return None;
+    }
+    let stock_ledger = StockLedger::project(db, company).ok()?;
+    stock_ledger
+        .positions()
+        .filter(|p| {
+            p.key.company == *company
+                && p.key.part_id.as_str() == part_id
+                && matches!(p.key.bucket, StockBucket::Unrestricted)
+                && p.on_hand > Decimal::ZERO
+                && p.available() > Decimal::ZERO
+        })
+        .min_by(|a, b| {
+            position_rank(a, lot_id, serial_no, storage_location, qty_val).cmp(&position_rank(
+                b,
+                lot_id,
+                serial_no,
+                storage_location,
+                qty_val,
+            ))
+        })
+        .map(|p| p.key.plant.clone())
+}
+
 pub fn open_ncr(
     db: &TenantDb,
     caller: &QualityCaller,
@@ -205,16 +268,47 @@ pub fn open_ncr(
     } else {
         None
     };
+    let part_id_str = req.part_id.trim();
+    let requested_lot = req
+        .lot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_serial = req
+        .serial_no
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_sloc = req
+        .storage_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hint_qty = req
+        .affected_qty
+        .as_ref()
+        .and_then(|v| v.parse("affected_qty").ok())
+        .unwrap_or(Decimal::ONE);
     let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => PlantId::new(p),
         None => match wo_rec.as_ref() {
             Some(wo) => wo.plant_id.clone(),
-            None => default_plant(db, &company, None)?,
+            None => match resolve_stock_plant_for_ncr(
+                db,
+                &company,
+                part_id_str,
+                requested_lot,
+                requested_serial,
+                requested_sloc,
+                hint_qty,
+            ) {
+                Some(stock_plant) => stock_plant,
+                None => default_plant(db, &company, None)?,
+            },
         },
     };
     let qe_actor = enforce_quality_or_eng_write(caller, &company, Some(&plant))?;
 
-    let part_id_str = req.part_id.trim();
     if part_id_str.is_empty() {
         return Err(QualityError::Validation("part_id must not be empty".into()));
     }
@@ -1334,4 +1428,246 @@ pub fn spawn_eco_from_ncr(
         }),
         events: vec![event],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Currency, Role};
+    use bomcad_ledger::LedgerPolicy;
+    use bomcad_master::{PlantRecord, PostalAddress};
+    use chrono::NaiveDate;
+
+    fn seed_two_plants(db: &TenantDb, company: &CompanyCode) {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            for (id, name) in [("P100", "Primary Plant"), ("P200", "Secondary Plant")] {
+                let rec = PlantRecord {
+                    plant_id: PlantId::new(id),
+                    company: company.clone(),
+                    name: name.to_string(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".to_string(),
+                    timezone: "America/Chicago".to_string(),
+                    calendar_code: "US".to_string(),
+                };
+                MasterStore::create(tx, &rec)?;
+            }
+            tx.execute(
+                "UPDATE master_entities SET updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE entity_kind = 'plant' AND id = 'P200'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed plants");
+    }
+
+    fn receive_unrestricted(
+        db: &TenantDb,
+        company: &CompanyCode,
+        plant: &str,
+        sloc: &str,
+        part_id: &str,
+        lot_id: Option<&str>,
+        qty: i64,
+        unit_cost: Decimal,
+    ) {
+        let admin = Actor::system_admin("seed-admin");
+        let policy = LedgerPolicy::new(Currency::USD);
+        let date = NaiveDate::from_ymd_opt(2026, 6, 1).expect("posting date");
+        let mut mvt = MovementRequest::goods_receipt_po(
+            company.clone(),
+            PlantId::new(plant),
+            sloc,
+            PartId::new(part_id),
+            Qty::new(Decimal::from(qty), Unit::Ea),
+            unit_cost,
+            date,
+            format!("PO-{plant}-{part_id}"),
+        );
+        mvt.lot_id = lot_id.map(LotId::new);
+        LedgerService::post_movement(db, &admin, &policy, mvt).expect("post stock receipt");
+    }
+
+    fn make_ncr_body(part_id: &str, lot_id: Option<&str>, qty: i64) -> CreateNcrBody {
+        CreateNcrBody {
+            company: Some("US01".to_string()),
+            plant: None,
+            ncr_id: None,
+            work_order_id: None,
+            inspection_record_id: None,
+            part_id: part_id.to_string(),
+            revision: Some("A".to_string()),
+            lot_id: lot_id.map(ToOwned::to_owned),
+            serial_no: None,
+            affected_qty: Some(FlexDecimal::Int(qty)),
+            unit: Some("ea".to_string()),
+            unit_cost: None,
+            source_inventory_account: None,
+            severity: "major".to_string(),
+            description: "Surface finish out of tolerance".to_string(),
+            defect_codes: vec!["FINISH".to_string()],
+            defect_code: None,
+            storage_location: None,
+            opened_at: Some("2026-06-15".to_string()),
+            wbs_id: None,
+        }
+    }
+
+    #[test]
+    fn default_plant_picks_p100_even_when_p200_updated_later() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        seed_two_plants(&db, &company);
+
+        let resolved = default_plant(&db, &company, None).expect("default plant");
+        assert_eq!(resolved, PlantId::new("P100"));
+    }
+
+    #[test]
+    fn open_ncr_omitted_plant_resolves_stock_plant_and_posts_quarantine_gl_1340() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        seed_two_plants(&db, &company);
+
+        receive_unrestricted(
+            &db,
+            &company,
+            "P200",
+            "RAW",
+            "VALVE-BODY",
+            Some("LOT-P200"),
+            10,
+            Decimal::new(2500, 2),
+        );
+
+        let qa_actor = Actor {
+            id: "qa-1".to_string(),
+            display_name: "Quinn Quality".to_string(),
+            roles: vec![Role::QualityInspector],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: Vec::new(),
+        };
+        let qa_caller = QualityCaller {
+            actor: qa_actor,
+            user_id: "qa-1".to_string(),
+            display_name: "Quinn Quality".to_string(),
+            is_agent: false,
+        };
+
+        let out = open_ncr(
+            &db,
+            &qa_caller,
+            &[],
+            make_ncr_body("VALVE-BODY", Some("LOT-P200"), 4),
+        )
+        .expect("open ncr with stock in P200");
+
+        assert_eq!(out.data["ncr"]["plant"], "P200");
+        assert_eq!(out.data["quarantined_in_stock_ledger"], true);
+        assert_eq!(out.data["quarantine_status"], "quarantined");
+
+        let lines = out.data["journal_entry"]["lines"]
+            .as_array()
+            .expect("quarantine journal entry lines");
+        assert!(
+            lines.iter().any(|l| {
+                l["account"] == accounts::INVENTORY_QUARANTINE
+                    && l["debit"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Decimal>().ok())
+                        == Some(Decimal::from(100))
+            }),
+            "expected GL 1340 debit in quarantine journal entry: {lines:?}"
+        );
+
+        let ledger = StockLedger::project(&db, &company).expect("project stock ledger");
+        let q_pos = ledger
+            .positions()
+            .find(|p| {
+                p.key.plant == PlantId::new("P200")
+                    && p.key.part_id == PartId::new("VALVE-BODY")
+                    && matches!(p.key.bucket, StockBucket::Quarantine)
+            })
+            .expect("quarantine stock position in P200");
+        assert_eq!(q_pos.on_hand, Decimal::from(4));
+    }
+
+    #[test]
+    fn open_ncr_omitted_plant_prefers_lot_match_orders_asc_and_enforces_plant_rbac() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        seed_two_plants(&db, &company);
+
+        receive_unrestricted(
+            &db,
+            &company,
+            "P100",
+            "RAW",
+            "SHAFT-10",
+            Some("LOT-A"),
+            8,
+            Decimal::new(1500, 2),
+        );
+        receive_unrestricted(
+            &db,
+            &company,
+            "P200",
+            "RAW",
+            "SHAFT-10",
+            Some("LOT-B"),
+            8,
+            Decimal::new(1500, 2),
+        );
+
+        let qa_all = QualityCaller {
+            actor: Actor {
+                id: "qa-all".to_string(),
+                display_name: "Quinn All".to_string(),
+                roles: vec![Role::QualityInspector],
+                allowed_companies: vec![company.clone()],
+                allowed_plants: Vec::new(),
+            },
+            user_id: "qa-all".to_string(),
+            display_name: "Quinn All".to_string(),
+            is_agent: false,
+        };
+
+        let lot_out = open_ncr(
+            &db,
+            &qa_all,
+            &[],
+            make_ncr_body("SHAFT-10", Some("LOT-B"), 2),
+        )
+        .expect("exact lot match resolves P200");
+        assert_eq!(lot_out.data["ncr"]["plant"], "P200");
+        assert_eq!(lot_out.data["quarantined_in_stock_ledger"], true);
+
+        let asc_out = open_ncr(&db, &qa_all, &[], make_ncr_body("SHAFT-10", None, 2))
+            .expect("unqualified part picks P100 before P200");
+        assert_eq!(asc_out.data["ncr"]["plant"], "P100");
+        assert_eq!(asc_out.data["quarantined_in_stock_ledger"], true);
+
+        let qa_p100_only = QualityCaller {
+            actor: Actor {
+                id: "qa-p100".to_string(),
+                display_name: "Quinn P100".to_string(),
+                roles: vec![Role::QualityInspector],
+                allowed_companies: vec![company],
+                allowed_plants: vec![PlantId::new("P100")],
+            },
+            user_id: "qa-p100".to_string(),
+            display_name: "Quinn P100".to_string(),
+            is_agent: false,
+        };
+        let err = open_ncr(
+            &db,
+            &qa_p100_only,
+            &[],
+            make_ncr_body("SHAFT-10", Some("LOT-B"), 1),
+        )
+        .expect_err("P100-scoped inspector rejected on P200 lot");
+        assert!(matches!(err, QualityError::Forbidden(_)));
+    }
 }

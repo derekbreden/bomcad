@@ -858,7 +858,7 @@ async fn lifecycle_controls_auth_wip_sto_jira_mrp_split_ship_and_pick_list() {
     assert_eq!(st, StatusCode::OK);
     assert!(pdf_bytes.starts_with(b"%PDF-"), "expected PDF header");
 
-    // 8. MRP Draft PO netting and past-due PLO reschedule advancing start_date >= planning_date.
+    // 8. Unapproved Draft PO stays out of firm MD04 supply until issued; past-due PLO reschedule clamps start_date >= planning_date.
     let (st, _, draft_po) = send_json(
         &router,
         json_req(
@@ -886,6 +886,41 @@ async fn lifecycle_controls_auth_wip_sto_jira_mrp_split_ship_and_pick_list() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{draft_po}");
 
+    let (st, _, md04_draft) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/ctrl-co/mrp/md04?company=US01&plant=P100&part_id=COMP-BOLT&planning_date=2026-06-10",
+            Some(&owner_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{md04_draft}");
+    let md04_draft_rows = md04_draft["data"]["mrp"]["md04"]["COMP-BOLT"]["rows"]
+        .as_array()
+        .expect("md04 rows");
+    assert!(
+        !md04_draft_rows
+            .iter()
+            .any(|r| r["reference_id"].as_str() == Some("PO-DRAFT-NET-L1")),
+        "unapproved draft PO should stay excluded from firm MD04 scheduled receipts: {md04_draft}"
+    );
+
+    let (st, _, issued_po) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/ctrl-co/procure/purchase-orders/PO-DRAFT-NET/issue",
+            Some(&owner_auth),
+            None,
+            Some(json!({ "company": "US01" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{issued_po}");
+
     let (st, _, md04) = send_json(
         &router,
         json_req(
@@ -905,7 +940,7 @@ async fn lifecycle_controls_auth_wip_sto_jira_mrp_split_ship_and_pick_list() {
         md04_rows
             .iter()
             .any(|r| r["reference_id"].as_str() == Some("PO-DRAFT-NET-L1")),
-        "expected draft PO in MD04 scheduled receipts: {md04}"
+        "expected issued PO in MD04 scheduled receipts: {md04}"
     );
     assert_eq!(
         md04["data"]["active_inbound_transfers"][0]["dest_storage_location"],

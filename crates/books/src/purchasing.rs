@@ -702,12 +702,16 @@ pub fn create_purchase_order_v3(
                 &ListQuery {
                     company: Some(ws.company().as_str().to_string()),
                     include_archived: false,
-                    limit: Some(1),
+                    limit: Some(1_000),
                     ..Default::default()
                 },
             )
             .ok()
-            .and_then(|p| p.items.into_iter().next())
+            .and_then(|mut p| {
+                p.items
+                    .sort_by(|a, b| a.data.plant_id.as_str().cmp(b.data.plant_id.as_str()));
+                p.items.into_iter().next()
+            })
             .map(|p| p.data.plant_id.as_str().to_string());
 
             for line in &normalized_lines {
@@ -839,20 +843,22 @@ fn sync_po_to_master(
                 "cancelled" => PurchaseOrderStatus::Cancelled,
                 _ => PurchaseOrderStatus::Issued,
             };
-            let plant_id = MasterStore::list::<PlantRecord>(
+            let mut plant_items = MasterStore::list::<PlantRecord>(
                 tx,
                 &ListQuery {
                     company: Some(ws.company().as_str().to_string()),
                     include_archived: false,
-                    limit: Some(1),
+                    limit: Some(1_000),
                     ..Default::default()
                 },
             )?
-            .items
-            .into_iter()
-            .next()
-            .map(|p| p.data.plant_id)
-            .unwrap_or_else(|| PlantId::new(DEFAULT_PLANT));
+            .items;
+            plant_items.sort_by(|a, b| a.data.plant_id.as_str().cmp(b.data.plant_id.as_str()));
+            let plant_id = plant_items
+                .into_iter()
+                .next()
+                .map(|p| p.data.plant_id)
+                .unwrap_or_else(|| PlantId::new(DEFAULT_PLANT));
 
             let lines: Vec<PoLineRecord> = if po.lines.is_empty() {
                 vec![PoLineRecord {
@@ -3109,5 +3115,68 @@ mod tests {
         .unwrap();
         assert_eq!(bill.offset_account.as_str(), "6280");
         assert_ne!(bill.offset_account.as_str(), "6320");
+    }
+
+    #[test]
+    fn default_plant_selection_sorts_by_plant_id_ascending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(
+            bomcad_platform_db::TenantDb::open(dir.path().join("workspace.sqlite")).unwrap(),
+        );
+        let company = bomcad_erp_core::CompanyCode::new("PLTSORT");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::seed_coa_for_profile(
+                tx,
+                company.as_str(),
+                bomcad_master::BusinessProfile::CncJobShop,
+            )?;
+            // Insert PLT-A first, then PLT-Z second so PLT-Z has the newer updated_at timestamp.
+            for (pid, name) in [("PLT-A", "Alpha Plant"), ("PLT-Z", "Zulu Plant")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: company.clone(),
+                        name: name.to_string(),
+                        address: bomcad_master::PostalAddress::default(),
+                        country_iso2: "US".to_string(),
+                        timezone: "America/Chicago".to_string(),
+                        calendar_code: "STD".to_string(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            std::sync::Arc::clone(&db),
+            company,
+            dir.path().join("attachments"),
+            Some(bomcad_master::BusinessProfile::CncJobShop),
+        )
+        .unwrap();
+
+        create_purchase_order(
+            &ws,
+            CreatePoRequest {
+                po_id: "PO-PLANT-SORT-1".into(),
+                date: d(2026, 6, 1),
+                vendor_id: "V-ACME".into(),
+                vendor_name: "Acme Metals".into(),
+                part_id: "BAR-6061".into(),
+                description: "Aluminum Bar".into(),
+                quantity: dec("5"),
+                unit_price: dec("40.00"),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let synced = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-PLANT-SORT-1"))
+            .unwrap()
+            .expect("PO synced to MasterStore");
+        assert_eq!(synced.data.plant_id, PlantId::new("PLT-A"));
     }
 }

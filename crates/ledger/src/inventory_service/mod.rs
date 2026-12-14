@@ -237,7 +237,8 @@ pub fn default_plant_for_company(
     db: &TenantDb,
     company: &CompanyCode,
 ) -> LedgerServiceResult<PlantId> {
-    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let mut plants = list_all_master::<PlantRecord>(db, company)?;
+    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     Ok(plants
         .into_iter()
         .next()
@@ -670,4 +671,41 @@ pub fn apply_sto_receipt_to_row(
         }
     }
     sto.payload_json = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_master::PostalAddress;
+
+    #[test]
+    fn default_plant_for_company_orders_by_plant_id_ascending() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            for (id, name) in [("P100", "Primary Plant"), ("P200", "Secondary Plant")] {
+                let rec = PlantRecord {
+                    plant_id: PlantId::new(id),
+                    company: company.clone(),
+                    name: name.to_string(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".to_string(),
+                    timezone: "America/Chicago".to_string(),
+                    calendar_code: "US".to_string(),
+                };
+                MasterStore::create(tx, &rec)?;
+            }
+            tx.execute(
+                "UPDATE master_entities SET updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE entity_kind = 'plant' AND id = 'P200'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed plants");
+
+        let resolved = default_plant_for_company(&db, &company).expect("default plant");
+        assert_eq!(resolved, PlantId::new("P100"));
+    }
 }

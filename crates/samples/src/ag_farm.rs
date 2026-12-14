@@ -275,6 +275,7 @@ pub(crate) fn seed_ag_farm_workspace(
             term_periods: Some(60),
             proceeds_account: None,
             enterprise_tag: Some("Honeycrisp Orchard".to_string()),
+            is_mortgage: None,
             notes: "60-month orchard tractor & sprayer equipment term note".to_string(),
             sign_off: sign_off.clone(),
         },

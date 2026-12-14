@@ -1497,6 +1497,13 @@ pub struct PricingApprovalPayload {
         serialize_with = "ser_opt_dec",
         skip_serializing_if = "Option::is_none"
     )]
+    pub approved_unit_price: Option<Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub approved_margin_pct: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1716,7 +1723,7 @@ impl<'a> VerificationContext<'a> {
         })?;
 
         let valid_plants: BTreeMap<String, BTreeSet<String>> = db.with_reader(|conn| {
-            let page = MasterStore::list::<PlantRecord>(
+            let mut page = MasterStore::list::<PlantRecord>(
                 conn,
                 &ListQuery {
                     include_archived: false,
@@ -1724,6 +1731,8 @@ impl<'a> VerificationContext<'a> {
                     ..Default::default()
                 },
             )?;
+            page.items
+                .sort_by(|a, b| a.data.plant_id.as_str().cmp(b.data.plant_id.as_str()));
             let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for item in page.items {
                 map.entry(item.data.company.as_str().to_string())
@@ -3346,6 +3355,12 @@ fn verify_pricing_approval_payload(
             evidence.insert("sales_order_id".to_string(), Value::String(so_id.to_string()));
             if let Some(cid) = get_opt_str(p, &["customer_id"]) {
                 evidence.insert("customer_id".to_string(), Value::String(cid.to_string()));
+            }
+            if let Some(unit_price) = get_opt_dec(p, &["approved_unit_price"]) {
+                evidence.insert(
+                    "approved_unit_price".to_string(),
+                    Value::String(unit_price.normalize().to_string()),
+                );
             }
             if let Some(margin) = get_opt_dec(p, &["approved_margin_pct"]) {
                 evidence.insert(
@@ -8882,6 +8897,14 @@ fn execute_bus_proposal_internal(
             let mut updated_master = false;
             let mut audit_note_id: Option<String> = None;
             let mut so_plant = proposal.plant.clone();
+            let mut resolved_line_no = parsed.line_no;
+            let mut resolved_item_id = parsed
+                .item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut resolved_approved_unit_price = parsed.approved_unit_price;
 
             if let Some(db) = db_opt {
                 let note_seq = db.next_sequence(&format!("NOTE-{}", proposal.company.as_str()))?;
@@ -8902,6 +8925,27 @@ fn execute_bus_proposal_internal(
                     }
                     let mut rec = stored.data;
                     so_plant = Some(rec.plant_id.clone());
+                    let matched_line = resolved_line_no
+                        .and_then(|ln| rec.lines.iter().find(|l| l.line_no == ln))
+                        .or_else(|| {
+                            resolved_item_id.as_deref().and_then(|id| {
+                                rec.lines
+                                    .iter()
+                                    .find(|l| l.item_id.as_str().eq_ignore_ascii_case(id))
+                            })
+                        })
+                        .or_else(|| (rec.lines.len() == 1).then(|| &rec.lines[0]));
+                    if let Some(line) = matched_line {
+                        if resolved_line_no.is_none() {
+                            resolved_line_no = Some(line.line_no);
+                        }
+                        if resolved_item_id.is_none() {
+                            resolved_item_id = Some(line.item_id.as_str().to_string());
+                        }
+                        if resolved_approved_unit_price.is_none() {
+                            resolved_approved_unit_price = Some(line.unit_price);
+                        }
+                    }
                     if let Some(ref target_note_id) = parsed.note_id {
                         for n in &mut rec.notes {
                             if n.id == target_note_id.trim() {
@@ -8942,8 +8986,9 @@ fn execute_bus_proposal_internal(
                 "so.pricing_approved",
                 json!({
                     "sales_order_id": so_id,
-                    "line_no": parsed.line_no,
-                    "item_id": parsed.item_id,
+                    "line_no": resolved_line_no,
+                    "item_id": resolved_item_id,
+                    "approved_unit_price": resolved_approved_unit_price.map(|d| d.normalize().to_string()),
                     "approved_margin_pct": parsed.approved_margin_pct.map(|d| d.normalize().to_string()),
                     "proposal_id": proposal.id,
                     "summary": audit_body,
@@ -8955,6 +9000,9 @@ fn execute_bus_proposal_internal(
             Ok(json!({
                 "action": "pricing_approval",
                 "sales_order_id": so_id,
+                "line_no": resolved_line_no,
+                "item_id": resolved_item_id,
+                "approved_unit_price": resolved_approved_unit_price.map(|d| d.normalize().to_string()),
                 "approved_margin_pct": parsed.approved_margin_pct.map(|d| d.normalize().to_string()),
                 "updated_master": updated_master,
                 "audit_note_id": audit_note_id,

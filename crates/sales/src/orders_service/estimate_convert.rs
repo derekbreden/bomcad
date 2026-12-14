@@ -92,7 +92,8 @@ pub fn convert_estimate_to_sales_order(
     let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => PlantId::new(p),
         None => {
-            let plants = list_all_master::<PlantRecord>(db, &company)?;
+            let mut plants = list_all_master::<PlantRecord>(db, &company)?;
+            plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
             plants
                 .into_iter()
                 .next()

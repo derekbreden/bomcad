@@ -7439,7 +7439,6 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - configure_quote
           - edit_engineering_master
           - admin
   /api/tenants/{tenant}/configurator/custom-families/{code}:
@@ -7488,7 +7487,6 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - configure_quote
           - edit_engineering_master
           - admin
     get:
@@ -7582,7 +7580,6 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - configure_quote
           - edit_engineering_master
           - admin
   /api/tenants/{tenant}/configurator/domains:

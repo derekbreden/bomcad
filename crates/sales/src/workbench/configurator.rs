@@ -514,7 +514,8 @@ fn compute_configurator_component_atp(
 ) -> WorkbenchResult<ConfiguratorComponentAtp> {
     let today = Utc::now().date_naive();
     let ledger = StockLedger::project(db, company)?;
-    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let mut plants = list_all_master::<PlantRecord>(db, company)?;
+    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     let items = list_all_master::<ItemRecord>(db, company)?;
 
     let mut plant_names: BTreeMap<PlantId, String> = BTreeMap::new();

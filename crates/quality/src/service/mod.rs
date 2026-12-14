@@ -651,7 +651,8 @@ pub(crate) fn default_plant(
     if let Some(p) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(PlantId::new(p));
     }
-    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let mut plants = list_all_master::<PlantRecord>(db, company)?;
+    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     Ok(plants
         .into_iter()
         .next()

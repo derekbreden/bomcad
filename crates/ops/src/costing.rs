@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_erp_core::{Currency, ErpError, ErpResult, EventFilter, EventId, EventStore, JournalEntry, PartId};
+use bomcad_erp_core::{
+    accounts, Currency, ErpError, ErpResult, EventFilter, EventId, EventStore, JournalEntry, PartId,
+};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
@@ -285,6 +287,14 @@ fn round_ccy(amount: Decimal, currency: Currency) -> Decimal {
     amount.round_dp_with_strategy(currency.minor_units(), RoundingStrategy::MidpointNearestEven)
 }
 
+fn parse_decimal_value(v: Option<&serde_json::Value>) -> Option<Decimal> {
+    match v? {
+        serde_json::Value::String(s) => s.trim().parse::<Decimal>().ok(),
+        serde_json::Value::Number(n) => n.to_string().parse::<Decimal>().ok(),
+        _ => None,
+    }
+}
+
 fn compute_margin_pct(revenue: Decimal, cost: Decimal) -> Option<Decimal> {
     if revenue <= Decimal::ZERO {
         return None;
@@ -553,6 +563,47 @@ pub fn compute_job_costing_sheet_with_breakdown(
                 }
             }
             _ => {}
+        }
+    }
+
+    // Bridge non-stock PO WIP receipts (`procure.non_stock_received`) linked to this work order.
+    let non_stock_events = store.query(&EventFilter {
+        company: Some(wo.company.clone()),
+        event_type: Some("procure.non_stock_received".into()),
+        ..Default::default()
+    })?;
+    let reversed_ns_ids: BTreeSet<EventId> =
+        non_stock_events.iter().filter_map(|e| e.reverses).collect();
+    for ev in &non_stock_events {
+        if ev.company != wo.company || reversed_ns_ids.contains(&ev.id) || ev.reverses.is_some() {
+            continue;
+        }
+        let linked_wo = ev
+            .payload
+            .get("work_order_id")
+            .or_else(|| ev.payload.get("linked_wo_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim);
+        if linked_wo != Some(wo.id.as_str()) {
+            continue;
+        }
+        let acct = ev
+            .payload
+            .get("expense_account")
+            .or_else(|| ev.payload.get("debit_account"))
+            .or_else(|| ev.payload.get("gl_account"))
+            .and_then(|v| v.as_str())
+            .map(str::trim);
+        if acct != Some(accounts::INVENTORY_WIP) {
+            continue;
+        }
+        if let Some(amt) = parse_decimal_value(
+            ev.payload
+                .get("amount")
+                .or_else(|| ev.payload.get("total_cost")),
+        ) && amt > Decimal::ZERO
+        {
+            outside_processing_cost = outside_processing_cost.saturating_add(amt);
         }
     }
 
@@ -1214,5 +1265,222 @@ mod tests {
         assert_eq!(replayed.work_order(&wo_id), engine.work_order(&wo_id));
         assert_eq!(replayed.reschedule_history_for(&wo_id).len(), 1);
         assert!(replayed.is_order_cancelled(&wo_cancel));
+    }
+
+    #[test]
+    fn non_stock_po_wip_receipt_included_in_costing_and_relieved_on_completion() {
+        use crate::{CompleteOrderInput, ComponentReservation};
+        use bomcad_erp_core::StorageLocation;
+
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("buyer-ops");
+        let co = CompanyCode::new("US01");
+        let pl = PlantId::new("P100");
+
+        let mut engine = OpsEngine::new("test");
+        engine
+            .register_work_center(WorkCenter::new(
+                WorkCenterId::new("MILL-1"),
+                pl.clone(),
+                "CNC Mill",
+                WorkCenterKind::Cnc,
+                480,
+                dec("50.00"),
+                dec("80.00"),
+                BusinessCalendar::standard_mon_fri("US-STD"),
+            ))
+            .unwrap();
+        engine
+            .register_routing(Routing {
+                id: RoutingId::new("RTG-HSG"),
+                plant: pl.clone(),
+                part_id: PartId::new("HSG-100"),
+                revision: Revision::new("A"),
+                operations: vec![RoutingOperation {
+                    seq: 10,
+                    work_center_id: WorkCenterId::new("MILL-1"),
+                    description: "Finish Machine".into(),
+                    setup_minutes: Decimal::ZERO,
+                    run_minutes_per_unit: dec("6"),
+                    queue_minutes: Decimal::ZERO,
+                    linked_plate_or_guide: None,
+                }],
+            })
+            .unwrap();
+
+        let wo_id = WorkOrderId::new("WO-NS-WIP-1");
+        engine
+            .create_work_order(
+                &store,
+                &admin,
+                CreateWorkOrderInput {
+                    id: wo_id.clone(),
+                    company: co.clone(),
+                    plant: pl.clone(),
+                    part_id: PartId::new("HSG-100"),
+                    revision: Revision::new("A"),
+                    planned_qty: Qty::new(dec("10"), Unit::Ea),
+                    routing_id: RoutingId::new("RTG-HSG"),
+                    wbs_id: None,
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate: Decimal::ONE,
+                    standard_unit_cost: Some(dec("60.00")),
+                    planned_start: d(2026, 4, 1),
+                    planned_due: d(2026, 4, 10),
+                    git_commit: None,
+                    reservations: vec![ComponentReservation {
+                        part_id: PartId::new("RAW-ALU"),
+                        required_qty: Qty::new(dec("10"), Unit::Ea),
+                        issued_qty: Decimal::ZERO,
+                        unit_standard_cost: dec("10.00"),
+                        storage_location: StorageLocation::new("MAIN"),
+                        backflush: false,
+                    }],
+                },
+            )
+            .unwrap();
+        engine
+            .release_work_order(&store, &admin, &wo_id, d(2026, 4, 1))
+            .unwrap();
+        let kit_out = engine
+            .issue_kit(&store, &admin, &wo_id, d(2026, 4, 2), None)
+            .unwrap();
+        let op_out = engine
+            .confirm_operation(
+                &store,
+                &admin,
+                &wo_id,
+                OperationConfirmationInput {
+                    seq: 10,
+                    actual_setup_minutes: Decimal::ZERO,
+                    actual_run_minutes: dec("60"),
+                    actual_labor_minutes: dec("60"),
+                    actual_machine_minutes: dec("60"),
+                    good_qty: dec("10"),
+                    scrap_qty: Decimal::ZERO,
+                    scrap_reason: None,
+                    confirmed_at: d(2026, 4, 3),
+                },
+            )
+            .unwrap();
+
+        // Append a WO-linked non-stock PO WIP receipt (DR 1310) and a direct-expensed
+        // receipt (DR 5020) to verify only WIP receipts enter GL 1310 relief and costing.
+        let ns_wip_ev = EventEnvelope::new(
+            co.clone(),
+            Some(pl.clone()),
+            "buyer-ops",
+            "procure",
+            "procure_non_stock_pr",
+            "PR-HT-1",
+            "procure.non_stock_received",
+            serde_json::json!({
+                "po_id": "PO-HT-1",
+                "pr_id": "PR-HT-1",
+                "gr_id": "GR-HT-1",
+                "line_no": 1,
+                "part_id": "SVC-HEAT-TREAT",
+                "description": "Vacuum heat treat",
+                "work_order_id": "WO-NS-WIP-1",
+                "expense_account": "1310",
+                "qty_received": "10",
+                "unit_price": "22.00",
+                "amount": "220.00",
+                "currency": "USD",
+                "receipt_date": "2026-04-04",
+                "received_by": "buyer-ops"
+            }),
+        );
+        let ns_direct_ev = EventEnvelope::new(
+            co.clone(),
+            Some(pl.clone()),
+            "buyer-ops",
+            "procure",
+            "procure_non_stock_pr",
+            "PR-DIR-1",
+            "procure.non_stock_received",
+            serde_json::json!({
+                "po_id": "PO-DIR-1",
+                "gr_id": "GR-DIR-1",
+                "line_no": 1,
+                "part_id": "SVC-FREIGHT",
+                "work_order_id": "WO-NS-WIP-1",
+                "expense_account": "5020",
+                "amount": "75.00",
+                "currency": "USD"
+            }),
+        );
+        store.append(&[ns_wip_ev, ns_direct_ev]).unwrap();
+
+        let mut replayed = OpsEngine::new("replay-before-complete");
+        replayed.replay_orders_from_store(&store, Some(&co)).unwrap();
+        assert_eq!(replayed.non_stock_wip_cost(&wo_id), dec("220.00"));
+        assert_eq!(replayed.actual_outside_cost(&wo_id), dec("220.00"));
+        assert_eq!(
+            replayed.work_order(&wo_id).unwrap().wip_functional_balance,
+            dec("450.00")
+        );
+        assert_eq!(replayed.current_wip_balance(&wo_id), dec("450.00"));
+
+        let sheet =
+            compute_job_costing_sheet(replayed.work_order(&wo_id).unwrap(), &store).unwrap();
+        assert_eq!(sheet.actual_material_cost, dec("100.00"));
+        assert_eq!(sheet.actual_total_labor_cost, dec("50.00"));
+        assert_eq!(sheet.actual_machine_overhead_cost, dec("80.00"));
+        assert_eq!(sheet.outside_processing_cost, dec("220.00"));
+        assert_eq!(sheet.actual_total_cost, dec("450.00"));
+
+        let cmp_out = replayed
+            .complete_order(
+                &store,
+                &admin,
+                &wo_id,
+                CompleteOrderInput {
+                    good_qty: dec("10"),
+                    completion_date: d(2026, 4, 5),
+                    backflush_remaining: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(cmp_out.order.wip_functional_balance, Decimal::ZERO);
+        assert_eq!(replayed.current_wip_balance(&wo_id), Decimal::ZERO);
+
+        // Sum GL 1310 debits (kit 100 + op 130 + non-stock PO 220 = 450) minus completion credit.
+        let mut wip_dr = dec("220.00");
+        let mut wip_cr = Decimal::ZERO;
+        for je in kit_out
+            .journal_entries
+            .iter()
+            .chain(op_out.journal_entries.iter())
+            .chain(cmp_out.journal_entries.iter())
+        {
+            for line in &je.lines {
+                if line.account.as_str() == accounts::INVENTORY_WIP {
+                    wip_dr += line.functional_debit;
+                    wip_cr += line.functional_credit;
+                }
+            }
+        }
+        assert_eq!(wip_dr, dec("450.00"));
+        assert_eq!(wip_cr, dec("450.00"));
+        assert_eq!(wip_dr - wip_cr, Decimal::ZERO);
+
+        let closed = replayed
+            .close_order(&store, &admin, &wo_id, d(2026, 4, 6))
+            .unwrap();
+        assert_eq!(closed.order.status, WorkOrderStatus::Closed);
+
+        let mut after_close = OpsEngine::new("replay-after-close");
+        after_close
+            .replay_orders_from_store(&store, Some(&co))
+            .unwrap();
+        assert_eq!(after_close.work_order(&wo_id), replayed.work_order(&wo_id));
+        assert_eq!(
+            after_close.work_order(&wo_id).unwrap().wip_functional_balance,
+            Decimal::ZERO
+        );
+        assert_eq!(after_close.current_wip_balance(&wo_id), Decimal::ZERO);
+        assert_eq!(after_close.non_stock_wip_cost(&wo_id), dec("220.00"));
     }
 }

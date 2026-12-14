@@ -83,7 +83,6 @@ pub const SALES_WORKBENCH_WRITER_ID: &str = "sales-workbench";
 pub const PERMS_CONFIGURE_QUOTE: &[Permission] = &[Permission::ConfigureQuote];
 
 pub const PERMS_CUSTOM_FAMILY_WRITE: &[Permission] = &[
-    Permission::ConfigureQuote,
     Permission::EditEngineeringMaster,
     Permission::Admin,
 ];
@@ -478,6 +477,11 @@ pub(crate) fn load_sales_order_for_company(
             company.as_str()
         )));
     }
+    if stored.status.eq_ignore_ascii_case("archived") {
+        return Err(WorkbenchError::NotFound(format!(
+            "sales order '{so_id}' is archived"
+        )));
+    }
     Ok(stored)
 }
 
@@ -817,5 +821,215 @@ mod tests {
         )
         .expect("sales rep can perform price lookup");
         assert_eq!(lookup["below_margin_floor"], true);
+    }
+
+    #[test]
+    fn custom_family_write_excludes_configure_quote_and_requires_engineer_or_admin() {
+        assert!(!PERMS_CUSTOM_FAMILY_WRITE.contains(&Permission::ConfigureQuote));
+        assert!(PERMS_CUSTOM_FAMILY_WRITE.contains(&Permission::EditEngineeringMaster));
+        assert!(PERMS_CUSTOM_FAMILY_WRITE.contains(&Permission::Admin));
+
+        let company = CompanyCode::new("US01");
+        let sales_rep = Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: Vec::new(),
+        };
+        let engineer = Actor {
+            id: "elena".to_string(),
+            display_name: "Elena Engineer".to_string(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: Vec::new(),
+        };
+        let admin = Actor::system_admin("admin-1");
+
+        assert!(matches!(
+            check_any_permission(&sales_rep, PERMS_CUSTOM_FAMILY_WRITE, &company, None),
+            Err(WorkbenchError::Forbidden(_))
+        ));
+        assert!(check_any_permission(&engineer, PERMS_CUSTOM_FAMILY_WRITE, &company, None).is_ok());
+        assert!(check_any_permission(&admin, PERMS_CUSTOM_FAMILY_WRITE, &company, None).is_ok());
+        assert!(check_any_permission(&sales_rep, PERMS_CONFIGURE_QUOTE, &company, None).is_ok());
+    }
+
+    #[test]
+    fn archived_sales_orders_and_archived_or_blocked_substitute_skus_are_rejected() {
+        use bomcad_erp_core::Unit;
+        use bomcad_master::{EntityKind, ItemRecord};
+
+        use crate::orders_service::fulfillment::{ShipSalesOrderRequest, ship_order};
+        use crate::orders_service::{
+            SalesOrdersCaller, SalesOrdersError, ensure_so_in_event_store,
+            lookup_so_scope_readonly,
+        };
+
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let company = CompanyCode::new("US01");
+        let admin = Actor::system_admin("admin-1");
+
+        let archived_so: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-ARCH-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-ORIG",
+                "description": "Valve",
+                "qty_ordered": "5",
+                "qty_shipped": "0",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("archived order");
+        let active_so: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-SWAP-GUARD-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-ORIG",
+                "description": "Valve",
+                "qty_ordered": "5",
+                "qty_shipped": "0",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("active order");
+        let archived_item: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-ARCH",
+            "company": "US01",
+            "sku": "SKU-ARCH",
+            "name": "Archived Valve",
+            "kind": "purchased",
+            "base_unit": "ea",
+            "standard_unit_cost_6dp": "40.000000",
+            "default_sell_price": "95.00"
+        }))
+        .expect("archived item");
+        let blocked_item: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-BLOCKED",
+            "company": "US01",
+            "sku": "SKU-BLK",
+            "name": "Blocked Valve",
+            "kind": "purchased",
+            "base_unit": "ea",
+            "standard_unit_cost_6dp": "40.000000",
+            "default_sell_price": "95.00",
+            "material_status": "04"
+        }))
+        .expect("blocked item");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            let arch_so_stored = MasterStore::create(tx, &archived_so)?;
+            MasterStore::archive(tx, EntityKind::SalesOrder, "SO-ARCH-1", arch_so_stored.version)?;
+            MasterStore::create(tx, &active_so)?;
+            let arch_item_stored = MasterStore::create(tx, &archived_item)?;
+            MasterStore::archive(tx, EntityKind::Item, "PART-ARCH", arch_item_stored.version)?;
+            MasterStore::create(tx, &blocked_item)?;
+            Ok(())
+        })
+        .expect("seed archived records");
+
+        let wb_err = load_sales_order_for_company(&db, &company, "SO-ARCH-1")
+            .expect_err("archived SO cannot be loaded");
+        assert!(matches!(wb_err, WorkbenchError::NotFound(_)), "{wb_err:?}");
+
+        let scope_err = lookup_so_scope_readonly(&db, &company, "SO-ARCH-1")
+            .expect_err("archived SO fails readonly scope lookup");
+        assert!(
+            matches!(scope_err, SalesOrdersError::NotFound(_)),
+            "{scope_err:?}"
+        );
+
+        let sync_err = ensure_so_in_event_store(&db, &admin, &company, "SO-ARCH-1")
+            .expect_err("archived SO fails event store hydration");
+        assert!(
+            matches!(sync_err, SalesOrdersError::NotFound(_)),
+            "{sync_err:?}"
+        );
+
+        let ship_err = ship_order(
+            &db,
+            SalesOrdersCaller {
+                actor: &admin,
+                is_agent: false,
+            },
+            "SO-ARCH-1",
+            ShipSalesOrderRequest {
+                company: Some("US01".to_string()),
+                shipment_id: None,
+                posting_date: None,
+                storage_location: None,
+                carrier: None,
+                tracking_no: None,
+                lines: Vec::new(),
+            },
+        )
+        .expect_err("archived SO cannot be shipped");
+        assert!(
+            matches!(ship_err, SalesOrdersError::NotFound(_)),
+            "{ship_err:?}"
+        );
+
+        let wb_caller = WorkbenchCaller {
+            actor: &admin,
+            display_name: "Admin",
+            is_agent: false,
+        };
+        let arch_swap_err = swap_sales_order_line_sku(
+            &db,
+            &wb_caller,
+            "SO-SWAP-GUARD-1",
+            1,
+            SwapSalesOrderLineSkuRequest {
+                company: Some("US01".to_string()),
+                substitute_item_id: "PART-ARCH".to_string(),
+                unit_price: None,
+                description: None,
+                reason: Some("Try archived SKU".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect_err("archived substitute SKU must be rejected");
+        assert!(
+            matches!(arch_swap_err, WorkbenchError::Validation(ref m) if m.contains("archived")),
+            "{arch_swap_err:?}"
+        );
+
+        let blocked_swap_err = swap_sales_order_line_sku(
+            &db,
+            &wb_caller,
+            "SO-SWAP-GUARD-1",
+            1,
+            SwapSalesOrderLineSkuRequest {
+                company: Some("US01".to_string()),
+                substitute_item_id: "PART-BLOCKED".to_string(),
+                unit_price: None,
+                description: None,
+                reason: Some("Try MMSTA 04 SKU".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect_err("sales-blocked substitute SKU must be rejected");
+        assert!(
+            matches!(blocked_swap_err, WorkbenchError::Validation(ref m) if m.contains("sales-blocked")),
+            "{blocked_swap_err:?}"
+        );
     }
 }

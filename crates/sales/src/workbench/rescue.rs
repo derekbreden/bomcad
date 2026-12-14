@@ -26,6 +26,7 @@ use crate::workbench::custom_families::{
 };
 use crate::workbench::diagnostics::{
     configured_variant_clash_reason, evaluate_sales_order_diagnostics_with_members,
+    is_blocking_material_status,
 };
 use crate::workbench::{
     PERMS_ORDER_RESCUE_WRITE, PERMS_RECONFIGURE_WRITE, SALES_WORKBENCH_WRITER_ID, WorkbenchCaller,
@@ -577,7 +578,7 @@ pub fn swap_sales_order_line_sku(
         ));
     }
 
-    let sub_item = db
+    let sub_stored = db
         .with_reader(|conn| {
             if !has_master_schema(conn)? {
                 return Ok(None);
@@ -585,13 +586,9 @@ pub fn swap_sales_order_line_sku(
             if let Some(s) = MasterStore::get::<ItemRecord>(conn, sub_raw)?
                 && s.data.company == company
             {
-                return Ok(Some(s.data));
+                return Ok(Some(s));
             }
-            if let Some(s) = MasterStore::get_by_code::<ItemRecord>(conn, company.as_str(), sub_raw)?
-            {
-                return Ok(Some(s.data));
-            }
-            Ok(None)
+            MasterStore::get_by_code::<ItemRecord>(conn, company.as_str(), sub_raw)
         })?
         .ok_or_else(|| {
             WorkbenchError::NotFound(format!(
@@ -599,6 +596,42 @@ pub fn swap_sales_order_line_sku(
                 company.as_str()
             ))
         })?;
+    let sub_status = sub_stored.status.trim().to_ascii_lowercase();
+    if matches!(
+        sub_status.as_str(),
+        "archived" | "inactive" | "blocked" | "hold" | "discontinued"
+    ) {
+        return Err(WorkbenchError::Validation(format!(
+            "substitute item '{}' has status '{}' and cannot be assigned to sales order '{}'",
+            sub_stored.data.id.as_str(),
+            sub_stored.status,
+            updated.id
+        )));
+    }
+    let line_plant = effective_line_plant(&updated, &updated.lines[line_idx]);
+    let plant_mmsta = sub_stored
+        .data
+        .plant_mrp
+        .get(line_plant.as_str())
+        .and_then(|m| m.material_status.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let global_mmsta = sub_stored
+        .data
+        .material_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(mmsta) = plant_mmsta.or(global_mmsta)
+        && is_blocking_material_status(mmsta)
+    {
+        return Err(WorkbenchError::Validation(format!(
+            "substitute item '{}' is sales-blocked (material status '{mmsta}' at plant '{}')",
+            sub_stored.data.id.as_str(),
+            line_plant.as_str()
+        )));
+    }
+    let sub_item = sub_stored.data;
 
     let reason_clean = normalize_opt_text(req.reason);
     let now_rfc3339 = Utc::now().to_rfc3339();

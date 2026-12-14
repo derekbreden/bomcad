@@ -91,7 +91,8 @@ pub fn hydrate_live_tenant_mrp(
         .map(|c| c.base_currency)
         .unwrap_or(Currency::USD);
 
-    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let mut plants = list_all_master::<PlantRecord>(db, company)?;
+    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     let default_plant = requested_plant
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -424,18 +425,19 @@ pub fn hydrate_live_tenant_mrp(
         if let Ok(po) = PurchaseOrder::replay_from_store_for_company(store, company, po_id) {
             seen_po_ids.insert(po.id.clone());
             let master_stored = master_po_by_id.get(&po.id).copied();
-            let master_closed = master_stored.is_some_and(|m| {
+            let master_excluded = master_stored.is_some_and(|m| {
                 matches!(
                     m.data.status,
-                    PurchaseOrderStatus::Cancelled
+                    PurchaseOrderStatus::Draft
+                        | PurchaseOrderStatus::Cancelled
                         | PurchaseOrderStatus::Closed
                         | PurchaseOrderStatus::Received
                 )
             });
-            if master_closed
+            if master_excluded
                 || !matches!(
                     po.status,
-                    PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+                    PoStatus::Approved | PoStatus::PartiallyReceived
                 )
             {
                 continue;
@@ -505,9 +507,7 @@ pub fn hydrate_live_tenant_mrp(
         if seen_po_ids.contains(&po.id)
             || !matches!(
                 po.status,
-                PurchaseOrderStatus::Draft
-                    | PurchaseOrderStatus::Issued
-                    | PurchaseOrderStatus::PartiallyReceived
+                PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived
             )
         {
             continue;
@@ -1549,5 +1549,367 @@ mod tests {
         assert_eq!(d2.plant, PlantId::new("P100"));
         assert_eq!(d2.due_date, new_due);
         assert_eq!(d2.qty, Decimal::from(7));
+    }
+
+    fn seed_company_and_plants(db: &TenantDb, company: &CompanyCode, plant_ids: &[&str]) {
+        use bomcad_master::{BusinessProfile, PostalAddress};
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: company.clone(),
+                    legal_name: "MRP Test Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            for pid in plant_ids {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(*pid),
+                        company: company.clone(),
+                        name: format!("Plant {pid}"),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "US".into(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed company and plants");
+    }
+
+    #[test]
+    fn mrp_hydration_excludes_draft_pos_from_firm_scheduled_receipts() {
+        use bomcad_erp_core::VendorId;
+        use bomcad_master::PoLineRecord;
+        use bomcad_procure::PoLine;
+
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let company = CompanyCode::new("US01");
+        let admin = Actor::system_admin("buyer-1");
+        let plan_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let due_date = NaiveDate::from_ymd_opt(2026, 6, 20).unwrap();
+
+        // Insert plants in descending order to verify deterministic ascending sort.
+        seed_company_and_plants(&db, &company, &["P200", "P100"]);
+
+        let mk_master_po = |id: &str, part: &str, qty: i64, status: PurchaseOrderStatus| {
+            PurchaseOrderRecord {
+                id: id.into(),
+                company: company.clone(),
+                plant_id: PlantId::new("P100"),
+                vendor_id: VendorId::new("V-1"),
+                order_date: plan_date,
+                expected_date: Some(due_date),
+                currency: Currency::USD,
+                is_subcontract: false,
+                parent_wo_id: None,
+                status,
+                lines: vec![PoLineRecord {
+                    line_no: 1,
+                    item_id: PartId::new(part),
+                    description: part.into(),
+                    unit_cost: Decimal::from(10),
+                    unit: Unit::Ea,
+                    qty_ordered: Decimal::from(qty),
+                    qty_received: Decimal::ZERO,
+                    require_mtr_cert: false,
+                    item_category: "stock".into(),
+                    expense_account: None,
+                    cost_center: None,
+                    vendor_promise_date: Some(due_date),
+                    work_order_id: None,
+                    wbs_id: None,
+                    required_date: None,
+                    vendor_confirmed_date: None,
+                }],
+                landed_cost_charges: Vec::new(),
+                required_date: None,
+                vendor_confirmed_date: None,
+                vendor_ack_status: None,
+                carrier: None,
+                tracking_number: None,
+                expedite_notes: Vec::new(),
+            }
+        };
+        let mk_ev_line = |part: &str, qty: i64| PoLine {
+            line_no: 1,
+            part_id: PartId::new(part),
+            description: part.into(),
+            ordered_qty: Decimal::from(qty),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: Decimal::from(10),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(due_date),
+        };
+
+        db.with_writer_tx(|tx| {
+            for (id, part, qty, status) in [
+                ("PO-DRAFT-MASTER", "BRG-100", 10, PurchaseOrderStatus::Draft),
+                ("PO-DRAFT-EV", "BRG-100", 12, PurchaseOrderStatus::Draft),
+                ("PO-ISSUED-1", "BRG-100", 8, PurchaseOrderStatus::Issued),
+                ("PO-ISSUED-MASTER", "BRG-200", 6, PurchaseOrderStatus::Issued),
+            ] {
+                MasterStore::create(tx, &mk_master_po(id, part, qty, status))?;
+            }
+            Ok(())
+        })
+        .expect("seed POs");
+
+        PurchaseOrder::draft(
+            "PO-DRAFT-EV",
+            company.clone(),
+            PlantId::new("P100"),
+            VendorId::new("V-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![mk_ev_line("BRG-100", 12)],
+            &admin,
+            &db,
+            "procure",
+        )
+        .expect("draft PO-DRAFT-EV");
+
+        let mut po_issued = PurchaseOrder::draft(
+            "PO-ISSUED-1",
+            company.clone(),
+            PlantId::new("P100"),
+            VendorId::new("V-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![mk_ev_line("BRG-100", 8)],
+            &admin,
+            &db,
+            "procure",
+        )
+        .expect("draft PO-ISSUED-1");
+        po_issued
+            .approve(&admin, &db, "procure")
+            .expect("approve PO-ISSUED-1");
+
+        let hydrated =
+            hydrate_live_tenant_mrp(&db, &company, None, plan_date, None).expect("hydrate mrp");
+        assert_eq!(hydrated.default_plant, PlantId::new("P100"));
+        assert_eq!(hydrated.plants[0].plant_id, PlantId::new("P100"));
+
+        let rcpt_ids: BTreeSet<&str> = hydrated
+            .mrp_input
+            .scheduled_receipts
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert!(!rcpt_ids.contains("PO-DRAFT-MASTER-L1"));
+        assert!(!rcpt_ids.contains("PO-DRAFT-EV-L1"));
+        assert!(rcpt_ids.contains("PO-ISSUED-1-L1"));
+        assert!(rcpt_ids.contains("PO-ISSUED-MASTER-L1"));
+    }
+
+    #[test]
+    fn po_exception_reschedule_pull_in_routes_to_expedite_and_defer_rejects_earlier_date() {
+        use crate::mrp_service::exceptions::{ExecuteExceptionRequest, execute_exception};
+        use crate::mrp_service::{MrpCaller, MrpError};
+        use bomcad_erp_core::VendorId;
+        use bomcad_master::PoLineRecord;
+        use bomcad_procure::PoLine;
+
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let company = CompanyCode::new("US01");
+        let admin = Actor::system_admin("planner-1");
+        let cur_dt = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let pull_in_dt = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let defer_dt = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+
+        seed_company_and_plants(&db, &company, &["P100"]);
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PurchaseOrderRecord {
+                    id: "PO-GUARD-1".into(),
+                    company: company.clone(),
+                    plant_id: PlantId::new("P100"),
+                    vendor_id: VendorId::new("V-1"),
+                    order_date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+                    expected_date: Some(cur_dt),
+                    currency: Currency::USD,
+                    is_subcontract: false,
+                    parent_wo_id: None,
+                    status: PurchaseOrderStatus::Issued,
+                    lines: vec![PoLineRecord {
+                        line_no: 1,
+                        item_id: PartId::new("SHAFT-10"),
+                        description: "Drive Shaft".into(),
+                        unit_cost: Decimal::from(15),
+                        unit: Unit::Ea,
+                        qty_ordered: Decimal::from(10),
+                        qty_received: Decimal::ZERO,
+                        require_mtr_cert: false,
+                        item_category: "stock".into(),
+                        expense_account: None,
+                        cost_center: None,
+                        vendor_promise_date: Some(cur_dt),
+                        work_order_id: None,
+                        wbs_id: None,
+                        required_date: None,
+                        vendor_confirmed_date: Some(cur_dt),
+                    }],
+                    landed_cost_charges: Vec::new(),
+                    required_date: None,
+                    vendor_confirmed_date: Some(cur_dt),
+                    vendor_ack_status: Some("confirmed".into()),
+                    carrier: None,
+                    tracking_number: None,
+                    expedite_notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed PO-GUARD-1");
+
+        let mut ev_po = PurchaseOrder::draft(
+            "PO-GUARD-1",
+            company.clone(),
+            PlantId::new("P100"),
+            VendorId::new("V-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![PoLine {
+                line_no: 1,
+                part_id: PartId::new("SHAFT-10"),
+                description: "Drive Shaft".into(),
+                ordered_qty: Decimal::from(10),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: Decimal::from(15),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: Some(cur_dt),
+            }],
+            &admin,
+            &db,
+            "procure",
+        )
+        .expect("draft PO-GUARD-1");
+        ev_po
+            .approve(&admin, &db, "procure")
+            .expect("approve PO-GUARD-1");
+
+        let caller = MrpCaller {
+            actor: admin,
+            is_agent: false,
+        };
+        let mk_req = |action: &str, target: &str| ExecuteExceptionRequest {
+            company: Some("US01".into()),
+            exception_code: Some("10".into()),
+            reference_id: "PO-GUARD-1".into(),
+            action: action.into(),
+            target_date: Some(target.into()),
+            reason: Some("Schedule adjustment".into()),
+            part_id: None,
+            plant: Some("P100".into()),
+            quantity: None,
+            planning_date: Some("2026-12-14".into()),
+        };
+
+        // Deferring to an earlier date fails with Validation (422).
+        let err = execute_exception(&db, &caller, mk_req("defer", "2026-12-10"))
+            .expect_err("defer with earlier target_date should fail");
+        assert!(matches!(err, MrpError::Validation(_)));
+
+        // Rescheduling to an earlier date routes to expedite without advancing expected_date.
+        execute_exception(&db, &caller, mk_req("reschedule", "2026-12-12"))
+            .expect("reschedule pull-in routes to expedite");
+
+        let after_pull_in = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-GUARD-1"))
+            .expect("read master PO")
+            .expect("PO exists")
+            .data;
+        assert_eq!(after_pull_in.required_date, Some(pull_in_dt));
+        assert_eq!(after_pull_in.expected_date, Some(cur_dt));
+        assert_eq!(after_pull_in.vendor_confirmed_date, None);
+        assert_eq!(
+            after_pull_in.vendor_ack_status.as_deref(),
+            Some("expedite_requested")
+        );
+        assert_eq!(after_pull_in.lines[0].required_date, Some(pull_in_dt));
+        assert_eq!(after_pull_in.lines[0].vendor_promise_date, Some(cur_dt));
+        assert_eq!(after_pull_in.lines[0].vendor_confirmed_date, None);
+        assert_eq!(after_pull_in.expedite_notes.len(), 1);
+
+        let replayed_po = PurchaseOrder::replay_from_store_for_company(&db, &company, "PO-GUARD-1")
+            .expect("replay PO");
+        assert_eq!(replayed_po.lines[0].expected_delivery, Some(cur_dt));
+
+        let exp_events = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("po".into()),
+                aggregate_id: Some("PO-GUARD-1".into()),
+                event_type: Some("po.expedite_requested".into()),
+                ..Default::default()
+            })
+            .expect("query expedite events");
+        assert_eq!(exp_events.len(), 1);
+
+        let hydrated = hydrate_live_tenant_mrp(
+            &db,
+            &company,
+            Some("P100"),
+            NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+            None,
+        )
+        .expect("hydrate after pull-in");
+        let rcpt = hydrated
+            .mrp_input
+            .scheduled_receipts
+            .iter()
+            .find(|r| r.id == "PO-GUARD-1-L1")
+            .expect("PO receipt");
+        assert_eq!(rcpt.due_date, cur_dt);
+
+        // Deferring to a later date pushes out expected_date cleanly.
+        execute_exception(&db, &caller, mk_req("defer", "2027-01-05"))
+            .expect("defer to later date");
+
+        let after_defer = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-GUARD-1"))
+            .expect("read deferred PO")
+            .expect("PO exists")
+            .data;
+        assert_eq!(after_defer.expected_date, Some(defer_dt));
+        assert_eq!(after_defer.lines[0].vendor_promise_date, Some(defer_dt));
+        let replayed_deferred =
+            PurchaseOrder::replay_from_store_for_company(&db, &company, "PO-GUARD-1")
+                .expect("replay deferred PO");
+        assert_eq!(replayed_deferred.lines[0].expected_delivery, Some(defer_dt));
     }
 }

@@ -127,7 +127,8 @@ pub fn evaluate_sales_atp(
     let ccy = default_company_currency(db, &company);
 
     let ledger = StockLedger::project(db, &company)?;
-    let plants = list_all_master::<PlantRecord>(db, &company)?;
+    let mut plants = list_all_master::<PlantRecord>(db, &company)?;
+    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     let items = list_all_master::<ItemRecord>(db, &company)?;
     let boms = list_all_master::<BomRecord>(db, &company)?;
     let routings = list_all_master::<RoutingRecord>(db, &company)?;

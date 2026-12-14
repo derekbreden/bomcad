@@ -308,15 +308,17 @@ pub(crate) fn resolve_default_plant(
         return Ok(PlantId::new(p));
     }
     let first = db.with_reader(|conn| {
-        let page = MasterStore::list::<PlantRecord>(
+        let mut page = MasterStore::list::<PlantRecord>(
             conn,
             &ListQuery {
                 company: Some(company.as_str().to_string()),
                 include_archived: false,
-                limit: Some(1),
+                limit: Some(500),
                 ..Default::default()
             },
         )?;
+        page.items
+            .sort_by(|a, b| a.data.plant_id.as_str().cmp(b.data.plant_id.as_str()));
         Ok(page.items.into_iter().next().map(|p| p.data.plant_id))
     })?;
     Ok(first.unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str()))))

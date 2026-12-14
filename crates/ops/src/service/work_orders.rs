@@ -257,6 +257,11 @@ pub fn list_work_orders(
                     "actual_overhead_cost".to_string(),
                     json!(o.wip_machine_cost.to_string()),
                 );
+                let actual_outside = rec.actual_outside_cost.max(ops.actual_outside_cost(&o.id));
+                obj.insert(
+                    "actual_outside_cost".to_string(),
+                    json!(actual_outside.to_string()),
+                );
                 obj.insert(
                     "wip_balance".to_string(),
                     json!(o.wip_functional_balance.to_string()),
@@ -316,6 +321,7 @@ pub fn list_work_orders(
             "actual_material_cost": wo.wip_material_cost.to_string(),
             "actual_labor_cost": wo.wip_labor_cost.to_string(),
             "actual_overhead_cost": wo.wip_machine_cost.to_string(),
+            "actual_outside_cost": ops.actual_outside_cost(&wo.id).to_string(),
             "wip_balance": wo.wip_functional_balance.to_string(),
         }));
     }
@@ -1222,7 +1228,7 @@ fn load_wo_record_or_ops_snapshot(
             actual_material_cost: order.wip_material_cost,
             actual_labor_cost: order.wip_labor_cost,
             actual_overhead_cost: order.wip_machine_cost,
-            actual_outside_cost: Decimal::ZERO,
+            actual_outside_cost: ops.actual_outside_cost(&order.id),
             actual_scrap_cost: order.wip_scrapped_cost,
             priority: "normal".to_string(),
             is_rush: false,
@@ -1420,7 +1426,8 @@ pub fn get_work_order_costing(
             variance_posted: Decimal::ZERO,
             wip_functional_balance: rec.actual_material_cost
                 + rec.actual_labor_cost
-                + rec.actual_overhead_cost,
+                + rec.actual_overhead_cost
+                + rec.actual_outside_cost,
         }
     } else {
         return Err(OpsServiceError::NotFound(format!(
@@ -1466,6 +1473,8 @@ pub fn load_live_work_order_wip_snapshot(
         || op.wip_labor_cost != Decimal::ZERO
         || op.wip_machine_cost != Decimal::ZERO
         || op.wip_scrapped_cost != Decimal::ZERO
+        || ops.non_stock_wip_cost(&op.id) != Decimal::ZERO
+        || op.wip_functional_balance != Decimal::ZERO
         || op.current_wip_balance() != Decimal::ZERO;
     Some(LiveWorkOrderWipSnapshot {
         is_terminal: matches!(

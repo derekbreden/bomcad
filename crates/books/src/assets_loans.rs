@@ -13,7 +13,7 @@ use bomcad_erp_core::{
 };
 
 use crate::accounts::{
-    AccountRole, build_finance_engine, find_existing_journal, load_accounts_catalog,
+    AccountRole, BooksAccount, build_finance_engine, find_existing_journal, load_accounts_catalog,
     require_active_account, resolve_account_by_role, small_biz_accounts,
 };
 use crate::tax_payroll::ensure_system_books_account;
@@ -3223,6 +3223,10 @@ pub struct RegisterLoanRequest {
     pub proceeds_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enterprise_tag: Option<String>,
+    /// Explicit mortgage classification (`Some(true)` routes interest to `MortgageInterest`,
+    /// `Some(false)` routes to `LoanInterest`, `None` infers from liability account and metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_mortgage: Option<bool>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -3265,6 +3269,8 @@ pub struct LoanRecord {
     pub origination_journal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enterprise_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_mortgage: Option<bool>,
     pub notes: String,
     pub status: String,
 }
@@ -3388,6 +3394,8 @@ struct LoanRegisteredPayload {
     term_periods: Option<u32>,
     origination_journal_id: Option<String>,
     enterprise_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    is_mortgage: Option<bool>,
     notes: String,
 }
 
@@ -3558,6 +3566,7 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
         term_periods: req.term_periods,
         origination_journal_id: orig_je_id.clone(),
         enterprise_tag: ent_tag.clone(),
+        is_mortgage: req.is_mortgage,
         notes: req.notes.trim().to_string(),
     };
     let ev = EventEnvelope::new(
@@ -3592,6 +3601,7 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
         last_activity_date: Some(payload.origination_date),
         origination_journal_id: payload.origination_journal_id,
         enterprise_tag: payload.enterprise_tag,
+        is_mortgage: payload.is_mortgage,
         notes: payload.notes,
         status: "active".to_string(),
     };
@@ -3599,16 +3609,39 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
     Ok(loan_rec)
 }
 
-fn is_mortgage_loan(loan: &LoanRecord) -> bool {
+fn is_mortgage_loan(
+    loan: &LoanRecord,
+    catalog: Option<&BTreeMap<AccountCode, BooksAccount>>,
+) -> bool {
+    if let Some(explicit) = loan.is_mortgage {
+        return explicit;
+    }
+    if bomcad_finance::sap_alpha_strip(loan.liability_account.as_str()) == "2530" {
+        return true;
+    }
+    if let Some(cat) = catalog
+        && cat
+            .get(&loan.liability_account)
+            .is_some_and(|a| a.name.to_ascii_lowercase().contains("mortgage"))
+    {
+        return true;
+    }
     let text = format!("{} {} {}", loan.loan_id, loan.lender_name, loan.notes).to_ascii_lowercase();
-    text.contains("mortgage") || text.contains("real estate") || text.contains("land loan")
+    text.contains("mortgage")
+        || text.contains("real estate")
+        || text.contains("real-estate")
+        || text.contains("land loan")
+        || text.contains("farmland")
+        || text.contains("farm land")
+        || text.contains("form 1098")
 }
 
 fn sync_loan_to_master(ws: &BooksWorkspace, loan: &LoanRecord) {
     let Some(tenant_db) = ws.tenant_db() else {
         return;
     };
-    let int_role = if is_mortgage_loan(loan) {
+    let catalog = load_accounts_catalog(ws).ok();
+    let int_role = if is_mortgage_loan(loan, catalog.as_ref()) {
         AccountRole::MortgageInterest
     } else {
         AccountRole::LoanInterest
@@ -3898,8 +3931,9 @@ pub fn record_loan_payment(
         )));
     }
 
-    let interest_acct = if is_mortgage_loan(&loan) {
-        let catalog_check = load_accounts_catalog(ws)?;
+    let catalog_check = load_accounts_catalog(ws)?;
+    let mortgage_loan = is_mortgage_loan(&loan, Some(&catalog_check));
+    let interest_acct = if mortgage_loan {
         if let Some(m_acct) = catalog_check
             .values()
             .find(|a| a.active && a.role == AccountRole::MortgageInterest)
@@ -3946,7 +3980,7 @@ pub fn record_loan_payment(
         .with_custom("cash_flow_activity", "financing")
         .with_custom("loan_id", &loan.loan_id);
     let mut int_dims = DimensionTags::new()
-        .with_tax_line_hint(if is_mortgage_loan(&loan) {
+        .with_tax_line_hint(if mortgage_loan {
             "Schedule F Line 21a / Mortgage Interest Paid to Banks"
         } else {
             "Schedule C Line 16 / Schedule F Line 21b Operating Interest"
@@ -4296,6 +4330,7 @@ pub fn list_loans(ws: &BooksWorkspace) -> ErpResult<Vec<LoanRecord>> {
                         last_activity_date: Some(p.origination_date),
                         origination_journal_id: p.origination_journal_id,
                         enterprise_tag: p.enterprise_tag,
+                        is_mortgage: p.is_mortgage,
                         notes: p.notes,
                         status: "active".to_string(),
                     },
@@ -6199,6 +6234,7 @@ mod tests {
                 term_periods: None,
                 proceeds_account: None,
                 enterprise_tag: Some("grain".into()),
+                is_mortgage: None,
                 notes: "Spring planting operating line".into(),
                 sign_off: owner(),
             },
@@ -6251,6 +6287,7 @@ mod tests {
                 term_periods: Some(60),
                 proceeds_account: Some("1100".into()),
                 enterprise_tag: None,
+                is_mortgage: None,
                 notes: "CNC 5-axis mill loan".into(),
                 sign_off: owner(),
             },
@@ -6965,6 +7002,7 @@ mod tests {
                 term_periods: Some(24),
                 proceeds_account: Some("1100".into()),
                 enterprise_tag: Some("GRAIN".into()),
+                is_mortgage: None,
                 notes: "Equipment note".into(),
                 sign_off: owner(),
             },
@@ -9061,5 +9099,288 @@ mod tests {
         assert_eq!(row27.cost_basis, dec("17500.00"));
         assert_eq!(row27.beginning_accumulated_depreciation, dec("12460.00"));
         assert_eq!(row27.current_year_depreciation, dec("2016.00"));
+    }
+
+    #[test]
+    fn farm_mortgage_flag_and_2530_routing_separates_line_21a_and_21b() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        use crate::accounts::{CreateAccountRequest, create_account};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("MRTG21A");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-MRTG".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("500000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("500000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Custom liability account whose COA name contains "mortgage".
+        create_account(
+            &ws,
+            CreateAccountRequest {
+                code: "2535".into(),
+                name: "East Pasture Mortgage Payable".into(),
+                account_type: AccountType::Liability,
+                role: AccountRole::LoanPayable,
+                tax_line_hint: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 1. Explicit is_mortgage = Some(true) on a generic lender routes to 6210 (Line 21a).
+        let explicit_yes = register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-FLAG-YES".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "First National Bank".into(),
+                liability_account: Some("2520".into()),
+                original_principal: dec("100000.00"),
+                credit_limit: None,
+                apr_percent: dec("6.00"),
+                origination_date: d(2026, 1, 15),
+                maturity_date: d(2036, 1, 15),
+                payment_frequency: PaymentFrequency::Annual,
+                term_periods: Some(10),
+                proceeds_account: Some("1100".into()),
+                enterprise_tag: None,
+                is_mortgage: Some(true),
+                notes: "Generic note flagged as mortgage".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit_yes.is_mortgage, Some(true));
+        assert_eq!(explicit_yes.notes, "Generic note flagged as mortgage");
+
+        // 2. Liability account 2530 routes to 6210 (Line 21a) with generic lender and omitted flag.
+        let acct_2530 = register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-ACCT-2530".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "First National Bank".into(),
+                liability_account: Some("2530".into()),
+                original_principal: dec("200000.00"),
+                credit_limit: None,
+                apr_percent: dec("5.50"),
+                origination_date: d(2026, 1, 15),
+                maturity_date: d(2046, 1, 15),
+                payment_frequency: PaymentFrequency::Annual,
+                term_periods: Some(20),
+                proceeds_account: Some("1100".into()),
+                enterprise_tag: None,
+                is_mortgage: None,
+                notes: "Annual bank note".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(acct_2530.liability_account, AccountCode::from("2530"));
+        assert_eq!(acct_2530.is_mortgage, None);
+
+        // 3. Explicit is_mortgage = Some(false) opts out even on a Farm Credit lender and 2530.
+        let explicit_no = register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-FLAG-NO".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "Farm Credit Services".into(),
+                liability_account: Some("2530".into()),
+                original_principal: dec("80000.00"),
+                credit_limit: None,
+                apr_percent: dec("6.50"),
+                origination_date: d(2026, 1, 15),
+                maturity_date: d(2031, 1, 15),
+                payment_frequency: PaymentFrequency::Annual,
+                term_periods: Some(5),
+                proceeds_account: Some("1100".into()),
+                enterprise_tag: None,
+                is_mortgage: Some(false),
+                notes: "Equipment note on farmland credit line".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit_no.is_mortgage, Some(false));
+
+        // 4. Mortgage keyword in notes routes to 6210 and persists on LoanRecord.
+        let notes_kw = register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-NOTES-KW".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "Valley Community Bank".into(),
+                liability_account: Some("2500".into()),
+                original_principal: dec("150000.00"),
+                credit_limit: None,
+                apr_percent: dec("5.75"),
+                origination_date: d(2026, 1, 15),
+                maturity_date: d(2041, 1, 15),
+                payment_frequency: PaymentFrequency::Annual,
+                term_periods: Some(15),
+                proceeds_account: Some("1100".into()),
+                enterprise_tag: None,
+                is_mortgage: None,
+                notes: "80-acre farmland purchase (Form 1098)".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(notes_kw.notes, "80-acre farmland purchase (Form 1098)");
+
+        // 5. Custom COA liability account name containing "mortgage" routes to 6210.
+        register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-COA-NAME".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "Regional Bank".into(),
+                liability_account: Some("2535".into()),
+                original_principal: dec("90000.00"),
+                credit_limit: None,
+                apr_percent: dec("6.25"),
+                origination_date: d(2026, 1, 15),
+                maturity_date: d(2036, 1, 15),
+                payment_frequency: PaymentFrequency::Annual,
+                term_periods: Some(10),
+                proceeds_account: Some("1100".into()),
+                enterprise_tag: None,
+                is_mortgage: None,
+                notes: "Note 4".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Replay via list_loans preserves is_mortgage and notes.
+        let listed = list_loans(&ws).unwrap();
+        let listed_yes = listed.iter().find(|l| l.loan_id == "LOAN-FLAG-YES").unwrap();
+        assert_eq!(listed_yes.is_mortgage, Some(true));
+        let listed_no = listed.iter().find(|l| l.loan_id == "LOAN-FLAG-NO").unwrap();
+        assert_eq!(listed_no.is_mortgage, Some(false));
+        let listed_kw = listed.iter().find(|l| l.loan_id == "LOAN-NOTES-KW").unwrap();
+        assert_eq!(listed_kw.notes, "80-acre farmland purchase (Form 1098)");
+
+        // MasterStore sync reflects mortgage vs operating interest accounts.
+        let m_2530 = tenant_db
+            .with_reader(|conn| MasterStore::get::<MasterLoanRecord>(conn, "LOAN-ACCT-2530"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_2530.data.interest_expense_account, AccountCode::from("6210"));
+        let m_no = tenant_db
+            .with_reader(|conn| MasterStore::get::<MasterLoanRecord>(conn, "LOAN-FLAG-NO"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_no.data.interest_expense_account, AccountCode::from("6215"));
+
+        // Record payments and verify interest line account routing.
+        let cases = [
+            ("PMT-YES", "LOAN-FLAG-YES", "1100.00", "6210"),
+            ("PMT-2530", "LOAN-ACCT-2530", "2200.00", "6210"),
+            ("PMT-NO", "LOAN-FLAG-NO", "1500.00", "6215"),
+            ("PMT-KW", "LOAN-NOTES-KW", "3300.00", "6210"),
+            ("PMT-COA", "LOAN-COA-NAME", "400.00", "6210"),
+        ];
+        for (pid, lid, int_amt, expected_acct) in cases {
+            let pmt = record_loan_payment(
+                &ws,
+                RecordLoanPaymentRequest {
+                    payment_id: pid.into(),
+                    loan_id: lid.into(),
+                    date: d(2026, 6, 15),
+                    total_payment: None,
+                    principal_amount: Some(dec("1000.00")),
+                    interest_amount: Some(dec(int_amt)),
+                    use_actual_365_interest: false,
+                    pay_from_account: "1100".into(),
+                    memo: pid.into(),
+                    sign_off: owner(),
+                },
+            )
+            .unwrap();
+            let je = find_existing_journal(&ws, &pmt.journal_entry_id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                je.entry
+                    .lines
+                    .iter()
+                    .any(|l| l.account == AccountCode::from(expected_acct) && l.debit == dec(int_amt)),
+                "loan {lid} expected interest on {expected_acct}, lines={:?}",
+                je.entry.lines
+            );
+        }
+
+        // Schedule F Line 21a sums the four mortgage loans ($7,000); Line 21b holds the opt-out loan ($1,500).
+        let sf = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            crate::types::AccountingBasis::Cash,
+        )
+        .unwrap();
+        let line_amt = |code: &str| {
+            sf.part_ii_expenses
+                .iter()
+                .find(|l| l.line == code)
+                .map(|l| l.amount)
+                .unwrap_or(Decimal::ZERO)
+        };
+        assert_eq!(line_amt("21a"), dec("7000.00"));
+        assert_eq!(line_amt("21b"), dec("1500.00"));
+
+        // Omitting is_mortgage and notes in JSON deserializes cleanly via serde defaults.
+        let parsed: RegisterLoanRequest = serde_json::from_value(serde_json::json!({
+            "loan_id": "LOAN-JSON-DEF",
+            "loan_kind": "term_loan",
+            "lender_name": "First National Bank",
+            "liability_account": "2530",
+            "original_principal": "50000.00",
+            "apr_percent": "6.00",
+            "origination_date": "2026-01-01",
+            "maturity_date": "2036-01-01"
+        }))
+        .unwrap();
+        assert_eq!(parsed.is_mortgage, None);
+        assert!(parsed.notes.is_empty());
     }
 }

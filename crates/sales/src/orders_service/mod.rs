@@ -174,11 +174,18 @@ pub fn lookup_so_scope_readonly(
     company: &CompanyCode,
     so_id: &str,
 ) -> SalesOrdersResult<(CompanyCode, Option<PlantId>, Option<SalesOrderRecord>)> {
-    let master_opt = db.with_reader(|conn| {
-        Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data))
-    })?;
-    if let Some(ref m) = master_opt {
-        return Ok((m.company.clone(), Some(m.plant_id.clone()), master_opt));
+    let master_stored = db.with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, so_id))?;
+    if let Some(stored) = master_stored {
+        if stored.status.eq_ignore_ascii_case("archived") {
+            return Err(SalesOrdersError::NotFound(format!(
+                "sales order '{so_id}' is archived"
+            )));
+        }
+        return Ok((
+            stored.data.company.clone(),
+            Some(stored.data.plant_id.clone()),
+            Some(stored.data),
+        ));
     }
     if let Ok(so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
         return Ok((so.company, Some(so.plant), None));
@@ -193,9 +200,15 @@ pub fn ensure_so_in_event_store(
     company: &CompanyCode,
     so_id: &str,
 ) -> SalesOrdersResult<(SalesOrder, Option<SalesOrderRecord>)> {
-    let master_opt = db.with_reader(|conn| {
-        Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data))
-    })?;
+    let master_stored = db.with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, so_id))?;
+    if let Some(ref stored) = master_stored
+        && stored.status.eq_ignore_ascii_case("archived")
+    {
+        return Err(SalesOrdersError::NotFound(format!(
+            "sales order '{so_id}' is archived"
+        )));
+    }
+    let master_opt = master_stored.map(|s| s.data);
 
     if let Ok(mut so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
         if let Some(ref rec) = master_opt

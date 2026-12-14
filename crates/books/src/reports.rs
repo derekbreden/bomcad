@@ -1400,27 +1400,295 @@ fn is_cash_basis_excluded_asset(
         .is_some_and(|a| a.role == AccountRole::Receivable)
 }
 
-fn is_cash_basis_excluded_liability(
+fn is_cash_basis_deferred_revenue(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    if bomcad_finance::sap_alpha_strip(code.as_str()) == accounts::DEFERRED_REVENUE {
+        return true;
+    }
+    catalog
+        .get(code)
+        .is_some_and(|a| a.role == AccountRole::DeferredRevenue)
+}
+
+fn is_cash_basis_excluded_payable(
     catalog: &BTreeMap<AccountCode, BooksAccount>,
     code: &AccountCode,
 ) -> bool {
     if matches!(
         bomcad_finance::sap_alpha_strip(code.as_str()),
-        accounts::ACCOUNTS_PAYABLE
-            | accounts::INTERCOMPANY_PAYABLE
-            | accounts::DEFERRED_REVENUE
+        accounts::ACCOUNTS_PAYABLE | accounts::INTERCOMPANY_PAYABLE
     ) {
         return true;
     }
     catalog
         .get(code)
-        .is_some_and(|a| matches!(a.role, AccountRole::Payable | AccountRole::DeferredRevenue))
+        .is_some_and(|a| a.role == AccountRole::Payable)
 }
 
-/// Computes a Cash-Basis Balance Sheet as of `as_of`, excluding open accrual receivable,
-/// payable, and deferred-revenue subledgers, tying `current_period_net_income` to Cash-Basis
-/// Net Income for `[fy_start, as_of]`, and rolling prior-year cash earnings into Retained
-/// Earnings (`3100`).
+fn is_cash_basis_excluded_liability(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    is_cash_basis_excluded_payable(catalog, code) || is_cash_basis_deferred_revenue(catalog, code)
+}
+
+fn pnl_lines_net_income(lines: &[RecognizedPnlLine]) -> Decimal {
+    lines.iter().fold(Decimal::ZERO, |acc, l| {
+        if l.is_revenue {
+            acc + l.signed_amount
+        } else {
+            acc - l.signed_amount
+        }
+    })
+}
+
+fn distribute_exact_amount(
+    targets: &[(AccountCode, Decimal)],
+    total_delta: Decimal,
+    ccy: Currency,
+) -> Vec<(AccountCode, Decimal)> {
+    if targets.is_empty() || total_delta.is_zero() {
+        return Vec::new();
+    }
+    if targets.len() == 1 {
+        return vec![(targets[0].0.clone(), total_delta)];
+    }
+    let weight_sum: Decimal = targets.iter().map(|(_, w)| w.abs()).sum();
+    if weight_sum.is_zero() {
+        return vec![(targets[0].0.clone(), total_delta)];
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    let mut allocated = Decimal::ZERO;
+    let mut largest_idx = 0usize;
+    let mut largest_weight = Decimal::ZERO;
+    for (idx, (acct, weight)) in targets.iter().enumerate() {
+        let abs_w = weight.abs();
+        if abs_w > largest_weight {
+            largest_weight = abs_w;
+            largest_idx = idx;
+        }
+        let share = round_ccy(total_delta * abs_w / weight_sum, ccy);
+        allocated += share;
+        out.push((acct.clone(), share));
+    }
+    let remainder = total_delta - allocated;
+    if !remainder.is_zero() {
+        out[largest_idx].1 += remainder;
+    }
+    out
+}
+
+fn find_cash_basis_ar_account(
+    entry: &JournalEntry,
+    fallback: Option<&JournalEntry>,
+    coa: &bomcad_finance::ChartOfAccounts,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+) -> AccountCode {
+    for candidate in std::iter::once(entry).chain(fallback) {
+        if let Some(line) = candidate.lines.iter().find(|l| {
+            matches!(
+                coa.classify(&l.account),
+                AccountType::Asset | AccountType::ContraAsset
+            ) && is_cash_basis_excluded_asset(catalog, &l.account)
+        }) {
+            return line.account.clone();
+        }
+    }
+    AccountCode::from(accounts::ACCOUNTS_RECEIVABLE)
+}
+
+fn find_cash_basis_ap_account(
+    entry: &JournalEntry,
+    fallback: Option<&JournalEntry>,
+    coa: &bomcad_finance::ChartOfAccounts,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+) -> AccountCode {
+    for candidate in std::iter::once(entry).chain(fallback) {
+        if let Some(line) = candidate.lines.iter().find(|l| {
+            matches!(
+                coa.classify(&l.account),
+                AccountType::Liability | AccountType::Clearing
+            ) && is_cash_basis_excluded_payable(catalog, &l.account)
+        }) {
+            return line.account.clone();
+        }
+    }
+    AccountCode::from(accounts::ACCOUNTS_PAYABLE)
+}
+
+fn find_non_pnl_asset_account(
+    entry: &JournalEntry,
+    coa: &bomcad_finance::ChartOfAccounts,
+) -> AccountCode {
+    entry
+        .lines
+        .iter()
+        .find(|l| {
+            matches!(
+                coa.classify(&l.account),
+                AccountType::Asset | AccountType::ContraAsset
+            ) && !(l.functional_debit - l.functional_credit).is_zero()
+        })
+        .map(|l| l.account.clone())
+        .unwrap_or_else(|| AccountCode::from("1360"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_branch5_bs_residual(
+    entry: &JournalEntry,
+    coa: &bomcad_finance::ChartOfAccounts,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    residual: Decimal,
+    entry_cash_ni: Decimal,
+    ccy: Currency,
+    assets: &mut BTreeMap<AccountCode, Decimal>,
+    liabilities: &mut BTreeMap<AccountCode, Decimal>,
+    equity_accounts: &mut BTreeMap<AccountCode, Decimal>,
+) {
+    if residual.is_zero() {
+        return;
+    }
+
+    let mut excl_assets_map: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut excl_liabs_map: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    for l in &entry.lines {
+        match coa.classify(&l.account) {
+            AccountType::Asset | AccountType::ContraAsset
+                if is_cash_basis_excluded_asset(catalog, &l.account) =>
+            {
+                let delta = l.functional_debit - l.functional_credit;
+                if !delta.is_zero() {
+                    *excl_assets_map
+                        .entry(l.account.clone())
+                        .or_insert(Decimal::ZERO) += delta;
+                }
+            }
+            AccountType::Liability | AccountType::Clearing
+                if is_cash_basis_excluded_liability(catalog, &l.account) =>
+            {
+                let delta = l.functional_credit - l.functional_debit;
+                if !delta.is_zero() {
+                    *excl_liabs_map
+                        .entry(l.account.clone())
+                        .or_insert(Decimal::ZERO) += delta;
+                }
+            }
+            _ => {}
+        }
+    }
+    let excl_assets: Vec<(AccountCode, Decimal)> = excl_assets_map
+        .into_iter()
+        .filter(|(_, v)| !v.is_zero())
+        .collect();
+    let excl_liabs: Vec<(AccountCode, Decimal)> = excl_liabs_map
+        .into_iter()
+        .filter(|(_, v)| !v.is_zero())
+        .collect();
+
+    if !excl_assets.is_empty() && excl_liabs.is_empty() {
+        for (acct, delta) in distribute_exact_amount(&excl_assets, residual, ccy) {
+            *assets.entry(acct).or_insert(Decimal::ZERO) -= delta;
+        }
+        return;
+    }
+    if excl_assets.is_empty() && !excl_liabs.is_empty() {
+        for (acct, delta) in distribute_exact_amount(&excl_liabs, residual, ccy) {
+            *liabilities.entry(acct).or_insert(Decimal::ZERO) += delta;
+        }
+        return;
+    }
+    if !excl_assets.is_empty() && !excl_liabs.is_empty() {
+        let net_excl_assets: Decimal = excl_assets.iter().map(|(_, v)| *v).sum();
+        let net_excl_liabs: Decimal = excl_liabs.iter().map(|(_, v)| *v).sum();
+        if net_excl_assets - net_excl_liabs == residual {
+            for (acct, v) in excl_assets {
+                *assets.entry(acct).or_insert(Decimal::ZERO) -= v;
+            }
+            for (acct, v) in excl_liabs {
+                *liabilities.entry(acct).or_insert(Decimal::ZERO) -= v;
+            }
+        } else if residual > Decimal::ZERO {
+            for (acct, delta) in distribute_exact_amount(&excl_assets, residual, ccy) {
+                *assets.entry(acct).or_insert(Decimal::ZERO) -= delta;
+            }
+        } else {
+            for (acct, delta) in distribute_exact_amount(&excl_liabs, residual, ccy) {
+                *liabilities.entry(acct).or_insert(Decimal::ZERO) += delta;
+            }
+        }
+        return;
+    }
+
+    if entry_cash_ni.is_zero() {
+        for l in &entry.lines {
+            match coa.classify(&l.account) {
+                AccountType::Asset | AccountType::ContraAsset => {
+                    *assets.entry(l.account.clone()).or_insert(Decimal::ZERO) -=
+                        l.functional_debit - l.functional_credit;
+                }
+                AccountType::Liability | AccountType::Clearing => {
+                    *liabilities
+                        .entry(l.account.clone())
+                        .or_insert(Decimal::ZERO) -= l.functional_credit - l.functional_debit;
+                }
+                AccountType::Equity => {
+                    *equity_accounts
+                        .entry(l.account.clone())
+                        .or_insert(Decimal::ZERO) -= l.functional_credit - l.functional_debit;
+                }
+                AccountType::Revenue | AccountType::Expense => {}
+            }
+        }
+        return;
+    }
+
+    let mut non_pnl_assets: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut non_pnl_liabs: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    for l in &entry.lines {
+        match coa.classify(&l.account) {
+            AccountType::Asset | AccountType::ContraAsset => {
+                *non_pnl_assets
+                    .entry(l.account.clone())
+                    .or_insert(Decimal::ZERO) += l.functional_debit - l.functional_credit;
+            }
+            AccountType::Liability | AccountType::Clearing => {
+                *non_pnl_liabs
+                    .entry(l.account.clone())
+                    .or_insert(Decimal::ZERO) += l.functional_credit - l.functional_debit;
+            }
+            _ => {}
+        }
+    }
+    let asset_targets: Vec<(AccountCode, Decimal)> = non_pnl_assets
+        .into_iter()
+        .filter(|(_, v)| !v.is_zero())
+        .collect();
+    let liab_targets: Vec<(AccountCode, Decimal)> = non_pnl_liabs
+        .into_iter()
+        .filter(|(_, v)| !v.is_zero())
+        .collect();
+    if residual > Decimal::ZERO && !asset_targets.is_empty() {
+        for (acct, delta) in distribute_exact_amount(&asset_targets, residual, ccy) {
+            *assets.entry(acct).or_insert(Decimal::ZERO) -= delta;
+        }
+    } else if !liab_targets.is_empty() {
+        for (acct, delta) in distribute_exact_amount(&liab_targets, residual, ccy) {
+            *liabilities.entry(acct).or_insert(Decimal::ZERO) += delta;
+        }
+    } else if !asset_targets.is_empty() {
+        for (acct, delta) in distribute_exact_amount(&asset_targets, residual, ccy) {
+            *assets.entry(acct).or_insert(Decimal::ZERO) -= delta;
+        }
+    }
+}
+
+/// Computes a Cash-Basis Balance Sheet as of `as_of` directly from ledger journals, removing only
+/// the receivable, payable, and deferred-revenue balances attributable to unrecognized accrual P&L
+/// while preserving non-P&L balance-sheet payables and receivables, tying `current_period_net_income`
+/// to Cash-Basis Net Income for `[fy_start, as_of]`, and computing Retained Earnings (`3100`) from
+/// cumulative prior-fiscal-year Cash-Basis Net Income plus direct non-closing equity postings.
 pub fn compute_cash_basis_balance_sheet(
     ws: &BooksWorkspace,
     engine: &bomcad_finance::FinanceEngine,
@@ -1428,44 +1696,50 @@ pub fn compute_cash_basis_balance_sheet(
     as_of: NaiveDate,
     fiscal_year_start_month: u32,
 ) -> ErpResult<BalanceSheet> {
-    let accrual_bs = engine.balance_sheet_with_fy_start(
-        ws.store(),
-        ws.company(),
-        as_of,
-        fiscal_year_start_month,
-    )?;
-    let ccy = accrual_bs.functional_currency;
+    let ccy = ws.currency();
+    let fy_start = bomcad_finance::fiscal_year_start(as_of, fiscal_year_start_month);
+    let eval = evaluate_cash_basis_ledger(ws, engine, catalog, fy_start, as_of, true)?;
 
-    let mut assets = accrual_bs.assets;
-    assets.retain(|code, bal| !bal.is_zero() && !is_cash_basis_excluded_asset(catalog, code));
+    let mut assets = eval.assets;
+    for bal in assets.values_mut() {
+        *bal = norm_zero(*bal, ccy);
+    }
+    assets.retain(|_, bal| !bal.is_zero());
     let total_assets = norm_zero(assets.values().copied().sum(), ccy);
 
-    let mut liabilities = accrual_bs.liabilities;
-    liabilities
-        .retain(|code, bal| !bal.is_zero() && !is_cash_basis_excluded_liability(catalog, code));
+    let mut liabilities = eval.liabilities;
+    for bal in liabilities.values_mut() {
+        *bal = norm_zero(*bal, ccy);
+    }
+    liabilities.retain(|_, bal| !bal.is_zero());
     let total_liabilities = norm_zero(liabilities.values().copied().sum(), ccy);
 
-    let mut equity_accounts = accrual_bs.equity_accounts;
+    let mut equity_accounts = eval.equity_accounts;
     let retained_earnings_code = equity_accounts
         .keys()
         .find(|k| bomcad_finance::sap_alpha_strip(k.as_str()) == accounts::RETAINED_EARNINGS)
         .cloned()
+        .or_else(|| {
+            engine
+                .coa()
+                .all()
+                .find(|d| {
+                    bomcad_finance::sap_alpha_strip(d.code.as_str()) == accounts::RETAINED_EARNINGS
+                })
+                .map(|d| d.code.clone())
+        })
         .unwrap_or_else(|| AccountCode::from(accounts::RETAINED_EARNINGS));
-    equity_accounts.remove(&retained_earnings_code);
-    let other_posted_equity = norm_zero(equity_accounts.values().copied().sum(), ccy);
-
-    let fy_start = bomcad_finance::fiscal_year_start(as_of, fiscal_year_start_month);
-    let cash_fy_is = compute_cash_basis_income_statement(ws, fy_start, as_of)?;
-    let current_period_net_income = norm_zero(cash_fy_is.net_income, ccy);
-
-    let prior_retained_earnings = norm_zero(
-        total_assets - total_liabilities - other_posted_equity - current_period_net_income,
-        ccy,
-    );
-    if !prior_retained_earnings.is_zero() {
-        equity_accounts.insert(retained_earnings_code, prior_retained_earnings);
+    if !eval.prior_cash_net_income.is_zero() {
+        *equity_accounts
+            .entry(retained_earnings_code)
+            .or_insert(Decimal::ZERO) += eval.prior_cash_net_income;
     }
+    for bal in equity_accounts.values_mut() {
+        *bal = norm_zero(*bal, ccy);
+    }
+    equity_accounts.retain(|_, bal| !bal.is_zero());
 
+    let current_period_net_income = norm_zero(pnl_lines_net_income(&eval.pnl_lines), ccy);
     let posted_equity = norm_zero(equity_accounts.values().copied().sum(), ccy);
     let total_equity = norm_zero(posted_equity + current_period_net_income, ccy);
 
@@ -1477,7 +1751,7 @@ pub fn compute_cash_basis_balance_sheet(
     }
 
     Ok(BalanceSheet {
-        company: accrual_bs.company,
+        company: ws.company().clone(),
         as_of,
         functional_currency: ccy,
         assets,
@@ -2021,22 +2295,31 @@ fn extract_line_physical_qty(
     (None, None)
 }
 
-pub(crate) fn collect_cash_basis_pnl_lines(
+struct CashBasisLedgerEval {
+    pnl_lines: Vec<RecognizedPnlLine>,
+    prior_cash_net_income: Decimal,
+    assets: BTreeMap<AccountCode, Decimal>,
+    liabilities: BTreeMap<AccountCode, Decimal>,
+    equity_accounts: BTreeMap<AccountCode, Decimal>,
+}
+
+fn evaluate_cash_basis_ledger(
     ws: &BooksWorkspace,
-    from: NaiveDate,
-    to: NaiveDate,
-) -> ErpResult<Vec<RecognizedPnlLine>> {
-    let catalog = load_accounts_catalog(ws)?;
-    let engine = build_finance_engine(ws)?;
-    let entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    engine: &bomcad_finance::FinanceEngine,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    pnl_from: NaiveDate,
+    as_of: NaiveDate,
+    compute_bs: bool,
+) -> ErpResult<CashBasisLedgerEval> {
+    let entries = engine.load_journal_entries_for_ledger(ws.store(), ws.company(), "0L")?;
     let opening_ids = load_opening_journal_ids(ws)?;
     let ccy = ws.currency();
 
     let entries_by_id: BTreeMap<String, &JournalEntry> =
         entries.iter().map(|e| (e.id.clone(), e)).collect();
 
-    // Index AR & AP subledger invoices and settlements across ALL dates so prior-period invoices
-    // settled inside `[from, to]` trace cleanly back to their originating revenue & expense lines!
+    // Index AR and AP subledger invoices and settlements across all dates so prior-period items
+    // settled inside `[pnl_from, as_of]` trace back to their originating revenue and expense lines.
     let mut ar_inv_meta: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
     let mut ar_inv_je_ids: BTreeSet<String> = BTreeSet::new();
     let mut ar_receipt_by_je: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
@@ -2093,6 +2376,7 @@ pub(crate) fn collect_cash_basis_pnl_lines(
 
     let reversed_entry_ids: BTreeSet<&str> = entries
         .iter()
+        .filter(|e| e.posting_date <= as_of)
         .filter_map(|e| e.reverses_entry_id.as_deref())
         .collect();
     let mut deferred_grain_basis_by_inv: BTreeMap<String, Vec<&JournalEntry>> = BTreeMap::new();
@@ -2129,7 +2413,6 @@ pub(crate) fn collect_cash_basis_pnl_lines(
 
     let mut ap_inv_meta: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
     let mut ap_inv_je_ids: BTreeSet<String> = BTreeSet::new();
-    // Vec per journal_entry_id so a single check settling multiple AP bills traces EVERY paid bill!
     let mut ap_payment_by_je: BTreeMap<String, Vec<(String, Decimal)>> = BTreeMap::new();
 
     for ev in ws.store().query(&EventFilter {
@@ -2171,6 +2454,68 @@ pub(crate) fn collect_cash_basis_pnl_lines(
         }
     }
 
+    let deposit_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_customer_deposit".to_string()),
+        ..Default::default()
+    })?;
+    let mut deposit_target_rev_by_id: BTreeMap<String, AccountCode> = BTreeMap::new();
+    let mut deposit_target_rev_by_je: BTreeMap<String, AccountCode> = BTreeMap::new();
+    for ev in &deposit_events {
+        if ev.event_type == "books.customer_deposit_recorded"
+            && let (Some(dep_id), Some(je_id)) = (
+                ev.payload.get("deposit_id").and_then(|v| v.as_str()),
+                ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
+            )
+            && let Some(target) = ev
+                .payload
+                .get("target_revenue_account")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let code = AccountCode::from(target);
+            deposit_target_rev_by_id.insert(dep_id.to_string(), code.clone());
+            deposit_target_rev_by_je.insert(je_id.to_string(), code);
+        }
+    }
+    for ev in &deposit_events {
+        if ev.event_type == "books.customer_deposit_recognized"
+            && let (Some(dep_id), Some(je_id)) = (
+                ev.payload.get("deposit_id").and_then(|v| v.as_str()),
+                ev.payload.get("journal_entry_id").and_then(|v| v.as_str()),
+            )
+            && let Some(code) = deposit_target_rev_by_id.get(dep_id)
+        {
+            deposit_target_rev_by_je.insert(je_id.to_string(), code.clone());
+        }
+    }
+    let default_prepayment_revenue_acct = if engine
+        .coa()
+        .classify(&AccountCode::from(accounts::PRODUCT_REVENUE))
+        == AccountType::Revenue
+    {
+        AccountCode::from(accounts::PRODUCT_REVENUE)
+    } else {
+        catalog
+            .values()
+            .find(|a| a.active && a.account_type == AccountType::Revenue)
+            .map(|a| a.code.clone())
+            .unwrap_or_else(|| AccountCode::from(accounts::PRODUCT_REVENUE))
+    };
+    let resolve_prepayment_rev_acct = |entry: &JournalEntry| -> AccountCode {
+        deposit_target_rev_by_je
+            .get(&entry.id)
+            .or_else(|| {
+                entry
+                    .reverses_entry_id
+                    .as_ref()
+                    .and_then(|orig| deposit_target_rev_by_je.get(orig))
+            })
+            .cloned()
+            .unwrap_or_else(|| default_prepayment_revenue_acct.clone())
+    };
+
     // Constructive-receipt / constructive-payment settlement accounts (Bank, Undeposited Funds
     // 1120, Processor Clearing 1150, Credit Cards 2050, Operating LOC 2510 per IRS Rev. Rul. 78-38).
     let is_settlement_acct = |code: &AccountCode| -> bool {
@@ -2185,7 +2530,7 @@ pub(crate) fn collect_cash_basis_pnl_lines(
     };
 
     let is_non_cash_tax_deduction = |code: &AccountCode| -> bool {
-        is_depreciation_expense_account(&catalog, code)
+        is_depreciation_expense_account(catalog, code)
     };
 
     let is_inventory_cogs_line = |code: &AccountCode| -> bool {
@@ -2262,19 +2607,118 @@ pub(crate) fn collect_cash_basis_pnl_lines(
         }
     };
 
-    let mut out: Vec<RecognizedPnlLine> = Vec::new();
+    let push_direct_pnl_lines = |out: &mut Vec<RecognizedPnlLine>, entry: &JournalEntry| {
+        for l in &entry.lines {
+            let acct_type = engine.coa().classify(&l.account);
+            if matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
+                let signed = match acct_type {
+                    AccountType::Revenue => l.functional_credit - l.functional_debit,
+                    AccountType::Expense => l.functional_debit - l.functional_credit,
+                    _ => Decimal::ZERO,
+                };
+                if !signed.is_zero() {
+                    let is_rev = acct_type == AccountType::Revenue;
+                    let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
+                    out.push(RecognizedPnlLine {
+                        account: l.account.clone(),
+                        signed_amount: signed,
+                        dimensions: l.dimensions.clone(),
+                        cost_center: l.cost_center.clone(),
+                        wbs: l.wbs.clone(),
+                        is_revenue: is_rev,
+                        quantity: qty.map(|q| {
+                            if is_rev && signed < Decimal::ZERO {
+                                -q.abs()
+                            } else {
+                                q
+                            }
+                        }),
+                        unit,
+                    });
+                }
+            }
+        }
+    };
+
+    let mut pnl_lines: Vec<RecognizedPnlLine> = Vec::new();
+    let mut prior_cash_net_income = Decimal::ZERO;
+    let mut assets: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut liabilities: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut equity_accounts: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
 
     for entry in &entries {
-        if entry.posting_date < from
-            || entry.posting_date > to
-            || is_opening_journal(entry, &opening_ids)
+        if entry.posting_date > as_of
             || bomcad_finance::is_year_end_closing_entry(entry, engine.coa())
         {
             continue;
         }
+        if is_opening_journal(entry, &opening_ids) {
+            if compute_bs {
+                for l in &entry.lines {
+                    match engine.coa().classify(&l.account) {
+                        AccountType::Asset | AccountType::ContraAsset => {
+                            *assets.entry(l.account.clone()).or_insert(Decimal::ZERO) +=
+                                l.functional_debit - l.functional_credit;
+                        }
+                        AccountType::Liability | AccountType::Clearing => {
+                            *liabilities
+                                .entry(l.account.clone())
+                                .or_insert(Decimal::ZERO) +=
+                                l.functional_credit - l.functional_debit;
+                        }
+                        AccountType::Equity => {
+                            *equity_accounts
+                                .entry(l.account.clone())
+                                .or_insert(Decimal::ZERO) +=
+                                l.functional_credit - l.functional_debit;
+                        }
+                        AccountType::Revenue => {
+                            prior_cash_net_income += l.functional_credit - l.functional_debit;
+                        }
+                        AccountType::Expense => {
+                            prior_cash_net_income -= l.functional_debit - l.functional_credit;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !compute_bs && entry.posting_date < pnl_from {
+            continue;
+        }
+        let in_window = entry.posting_date >= pnl_from;
 
-        // 1. AR collection (or reversal of an AR collection) -> trace originating invoice's revenue
-        // AND negative expense deduction lines (grossing up grain settlements!).
+        let mut entry_accrual_ni = Decimal::ZERO;
+        if compute_bs {
+            for l in &entry.lines {
+                match engine.coa().classify(&l.account) {
+                    AccountType::Asset | AccountType::ContraAsset => {
+                        *assets.entry(l.account.clone()).or_insert(Decimal::ZERO) +=
+                            l.functional_debit - l.functional_credit;
+                    }
+                    AccountType::Liability | AccountType::Clearing => {
+                        *liabilities
+                            .entry(l.account.clone())
+                            .or_insert(Decimal::ZERO) += l.functional_credit - l.functional_debit;
+                    }
+                    AccountType::Equity => {
+                        *equity_accounts
+                            .entry(l.account.clone())
+                            .or_insert(Decimal::ZERO) += l.functional_credit - l.functional_debit;
+                    }
+                    AccountType::Revenue => {
+                        entry_accrual_ni += l.functional_credit - l.functional_debit;
+                    }
+                    AccountType::Expense => {
+                        entry_accrual_ni -= l.functional_debit - l.functional_credit;
+                    }
+                }
+            }
+        }
+
+        let mut entry_cash_lines: Vec<RecognizedPnlLine> = Vec::new();
+
+        // 1. AR collection (or reversal) traces originating invoice revenue and deduction lines.
         if let Some((inv_id, settled_amt, sign)) = ar_receipt_by_je
             .get(&entry.id)
             .map(|(id, amt)| (id, *amt, Decimal::ONE))
@@ -2287,45 +2731,68 @@ pub(crate) fn collect_cash_basis_pnl_lines(
             })
         {
             if let Some((orig_je_id, orig_grand)) = ar_inv_meta.get(inv_id)
-                && let Some(orig_je) = entries_by_id.get(orig_je_id)
+                && let Some(&orig_je) = entries_by_id.get(orig_je_id)
             {
-                trace_originating(&mut out, orig_je, settled_amt, *orig_grand, sign);
+                let mut inv_lines = Vec::new();
+                trace_originating(&mut inv_lines, orig_je, settled_amt, *orig_grand, sign);
+                if compute_bs {
+                    let traced_inv_ni = pnl_lines_net_income(&inv_lines);
+                    if !traced_inv_ni.is_zero() {
+                        let ar_acct =
+                            find_cash_basis_ar_account(entry, Some(orig_je), engine.coa(), catalog);
+                        *assets.entry(ar_acct).or_insert(Decimal::ZERO) += traced_inv_ni;
+                    }
+                }
+                entry_cash_lines.extend(inv_lines);
                 if let Some(basis_entries) = deferred_grain_basis_by_inv.get(inv_id) {
-                    for basis_je in basis_entries {
-                        trace_originating(&mut out, basis_je, settled_amt, *orig_grand, sign);
+                    for &basis_je in basis_entries {
+                        let mut basis_lines = Vec::new();
+                        trace_originating(
+                            &mut basis_lines,
+                            basis_je,
+                            settled_amt,
+                            *orig_grand,
+                            sign,
+                        );
+                        if compute_bs {
+                            let traced_basis_ni = pnl_lines_net_income(&basis_lines);
+                            if !traced_basis_ni.is_zero() {
+                                let basis_acct =
+                                    find_non_pnl_asset_account(basis_je, engine.coa());
+                                *assets.entry(basis_acct).or_insert(Decimal::ZERO) +=
+                                    traced_basis_ni;
+                            }
+                        }
+                        entry_cash_lines.extend(basis_lines);
                     }
                 }
             }
-            // Include direct realized FX gain/loss (6100) posted on the settlement itself.
+            // Deposit application against AR (Dr 2400 / Cr 1200) reverses the prepayment revenue
+            // already recognized when cash arrived so invoice revenue is counted once.
             for l in &entry.lines {
-                let acct_type = engine.coa().classify(&l.account);
-                if matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
-                    let signed = match acct_type {
-                        AccountType::Revenue => l.functional_credit - l.functional_debit,
-                        AccountType::Expense => l.functional_debit - l.functional_credit,
-                        _ => Decimal::ZERO,
-                    };
-                    if !signed.is_zero() {
-                        let is_rev = acct_type == AccountType::Revenue;
-                        let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
-                        out.push(RecognizedPnlLine {
-                            account: l.account.clone(),
-                            signed_amount: signed,
+                if is_cash_basis_deferred_revenue(catalog, &l.account) {
+                    let def_net = l.functional_credit - l.functional_debit;
+                    if !def_net.is_zero() {
+                        entry_cash_lines.push(RecognizedPnlLine {
+                            account: resolve_prepayment_rev_acct(entry),
+                            signed_amount: def_net,
                             dimensions: l.dimensions.clone(),
                             cost_center: l.cost_center.clone(),
                             wbs: l.wbs.clone(),
-                            is_revenue: is_rev,
-                            quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
-                            unit,
+                            is_revenue: true,
+                            quantity: None,
+                            unit: None,
                         });
+                        if compute_bs {
+                            *liabilities
+                                .entry(l.account.clone())
+                                .or_insert(Decimal::ZERO) -= def_net;
+                        }
                     }
                 }
             }
-            continue;
-        }
-
-        // 2. AR credit-note direct cash refund (or reversal) -> trace credit note's revenue lines.
-        if let Some((cn_id, refunded_amt, sign)) = ar_refund_by_je
+            push_direct_pnl_lines(&mut entry_cash_lines, entry);
+        } else if let Some((cn_id, refunded_amt, sign)) = ar_refund_by_je
             .get(&entry.id)
             .map(|(id, amt)| (id, *amt, Decimal::ONE))
             .or_else(|| {
@@ -2336,18 +2803,24 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                 })
             })
         {
+            // 2. AR credit-note cash refund (or reversal) traces credit-note revenue lines.
             if let Some((cn_je_id, cn_grand)) = ar_inv_meta.get(cn_id)
-                && let Some(cn_je) = entries_by_id.get(cn_je_id)
+                && let Some(&cn_je) = entries_by_id.get(cn_je_id)
             {
-                trace_originating(&mut out, cn_je, refunded_amt, *cn_grand, sign);
+                let mut cn_lines = Vec::new();
+                trace_originating(&mut cn_lines, cn_je, refunded_amt, *cn_grand, sign);
+                if compute_bs {
+                    let traced_cn_ni = pnl_lines_net_income(&cn_lines);
+                    if !traced_cn_ni.is_zero() {
+                        let ar_acct =
+                            find_cash_basis_ar_account(entry, Some(cn_je), engine.coa(), catalog);
+                        *assets.entry(ar_acct).or_insert(Decimal::ZERO) += traced_cn_ni;
+                    }
+                }
+                entry_cash_lines.extend(cn_lines);
             }
-            continue;
-        }
-
-        // 3. AP bill payment(s) from Bank or Credit Card (IRS Rev. Rul. 78-38) -> trace originating
-        // bill expense lines (supports multi-bill checks; automatically excludes 1500 Fixed Assets,
-        // 2110 GR/IR, 3300 Draw).
-        if let Some((paid_bills, sign)) = ap_payment_by_je
+            push_direct_pnl_lines(&mut entry_cash_lines, entry);
+        } else if let Some((paid_bills, sign)) = ap_payment_by_je
             .get(&entry.id)
             .map(|list| (list, Decimal::ONE))
             .or_else(|| {
@@ -2358,246 +2831,330 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                 })
             })
         {
+            // 3. AP bill payments trace originating bill expense lines while leaving fixed-asset,
+            // inventory, and prepaid AP bills out of P&L.
             for (bill_id, paid_amt) in paid_bills {
                 if let Some((orig_je_id, orig_grand)) = ap_inv_meta.get(bill_id)
-                    && let Some(orig_je) = entries_by_id.get(orig_je_id)
+                    && let Some(&orig_je) = entries_by_id.get(orig_je_id)
                 {
-                    trace_originating(&mut out, orig_je, *paid_amt, *orig_grand, sign);
+                    let mut bill_lines = Vec::new();
+                    trace_originating(&mut bill_lines, orig_je, *paid_amt, *orig_grand, sign);
+                    if compute_bs {
+                        let traced_bill_ni = pnl_lines_net_income(&bill_lines);
+                        if !traced_bill_ni.is_zero() {
+                            let ap_acct = find_cash_basis_ap_account(
+                                orig_je,
+                                Some(entry),
+                                engine.coa(),
+                                catalog,
+                            );
+                            *liabilities.entry(ap_acct).or_insert(Decimal::ZERO) -= traced_bill_ni;
+                        }
+                    }
+                    entry_cash_lines.extend(bill_lines);
                 }
             }
-            for l in &entry.lines {
-                let acct_type = engine.coa().classify(&l.account);
-                if matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
-                    let signed = match acct_type {
-                        AccountType::Revenue => l.functional_credit - l.functional_debit,
-                        AccountType::Expense => l.functional_debit - l.functional_credit,
-                        _ => Decimal::ZERO,
-                    };
-                    if !signed.is_zero() {
-                        let is_rev = acct_type == AccountType::Revenue;
-                        let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
-                        out.push(RecognizedPnlLine {
-                            account: l.account.clone(),
-                            signed_amount: signed,
-                            dimensions: l.dimensions.clone(),
-                            cost_center: l.cost_center.clone(),
-                            wbs: l.wbs.clone(),
-                            is_revenue: is_rev,
-                            quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
-                            unit,
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-
-        // 4. Accrual AR invoices/credit notes & AP bills/credit notes (and their reversals) wait
-        // for cash/card settlement — never recognized directly on invoice/bill date under Cash Basis!
-        if ar_inv_je_ids.contains(&entry.id)
-            || ap_inv_je_ids.contains(&entry.id)
-            || deferred_grain_basis_je_ids.contains(&entry.id)
-            || entry.reverses_entry_id.as_ref().is_some_and(|orig| {
-                ar_inv_je_ids.contains(orig)
-                    || ap_inv_je_ids.contains(orig)
-                    || deferred_grain_basis_je_ids.contains(orig)
-            })
-        {
-            continue;
-        }
-
-        // 5. All other journals: evaluate each journal line individually.
-        let touches_settlement = entry.lines.iter().any(|l| is_settlement_acct(&l.account));
-        let touches_accrual_subledger = entry.lines.iter().any(|l| {
-            matches!(
-                l.account.as_str(),
-                accounts::ACCOUNTS_RECEIVABLE
-                    | accounts::ACCOUNTS_PAYABLE
-                    | accounts::DEFERRED_REVENUE
-            ) || catalog.get(&l.account).is_some_and(|a| {
-                matches!(
-                    a.role,
-                    AccountRole::Receivable | AccountRole::Payable | AccountRole::DeferredRevenue
-                )
-            })
-        });
-        let is_owner_capital_acct = |code: &AccountCode| -> bool {
-            if matches!(code.as_str(), accounts::COMMON_STOCK | "3100") {
-                return true;
-            }
-            catalog.get(code).is_some_and(|a| {
-                a.role == AccountRole::Equity
-                    && !matches!(a.code.as_str(), accounts::RETAINED_EARNINGS | "3900")
-                    && {
-                        let lc = a.name.to_ascii_lowercase();
-                        lc.contains("owner")
-                            && (lc.contains("capital")
-                                || lc.contains("paid")
-                                || lc.contains("contribution"))
-                    }
-            })
-        };
-        let touches_excluded_equity = entry.lines.iter().any(|l| {
-            matches!(l.account.as_str(), accounts::RETAINED_EARNINGS | "3900")
-                || (l.account.as_str() != accounts::COMMON_STOCK
-                    && catalog.get(&l.account).is_some_and(|a| {
-                        a.name
-                            .to_ascii_lowercase()
-                            .contains("opening balance equity")
-                    }))
-        });
-        let touches_opening_equity = entry.lines.iter().any(|l| {
-            matches!(
-                l.account.as_str(),
-                accounts::COMMON_STOCK | accounts::RETAINED_EARNINGS | "3900"
-            ) || catalog.get(&l.account).is_some_and(|a| {
-                a.name
-                    .to_ascii_lowercase()
-                    .contains("opening balance equity")
-            })
-        });
-        let is_owner_paid_entry_shape = |e: &JournalEntry| -> bool {
-            let credits_owner_capital = e
-                .lines
-                .iter()
-                .any(|l| is_owner_capital_acct(&l.account) && l.functional_credit > Decimal::ZERO);
-            if !credits_owner_capital {
-                return false;
-            }
-            let is_receipt_je = e.id.starts_with("RCPT-JE-")
-                || e.reference.starts_with("RCPT:")
-                || e.reference.starts_with("RCPT-");
-            if is_receipt_je {
-                return true;
-            }
-            is_manual_or_adjusting_journal(e)
-                && e.lines
-                    .iter()
-                    .any(|l| engine.coa().classify(&l.account) == AccountType::Expense)
-        };
-        let is_owner_paid_expense_entry = !touches_accrual_subledger
-            && !touches_excluded_equity
-            && (is_owner_paid_entry_shape(entry)
-                || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
-                    entries_by_id
-                        .get(orig)
-                        .is_some_and(|o| is_owner_paid_entry_shape(o))
-                        || (orig.starts_with("RCPT-JE-")
-                            && entry
-                                .lines
-                                .iter()
-                                .any(|l| is_owner_capital_acct(&l.account)))
-                }));
-        let is_fixed_asset_disposal_entry = entry.id.starts_with("FA-DISP-")
-            || entry.reference.starts_with("FA-DISP:")
-            || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
-                orig.starts_with("FA-DISP-")
-                    || entries_by_id.get(orig).is_some_and(|o| {
-                        o.id.starts_with("FA-DISP-") || o.reference.starts_with("FA-DISP:")
-                    })
-            });
-        let is_pnl_reclass_entry = !entry.lines.is_empty()
-            && entry.lines.iter().all(|l| {
-                matches!(
-                    engine.coa().classify(&l.account),
-                    AccountType::Revenue | AccountType::Expense
-                )
-            });
-        let is_manual_or_cpa_adjustment = !touches_accrual_subledger
-            && !touches_opening_equity
-            && (is_manual_or_adjusting_journal(entry)
-                || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
-                    orig.starts_with("CPA-ADJ-")
-                        || orig.starts_with("AJE-")
-                        || entries_by_id
-                            .get(orig)
-                            .is_some_and(|o| is_manual_or_adjusting_journal(o))
-                }));
-        let is_qualified_patronage_entry = !touches_accrual_subledger
-            && entry.lines.iter().any(|l| {
-                l.account.as_str() == small_biz_accounts::COOP_PATRONAGE_DIVIDENDS
-                    || catalog
-                        .get(&l.account)
-                        .is_some_and(|a| a.role == AccountRole::PatronageIncome)
-            })
-            && (entry
-                .lines
-                .iter()
-                .any(|l| l.account.as_str() == small_biz_accounts::COOP_RETAINED_EQUITY)
-                || entry.id.starts_with("PATR-")
-                || entry.reference.starts_with("PATR:")
+            push_direct_pnl_lines(&mut entry_cash_lines, entry);
+        } else {
+            let is_ar_inv = ar_inv_je_ids.contains(&entry.id)
                 || entry
                     .reverses_entry_id
-                    .as_deref()
-                    .is_some_and(|orig| orig.starts_with("PATR-")));
-        let touches_liability = entry
-            .lines
-            .iter()
-            .any(|l| engine.coa().classify(&l.account) == AccountType::Liability);
-        let is_ccc_forfeiture_entry = !touches_accrual_subledger
-            && touches_liability
-            && entry.lines.iter().any(|l| {
-                if matches!(
-                    l.account.as_str(),
-                    small_biz_accounts::CCC_COMMODITY_LOANS | "4151" | "4152"
-                ) {
-                    return true;
+                    .as_ref()
+                    .is_some_and(|orig| ar_inv_je_ids.contains(orig));
+            let is_ap_inv = ap_inv_je_ids.contains(&entry.id)
+                || entry
+                    .reverses_entry_id
+                    .as_ref()
+                    .is_some_and(|orig| ap_inv_je_ids.contains(orig));
+            let is_grain_basis = deferred_grain_basis_je_ids.contains(&entry.id)
+                || entry
+                    .reverses_entry_id
+                    .as_ref()
+                    .is_some_and(|orig| deferred_grain_basis_je_ids.contains(orig));
+
+            // 4. Accrual AR invoices, AP bills, and deferred grain basis entries wait for cash
+            // settlement. Strip only the accrual P&L portion from AR/AP/basis on Cash BS.
+            if is_ar_inv || is_ap_inv || is_grain_basis {
+                if compute_bs && !entry_accrual_ni.is_zero() {
+                    if is_ar_inv {
+                        let ar_acct = find_cash_basis_ar_account(entry, None, engine.coa(), catalog);
+                        *assets.entry(ar_acct).or_insert(Decimal::ZERO) -= entry_accrual_ni;
+                    } else if is_ap_inv {
+                        let ap_acct = find_cash_basis_ap_account(entry, None, engine.coa(), catalog);
+                        *liabilities.entry(ap_acct).or_insert(Decimal::ZERO) += entry_accrual_ni;
+                    } else {
+                        let basis_acct = find_non_pnl_asset_account(entry, engine.coa());
+                        *assets.entry(basis_acct).or_insert(Decimal::ZERO) -= entry_accrual_ni;
+                    }
                 }
-                let hint_matches = |s: &str| {
-                    let lc = s.to_ascii_lowercase();
-                    lc.contains("ccc")
-                        && (lc.contains("forfeit") || lc.contains("5b") || lc.contains("5c"))
-                };
-                catalog
-                    .get(&l.account)
-                    .and_then(|a| a.tax_line_hint.as_deref())
-                    .is_some_and(hint_matches)
-                    || l.dimensions
-                        .as_ref()
-                        .and_then(|d| d.tax_line_hint.as_deref())
-                        .is_some_and(hint_matches)
-            });
-        for l in &entry.lines {
-            let acct_type = engine.coa().classify(&l.account);
-            if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
-                continue;
-            }
-            let is_disposal_pnl_line = is_fixed_asset_disposal_entry;
-            let include = touches_settlement
-                || is_pnl_reclass_entry
-                || is_manual_or_cpa_adjustment
-                || is_owner_paid_expense_entry
-                || is_qualified_patronage_entry
-                || is_ccc_forfeiture_entry
-                || is_disposal_pnl_line
-                || is_non_cash_tax_deduction(&l.account)
-                || is_inventory_cogs_line(&l.account);
-            if !include {
-                continue;
-            }
-            let signed = match acct_type {
-                AccountType::Revenue => l.functional_credit - l.functional_debit,
-                AccountType::Expense => l.functional_debit - l.functional_credit,
-                _ => Decimal::ZERO,
-            };
-            if !signed.is_zero() {
-                let is_rev = acct_type == AccountType::Revenue;
-                let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
-                out.push(RecognizedPnlLine {
-                    account: l.account.clone(),
-                    signed_amount: signed,
-                    dimensions: l.dimensions.clone(),
-                    cost_center: l.cost_center.clone(),
-                    wbs: l.wbs.clone(),
-                    is_revenue: is_rev,
-                    quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
-                    unit,
+            } else {
+                // 5. All other journals: cash customer prepayments plus per-line P&L evaluation.
+                let touches_settlement = entry.lines.iter().any(|l| is_settlement_acct(&l.account));
+                let touches_ar_or_ap = entry.lines.iter().any(|l| {
+                    is_cash_basis_excluded_asset(catalog, &l.account)
+                        || is_cash_basis_excluded_payable(catalog, &l.account)
                 });
+                let touches_deferred_rev = entry
+                    .lines
+                    .iter()
+                    .any(|l| is_cash_basis_deferred_revenue(catalog, &l.account));
+                let has_pnl_lines = entry.lines.iter().any(|l| {
+                    matches!(
+                        engine.coa().classify(&l.account),
+                        AccountType::Revenue | AccountType::Expense
+                    )
+                });
+
+                if touches_settlement && touches_deferred_rev && !has_pnl_lines && !touches_ar_or_ap {
+                    for l in &entry.lines {
+                        if is_cash_basis_deferred_revenue(catalog, &l.account) {
+                            let def_net = l.functional_credit - l.functional_debit;
+                            if !def_net.is_zero() {
+                                entry_cash_lines.push(RecognizedPnlLine {
+                                    account: resolve_prepayment_rev_acct(entry),
+                                    signed_amount: def_net,
+                                    dimensions: l.dimensions.clone(),
+                                    cost_center: l.cost_center.clone(),
+                                    wbs: l.wbs.clone(),
+                                    is_revenue: true,
+                                    quantity: None,
+                                    unit: None,
+                                });
+                                if compute_bs {
+                                    *liabilities
+                                        .entry(l.account.clone())
+                                        .or_insert(Decimal::ZERO) -= def_net;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let touches_accrual_subledger = touches_ar_or_ap || touches_deferred_rev;
+                    let is_owner_capital_acct = |code: &AccountCode| -> bool {
+                        if matches!(code.as_str(), accounts::COMMON_STOCK | "3100") {
+                            return true;
+                        }
+                        catalog.get(code).is_some_and(|a| {
+                            a.role == AccountRole::Equity
+                                && !matches!(a.code.as_str(), accounts::RETAINED_EARNINGS | "3900")
+                                && {
+                                    let lc = a.name.to_ascii_lowercase();
+                                    lc.contains("owner")
+                                        && (lc.contains("capital")
+                                            || lc.contains("paid")
+                                            || lc.contains("contribution"))
+                                }
+                        })
+                    };
+                    let touches_excluded_equity = entry.lines.iter().any(|l| {
+                        matches!(l.account.as_str(), accounts::RETAINED_EARNINGS | "3900")
+                            || (l.account.as_str() != accounts::COMMON_STOCK
+                                && catalog.get(&l.account).is_some_and(|a| {
+                                    a.name
+                                        .to_ascii_lowercase()
+                                        .contains("opening balance equity")
+                                }))
+                    });
+                    let touches_opening_equity = entry.lines.iter().any(|l| {
+                        matches!(
+                            l.account.as_str(),
+                            accounts::COMMON_STOCK | accounts::RETAINED_EARNINGS | "3900"
+                        ) || catalog.get(&l.account).is_some_and(|a| {
+                            a.name
+                                .to_ascii_lowercase()
+                                .contains("opening balance equity")
+                        })
+                    });
+                    let is_owner_paid_entry_shape = |e: &JournalEntry| -> bool {
+                        let credits_owner_capital = e.lines.iter().any(|l| {
+                            is_owner_capital_acct(&l.account) && l.functional_credit > Decimal::ZERO
+                        });
+                        if !credits_owner_capital {
+                            return false;
+                        }
+                        let is_receipt_je = e.id.starts_with("RCPT-JE-")
+                            || e.reference.starts_with("RCPT:")
+                            || e.reference.starts_with("RCPT-");
+                        if is_receipt_je {
+                            return true;
+                        }
+                        is_manual_or_adjusting_journal(e)
+                            && e.lines
+                                .iter()
+                                .any(|l| engine.coa().classify(&l.account) == AccountType::Expense)
+                    };
+                    let is_owner_paid_expense_entry = !touches_accrual_subledger
+                        && !touches_excluded_equity
+                        && (is_owner_paid_entry_shape(entry)
+                            || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
+                                entries_by_id
+                                    .get(orig)
+                                    .is_some_and(|o| is_owner_paid_entry_shape(o))
+                                    || (orig.starts_with("RCPT-JE-")
+                                        && entry
+                                            .lines
+                                            .iter()
+                                            .any(|l| is_owner_capital_acct(&l.account)))
+                            }));
+                    let is_fixed_asset_disposal_entry = entry.id.starts_with("FA-DISP-")
+                        || entry.reference.starts_with("FA-DISP:")
+                        || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
+                            orig.starts_with("FA-DISP-")
+                                || entries_by_id.get(orig).is_some_and(|o| {
+                                    o.id.starts_with("FA-DISP-")
+                                        || o.reference.starts_with("FA-DISP:")
+                                })
+                        });
+                    let is_pnl_reclass_entry = !entry.lines.is_empty()
+                        && entry.lines.iter().all(|l| {
+                            matches!(
+                                engine.coa().classify(&l.account),
+                                AccountType::Revenue | AccountType::Expense
+                            )
+                        });
+                    let is_manual_or_cpa_adjustment = !touches_accrual_subledger
+                        && !touches_opening_equity
+                        && (is_manual_or_adjusting_journal(entry)
+                            || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
+                                orig.starts_with("CPA-ADJ-")
+                                    || orig.starts_with("AJE-")
+                                    || entries_by_id
+                                        .get(orig)
+                                        .is_some_and(|o| is_manual_or_adjusting_journal(o))
+                            }));
+                    let is_qualified_patronage_entry = !touches_accrual_subledger
+                        && entry.lines.iter().any(|l| {
+                            l.account.as_str() == small_biz_accounts::COOP_PATRONAGE_DIVIDENDS
+                                || catalog
+                                    .get(&l.account)
+                                    .is_some_and(|a| a.role == AccountRole::PatronageIncome)
+                        })
+                        && (entry.lines.iter().any(|l| {
+                            l.account.as_str() == small_biz_accounts::COOP_RETAINED_EQUITY
+                        }) || entry.id.starts_with("PATR-")
+                            || entry.reference.starts_with("PATR:")
+                            || entry
+                                .reverses_entry_id
+                                .as_deref()
+                                .is_some_and(|orig| orig.starts_with("PATR-")));
+                    let touches_liability = entry
+                        .lines
+                        .iter()
+                        .any(|l| engine.coa().classify(&l.account) == AccountType::Liability);
+                    let is_ccc_forfeiture_entry = !touches_accrual_subledger
+                        && touches_liability
+                        && entry.lines.iter().any(|l| {
+                            if matches!(
+                                l.account.as_str(),
+                                small_biz_accounts::CCC_COMMODITY_LOANS | "4151" | "4152"
+                            ) {
+                                return true;
+                            }
+                            let hint_matches = |s: &str| {
+                                let lc = s.to_ascii_lowercase();
+                                lc.contains("ccc")
+                                    && (lc.contains("forfeit")
+                                        || lc.contains("5b")
+                                        || lc.contains("5c"))
+                            };
+                            catalog
+                                .get(&l.account)
+                                .and_then(|a| a.tax_line_hint.as_deref())
+                                .is_some_and(hint_matches)
+                                || l.dimensions
+                                    .as_ref()
+                                    .and_then(|d| d.tax_line_hint.as_deref())
+                                    .is_some_and(hint_matches)
+                        });
+                    for l in &entry.lines {
+                        let acct_type = engine.coa().classify(&l.account);
+                        if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
+                            continue;
+                        }
+                        let is_disposal_pnl_line = is_fixed_asset_disposal_entry;
+                        let include = touches_settlement
+                            || is_pnl_reclass_entry
+                            || is_manual_or_cpa_adjustment
+                            || is_owner_paid_expense_entry
+                            || is_qualified_patronage_entry
+                            || is_ccc_forfeiture_entry
+                            || is_disposal_pnl_line
+                            || is_non_cash_tax_deduction(&l.account)
+                            || is_inventory_cogs_line(&l.account);
+                        if !include {
+                            continue;
+                        }
+                        let signed = match acct_type {
+                            AccountType::Revenue => l.functional_credit - l.functional_debit,
+                            AccountType::Expense => l.functional_debit - l.functional_credit,
+                            _ => Decimal::ZERO,
+                        };
+                        if !signed.is_zero() {
+                            let is_rev = acct_type == AccountType::Revenue;
+                            let (qty, unit) =
+                                extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
+                            entry_cash_lines.push(RecognizedPnlLine {
+                                account: l.account.clone(),
+                                signed_amount: signed,
+                                dimensions: l.dimensions.clone(),
+                                cost_center: l.cost_center.clone(),
+                                wbs: l.wbs.clone(),
+                                is_revenue: is_rev,
+                                quantity: qty.map(|q| {
+                                    if is_rev && signed < Decimal::ZERO {
+                                        -q.abs()
+                                    } else {
+                                        q
+                                    }
+                                }),
+                                unit,
+                            });
+                        }
+                    }
+
+                    if compute_bs {
+                        let entry_cash_ni = pnl_lines_net_income(&entry_cash_lines);
+                        let residual = entry_accrual_ni - entry_cash_ni;
+                        apply_branch5_bs_residual(
+                            entry,
+                            engine.coa(),
+                            catalog,
+                            residual,
+                            entry_cash_ni,
+                            ccy,
+                            &mut assets,
+                            &mut liabilities,
+                            &mut equity_accounts,
+                        );
+                    }
+                }
             }
+        }
+
+        if in_window {
+            pnl_lines.extend(entry_cash_lines);
+        } else if compute_bs {
+            prior_cash_net_income += pnl_lines_net_income(&entry_cash_lines);
         }
     }
 
-    Ok(out)
+    Ok(CashBasisLedgerEval {
+        pnl_lines,
+        prior_cash_net_income,
+        assets,
+        liabilities,
+        equity_accounts,
+    })
+}
+
+pub(crate) fn collect_cash_basis_pnl_lines(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<Vec<RecognizedPnlLine>> {
+    let catalog = load_accounts_catalog(ws)?;
+    let engine = build_finance_engine(ws)?;
+    Ok(evaluate_cash_basis_ledger(ws, &engine, &catalog, from, to, false)?.pnl_lines)
 }
 
 /// Canonical Cash-Basis Income Statement shared by live Books reports and the CPA Accountant ZIP.
@@ -7922,6 +8479,322 @@ mod tests {
         assert_eq!(
             cash_after.balance_sheet.total_assets,
             cash_after.balance_sheet.total_liabilities + cash_after.balance_sheet.total_equity
+        );
+    }
+
+    #[test]
+    fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earnings_plug() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        use crate::builds_sales::{
+            CreateInvoiceRequest, InvoiceLineInput, RecordCustomerPaymentRequest,
+        };
+        use crate::purchasing::RecordBillRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("EQAPBS");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-EQAP".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Unpaid equipment AP bill: Dr 1500 $25,000 / Cr 2100 $25,000.
+        record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "BILL-EQ-25K".into(),
+                date: d(2026, 3, 1),
+                due_date: Some(d(2026, 4, 1)),
+                vendor_id: "V-DEERE".into(),
+                vendor_name: "Heartland Implement".into(),
+                printed_reference: "INV-EQ-25K".into(),
+                receipt_id: None,
+                offset_account: Some("1500".into()),
+                description: "Grain cart equipment".into(),
+                amount: dec("25000.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Unpaid inventory AP bill: Dr 1350 $4,000 / Cr 2100 $4,000.
+        record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "BILL-INV-4K".into(),
+                date: d(2026, 3, 5),
+                due_date: Some(d(2026, 4, 5)),
+                vendor_id: "V-GRAIN".into(),
+                vendor_name: "Prairie Seed & Grain".into(),
+                printed_reference: "INV-GR-4K".into(),
+                receipt_id: None,
+                offset_account: Some("1350".into()),
+                description: "Grain inventory lot".into(),
+                amount: dec("4000.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Unpaid expense AP bill: Dr 6200 $1,200 / Cr 2100 $1,200.
+        record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "BILL-EXP-1200".into(),
+                date: d(2026, 3, 10),
+                due_date: Some(d(2026, 4, 10)),
+                vendor_id: "V-INS".into(),
+                vendor_name: "Midwest Crop Insurance".into(),
+                printed_reference: "INV-INS-1200".into(),
+                receipt_id: None,
+                offset_account: Some("6200".into()),
+                description: "Crop insurance premium".into(),
+                amount: dec("1200.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Unpaid taxed AR invoice: Dr 1200 $5,400 / Cr 4120 $5,000 / Cr 2200 $400.
+        create_customer_invoice(
+            &ws,
+            CreateInvoiceRequest {
+                invoice_id: "INV-TAX-5400".into(),
+                date: d(2026, 3, 15),
+                due_date: Some(d(2026, 4, 15)),
+                customer_id: "C-MARKET".into(),
+                customer_name: "Lakeside Market".into(),
+                shipment_id: None,
+                estimate_id: None,
+                revenue_account: Some("4120".into()),
+                lines: vec![InvoiceLineInput {
+                    part_id: "CORN".into(),
+                    description: "Specialty grain lot".into(),
+                    quantity: dec("1000"),
+                    unit_price: dec("5.00"),
+                    is_service: false,
+                }],
+                tax_amount: Some(dec("400.00")),
+                tax_note: "State sales tax".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let unpaid =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        let bs = &unpaid.balance_sheet;
+        assert!(bs.is_balanced);
+        assert_eq!(bs.total_assets, bs.total_liabilities + bs.total_equity);
+        assert_eq!(bs.equity(accounts::RETAINED_EARNINGS), Decimal::ZERO);
+        assert_eq!(bs.current_period_net_income, Decimal::ZERO);
+        assert_eq!(unpaid.income_statement.net_income, Decimal::ZERO);
+        assert_eq!(bs.asset("1100"), dec("50000.00"));
+        assert_eq!(bs.asset("1500"), dec("25000.00"));
+        assert_eq!(bs.asset("1350"), dec("4000.00"));
+        assert_eq!(bs.asset("1200"), dec("400.00"));
+        assert_eq!(bs.liability("2100"), dec("29000.00"));
+        assert_eq!(bs.liability("2200"), dec("400.00"));
+        assert_eq!(bs.total_assets, dec("79400.00"));
+        assert_eq!(bs.total_liabilities, dec("29400.00"));
+        assert_eq!(bs.total_equity, dec("50000.00"));
+
+        // Collect 50% of taxed AR invoice ($2,700 -> $2,500 cash sales + $200 tax) and pay
+        // equipment ($25,000) and expense ($1,200) bills.
+        record_customer_payment(
+            &ws,
+            RecordCustomerPaymentRequest {
+                payment_id: "PMT-TAX-HALF".into(),
+                invoice_id: "INV-TAX-5400".into(),
+                date: d(2026, 5, 1),
+                amount: dec("2700.00"),
+                deposit_account: "1100".into(),
+                reference: "ACH-HALF".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        pay_vendor_bill(
+            &ws,
+            PayBillRequest {
+                payment_id: "PAY-EQ-25K".into(),
+                bill_id: "BILL-EQ-25K".into(),
+                vendor_id: Some("V-DEERE".into()),
+                date: d(2026, 5, 10),
+                amount: dec("25000.00"),
+                pay_from_account: "1100".into(),
+                reference: "CHK-EQ".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        pay_vendor_bill(
+            &ws,
+            PayBillRequest {
+                payment_id: "PAY-EXP-1200".into(),
+                bill_id: "BILL-EXP-1200".into(),
+                vendor_id: Some("V-INS".into()),
+                date: d(2026, 5, 12),
+                amount: dec("1200.00"),
+                pay_from_account: "1100".into(),
+                reference: "CHK-INS".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let settled =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        assert!(settled.balance_sheet.is_balanced);
+        assert_eq!(
+            settled.balance_sheet.equity(accounts::RETAINED_EARNINGS),
+            Decimal::ZERO
+        );
+        assert_eq!(settled.income_statement.net_income, dec("1300.00"));
+        assert_eq!(settled.balance_sheet.current_period_net_income, dec("1300.00"));
+        assert_eq!(settled.balance_sheet.asset("1100"), dec("26500.00"));
+        assert_eq!(settled.balance_sheet.asset("1200"), dec("200.00"));
+        assert_eq!(settled.balance_sheet.liability("2100"), dec("4000.00"));
+        assert_eq!(settled.balance_sheet.liability("2200"), dec("400.00"));
+        assert_eq!(
+            settled.balance_sheet.total_assets,
+            settled.balance_sheet.total_liabilities + settled.balance_sheet.total_equity
+        );
+
+        // Year-end accrual closing entry into 3100 is excluded from Cash BS retained earnings,
+        // while a direct non-closing equity distribution out of 3100 reduces 2027 retained earnings.
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "CLOSE-2026".into(),
+                date: d(2026, 12, 31),
+                reference: "CLOSE:2026".into(),
+                memo: "Accrual year-end closing entry".into(),
+                period_13_adjustment: true,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "4120".into(),
+                        debit: Some(dec("5000.00")),
+                        credit: None,
+                        memo: "Close grain sales".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "6200".into(),
+                        debit: None,
+                        credit: Some(dec("1200.00")),
+                        memo: "Close insurance".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: accounts::RETAINED_EARNINGS.into(),
+                        debit: None,
+                        credit: Some(dec("3800.00")),
+                        memo: "Close accrual net income".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "DIST-2027-01".into(),
+                date: d(2027, 1, 10),
+                reference: "DIST-2027".into(),
+                memo: "Owner distribution from retained earnings".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: accounts::RETAINED_EARNINGS.into(),
+                        debit: Some(dec("500.00")),
+                        credit: None,
+                        memo: "Retained earnings distribution".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("500.00")),
+                        memo: "Checking disbursement".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let fy27 =
+            financial_statements(&ws, d(2027, 1, 1), d(2027, 3, 31), AccountingBasis::Cash)
+                .unwrap();
+        assert!(fy27.balance_sheet.is_balanced);
+        assert_eq!(
+            fy27.balance_sheet.equity(accounts::RETAINED_EARNINGS),
+            dec("800.00")
+        );
+        assert_eq!(fy27.balance_sheet.current_period_net_income, Decimal::ZERO);
+        assert_eq!(fy27.balance_sheet.asset("1100"), dec("26000.00"));
+        assert_eq!(fy27.balance_sheet.total_assets, dec("55200.00"));
+        assert_eq!(fy27.balance_sheet.total_liabilities, dec("4400.00"));
+        assert_eq!(fy27.balance_sheet.total_equity, dec("50800.00"));
+        assert_eq!(
+            fy27.balance_sheet.total_assets,
+            fy27.balance_sheet.total_liabilities + fy27.balance_sheet.total_equity
         );
     }
 }
