@@ -16,29 +16,30 @@ use crate::accounts::{
 use crate::ag_domain::{
     crop_share_landlord_statement, list_ccc_loan_settlements, list_ccc_loans,
     list_coop_equity_redemptions, list_crop_share_leases, list_crop_share_splits,
-    list_crop_share_statements, list_grain_bins, list_grain_contracts, list_grain_tickets,
-    list_patronage_dividends, record_ccc_loan, record_crop_share_split, record_grain_bin_deposit,
-    record_grain_scale_ticket, record_patronage_dividend, redeem_coop_equity, settle_ccc_loan,
-    upsert_crop_share_lease, upsert_grain_contract,
+    list_crop_share_statements, list_enterprise_acres, list_grain_bins, list_grain_contracts,
+    list_grain_tickets, list_patronage_dividends, record_ccc_loan, record_crop_share_split,
+    record_grain_bin_deposit, record_grain_scale_ticket, record_patronage_dividend,
+    redeem_coop_equity, set_enterprise_acres, settle_ccc_loan, upsert_crop_share_lease,
+    upsert_grain_contract,
 };
 use crate::assets_loans::{
     DisposeFixedAssetV2Request, PostDepreciationRunV2Request, RegisterFixedAssetV2Request,
-    amortization_schedule, build_1099_iris_export, compute_1099_summary, dispose_fixed_asset_v2,
-    fixed_asset_schedule, list_fixed_assets, list_loan_draws, list_loan_payments, list_loans,
-    list_vendor_tax_profiles, post_depreciation_run_v2, record_loan_draw, record_loan_payment,
-    record_vendor_1099_payment, register_fixed_asset_v2, register_loan, upsert_vendor_tax_profile,
+    amortization_schedule, compute_1099_summary, dispose_fixed_asset_v2, fixed_asset_schedule,
+    list_fixed_assets, list_loan_draws, list_loan_payments, list_loans, list_vendor_tax_profiles,
+    post_depreciation_run_v2, record_loan_draw, record_loan_payment, record_vendor_1099_payment,
+    register_fixed_asset_v2, register_loan, upsert_vendor_tax_profile,
 };
 use crate::banking::{
     ImportStatementOptionsRequest, complete_reconciliation, create_and_match_from_statement,
     create_split_and_match_from_statement, import_statement_with_options, list_payee_rules,
     list_statement_lines, list_undeposited_receipts, match_statement_line, match_undeposited_batch,
-    paper_reconcile_complete, paper_reconcile_status, paper_reconcile_toggle,
-    reconciliation_status, reopen_reconciliation, suggest_statement_categorizations,
-    unmatch_statement_line, upsert_payee_rule,
+    paper_reconcile_complete, paper_reconcile_history, paper_reconcile_reopen,
+    paper_reconcile_status, paper_reconcile_toggle, reconciliation_status, reopen_reconciliation,
+    suggest_statement_categorizations, unmatch_statement_line, upsert_payee_rule,
 };
 use crate::builds_sales::{
-    CreateEstimateV2Request, CreateInvoiceV3Request, RecordBuildV2Request,
-    RecordCustomerCreditV3Request, RecordCustomerPaymentV2Request, create_customer_invoice_v3,
+    CreateEstimateV2Request, CreateInvoiceV4Request, RecordBuildV2Request,
+    RecordCustomerCreditV3Request, RecordCustomerPaymentV2Request, create_customer_invoice_v4,
     create_estimate, create_payment_link, list_builds, list_customer_deposits,
     list_customer_invoices, list_estimates, list_shipments, list_stock, record_build,
     record_customer_credit_v3, record_customer_deposit, record_customer_payment,
@@ -55,7 +56,8 @@ use crate::crm_service::{
     record_route_visit_v2, run_batch_invoicing, upsert_recurring_route, upsert_service_customer,
 };
 use crate::export_zip::{
-    build_accountant_zip_bytes_extended, import_cpa_adjusting_entries_csv_with_options,
+    build_1099_iris_export_with_branding, build_accountant_zip_bytes_extended,
+    import_cpa_adjusting_entries_csv_with_options,
 };
 use crate::pdf::render_domestic_invoice_pdf;
 use crate::purchasing::{
@@ -66,8 +68,9 @@ use crate::purchasing::{
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
     PostManualJournalV2Request, close_month, dimension_profit_and_loss, evaluate_future_quote,
-    export_accountant_package, financial_statements, list_future_quotes, list_journal_entries,
-    owner_dashboard, post_manual_journal_v2, reopen_month, reverse_journal,
+    export_accountant_package, financial_statements, list_closed_periods, list_future_quotes,
+    list_journal_entries, lock_tax_year, owner_dashboard, post_manual_journal_v2, reopen_month,
+    reverse_journal,
 };
 use crate::tax_payroll::{
     BoundedUsTaxV2Request, PayrollRegisterImportV2Request, calculate_bounded_us_tax_v2,
@@ -107,6 +110,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.statements.suggest"
             | "books.reconcile.status"
             | "books.reconcile.paper_status"
+            | "books.reconcile.paper_history"
             | "books.company.branding"
             | "books.company.branding.get"
             | "books.checks.list"
@@ -136,6 +140,8 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.1099.iris_export"
             | "books.reports.statements"
             | "books.reports.dimension_pnl"
+            | "books.periods.list_closed"
+            | "books.period.list_closed"
             | "books.quote.list"
             | "books.export.accountant"
             | "books.export.accountant_zip"
@@ -155,6 +161,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.ag.crop_share.splits.list"
             | "books.ag.crop_share.statement"
             | "books.ag.crop_share.summary"
+            | "books.ag.enterprise_acres.list"
     )
 }
 
@@ -242,7 +249,9 @@ pub fn dispatch_json_with_workspace(
             post_ws::<PostManualJournalV2Request, _>(ws, &params, post_manual_journal_v2)
         }
         "books.journal.reverse" => post_ws(ws, &params, reverse_journal),
-        "books.po.create" => post_ws::<CreatePoV3Request, _>(ws, &params, create_purchase_order_v3),
+        "books.po.create" | "books.po.upsert" => {
+            post_ws::<CreatePoV3Request, _>(ws, &params, create_purchase_order_v3)
+        }
         "books.po.list" => to_val(list_purchase_orders(ws)?),
         "books.po.receive" => post_ws(ws, &params, |ws, r: ReceivePoV2Request| {
             receive_purchase_order(ws, r)
@@ -272,7 +281,7 @@ pub fn dispatch_json_with_workspace(
         "books.shipments.record" => post_ws(ws, &params, ship_goods),
         "books.shipments.list" => to_val(list_shipments(ws)?),
         "books.invoices.create" => {
-            post_ws::<CreateInvoiceV3Request, _>(ws, &params, create_customer_invoice_v3)
+            post_ws::<CreateInvoiceV4Request, _>(ws, &params, create_customer_invoice_v4)
         }
         "books.invoices.credit" => {
             post_ws::<RecordCustomerCreditV3Request, _>(ws, &params, record_customer_credit_v3)
@@ -343,6 +352,10 @@ pub fn dispatch_json_with_workspace(
         "books.reconcile.paper_status" => to_val(paper_reconcile_status(ws, parse_req(&params)?)?),
         "books.reconcile.paper_toggle" => post_ws(ws, &params, paper_reconcile_toggle),
         "books.reconcile.paper_complete" => post_ws(ws, &params, paper_reconcile_complete),
+        "books.reconcile.paper_history" => {
+            to_val(paper_reconcile_history(ws, parse_req(&params)?)?)
+        }
+        "books.reconcile.paper_reopen" => post_ws(ws, &params, paper_reconcile_reopen),
         "books.checks.write" => post_ws::<WriteCheckV2Request, _>(ws, &params, write_check_v2),
         "books.checks.void" => post_ws(ws, &params, void_check),
         "books.checks.list" => to_val(list_checks(ws)?),
@@ -516,7 +529,10 @@ pub fn dispatch_json_with_workspace(
             let year = opt_i32(&params, "tax_year")?
                 .or(opt_i32(&params, "year")?)
                 .unwrap_or_else(|| today_utc().year());
-            to_val(build_1099_iris_export(ws, year)?)
+            let preview_only = opt_bool(&params, "preview")
+                .or_else(|| opt_bool(&params, "preview_only"))
+                .unwrap_or(false);
+            to_val(build_1099_iris_export_with_branding(ws, year, preview_only)?)
         }
         "books.reports.statements" => {
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
@@ -566,6 +582,12 @@ pub fn dispatch_json_with_workspace(
         "books.quote.list" => to_val(list_future_quotes(ws)?),
         "books.period.close" => post_ws(ws, &params, close_month),
         "books.period.reopen" => post_ws(ws, &params, reopen_month),
+        "books.periods.list_closed" | "books.period.list_closed" => {
+            to_val(list_closed_periods(ws)?)
+        }
+        "books.periods.lock_year" | "books.period.lock_year" => {
+            post_ws(ws, &params, lock_tax_year)
+        }
         "books.export.accountant" => {
             let dest = req_path(&params, "dest_dir")?;
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
@@ -667,6 +689,8 @@ pub fn dispatch_json_with_workspace(
                 .unwrap_or_else(|| today_utc().year());
             to_val(list_crop_share_statements(ws, year)?)
         }
+        "books.ag.enterprise_acres.list" => to_val(list_enterprise_acres(ws)?),
+        "books.ag.enterprise_acres.set" => post_ws(ws, &params, set_enterprise_acres),
         other => Err(ErpError::NotFound(format!(
             "unknown Books operation '{other}'"
         ))),

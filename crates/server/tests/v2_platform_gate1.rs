@@ -1341,6 +1341,8 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         expense_account: None,
         cost_center: None,
         work_order_id: None,
+        estimated_unit_cost: None,
+        currency: None,
     };
     let mut pr2 = pr1.clone();
     pr2.status = PurchaseRequisitionStatus::Approved;

@@ -18,8 +18,8 @@ use bomcad_ledger::{
     ValuationMethod,
 };
 use bomcad_master::{
-    ListQuery, MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    VendorRecord,
+    ItemRecord, ListQuery, MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord,
+    PurchaseOrderStatus, VendorRecord,
 };
 
 use crate::accounts::{build_finance_engine, load_accounts_catalog, require_active_account};
@@ -675,6 +675,65 @@ pub fn create_purchase_order_v3(
         }]
     };
 
+    // Enforce SAP MMSTA / item material_status procurement blocks (`01` or `04`) against MasterStore.
+    if let Some(tenant_db) = ws.tenant_db() {
+        tenant_db.with_reader(|conn| {
+            let default_plant_id = MasterStore::list::<PlantRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(ws.company().as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .and_then(|p| p.items.into_iter().next())
+            .map(|p| p.data.plant_id.as_str().to_string());
+
+            for line in &normalized_lines {
+                let pid = line.part_id.as_str().trim();
+                if pid.is_empty() {
+                    continue;
+                }
+                if let Ok(Some(stored_item)) = MasterStore::get::<ItemRecord>(conn, pid) {
+                    let item = &stored_item.data;
+                    let item_status = item
+                        .material_status
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| matches!(*s, "01" | "04"));
+                    let plant_status = default_plant_id
+                        .as_deref()
+                        .and_then(|pl| item.plant_mrp.get(pl))
+                        .and_then(|pm| pm.material_status.as_deref())
+                        .map(str::trim)
+                        .filter(|s| matches!(*s, "01" | "04"))
+                        .or_else(|| {
+                            item.plant_mrp.values().find_map(|pm| {
+                                pm.material_status
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| matches!(*s, "01" | "04"))
+                            })
+                        });
+
+                    if let Some(code) = item_status.or(plant_status) {
+                        let desc = match code {
+                            "01" => "01 (Blocked for procurement / warehouse)",
+                            "04" => "04 (Blocked for all procurement & production)",
+                            _ => code,
+                        };
+                        return Err(ErpError::Validation(format!(
+                            "MATERIAL_STATUS_BLOCKED: Part '{pid}' has material status {desc} and cannot be ordered on Purchase Order '{po_id}'"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+
     let existing = list_purchase_orders(ws)?;
     if let Some(found) = existing.into_iter().find(|p| p.po_id == po_id) {
         sync_po_to_master(ws, &found, req.expected_date);
@@ -732,6 +791,7 @@ fn sync_po_to_master(
         return;
     };
     let status = match po.status.as_str() {
+        "draft" => PurchaseOrderStatus::Draft,
         "received" => PurchaseOrderStatus::Received,
         "partially_received" => PurchaseOrderStatus::PartiallyReceived,
         "closed" => PurchaseOrderStatus::Closed,
@@ -963,6 +1023,7 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
 
             let map_master_status = |st: PurchaseOrderStatus, qty: Decimal, rec_qty: Decimal| -> String {
                 match st {
+                    PurchaseOrderStatus::Draft => "draft".to_string(),
                     PurchaseOrderStatus::Cancelled => "cancelled".to_string(),
                     PurchaseOrderStatus::Closed => "closed".to_string(),
                     PurchaseOrderStatus::Received => "received".to_string(),
@@ -1124,6 +1185,33 @@ pub fn receive_purchase_order(
         .into_iter()
         .find(|p| p.po_id == req.po_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("purchase order '{}' not found", req.po_id)))?;
+
+    if po.status.eq_ignore_ascii_case("draft") {
+        return Err(ErpError::Validation(format!(
+            "Cannot receive unapproved Draft PO '{}' — issue/approve it first",
+            po.po_id
+        )));
+    }
+    if po.status.eq_ignore_ascii_case("cancelled") {
+        return Err(ErpError::Validation(format!(
+            "Cannot receive cancelled PO '{}'",
+            po.po_id
+        )));
+    }
+    if let Some(tenant_db) = ws.tenant_db() {
+        let master_is_draft = tenant_db
+            .with_reader(|conn| {
+                Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &po.po_id)?
+                    .is_some_and(|m| m.data.status == PurchaseOrderStatus::Draft))
+            })
+            .unwrap_or(false);
+        if master_is_draft {
+            return Err(ErpError::Validation(format!(
+                "Cannot receive unapproved Draft PO '{}' — issue/approve it first",
+                po.po_id
+            )));
+        }
+    }
 
     let ccy = ws.currency();
     let catalog = load_accounts_catalog(ws)?;
@@ -2366,5 +2454,148 @@ pub fn company_party_info(ws: &BooksWorkspace) -> PartyTaxInfo {
         electronic_address: None,
         electronic_scheme: None,
         exemption_certificate: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_master::BusinessProfile;
+    use bomcad_platform_db::TenantDb;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn dec(s: &str) -> Decimal {
+        s.parse::<Decimal>().unwrap()
+    }
+
+    fn owner() -> ActionSignOff {
+        ActionSignOff::owner_confirmed("austin")
+    }
+
+    #[test]
+    fn books_po_blocks_draft_receipt_and_enforces_mmsta_01_04() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            CompanyCode::new("MFG1"),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::HardwareD2c),
+        )
+        .unwrap();
+
+        // Seed a Draft PO in MasterStore plus two MMSTA-blocked items (`01` item-level, `04` plant-level).
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            let draft_po: PurchaseOrderRecord = serde_json::from_value(serde_json::json!({
+                "id": "PO-DRAFT-900",
+                "company": "MFG1",
+                "plant_id": "P01",
+                "vendor_id": "V-ACME",
+                "order_date": "2026-06-01",
+                "currency": "USD",
+                "status": "draft",
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-OK",
+                    "description": "Approved widget",
+                    "unit_cost": "10.00",
+                    "unit": "ea",
+                    "qty_ordered": "5",
+                    "qty_received": "0"
+                }]
+            }))
+            .unwrap();
+            MasterStore::create(tx, &draft_po)?;
+
+            let blocked_01: ItemRecord = serde_json::from_value(serde_json::json!({
+                "id": "PART-BLK-01",
+                "company": "MFG1",
+                "sku": "PART-BLK-01",
+                "name": "Procurement Blocked Part",
+                "kind": "purchased",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "12.00",
+                "default_sell_price": "25.00",
+                "material_status": "01"
+            }))
+            .unwrap();
+            MasterStore::create(tx, &blocked_01)?;
+
+            let blocked_04: ItemRecord = serde_json::from_value(serde_json::json!({
+                "id": "PART-BLK-04",
+                "company": "MFG1",
+                "sku": "PART-BLK-04",
+                "name": "Fully Blocked Plant Part",
+                "kind": "purchased",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "15.00",
+                "default_sell_price": "30.00",
+                "plant_mrp": {
+                    "P01": {
+                        "material_status": "04"
+                    }
+                }
+            }))
+            .unwrap();
+            MasterStore::create(tx, &blocked_04)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. Draft PO MUST remain `"draft"` in `books.po.list` (never `"open"`)!
+        let pos = list_purchase_orders(&ws).unwrap();
+        let draft = pos.iter().find(|p| p.po_id == "PO-DRAFT-900").unwrap();
+        assert_eq!(draft.status, "draft");
+
+        // 2. Receiving Draft PO via Books MUST fail closed!
+        let rec_err = receive_purchase_order(
+            &ws,
+            ReceivePoRequest {
+                receipt_id: "GR-DRAFT-1".into(),
+                po_id: "PO-DRAFT-900".into(),
+                date: d(2026, 6, 5),
+                quantity: dec("5"),
+                lot_id: "LOT-1".into(),
+                unit_cost: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            rec_err
+                .to_string()
+                .contains("Cannot receive unapproved Draft PO"),
+            "unexpected error: {rec_err}"
+        );
+
+        // 3. Creating Books PO for MMSTA `01` or `04` part MUST return `MATERIAL_STATUS_BLOCKED`!
+        for (po_id, part_id) in [("PO-BLK-1", "PART-BLK-01"), ("PO-BLK-2", "PART-BLK-04")] {
+            let err = create_purchase_order(
+                &ws,
+                CreatePoRequest {
+                    po_id: po_id.into(),
+                    date: d(2026, 6, 6),
+                    vendor_id: "V-ACME".into(),
+                    vendor_name: "Acme Metals".into(),
+                    part_id: part_id.into(),
+                    description: "Blocked purchase".into(),
+                    quantity: dec("10"),
+                    unit_price: dec("12.00"),
+                    sign_off: owner(),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("MATERIAL_STATUS_BLOCKED"),
+                "expected MATERIAL_STATUS_BLOCKED for {part_id}, got: {err}"
+            );
+        }
     }
 }

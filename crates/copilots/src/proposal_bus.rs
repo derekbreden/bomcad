@@ -107,6 +107,7 @@ pub enum ProposalKind {
     RescheduleWo,
     CreditRelease,
     BlockRelease,
+    PricingApproval,
     // Engineering
     EcoProposal,
 }
@@ -140,6 +141,9 @@ impl ProposalKind {
             "reschedule_wo" | "wo_reschedule" => Some(Self::RescheduleWo),
             "credit_release" | "so_credit_release" | "release_credit" => Some(Self::CreditRelease),
             "block_release" | "so_block_release" | "release_block" => Some(Self::BlockRelease),
+            "pricing_approval" | "margin_override" | "so_pricing_approval" => {
+                Some(Self::PricingApproval)
+            }
             "eco_proposal" | "eco" => Some(Self::EcoProposal),
             _ => None,
         }
@@ -163,6 +167,7 @@ impl ProposalKind {
             Self::RescheduleWo => "reschedule_wo",
             Self::CreditRelease => "credit_release",
             Self::BlockRelease => "block_release",
+            Self::PricingApproval => "pricing_approval",
             Self::EcoProposal => "eco_proposal",
         }
     }
@@ -175,7 +180,8 @@ impl ProposalKind {
             | Self::BatchInvoices
             | Self::Journal
             | Self::Build
-            | Self::CreditRelease => WorkspaceArea::Books,
+            | Self::CreditRelease
+            | Self::PricingApproval => WorkspaceArea::Books,
             Self::PurchaseOrder
             | Self::StockTransfer
             | Self::BomSubstitute
@@ -190,10 +196,13 @@ impl ProposalKind {
     }
 
     /// Returns `true` when `area` is an accepted workspace area for `self`.
-    /// `Build`, `CreditRelease`, and `BlockRelease` span both Books (Finance/AR) and Operations (Sales/Manufacturing).
+    /// `Build`, `CreditRelease`, `BlockRelease`, and `PricingApproval` span both Books (Finance/AR) and Operations (Sales/Manufacturing).
     pub const fn accepts_area(self, area: WorkspaceArea) -> bool {
         match self {
-            Self::Build | Self::CreditRelease | Self::BlockRelease => {
+            Self::Build
+            | Self::CreditRelease
+            | Self::BlockRelease
+            | Self::PricingApproval => {
                 matches!(area, WorkspaceArea::Books | WorkspaceArea::Operations)
             }
             _ => matches!(
@@ -212,16 +221,15 @@ impl ProposalKind {
             | Self::VendorBill
             | Self::BatchInvoices
             | Self::Journal
-            | Self::CreditRelease => vec![Role::Accountant, Role::Admin],
+            | Self::CreditRelease
+            | Self::PricingApproval => vec![Role::Accountant, Role::Admin],
             Self::Quote => vec![Role::SalesRep, Role::Accountant, Role::Admin],
             Self::Build => vec![Role::Planner, Role::Accountant, Role::Admin],
             Self::PurchaseOrder | Self::ReschedulePo | Self::CancelPo => {
                 vec![Role::Buyer, Role::Planner, Role::Admin]
             }
             Self::RescheduleWo => vec![Role::Planner, Role::ShopFloorOperator, Role::Admin],
-            Self::BlockRelease => {
-                vec![Role::Accountant, Role::SalesRep, Role::Planner, Role::Admin]
-            }
+            Self::BlockRelease => vec![Role::Accountant, Role::Admin],
             Self::StockTransfer => {
                 vec![Role::Planner, Role::WarehouseOperator, Role::Buyer, Role::Admin]
             }
@@ -1472,6 +1480,30 @@ pub struct BlockReleasePayload {
     pub department: Option<String>,
 }
 
+/// Canonical payload for [`ProposalKind::PricingApproval`] (margin-floor override staged from `V.02`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PricingApprovalPayload {
+    #[serde(alias = "so_id", alias = "order_id")]
+    pub sales_order_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_no: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approved_margin_pct: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<String>,
+}
+
 /// Canonical strongly-typed payload union shared across `ProposalBus`, `/api/v2/proposals/*`,
 /// and MCP `propose_*` tools.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1494,6 +1526,7 @@ pub enum ProposalPayload {
     RescheduleWo(RescheduleWoPayload),
     CreditRelease(CreditReleasePayload),
     BlockRelease(BlockReleasePayload),
+    PricingApproval(PricingApprovalPayload),
 }
 
 impl ProposalPayload {
@@ -1516,6 +1549,7 @@ impl ProposalPayload {
             Self::RescheduleWo(_) => ProposalKind::RescheduleWo,
             Self::CreditRelease(_) => ProposalKind::CreditRelease,
             Self::BlockRelease(_) => ProposalKind::BlockRelease,
+            Self::PricingApproval(_) => ProposalKind::PricingApproval,
         }
     }
 
@@ -1540,6 +1574,7 @@ impl ProposalPayload {
             Self::RescheduleWo(p) => serde_json::to_value(p)?,
             Self::CreditRelease(p) => serde_json::to_value(p)?,
             Self::BlockRelease(p) => serde_json::to_value(p)?,
+            Self::PricingApproval(p) => serde_json::to_value(p)?,
         };
         Ok(v)
     }
@@ -1599,6 +1634,9 @@ impl ProposalPayload {
                 serde_json::from_value(value.clone()).map_err(map_err)?,
             )),
             ProposalKind::BlockRelease => Ok(Self::BlockRelease(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::PricingApproval => Ok(Self::PricingApproval(
                 serde_json::from_value(value.clone()).map_err(map_err)?,
             )),
         }
@@ -2000,6 +2038,7 @@ fn verify_kind_payload(
         ProposalKind::RescheduleWo => verify_reschedule_wo_payload(req, checks, evidence),
         ProposalKind::CreditRelease => verify_credit_release_payload(req, checks, evidence),
         ProposalKind::BlockRelease => verify_block_release_payload(req, checks, evidence),
+        ProposalKind::PricingApproval => verify_pricing_approval_payload(req, checks, evidence),
     }
 }
 
@@ -3123,6 +3162,235 @@ fn resolve_block_release_targets(
     (clear_delivery, clear_billing)
 }
 
+fn is_engineering_block_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "02"
+        || lower.starts_with("02 ")
+        || lower.starts_with("02-")
+        || lower.starts_with("02:")
+        || lower.contains("eng")
+        || lower.contains("eco")
+        || lower.contains("cad")
+        || lower.contains("design")
+        || lower.contains("drawing")
+        || lower.contains("spec")
+}
+
+fn is_engineering_block_release(payload: &Value, live_delivery_block: Option<&str>) -> bool {
+    if payload
+        .get("is_engineering_block")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(scope) = get_opt_str(payload, &["block_scope", "scope"]) {
+        let s = scope.to_ascii_lowercase();
+        if s == "engineering" || s == "eng" {
+            return true;
+        }
+    }
+    if let Some(dept) = get_opt_str(payload, &["department"]) {
+        let d = dept.to_ascii_lowercase();
+        if d == "engineering" || d == "eng" {
+            return true;
+        }
+    }
+    if let Some(code) = get_opt_str(payload, &["delivery_block_code", "delivery_block"])
+        && is_engineering_block_text(code)
+    {
+        return true;
+    }
+    if let Some(live) = live_delivery_block
+        && is_engineering_block_text(live)
+    {
+        return true;
+    }
+    false
+}
+
+fn governed_required_roles_for_proposal(
+    kind: ProposalKind,
+    payload: &Value,
+) -> Option<Vec<Role>> {
+    match kind {
+        ProposalKind::CreditRelease | ProposalKind::PricingApproval => {
+            Some(vec![Role::Accountant, Role::Admin])
+        }
+        ProposalKind::BlockRelease => {
+            let block_kind = get_opt_str(payload, &["block_kind", "block_type"]);
+            let clear_delivery_flag = payload
+                .get("clear_delivery_block")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let clear_billing_flag = payload
+                .get("clear_billing_block")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (clear_delivery, clear_billing) =
+                resolve_block_release_targets(block_kind, clear_delivery_flag, clear_billing_flag);
+            let is_eng = is_engineering_block_release(payload, None);
+            if clear_delivery && is_eng && !clear_billing {
+                Some(vec![Role::Engineer, Role::Admin])
+            } else if clear_delivery && is_eng && clear_billing {
+                Some(vec![Role::Admin])
+            } else {
+                Some(vec![Role::Accountant, Role::Admin])
+            }
+        }
+        _ => None,
+    }
+}
+
+fn verify_governed_sales_release_authority(
+    actor: &Actor,
+    kind: ProposalKind,
+    payload: &Value,
+    company: &CompanyCode,
+    live_delivery_block: Option<&str>,
+    action_label: &str,
+) -> ErpResult<()> {
+    match kind {
+        ProposalKind::CreditRelease => {
+            if !actor.has_permission(Permission::PostJournal) {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: format!(
+                        "{action_label} (credit_release requires Accountant or Admin)"
+                    ),
+                    company: company.as_str().to_string(),
+                });
+            }
+        }
+        ProposalKind::PricingApproval => {
+            if !actor.has_permission(Permission::PostJournal) {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: format!(
+                        "{action_label} (pricing_approval requires Accountant or Admin)"
+                    ),
+                    company: company.as_str().to_string(),
+                });
+            }
+        }
+        ProposalKind::BlockRelease => {
+            let block_kind = get_opt_str(payload, &["block_kind", "block_type"]);
+            let clear_delivery_flag = payload
+                .get("clear_delivery_block")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let clear_billing_flag = payload
+                .get("clear_billing_block")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (clear_delivery, clear_billing) =
+                resolve_block_release_targets(block_kind, clear_delivery_flag, clear_billing_flag);
+            let is_eng = is_engineering_block_release(payload, live_delivery_block);
+
+            if clear_billing && !actor.has_permission(Permission::PostJournal) {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: format!(
+                        "{action_label} (clear_billing_block requires Accountant or Admin)"
+                    ),
+                    company: company.as_str().to_string(),
+                });
+            }
+            if clear_delivery {
+                if is_eng {
+                    if !actor.has_permission(Permission::ApproveEco) {
+                        return Err(ErpError::Unauthorized {
+                            actor: actor.id.clone(),
+                            permission: format!(
+                                "{action_label} (engineering delivery block release requires Engineer or Admin)"
+                            ),
+                            company: company.as_str().to_string(),
+                        });
+                    }
+                } else if !actor.has_permission(Permission::PostJournal) {
+                    return Err(ErpError::Unauthorized {
+                        actor: actor.id.clone(),
+                        permission: format!(
+                            "{action_label} (delivery block release requires Accountant or Admin)"
+                        ),
+                        company: company.as_str().to_string(),
+                    });
+                }
+            }
+            if !clear_delivery && !clear_billing && !actor.has_permission(Permission::PostJournal) {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: format!("{action_label} (block_release requires Accountant or Admin)"),
+                    company: company.as_str().to_string(),
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn verify_pricing_approval_payload(
+    req: &StageProposalRequest,
+    checks: &mut Vec<VerificationCheck>,
+    evidence: &mut serde_json::Map<String, Value>,
+) {
+    let p = &req.payload;
+    match get_opt_str(p, &["sales_order_id", "so_id", "order_id"]) {
+        Some(so_id) => {
+            evidence.insert("sales_order_id".to_string(), Value::String(so_id.to_string()));
+            if let Some(cid) = get_opt_str(p, &["customer_id"]) {
+                evidence.insert("customer_id".to_string(), Value::String(cid.to_string()));
+            }
+            if let Some(margin) = get_opt_dec(p, &["approved_margin_pct"]) {
+                evidence.insert(
+                    "approved_margin_pct".to_string(),
+                    Value::String(margin.normalize().to_string()),
+                );
+            }
+            checks.push(
+                VerificationCheck::pass(
+                    "pricing_approval_so_present",
+                    format!("Sales order '{so_id}' targeted for pricing margin-floor override"),
+                )
+                .with_code("SD-PRC-001"),
+            );
+        }
+        None => {
+            checks.push(
+                VerificationCheck::fail(
+                    "pricing_approval_so_present",
+                    "Pricing approval requires sales_order_id",
+                )
+                .with_code("SD-PRC-001"),
+            );
+        }
+    }
+
+    let has_reason = get_opt_str(p, &["reason"]).is_some() || !req.summary.trim().is_empty();
+    if has_reason {
+        checks.push(
+            VerificationCheck::pass(
+                "pricing_approval_reason_present",
+                "Pricing margin override justification recorded",
+            )
+            .with_code("SD-PRC-002"),
+        );
+    } else {
+        checks.push(
+            VerificationCheck::fail(
+                "pricing_approval_reason_present",
+                "Pricing approval requires a reason or summary",
+            )
+            .with_code("SD-PRC-002"),
+        );
+    }
+}
+
 fn verify_credit_release_payload(
     req: &StageProposalRequest,
     checks: &mut Vec<VerificationCheck>,
@@ -3954,9 +4222,13 @@ impl ProposalBus {
         }
 
         let canonical_kind = ProposalKind::parse(&req.kind);
-        let default_roles = canonical_kind
-            .map(ProposalKind::default_required_roles)
-            .unwrap_or_else(|| vec![Role::Admin]);
+        let governed_roles = canonical_kind
+            .and_then(|k| governed_required_roles_for_proposal(k, &req.payload));
+        let default_roles = governed_roles.clone().unwrap_or_else(|| {
+            canonical_kind
+                .map(ProposalKind::default_required_roles)
+                .unwrap_or_else(|| vec![Role::Admin])
+        });
 
         let required_roles: Vec<Role> = if req.required_roles.is_empty() {
             default_roles
@@ -3973,7 +4245,26 @@ impl ProposalBus {
                         .into(),
                 ));
             }
-            filtered
+            if let Some(allowed) = governed_roles {
+                let intersected: Vec<Role> = filtered
+                    .into_iter()
+                    .filter(|r| allowed.contains(r))
+                    .collect();
+                if intersected.is_empty() {
+                    return Err(ErpError::Unauthorized {
+                        actor: actor.id.clone(),
+                        permission: format!(
+                            "propose_{} (required_roles must be a subset of {:?})",
+                            canonical_kind.map(ProposalKind::as_str).unwrap_or("governed"),
+                            allowed
+                        ),
+                        company: req.company.to_string(),
+                    });
+                }
+                intersected
+            } else {
+                filtered
+            }
         };
 
         let explicit_id = req
@@ -4691,6 +4982,17 @@ fn verify_bus_human_authority(
             ),
             company: proposal.company.to_string(),
         });
+    }
+
+    if let Some(kind) = ProposalKind::parse(&proposal.kind) {
+        verify_governed_sales_release_authority(
+            actor,
+            kind,
+            &proposal.payload,
+            &proposal.company,
+            None,
+            action_label,
+        )?;
     }
 
     // Enforce cross-entity scope on stock_transfer proposals as well.
@@ -8307,28 +8609,16 @@ fn execute_bus_proposal_internal(
                     company: proposal.company.as_str().to_string(),
                 });
             }
-            if clear_billing
-                && !actor.has_permission(Permission::PostJournal)
-                && !actor.has_permission(Permission::PostInvoice)
-            {
-                return Err(ErpError::Unauthorized {
-                    actor: actor.id.clone(),
-                    permission: "clear_billing_block".to_string(),
-                    company: proposal.company.as_str().to_string(),
-                });
-            }
-            if clear_delivery
-                && !actor.has_permission(Permission::ReleaseProduction)
-                && !actor.has_permission(Permission::PostInvoice)
-                && !actor.has_permission(Permission::ManageMasterData)
-            {
-                return Err(ErpError::Unauthorized {
-                    actor: actor.id.clone(),
-                    permission: "clear_delivery_block".to_string(),
-                    company: proposal.company.as_str().to_string(),
-                });
-            }
+            verify_governed_sales_release_authority(
+                actor,
+                ProposalKind::BlockRelease,
+                p,
+                &proposal.company,
+                None,
+                "block_release",
+            )?;
 
+            let is_eng_payload = is_engineering_block_release(p, None);
             let reason = parsed
                 .reason
                 .as_deref()
@@ -8350,8 +8640,10 @@ fn execute_bus_proposal_internal(
                 .unwrap_or_else(|| {
                     if clear_billing && !clear_delivery {
                         "Finance".to_string()
+                    } else if is_eng_payload {
+                        "Engineering".to_string()
                     } else {
-                        "Operations".to_string()
+                        "Finance".to_string()
                     }
                 });
 
@@ -8381,6 +8673,14 @@ fn execute_bus_proposal_internal(
                             company: stored.data.company.as_str().to_string(),
                         });
                     }
+                    verify_governed_sales_release_authority(
+                        actor,
+                        ProposalKind::BlockRelease,
+                        p,
+                        &proposal.company,
+                        stored.data.delivery_block.as_deref(),
+                        "block_release",
+                    )?;
                     let mut rec = stored.data;
                     so_plant = Some(rec.plant_id.clone());
                     prev_delivery = rec.delivery_block.clone();
@@ -8505,6 +8805,132 @@ fn execute_bus_proposal_internal(
                 "audit_note_id": audit_note_id,
                 "proposal_id": proposal.id,
                 "released_by": actor.id,
+                "domain_event_id": ev.id,
+            }))
+        }
+
+        ProposalKind::PricingApproval => {
+            Authorizer::check(
+                actor,
+                Permission::PostJournal,
+                &proposal.company,
+                proposal.plant.as_ref(),
+            )?;
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::PricingApproval, p)? {
+                ProposalPayload::PricingApproval(pa) => pa,
+                _ => unreachable!(),
+            };
+            let so_id = parsed.sales_order_id.trim().to_string();
+            if so_id.is_empty() {
+                return Err(ErpError::Validation(
+                    "pricing_approval proposal requires non-empty sales_order_id".into(),
+                ));
+            }
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.summary)
+                .to_string();
+            let audit_body = if reason.trim().is_empty() {
+                format!(
+                    "Pricing margin-floor override approved via proposal {}",
+                    proposal.id
+                )
+            } else {
+                format!(
+                    "Pricing margin-floor override approved via proposal {} — {}",
+                    proposal.id, reason
+                )
+            };
+            let actor_label = if actor.display_name.trim().is_empty() {
+                actor.id.clone()
+            } else {
+                actor.display_name.clone()
+            };
+
+            let mut updated_master = false;
+            let mut audit_note_id: Option<String> = None;
+            let mut so_plant = proposal.plant.clone();
+
+            if let Some(db) = db_opt {
+                let note_seq = db.next_sequence(&format!("NOTE-{}", proposal.company.as_str()))?;
+                let note_id = format!("NOTE-{note_seq:04}");
+                db.with_writer_tx(|tx| {
+                    MasterStore::init_schema(tx)?;
+                    let Some(stored) = MasterStore::get::<SalesOrderRecord>(tx, &so_id)? else {
+                        return Err(ErpError::NotFound(format!(
+                            "sales order '{so_id}' not found"
+                        )));
+                    };
+                    if stored.data.company != proposal.company {
+                        return Err(ErpError::Unauthorized {
+                            actor: actor.id.clone(),
+                            permission: "pricing_approval".to_string(),
+                            company: stored.data.company.as_str().to_string(),
+                        });
+                    }
+                    let mut rec = stored.data;
+                    so_plant = Some(rec.plant_id.clone());
+                    if let Some(ref target_note_id) = parsed.note_id {
+                        for n in &mut rec.notes {
+                            if n.id == target_note_id.trim() {
+                                n.resolved = true;
+                                n.status = "resolved".to_string();
+                            }
+                        }
+                    }
+                    rec.notes.push(SalesOrderNoteRecord {
+                        id: note_id.clone(),
+                        created_at: Utc::now().to_rfc3339(),
+                        author: actor_label.clone(),
+                        department: Some("Finance".to_string()),
+                        kind: "note".to_string(),
+                        body: audit_body.clone(),
+                        resolved: true,
+                        status: "resolved".to_string(),
+                        assignee: None,
+                        priority: None,
+                        linked_blocker_code: Some("BELOW_MARGIN_FLOOR".to_string()),
+                        workaround_summary: None,
+                        proposal_id: Some(proposal.id.clone()),
+                    });
+                    MasterStore::update(tx, &rec, stored.version)?;
+                    updated_master = true;
+                    audit_note_id = Some(note_id.clone());
+                    Ok(())
+                })?;
+            }
+
+            let ev = EventEnvelope::new(
+                proposal.company.clone(),
+                so_plant,
+                &actor.id,
+                writer_id,
+                "so",
+                &so_id,
+                "so.pricing_approved",
+                json!({
+                    "sales_order_id": so_id,
+                    "line_no": parsed.line_no,
+                    "item_id": parsed.item_id,
+                    "approved_margin_pct": parsed.approved_margin_pct.map(|d| d.normalize().to_string()),
+                    "proposal_id": proposal.id,
+                    "summary": audit_body,
+                    "approved_by": actor.id,
+                }),
+            );
+            store.append(&[ev.clone()])?;
+
+            Ok(json!({
+                "action": "pricing_approval",
+                "sales_order_id": so_id,
+                "approved_margin_pct": parsed.approved_margin_pct.map(|d| d.normalize().to_string()),
+                "updated_master": updated_master,
+                "audit_note_id": audit_note_id,
+                "proposal_id": proposal.id,
+                "approved_by": actor.id,
                 "domain_event_id": ev.id,
             }))
         }
@@ -10263,6 +10689,8 @@ mod tests {
                         configured_sku: None,
                         configured_file_id: None,
                         is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
                     }],
                     delivery_block: Some("Z2".into()),
                     billing_block: Some("02".into()),
@@ -10415,5 +10843,332 @@ mod tests {
         assert_eq!(so_after.notes.len(), 2);
         assert_eq!(so_after.notes[0].proposal_id.as_deref(), Some(cr_prop.id.as_str()));
         assert_eq!(so_after.notes[1].proposal_id.as_deref(), Some(br_prop.id.as_str()));
+    }
+
+    #[test]
+    fn block_and_credit_release_rbac_forbids_sales_rep_and_unblocks_engineer_on_eng_delivery_block() {
+        use bomcad_master::{SalesOrderLineRecord, SalesOrderStatus};
+
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let co = CompanyCode::new("US01");
+        let plant = PlantId::new("P100");
+
+        let sales_rep = Actor {
+            id: "shari-sales".into(),
+            display_name: "Shari Sales".into(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![co.clone()],
+            allowed_plants: vec![plant.clone()],
+        };
+        let eng = Actor {
+            id: "kelly-eng".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![co.clone()],
+            allowed_plants: vec![plant.clone()],
+        };
+        let acct = Actor {
+            id: "jerry-acct".into(),
+            display_name: "Jerry Accountant".into(),
+            roles: vec![Role::Accountant],
+            allowed_companies: vec![co.clone()],
+            allowed_plants: vec![plant.clone()],
+        };
+
+        // Ensure default_required_roles for BlockRelease no longer contains Role::SalesRep.
+        assert!(
+            !ProposalKind::BlockRelease
+                .default_required_roles()
+                .contains(&Role::SalesRep),
+            "BlockRelease default_required_roles must NEVER include SalesRep"
+        );
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-RBAC-200".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    customer_id: bomcad_erp_core::CustomerId::new("CUST-1"),
+                    customer_po: Some("PO-RBAC-200".into()),
+                    order_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                    requested_date: Some(NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: SalesOrderStatus::Confirmed,
+                    lines: vec![SalesOrderLineRecord {
+                        line_no: 1,
+                        item_id: PartId::new("VALVE-X1"),
+                        description: "Hydraulic Valve".into(),
+                        qty_ordered: Decimal::from(4),
+                        qty_shipped: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: Decimal::from(500),
+                        requested_date: None,
+                        wbs_id: None,
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
+                    }],
+                    delivery_block: Some("02".into()),
+                    billing_block: Some("Z1".into()),
+                    credit_status: Some("blocked".into()),
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed SO-RBAC-200");
+
+        let mut bus = ProposalBus::new();
+        let ctx = VerificationContext::default();
+
+        // 1. SalesRep attempting to smuggle required_roles: [SalesRep] on BlockRelease -> Unauthorized!
+        let smuggle_err = bus
+            .propose(
+                &db,
+                &sales_rep,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Operations,
+                    kind: "block_release".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Self-approve delivery block".into(),
+                    summary: "Attempting SalesRep bypass".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![Role::SalesRep],
+                    payload: json!({
+                        "sales_order_id": "SO-RBAC-200",
+                        "block_kind": "delivery",
+                        "block_scope": "engineering",
+                        "reason": "Trying to bypass Engineering"
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect_err("SalesRep must NOT be allowed to set required_roles=[SalesRep]");
+        assert!(matches!(smuggle_err, ErpError::Unauthorized { .. }));
+
+        // 2. SalesRep CAN stage an engineering delivery BlockRelease request (VKM3 routing),
+        //    which automatically assigns required_roles = [Engineer, Admin].
+        let eng_blk = bus
+            .propose(
+                &db,
+                &sales_rep,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Operations,
+                    kind: "block_release".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Release engineering delivery block 02 on SO-RBAC-200".into(),
+                    summary: "CAD drawing rev B verified".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: json!({
+                        "sales_order_id": "SO-RBAC-200",
+                        "block_kind": "delivery",
+                        "block_scope": "engineering",
+                        "is_engineering_block": true,
+                        "delivery_block_code": "02",
+                        "department": "Engineering",
+                        "reason": "ECO-104 implemented"
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("SalesRep stages engineering BlockRelease request");
+        assert_eq!(eng_blk.required_roles, vec![Role::Engineer, Role::Admin]);
+
+        // SalesRep CANNOT approve or execute it (PostInvoice must NEVER bypass!).
+        assert!(matches!(
+            bus.approve(&db, &eng_blk.id, &sales_rep, None),
+            Err(ErpError::Unauthorized { .. })
+        ));
+        // Accountant CANNOT approve an engineering delivery block without ApproveEco.
+        assert!(matches!(
+            bus.approve(&db, &eng_blk.id, &acct, None),
+            Err(ErpError::Unauthorized { .. })
+        ));
+
+        // Role::Engineer CAN BOTH approve AND execute the engineering BlockRelease without 403 deadlock!
+        bus.approve(&db, &eng_blk.id, &eng, Some("Drawing released".into()))
+            .expect("Engineer approves engineering BlockRelease");
+        // SalesRep STILL cannot execute even after Engineer approved!
+        assert!(matches!(
+            bus.execute_on_tenant(
+                &db,
+                None,
+                &eng_blk.id,
+                &sales_rep,
+                ActionSignOff::owner_confirmed(&sales_rep.id),
+            ),
+            Err(ErpError::Unauthorized { .. })
+        ));
+        let eng_exec = bus
+            .execute_on_tenant(
+                &db,
+                None,
+                &eng_blk.id,
+                &eng,
+                ActionSignOff::owner_confirmed(&eng.id),
+            )
+            .expect("Engineer executes engineering BlockRelease");
+        assert_eq!(eng_exec.status, ProposalStatus::Executed);
+
+        let so_mid = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-RBAC-200"))
+            .expect("read SO")
+            .expect("SO exists")
+            .data;
+        assert_eq!(so_mid.delivery_block, None, "delivery_block must be cleared in SQLite");
+        assert_eq!(so_mid.billing_block.as_deref(), Some("Z1"), "billing_block stays intact");
+
+        // 3. CreditRelease & billing BlockRelease & PricingApproval:
+        //    SalesRep & Engineer are blocked; Accountant cleanly approves & executes!
+        let cr_prop = bus
+            .propose(
+                &db,
+                &sales_rep,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Books,
+                    kind: "credit_release".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Release credit hold on SO-RBAC-200".into(),
+                    summary: "Prepayment confirmed".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: json!({
+                        "sales_order_id": "SO-RBAC-200",
+                        "reason": "Wire cleared"
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("SalesRep stages credit_release request");
+        assert!(matches!(
+            bus.approve(&db, &cr_prop.id, &sales_rep, None),
+            Err(ErpError::Unauthorized { .. })
+        ));
+        assert!(matches!(
+            bus.approve(&db, &cr_prop.id, &eng, None),
+            Err(ErpError::Unauthorized { .. })
+        ));
+        bus.approve(&db, &cr_prop.id, &acct, None)
+            .expect("Accountant approves credit_release");
+        bus.execute_on_tenant(
+            &db,
+            None,
+            &cr_prop.id,
+            &acct,
+            ActionSignOff::owner_confirmed(&acct.id),
+        )
+        .expect("Accountant executes credit_release");
+
+        let bill_blk = bus
+            .propose(
+                &db,
+                &sales_rep,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Books,
+                    kind: "block_release".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Clear billing block on SO-RBAC-200".into(),
+                    summary: "Billing terms signed off".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: json!({
+                        "sales_order_id": "SO-RBAC-200",
+                        "block_kind": "billing",
+                        "reason": "Finance cleared Z1"
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("SalesRep stages billing block_release");
+        assert!(matches!(
+            bus.approve(&db, &bill_blk.id, &sales_rep, None),
+            Err(ErpError::Unauthorized { .. })
+        ));
+        assert!(matches!(
+            bus.approve(&db, &bill_blk.id, &eng, None),
+            Err(ErpError::Unauthorized { .. })
+        ));
+        bus.approve(&db, &bill_blk.id, &acct, None)
+            .expect("Accountant approves billing block_release");
+        bus.execute_on_tenant(
+            &db,
+            None,
+            &bill_blk.id,
+            &acct,
+            ActionSignOff::owner_confirmed(&acct.id),
+        )
+        .expect("Accountant executes billing block_release");
+
+        let prc_prop = bus
+            .propose(
+                &db,
+                &sales_rep,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Books,
+                    kind: "pricing_approval".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Margin floor override on SO-RBAC-200".into(),
+                    summary: "Strategic OEM launch discount".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: json!({
+                        "sales_order_id": "SO-RBAC-200",
+                        "approved_margin_pct": "14.5",
+                        "reason": "Approved launch pricing"
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("SalesRep stages pricing_approval");
+        assert!(matches!(
+            bus.approve(&db, &prc_prop.id, &sales_rep, None),
+            Err(ErpError::Unauthorized { .. })
+        ));
+        bus.approve(&db, &prc_prop.id, &acct, None)
+            .expect("Accountant approves pricing_approval");
+        bus.execute_on_tenant(
+            &db,
+            None,
+            &prc_prop.id,
+            &acct,
+            ActionSignOff::owner_confirmed(&acct.id),
+        )
+        .expect("Accountant executes pricing_approval");
+
+        let so_final = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-RBAC-200"))
+            .expect("read final SO")
+            .expect("SO exists")
+            .data;
+        assert_eq!(so_final.delivery_block, None);
+        assert_eq!(so_final.billing_block, None);
+        assert_eq!(so_final.credit_status.as_deref(), Some("released"));
+        assert_eq!(so_final.notes.len(), 4);
     }
 }

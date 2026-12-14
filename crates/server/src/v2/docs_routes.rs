@@ -18,37 +18,41 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use bomcad_books::{
-    InvoiceLineTraceMeta, InvoiceRenderOptions, build_voucher_check_doc, is_live_payment_url,
+    InvoiceLineTraceMeta, InvoiceRenderOptions, PaperReconcileHistoryRequest,
+    PaperReconcileStatusRequest, ReconcileStatusRequest, build_voucher_check_doc,
+    company_branding_from_workspace, is_live_payment_url, list_accounts, list_checks,
+    list_statement_lines, paper_reconcile_history, paper_reconcile_status, reconciliation_status,
     render_domestic_invoice_pdf_with_options,
 };
 use bomcad_docs_pdf::{
     Align, As9102Characteristic, As9102FaiDoc, As9102Form1, As9102Form2, As9102MaterialRecord,
-    As9102SpecialProcessRecord, AsBuiltComponentLot, BadgeStyle, CellContent,
+    As9102SpecialProcessRecord, AsBuiltComponentLot, BadgeStyle, BankReconPdfDoc, CellContent,
     CertificateOfConformanceData, CommercialInvoiceData, DocumentMeta, PackingSlipData, PageSize,
     PartDimensionsMm, PartyAddress, PdfDocument, PurchaseOrderDocContext, QaSignOff, QuotePdfDoc,
-    TableColumn, TableRow, TravelerContext, VoucherCheckDoc, merge_pdf_bytes,
-    render_as9102_fai_pdf, render_coc_pdf, render_commercial_invoice_pdf, render_packing_slip_pdf,
-    render_purchase_order_pdf, render_quote_pdf, render_shop_floor_traveler_pdf,
-    render_voucher_check_pdf, validate_coc_doc,
+    ReconLineItem, TableColumn, TableRow, TravelerContext, VoucherCheckDoc, merge_pdf_bytes,
+    render_as9102_fai_pdf, render_bank_recon_pdf, render_coc_pdf, render_commercial_invoice_pdf,
+    render_packing_slip_pdf, render_purchase_order_pdf, render_quote_pdf,
+    render_shop_floor_traveler_pdf, render_voucher_check_pdf, validate_coc_doc,
 };
 use bomcad_erp_core::{
-    CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, LotId, PartId, PlantId, Qty,
-    Revision, SerialNo, Unit, VendorId, WbsId,
+    AccountType, CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, LotId, PartId,
+    PlantId, Qty, Revision, SerialNo, Unit, VendorId, WbsId,
 };
-use bomcad_ledger::{RemnantLedger, StockEventPayload};
+use bomcad_ledger::{RemnantLedger, StockEventPayload, StockLedger};
 use bomcad_master::{
-    CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord,
+    BomRecord, CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord,
     PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord, SalesOrderRecord, VendorRecord,
-    WorkCenterRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::{
     OpsEngine, OutsideProcessRecord, Routing, RoutingId, RoutingOperation, WorkCenterId, WorkOrder,
     WorkOrderId, WorkOrderStatus,
 };
-use bomcad_platform_db::{TenantDb, TenantFileRow};
+use bomcad_platform_db::{DrawingBalloonRow, TenantDb, TenantFileRow};
 use bomcad_procure::{PoLine, PoStatus, PurchaseOrder};
-use bomcad_quality::{InspectionRecord, QualityEngine};
-use chrono::{DateTime, NaiveDate, Utc};
+use bomcad_quality::{Characteristic, InspectionPlanId, InspectionRecord, QualityEngine};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -399,8 +403,9 @@ pub async fn post_docs_fai(
     enforce_tenant_read(&principal, &company)?;
 
     inject_default_branding(&mut payload, &db, &company)?;
-    let doc: As9102FaiDoc = serde_json::from_value(payload)
+    let mut doc: As9102FaiDoc = serde_json::from_value(payload)
         .map_err(|e| ApiV2Err::validation(format!("invalid As9102FaiDoc payload: {e}")))?;
+    enrich_fai_doc_with_drawing_balloons(&db, &company, &mut doc);
 
     let bytes = render_as9102_fai_pdf(&doc)
         .map_err(|e| ApiV2Err::validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
@@ -509,8 +514,9 @@ pub async fn post_docs_cert_packet(
 
     if let Some(mut fai_val) = req.fai {
         inject_default_branding(&mut fai_val, &db, &company)?;
-        let fai_doc: As9102FaiDoc = serde_json::from_value(fai_val)
+        let mut fai_doc: As9102FaiDoc = serde_json::from_value(fai_val)
             .map_err(|e| ApiV2Err::validation(format!("invalid As9102FaiDoc in cert-packet: {e}")))?;
+        enrich_fai_doc_with_drawing_balloons(&db, &company, &mut fai_doc);
         let bytes = render_as9102_fai_pdf(&fai_doc)
             .map_err(|e| ApiV2Err::validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
         rendered_pdfs.push(bytes);
@@ -1334,7 +1340,7 @@ pub async fn post_docs_invoice(
 // ============================================================================
 
 #[derive(Debug, Default, Deserialize)]
-struct HydratedPdfQuery {
+pub struct HydratedPdfQuery {
     #[serde(default)]
     company: Option<String>,
     #[serde(default)]
@@ -1706,11 +1712,311 @@ fn enforce_wo_coc_readiness(
     }
 }
 
+fn detect_balloon_unit(label: &str) -> String {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("µm") || lower.contains("μm") {
+        return "um".to_string();
+    }
+    if lower.contains('°') {
+        return "deg".to_string();
+    }
+    for raw_tok in lower.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "mm" || (tok.ends_with("mm") && tok[..tok.len() - 2].chars().last().is_some_and(|c| c.is_ascii_digit())) {
+            return "mm".to_string();
+        }
+        if tok == "cm" || (tok.ends_with("cm") && tok[..tok.len() - 2].chars().last().is_some_and(|c| c.is_ascii_digit())) {
+            return "cm".to_string();
+        }
+        if tok == "um" || (tok.ends_with("um") && tok[..tok.len() - 2].chars().last().is_some_and(|c| c.is_ascii_digit())) {
+            return "um".to_string();
+        }
+        if tok == "in" || tok == "inch" || tok == "inches" {
+            return "in".to_string();
+        }
+        if tok == "deg" || tok == "degree" || tok == "degrees" {
+            return "deg".to_string();
+        }
+    }
+    "mm".to_string()
+}
+
+fn extract_unsigned_decimals(text: &str) -> Vec<(usize, usize, Decimal)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.' && !seen_dot && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(val) = Decimal::from_str(&text[start..i]) {
+                out.push((start, i, val));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parses nominal dimension, bilateral or asymmetric tolerance (`±`, `+/-`, `+a/-b`), and unit
+/// from a 2D engineering drawing balloon label (e.g. `"Ø25.00 ±0.05 mm Bore"` or `"12.50 +0.02/-0.01 mm Slot"`).
+fn parse_balloon_dimension_spec(label: &str) -> (Decimal, Decimal, Decimal, String) {
+    let unit = detect_balloon_unit(label);
+    let normalized = label
+        .replace('±', " +/- ")
+        .replace('＋', "+")
+        .replace(['−', '–'], "-");
+
+    // 1. Bilateral tolerance (`+/-` or `+-`)
+    for sep in ["+/-", "+-"] {
+        if let Some(idx) = normalized.find(sep) {
+            let left = &normalized[..idx];
+            let right = &normalized[idx + sep.len()..];
+            let right_nums = extract_unsigned_decimals(right);
+            if let Some((_, _, tol)) = right_nums.first().copied() {
+                let left_nums = extract_unsigned_decimals(left);
+                let nominal = left_nums.last().map(|(_, _, v)| *v).unwrap_or(Decimal::ZERO);
+                return (nominal, tol.abs(), tol.abs(), unit);
+            }
+        }
+    }
+
+    // 2. Asymmetric tolerance (`+0.02/-0.01` or `-0.01/+0.02`)
+    for (slash_idx, _) in normalized.match_indices('/') {
+        let left_trim = normalized[..slash_idx].trim_end();
+        let right_trim = normalized[slash_idx + 1..].trim_start();
+        let left_nums = extract_unsigned_decimals(left_trim);
+        let right_nums = extract_unsigned_decimals(right_trim);
+        if let (Some(&(ls, le, lv)), Some(&(rs, _, rv))) = (left_nums.last(), right_nums.first())
+            && le == left_trim.len()
+            && ls > 0
+            && rs > 0
+        {
+            let left_sign = left_trim.as_bytes()[ls - 1];
+            let right_sign = right_trim.as_bytes()[rs - 1];
+            let right_prefix_clean = right_trim[..rs - 1].trim().is_empty();
+            if right_prefix_clean
+                && ((left_sign == b'+' && right_sign == b'-')
+                    || (left_sign == b'-' && right_sign == b'+'))
+            {
+                let (tol_plus, tol_minus) = if left_sign == b'+' {
+                    (lv.abs(), rv.abs())
+                } else {
+                    (rv.abs(), lv.abs())
+                };
+                let before_tol = &left_trim[..ls - 1];
+                let nominal = extract_unsigned_decimals(before_tol)
+                    .last()
+                    .map(|(_, _, v)| *v)
+                    .unwrap_or(Decimal::ZERO);
+                return (nominal, tol_plus, tol_minus, unit);
+            }
+        }
+    }
+
+    // 3. Plain nominal dimension with zero explicit tolerance
+    let nums = extract_unsigned_decimals(&normalized);
+    let nominal = nums.first().map(|(_, _, v)| *v).unwrap_or(Decimal::ZERO);
+    (nominal, Decimal::ZERO, Decimal::ZERO, unit)
+}
+
+fn collect_wo_drawing_balloons(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_id: &str,
+    wo_id: Option<&str>,
+) -> Vec<(TenantFileRow, DrawingBalloonRow)> {
+    let mut files: Vec<TenantFileRow> = Vec::new();
+    let mut seen_file_ids: BTreeSet<String> = BTreeSet::new();
+    let mut push_file = |row: TenantFileRow| {
+        if row.company == *company && seen_file_ids.insert(row.file_id.clone()) {
+            files.push(row);
+        }
+    };
+
+    if !part_id.trim().is_empty() {
+        for row in collect_entity_tenant_files(db, company, None, part_id.trim()) {
+            push_file(row);
+        }
+    }
+    if let Some(wid) = wo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        for row in collect_entity_tenant_files(db, company, Some("work_order"), wid) {
+            push_file(row);
+        }
+        for row in collect_entity_tenant_files(db, company, None, wid) {
+            push_file(row);
+        }
+    }
+
+    files.sort_by(|a, b| a.file_id.cmp(&b.file_id));
+    let mut out: Vec<(TenantFileRow, DrawingBalloonRow)> = Vec::new();
+    for file in files {
+        let balloons = db
+            .list_drawing_balloons(company, &file.file_id)
+            .unwrap_or_default();
+        for b in balloons {
+            out.push((file.clone(), b));
+        }
+    }
+    out.sort_by(|a, b| {
+        a.1.balloon_no
+            .cmp(&b.1.balloon_no)
+            .then(a.1.page.cmp(&b.1.page))
+            .then(a.1.id.cmp(&b.1.id))
+    });
+    out
+}
+
+fn find_plan_characteristic_for_balloon<'a>(
+    qe: &'a QualityEngine,
+    balloon: &DrawingBalloonRow,
+) -> Option<&'a Characteristic> {
+    let cid = balloon.characteristic_id.as_deref()?.trim();
+    if cid.is_empty() {
+        return None;
+    }
+    if let Some(pid) = balloon.plan_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(plan) = qe.plan(&InspectionPlanId(pid.to_string()))
+        && let Some(ch) = plan.characteristic(cid)
+    {
+        return Some(ch);
+    }
+    for plan in qe.plans().values() {
+        if let Some(ch) = plan.characteristic(cid) {
+            return Some(ch);
+        }
+    }
+    None
+}
+
+fn balloon_to_fai_characteristic(
+    file: &TenantFileRow,
+    balloon: &DrawingBalloonRow,
+    plan_char: Option<&Characteristic>,
+    inspection_date: NaiveDate,
+) -> As9102Characteristic {
+    let (nominal, tol_plus, tol_minus, unit, designator, req_desc) = match plan_char {
+        Some(c) => {
+            let desc = if balloon
+                .label
+                .to_ascii_lowercase()
+                .contains(&c.name.to_ascii_lowercase())
+            {
+                format!("{} ({})", balloon.label.trim(), c.format_requirement_spec())
+            } else {
+                format!(
+                    "{} — {} ({})",
+                    balloon.label.trim(),
+                    c.name,
+                    c.format_requirement_spec()
+                )
+            };
+            (
+                c.nominal,
+                c.upper_tol.abs(),
+                c.lower_tol.abs(),
+                c.unit.to_string(),
+                c.critical.then(|| "CRITICAL".to_string()),
+                desc,
+            )
+        }
+        None => {
+            let (nom, tp, tm, u) = parse_balloon_dimension_spec(&balloon.label);
+            (nom, tp, tm, u, None, balloon.label.trim().to_string())
+        }
+    };
+
+    As9102Characteristic {
+        char_no: format!("#{}", balloon.balloon_no),
+        reference_location: format!(
+            "P{} ({:.0}%,{:.0}%)",
+            balloon.page, balloon.x_pct, balloon.y_pct
+        ),
+        characteristic_designator: designator,
+        requirement_description: req_desc,
+        nominal,
+        tolerance_plus: tol_plus,
+        tolerance_minus: tol_minus,
+        unit,
+        measured: nominal,
+        gauge_id: "DWG-BALLOON".to_string(),
+        gauge_description: Some(format!("2D Drawing Callout ({})", file.filename)),
+        calibration_expiry: inspection_date,
+        non_conformance_number: None,
+        notes: Some(format!(
+            "Drawing {} Balloon #{} (Page {}) — reference callout",
+            file.filename, balloon.balloon_no, balloon.page
+        )),
+    }
+}
+
+/// Enriches a caller-supplied [`As9102FaiDoc`] with any persisted 2D drawing balloons linked to
+/// `form1.part_number` or `form1.manufacturing_process_ref` (work order) not already present in Form 3.
+fn enrich_fai_doc_with_drawing_balloons(
+    db: &TenantDb,
+    company: &CompanyCode,
+    doc: &mut As9102FaiDoc,
+) {
+    let balloons = collect_wo_drawing_balloons(
+        db,
+        company,
+        &doc.form1.part_number,
+        (!doc.form1.manufacturing_process_ref.trim().is_empty())
+            .then_some(doc.form1.manufacturing_process_ref.as_str()),
+    );
+    if balloons.is_empty() {
+        return;
+    }
+
+    let qe_opt = hydrate_quality_engine(db, company, "v2-docs-fai-balloons").ok();
+    let existing_nums: BTreeSet<String> = doc
+        .form3_characteristics
+        .iter()
+        .map(|c| c.char_no.trim().trim_start_matches('#').to_ascii_lowercase())
+        .collect();
+
+    for (file, balloon) in &balloons {
+        let num_key = balloon.balloon_no.to_string();
+        if existing_nums.contains(&num_key) {
+            continue;
+        }
+        let plan_char = qe_opt
+            .as_ref()
+            .and_then(|qe| find_plan_characteristic_for_balloon(qe, balloon));
+        doc.form3_characteristics.push(balloon_to_fai_characteristic(
+            file,
+            balloon,
+            plan_char,
+            doc.inspection_date,
+        ));
+    }
+}
+
 fn build_hydrated_fai_doc(
+    db: &TenantDb,
+    company: &CompanyCode,
     ctx: &HydratedWorkOrderContext,
     qe: &QualityEngine,
     inspections: &[InspectionRecord],
 ) -> Result<As9102FaiDoc, ApiV2Err> {
+    let drawing_balloons =
+        collect_wo_drawing_balloons(db, company, ctx.part_id.as_str(), Some(&ctx.wo_id));
+    let mut used_balloon_ids: BTreeSet<String> = BTreeSet::new();
+
     let mut characteristics = Vec::new();
     let mut char_counter = 0usize;
 
@@ -1729,16 +2035,77 @@ fn build_hydrated_fai_doc(
                 .unwrap_or(rec.inspected_at);
             let tol_plus = (eval.max_limit - eval.nominal).abs();
             let tol_minus = (eval.nominal - eval.min_limit).abs();
+
+            // Match persisted 2D drawing balloon linked to this characteristic (preferring exact plan match).
+            let matched_balloon = drawing_balloons
+                .iter()
+                .find(|(_, b)| {
+                    !used_balloon_ids.contains(&b.id)
+                        && b.characteristic_id
+                            .as_deref()
+                            .is_some_and(|cid| cid.eq_ignore_ascii_case(&eval.characteristic_id))
+                        && b.plan_id
+                            .as_deref()
+                            .is_some_and(|pid| pid.eq_ignore_ascii_case(&rec.plan_id.0))
+                })
+                .or_else(|| {
+                    drawing_balloons.iter().find(|(_, b)| {
+                        !used_balloon_ids.contains(&b.id)
+                            && b.characteristic_id
+                                .as_deref()
+                                .is_some_and(|cid| cid.eq_ignore_ascii_case(&eval.characteristic_id))
+                    })
+                });
+
+            let (char_no, reference_location, requirement_description, notes) =
+                if let Some((file, balloon)) = matched_balloon {
+                    used_balloon_ids.insert(balloon.id.clone());
+                    let ref_loc = match plan_char.and_then(|c| c.drawing_zone.as_deref()) {
+                        Some(zone) if !zone.trim().is_empty() => {
+                            format!("{} / P{}", zone.trim(), balloon.page)
+                        }
+                        _ => format!(
+                            "P{} ({:.0}%,{:.0}%)",
+                            balloon.page, balloon.x_pct, balloon.y_pct
+                        ),
+                    };
+                    let req_desc = match plan_char {
+                        Some(c) => format!(
+                            "{} — {} ({})",
+                            balloon.label.trim(),
+                            c.name,
+                            c.format_requirement_spec()
+                        ),
+                        None => format!("{} ({})", balloon.label.trim(), eval.characteristic_id),
+                    };
+                    (
+                        format!("#{}", balloon.balloon_no),
+                        ref_loc,
+                        req_desc,
+                        Some(format!(
+                            "Drawing {} Balloon #{} (Page {})",
+                            file.filename, balloon.balloon_no, balloon.page
+                        )),
+                    )
+                } else {
+                    (
+                        format!("{char_counter}"),
+                        plan_char
+                            .and_then(|c| c.drawing_zone.clone())
+                            .unwrap_or_else(|| eval.characteristic_id.clone()),
+                        plan_char
+                            .map(|c| format!("{} ({})", c.name, c.format_requirement_spec()))
+                            .unwrap_or_else(|| eval.characteristic_id.clone()),
+                        None,
+                    )
+                };
+
             characteristics.push(As9102Characteristic {
-                char_no: format!("{char_counter}"),
-                reference_location: plan_char
-                    .and_then(|c| c.drawing_zone.clone())
-                    .unwrap_or_else(|| eval.characteristic_id.clone()),
+                char_no,
+                reference_location,
                 characteristic_designator: plan_char
                     .and_then(|c| c.critical.then(|| "CRITICAL".to_string())),
-                requirement_description: plan_char
-                    .map(|c| format!("{} ({})", c.name, c.format_requirement_spec()))
-                    .unwrap_or_else(|| eval.characteristic_id.clone()),
+                requirement_description,
                 nominal: eval.nominal,
                 tolerance_plus: tol_plus,
                 tolerance_minus: tol_minus,
@@ -1748,7 +2115,7 @@ fn build_hydrated_fai_doc(
                 gauge_description: gauge.map(|g| format!("{} (S/N {})", g.name, g.serial_no)),
                 calibration_expiry: cal_expiry,
                 non_conformance_number: None,
-                notes: None,
+                notes,
             });
         }
     }
@@ -1769,6 +2136,21 @@ fn build_hydrated_fai_doc(
     }
 
     let latest = inspections.last().expect("non-empty inspections checked above");
+
+    // Append any remaining persisted 2D drawing balloons linked to the part/WO so every ballooned
+    // callout (`#1`, `#2`, ...) appears directly in AS9102 Form 3 alongside inspection measurements.
+    for (file, balloon) in &drawing_balloons {
+        if used_balloon_ids.contains(&balloon.id) {
+            continue;
+        }
+        let plan_char = find_plan_characteristic_for_balloon(qe, balloon);
+        characteristics.push(balloon_to_fai_characteristic(
+            file,
+            balloon,
+            plan_char,
+            latest.inspected_at,
+        ));
+    }
     let special_processes: Vec<As9102SpecialProcessRecord> = ctx
         .outside_processes
         .iter()
@@ -2957,7 +3339,7 @@ async fn get_work_order_fai_pdf(
     let ctx = hydrate_wo_context(&db, &principal.actor, &company, &wo_id)?;
     let qe = hydrate_quality_engine(&db, &company, "v2-docs-fai")?;
     let inspections = collect_wo_inspections(&qe, &principal.actor, &wo_id);
-    let fai_doc = build_hydrated_fai_doc(&ctx, &qe, &inspections)?;
+    let fai_doc = build_hydrated_fai_doc(&db, &company, &ctx, &qe, &inspections)?;
     let bytes = render_as9102_fai_pdf(&fai_doc)
         .map_err(|e| ApiV2Err::validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
     pdf_response(bytes, &format!("fai-{wo_id}"))
@@ -3020,7 +3402,7 @@ async fn get_work_order_cert_packet_pdf(
     let coc_bytes = render_coc_pdf(&coc)
         .map_err(|e| ApiV2Err::validation(format!("CoC PDF rendering failed: {e}")))?;
 
-    let fai_doc = build_hydrated_fai_doc(&ctx, &qe, &inspections)?;
+    let fai_doc = build_hydrated_fai_doc(&db, &company, &ctx, &qe, &inspections)?;
     let fai_bytes = render_as9102_fai_pdf(&fai_doc)
         .map_err(|e| ApiV2Err::validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
 
@@ -3132,11 +3514,938 @@ async fn get_work_order_cert_packet_pdf(
     pdf_response(merged, &format!("cert-packet-{wo_id}"))
 }
 
-/// Extension router hook populated for hydrated PDF & Purchase Order routes.
+// ============================================================================
+// Pick List / Kitting Sheet PDF (`CO27`: `GET /ops/work-orders/{id}/pick-list.pdf`, `POST /docs/pick-list`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct PickListPdfRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(alias = "wo_id", alias = "id")]
+    pub work_order_id: String,
+    #[serde(default)]
+    pub page_size_a4: bool,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+fn hydrate_wo_pick_components(
+    db: &TenantDb,
+    company: &CompanyCode,
+    wo_id: &str,
+    plant_id: &PlantId,
+    parent_part_id: &PartId,
+    bom_id: Option<&str>,
+    qty_ordered: Decimal,
+    start_date: NaiveDate,
+    existing_components: &[WorkOrderComponentRecord],
+) -> Result<Vec<WorkOrderComponentRecord>, ApiV2Err> {
+    let items_by_id: BTreeMap<PartId, ItemRecord> = db
+        .with_reader(|conn| {
+            let page = MasterStore::list::<ItemRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(company.as_str().to_string()),
+                    include_archived: true,
+                    limit: Some(2_000),
+                    ..Default::default()
+                },
+            )?;
+            Ok(page
+                .items
+                .into_iter()
+                .map(|s| (s.data.id.clone(), s.data))
+                .collect())
+        })
+        .unwrap_or_default();
+
+    if !existing_components.is_empty() {
+        return Ok(existing_components
+            .iter()
+            .map(|c| {
+                let mut cloned = c.clone();
+                if cloned.description.trim().is_empty()
+                    && let Some(item) = items_by_id.get(&cloned.part_id)
+                {
+                    cloned.description = item.name.clone();
+                }
+                cloned
+            })
+            .collect());
+    }
+
+    // Fallback: explode active BOM lines for the parent item and reconcile against `stock.issued`.
+    let bom_opt: Option<BomRecord> = db
+        .with_reader(|conn| {
+            if let Some(bid) = bom_id.map(str::trim).filter(|s| !s.is_empty())
+                && let Some(found) = MasterStore::get::<BomRecord>(conn, bid)?
+                && found.data.company == *company
+            {
+                return Ok(Some(found.data));
+            }
+            let page = MasterStore::list::<BomRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(company.as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(500),
+                    ..Default::default()
+                },
+            )?;
+            let matching: Vec<BomRecord> = page
+                .items
+                .into_iter()
+                .map(|s| s.data)
+                .filter(|b| b.parent_item_id == *parent_part_id)
+                .collect();
+            Ok(matching
+                .iter()
+                .find(|b| b.plant_id == *plant_id)
+                .cloned()
+                .or_else(|| matching.into_iter().next()))
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let Some(bom) = bom_opt else {
+        return Ok(Vec::new());
+    };
+
+    let mut issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    if let Ok(stock_events) = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("stock".to_string()),
+        event_type: Some("stock.issued".to_string()),
+        ..Default::default()
+    }) {
+        for ev in stock_events {
+            if let Ok(p) = serde_json::from_value::<StockEventPayload>(ev.payload)
+                && p.order_id.as_deref() == Some(wo_id)
+            {
+                *issued_by_part.entry(p.part_id).or_insert(Decimal::ZERO) += p.base_qty.abs();
+            }
+        }
+    }
+
+    let base_qty = if bom.base_qty > Decimal::ZERO {
+        bom.base_qty
+    } else {
+        Decimal::ONE
+    };
+    let mut components = Vec::new();
+    for line in &bom.lines {
+        if line.is_by_product || line.qty_per <= Decimal::ZERO {
+            continue;
+        }
+        if let Some(from) = line.effective_from
+            && start_date < from
+        {
+            continue;
+        }
+        if let Some(to) = line.effective_to
+            && start_date > to
+        {
+            continue;
+        }
+        let scrap_factor =
+            Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
+        let qty_req = ((line.qty_per / base_qty) * qty_ordered * scrap_factor).round_dp(4);
+        let qty_issued = issued_by_part
+            .get(&line.component_item_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let description = items_by_id
+            .get(&line.component_item_id)
+            .map(|i| i.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| line.component_item_id.as_str().to_string());
+        components.push(WorkOrderComponentRecord {
+            part_id: line.component_item_id.clone(),
+            description,
+            qty_required: qty_req,
+            qty_issued,
+            unit: line.unit,
+        });
+    }
+    Ok(components)
+}
+
+fn render_hydrated_work_order_pick_list_pdf(
+    db: &TenantDb,
+    actor: &bomcad_erp_core::Actor,
+    company: &CompanyCode,
+    wo_id_str: &str,
+    page_size_a4: bool,
+    extra_notes: &[String],
+) -> Result<Vec<u8>, ApiV2Err> {
+    let wo_trimmed = wo_id_str.trim();
+    if wo_trimmed.is_empty() {
+        return Err(ApiV2Err::validation("work_order_id must not be empty"));
+    }
+
+    let master_wo = db
+        .with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_trimmed)?.map(|s| s.data)))
+        .map_err(map_erp_err_v2)?;
+
+    let mut ops = OpsEngine::new("v2-docs-pick-list");
+    let _ = ops.replay_orders_from_store(db, Some(company));
+    let ops_wo = ops.work_order(&WorkOrderId::new(wo_trimmed)).cloned();
+
+    let (
+        plant_id,
+        part_id,
+        revision,
+        qty_ordered,
+        start_date,
+        due_date,
+        status_label,
+        priority_label,
+        is_rush,
+        sales_order_id,
+        wbs_id,
+        bom_id,
+        existing_components,
+    ) = match (master_wo.as_ref(), ops_wo.as_ref()) {
+        (Some(m), _) => {
+            if m.company != *company {
+                return Err(ApiV2Err::not_found(format!(
+                    "work order '{wo_trimmed}' not found"
+                )));
+            }
+            (
+                m.plant_id.clone(),
+                m.item_id.clone(),
+                m.revision.clone(),
+                m.qty_ordered,
+                m.start_date,
+                m.due_date,
+                m.status.as_str().to_ascii_uppercase(),
+                m.priority.clone(),
+                m.is_rush || m.priority.eq_ignore_ascii_case("rush"),
+                m.sales_order_id.clone(),
+                m.wbs_id.clone(),
+                m.bom_id.clone(),
+                m.components.clone(),
+            )
+        }
+        (None, Some(o)) => {
+            if o.company != *company {
+                return Err(ApiV2Err::not_found(format!(
+                    "work order '{wo_trimmed}' not found"
+                )));
+            }
+            (
+                o.plant.clone(),
+                o.part_id.clone(),
+                o.revision.clone(),
+                o.planned_qty.value,
+                o.planned_start,
+                o.planned_due,
+                format!("{:?}", o.status).to_ascii_uppercase(),
+                "normal".to_string(),
+                false,
+                None,
+                o.wbs_id.clone(),
+                None,
+                Vec::new(),
+            )
+        }
+        (None, None) => {
+            return Err(ApiV2Err::not_found(format!(
+                "work order '{wo_trimmed}' not found"
+            )));
+        }
+    };
+
+    if !actor.can_access_scope(company, Some(&plant_id)) {
+        return Err(ApiV2Err::forbidden(
+            "work order plant is outside caller scope",
+        ));
+    }
+
+    let parent_item = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<ItemRecord>(conn, part_id.as_str())?.map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?;
+    let parent_name = parent_item
+        .as_ref()
+        .map(|i| i.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| part_id.as_str().to_string());
+    let parent_unit = parent_item
+        .as_ref()
+        .map(|i| i.base_unit)
+        .unwrap_or(Unit::Ea);
+
+    let components = hydrate_wo_pick_components(
+        db,
+        company,
+        wo_trimmed,
+        &plant_id,
+        &part_id,
+        bom_id.as_deref(),
+        qty_ordered,
+        start_date,
+        &existing_components,
+    )?;
+
+    let ledger = StockLedger::project(db, company).map_err(map_erp_err_v2)?;
+    let branding = company_branding_from_master(db, company)?;
+    let legal_name = if branding.legal_name.trim().is_empty() {
+        company.as_str().to_string()
+    } else {
+        branding.legal_name.clone()
+    };
+
+    let page_size = if page_size_a4 {
+        PageSize::A4
+    } else {
+        PageSize::Letter
+    };
+    let mut meta = DocumentMeta::from_branding(
+        format!("Pick List {wo_trimmed} — {}", part_id.as_str()),
+        format!("{legal_name} · CO27 Pick List {wo_trimmed}"),
+        &branding,
+    );
+    meta.subject = format!(
+        "Work Order Pick List / Kitting Sheet for {} ({})",
+        wo_trimmed,
+        part_id.as_str()
+    );
+
+    let mut kitted_count = 0usize;
+    let mut ready_count = 0usize;
+    let mut short_count = 0usize;
+    let mut rows: Vec<TableRow> = Vec::with_capacity(components.len().max(1));
+
+    for comp in &components {
+        let remaining = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+        let summary = ledger.summary_filtered(&comp.part_id, Some(&plant_id), None);
+        let on_hand = summary.total_on_hand;
+        let available = summary.available;
+
+        let mut bins: BTreeSet<String> = BTreeSet::new();
+        let mut lots: BTreeSet<String> = BTreeSet::new();
+        for pos in ledger.positions() {
+            if pos.key.plant == plant_id
+                && pos.key.part_id == comp.part_id
+                && pos.on_hand > Decimal::ZERO
+            {
+                let sloc = pos.key.storage_location.as_str().trim();
+                if !sloc.is_empty() {
+                    bins.insert(sloc.to_string());
+                }
+                if let Some(ref lot) = pos.key.lot_id
+                    && !lot.as_str().trim().is_empty()
+                {
+                    lots.insert(lot.as_str().trim().to_string());
+                }
+            }
+        }
+        let bin_str = if bins.is_empty() {
+            plant_id.as_str().to_string()
+        } else {
+            bins.into_iter().take(2).collect::<Vec<_>>().join(", ")
+        };
+        let bin_lot_cell = if lots.is_empty() {
+            bin_str
+        } else {
+            let lot_str = lots.into_iter().take(2).collect::<Vec<_>>().join(", ");
+            format!("{bin_str}\nLot: {lot_str}")
+        };
+
+        let (st_text, st_style) = if remaining <= Decimal::ZERO {
+            kitted_count += 1;
+            ("KITTED", BadgeStyle::Pass)
+        } else if available >= remaining {
+            ready_count += 1;
+            ("READY", BadgeStyle::Teal)
+        } else if available > Decimal::ZERO {
+            short_count += 1;
+            ("PARTIAL", BadgeStyle::Warn)
+        } else {
+            short_count += 1;
+            ("SHORT", BadgeStyle::Fail)
+        };
+
+        rows.push(TableRow::new(vec![
+            CellContent::Monospace(comp.part_id.as_str().to_string()),
+            CellContent::Text(comp.description.clone()),
+            CellContent::Monospace(bin_lot_cell),
+            CellContent::Monospace(format!("{} {}", comp.qty_required.normalize(), comp.unit)),
+            CellContent::Monospace(format!("{} {}", comp.qty_issued.normalize(), comp.unit)),
+            CellContent::Bold(format!("{} {}", remaining.normalize(), comp.unit)),
+            CellContent::Monospace(format!("{} {}", on_hand.normalize(), comp.unit)),
+            CellContent::Badge(st_text.to_string(), st_style),
+        ]));
+    }
+
+    if rows.is_empty() {
+        rows.push(TableRow::new(vec![
+            CellContent::Monospace("-".into()),
+            CellContent::Text("No BOM components assigned to this work order.".into()),
+            CellContent::Monospace(plant_id.as_str().to_string()),
+            CellContent::Monospace("0".into()),
+            CellContent::Monospace("0".into()),
+            CellContent::Monospace("0".into()),
+            CellContent::Monospace("0".into()),
+            CellContent::Badge("EMPTY".into(), BadgeStyle::Neutral),
+        ]));
+    }
+
+    let (readiness_badge, readiness_style) = if short_count > 0 {
+        ("SHORTAGE", BadgeStyle::Fail)
+    } else if !components.is_empty() && kitted_count == components.len() {
+        ("FULLY KITTED", BadgeStyle::Pass)
+    } else {
+        ("READY TO PICK", BadgeStyle::Teal)
+    };
+
+    let mut badges: Vec<(&str, BadgeStyle)> = vec![
+        (status_label.as_str(), BadgeStyle::Neutral),
+        (readiness_badge, readiness_style),
+    ];
+    if is_rush {
+        badges.push(("RUSH PRIORITY", BadgeStyle::Fail));
+    }
+
+    let subtitle = format!(
+        "Parent {} Rev {} ({}) · Plant {} · Due {}",
+        part_id.as_str(),
+        revision.as_str(),
+        parent_name,
+        plant_id.as_str(),
+        due_date
+    );
+    let barcode_opt = branding.show_barcode.then_some(wo_trimmed);
+
+    let mut pdf = PdfDocument::new(page_size, meta);
+    pdf.draw_header_banner(
+        "PICK LIST / KITTING SHEET (CO27)",
+        wo_trimmed,
+        &subtitle,
+        &badges,
+        None,
+        barcode_opt,
+    )
+    .map_err(|e| ApiV2Err::validation(format!("pick list PDF header failed: {e}")))?;
+
+    let mut kv_items = vec![
+        ("Work Order", wo_trimmed.to_string()),
+        (
+            "Parent Assembly",
+            format!("{} Rev {}", part_id.as_str(), revision.as_str()),
+        ),
+        (
+            "Order Quantity",
+            format!("{} {}", qty_ordered.normalize(), parent_unit),
+        ),
+        ("Plant / Warehouse", plant_id.as_str().to_string()),
+        ("Start / Due Date", format!("{start_date} -> {due_date}")),
+        (
+            "Priority",
+            if is_rush {
+                "RUSH".to_string()
+            } else {
+                priority_label.to_ascii_uppercase()
+            },
+        ),
+    ];
+    if let Some(ref so) = sales_order_id {
+        kv_items.push(("Sales Order", so.clone()));
+    }
+    if let Some(ref wbs) = wbs_id {
+        kv_items.push(("Project / WBS", wbs.as_str().to_string()));
+    }
+    pdf.draw_kv_strip(&kv_items);
+
+    pdf.draw_section_heading(&format!(
+        "Material Pick Schedule ({} component line{})",
+        components.len(),
+        if components.len() == 1 { "" } else { "s" }
+    ));
+    let columns = vec![
+        TableColumn::new("Part / SKU", 84.0, Align::Left),
+        TableColumn::new("Description", 118.0, Align::Left),
+        TableColumn::new("Bin / Lot", 84.0, Align::Left),
+        TableColumn::new("Req", 44.0, Align::Right),
+        TableColumn::new("Issued", 44.0, Align::Right),
+        TableColumn::new("To Pick", 46.0, Align::Right),
+        TableColumn::new("On Hand", 50.0, Align::Right),
+        TableColumn::new("Status", 50.0, Align::Center),
+    ];
+    pdf.draw_table(&columns, &rows);
+
+    pdf.draw_totals_box(&[
+        ("Total Component Lines", components.len().to_string(), false),
+        ("Fully Kitted Lines", kitted_count.to_string(), false),
+        ("Lines Ready to Pick", ready_count.to_string(), false),
+        ("Lines Short / Backordered", short_count.to_string(), true),
+    ]);
+
+    let mut callout_notes = Vec::new();
+    if is_rush {
+        callout_notes.push(
+            "RUSH ORDER: Prioritize picking and staging directly to the assigned production cell."
+                .to_string(),
+        );
+    }
+    if short_count > 0 {
+        callout_notes.push(format!(
+            "Material alert: {short_count} component line(s) are short at plant {}. Verify open POs or alternate bins before releasing kit.",
+            plant_id.as_str()
+        ));
+    }
+    for n in extra_notes {
+        let t = n.trim();
+        if !t.is_empty() {
+            callout_notes.push(t.to_string());
+        }
+    }
+    if !callout_notes.is_empty() {
+        pdf.draw_callout_box("Kitting & Warehouse Instructions", &callout_notes);
+    }
+
+    pdf.draw_signature_block(&[
+        ("Picked By (Warehouse)", None),
+        ("Verified By (Production)", None),
+        ("Kit Cart / Bin & Date", None),
+    ]);
+
+    pdf.finish()
+        .map_err(|e| ApiV2Err::validation(format!("pick list PDF finalize failed: {e}")))
+}
+
+/// `GET /api/v2/tenants/{tenant}/ops/work-orders/{id}/pick-list.pdf`
+///
+/// Streams a pure-Rust printable Pick List / Kitting Sheet PDF (`CO27`) hydrated from
+/// `WorkOrderRecord`, BOM components, and live `StockLedger` bins/lots/on-hand quantities.
+pub async fn get_work_order_pick_list_pdf(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, wo_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HydratedPdfQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let bytes = render_hydrated_work_order_pick_list_pdf(
+        &db,
+        &principal.actor,
+        &company,
+        &wo_id,
+        false,
+        &[],
+    )?;
+    pdf_response(bytes, &format!("pick-list-{wo_id}"))
+}
+
+/// `POST /api/v2/tenants/{tenant}/docs/pick-list`
+///
+/// Streams a pure-Rust printable Pick List / Kitting Sheet PDF (`CO27`) for `work_order_id`.
+pub async fn post_docs_pick_list(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: PickListPdfRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let bytes = render_hydrated_work_order_pick_list_pdf(
+        &db,
+        &principal.actor,
+        &company,
+        &req.work_order_id,
+        req.page_size_a4,
+        &req.notes,
+    )?;
+    pdf_response(bytes, &format!("pick-list-{}", req.work_order_id.trim()))
+}
+
+// ============================================================================
+// Printable Paper-Statement Bank Reconciliation PDF (`POST /docs/bank-reconciliation`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct BankReconciliationPdfRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    pub account_code: String,
+    #[serde(default, alias = "cutoff_date", alias = "statement_period_end")]
+    pub statement_date: Option<NaiveDate>,
+    #[serde(
+        default,
+        alias = "ending_balance",
+        alias = "statement_closing",
+        deserialize_with = "deserialize_opt_decimal_flex"
+    )]
+    pub statement_ending_balance: Option<Decimal>,
+    #[serde(
+        default,
+        alias = "opening_balance",
+        alias = "statement_opening",
+        deserialize_with = "deserialize_opt_decimal_flex"
+    )]
+    pub statement_beginning_balance: Option<Decimal>,
+    #[serde(default)]
+    pub statement_period_start: Option<NaiveDate>,
+    #[serde(default)]
+    pub reconciliation_id: Option<String>,
+    #[serde(default)]
+    pub page_size_a4: bool,
+}
+
+/// `POST /api/v2/tenants/{tenant}/docs/bank-reconciliation`
+///
+/// Hydrates cleared deposits/payments and uncleared outstanding items from `books_paper_reconciliation`
+/// (or imported bank statement reconciliation when no paper ending balance is supplied) and streams
+/// a printable pure-Rust CPA Bank Reconciliation PDF (`%PDF-1.7`) matching `09_bank_reconciliation.pdf`.
+pub async fn post_docs_bank_reconciliation(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: BankReconciliationPdfRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let acct_code = req.account_code.trim().to_string();
+    if acct_code.is_empty() {
+        return Err(ApiV2Err::validation("account_code must not be empty"));
+    }
+
+    let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+
+    // Check saved `books_paper_reconciliation` history for matching `reconciliation_id` or date
+    // (respecting any reopened reconciliations via `paper_reconcile_history`).
+    let mut matched_recon_id: Option<String> = None;
+    let mut matched_date: Option<NaiveDate> = None;
+    let mut matched_opening: Option<Decimal> = None;
+    let mut matched_ending: Option<Decimal> = None;
+    if let Ok(history) = paper_reconcile_history(
+        &ws,
+        PaperReconcileHistoryRequest {
+            account_code: Some(acct_code.clone()),
+        },
+    ) {
+        let req_rid = req
+            .reconciliation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let found = match (req_rid, req.statement_date) {
+            (Some(rid), _) => history.iter().find(|h| h.reconciliation_id == rid),
+            (None, Some(dt)) => history
+                .iter()
+                .find(|h| h.status == "completed" && h.statement_date == dt),
+            (None, None) => history.iter().find(|h| h.status == "completed"),
+        };
+        if let Some(h) = found {
+            matched_recon_id = Some(h.reconciliation_id.clone());
+            matched_date = Some(h.statement_date);
+            matched_opening = Some(h.opening_cleared_balance);
+            matched_ending = Some(h.ending_balance);
+        }
+    }
+
+    let statement_date = req
+        .statement_date
+        .or(matched_date)
+        .unwrap_or_else(|| Utc::now().date_naive());
+
+    let check_no_by_je: BTreeMap<String, String> = list_checks(&ws)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|chk| (chk.journal_entry_id, chk.check_number))
+        .collect();
+
+    let mut branding = company_branding_from_master(&db, &company)?;
+    if branding.legal_name.trim().is_empty() {
+        branding = company_branding_from_workspace(&ws);
+    }
+    if branding.legal_name.trim().is_empty() {
+        branding.legal_name = company.as_str().to_string();
+    }
+
+    let prepared_by = {
+        let name = principal.display_name.trim();
+        if !name.is_empty() {
+            Some(name.to_string())
+        } else {
+            Some(branding.legal_name.clone())
+        }
+    };
+
+    let explicit_ending = req.statement_ending_balance.or(matched_ending);
+    let explicit_opening = req.statement_beginning_balance.or(matched_opening);
+
+    // Prefer Paper-Statement Reconciliation whenever an ending balance, reconciliation_id, or saved
+    // paper reconciliation exists (or no imported bank statement exists for this account).
+    let imported_lines = list_statement_lines(&ws, &acct_code).unwrap_or_default();
+    let has_imported_matched = imported_lines
+        .iter()
+        .any(|l| !l.removed && !l.pending && l.date <= statement_date && l.matched_journal_id.is_some());
+    let use_imported_statement = explicit_ending.is_none()
+        && req.reconciliation_id.is_none()
+        && matched_recon_id.is_none()
+        && has_imported_matched;
+
+    let doc = if use_imported_statement {
+        let accts = list_accounts(&ws, statement_date).map_err(map_erp_err_v2)?;
+        let acct = accts
+            .iter()
+            .find(|a| a.code.as_str() == acct_code)
+            .ok_or_else(|| {
+                ApiV2Err::not_found(format!("account '{acct_code}' not found"))
+            })?;
+        let is_liability = acct.account_type == AccountType::Liability;
+        let rec = reconciliation_status(
+            &ws,
+            ReconcileStatusRequest {
+                account_code: acct_code.clone(),
+                cutoff_date: statement_date,
+                statement_opening: explicit_opening,
+                statement_closing: None,
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+        let mut cleared_deposits = Vec::new();
+        let mut cleared_payments = Vec::new();
+        let mut earliest_date: Option<NaiveDate> = None;
+
+        for line in &imported_lines {
+            if line.removed
+                || line.pending
+                || line.date > statement_date
+                || line.matched_journal_id.is_none()
+            {
+                continue;
+            }
+            earliest_date = Some(earliest_date.map_or(line.date, |d| d.min(line.date)));
+            let je_id = line.matched_journal_id.as_deref().unwrap_or("");
+            let signed_amt = if is_liability {
+                -line.amount
+            } else {
+                line.amount
+            };
+            let item = ReconLineItem {
+                date: line.date,
+                reference: je_id.to_string(),
+                payee_or_description: line.description.clone(),
+                amount: signed_amt,
+                check_number: check_no_by_je.get(je_id).cloned(),
+            };
+            if signed_amt >= Decimal::ZERO {
+                cleared_deposits.push(item);
+            } else {
+                cleared_payments.push(item);
+            }
+        }
+
+        let uncleared_items: Vec<ReconLineItem> = rec
+            .outstanding_book_items
+            .iter()
+            .map(|o| {
+                earliest_date = Some(earliest_date.map_or(o.posting_date, |d| d.min(o.posting_date)));
+                ReconLineItem {
+                    date: o.posting_date,
+                    reference: o.journal_entry_id.clone(),
+                    payee_or_description: if o.memo.trim().is_empty() {
+                        o.reference.clone()
+                    } else {
+                        o.memo.clone()
+                    },
+                    amount: o.signed_impact,
+                    check_number: check_no_by_je.get(&o.journal_entry_id).cloned(),
+                }
+            })
+            .collect();
+
+        let month_start = NaiveDate::from_ymd_opt(statement_date.year(), statement_date.month(), 1)
+            .unwrap_or(statement_date);
+        let period_start = req
+            .statement_period_start
+            .or(earliest_date)
+            .unwrap_or(month_start)
+            .min(statement_date);
+
+        let mut notes = Vec::new();
+        notes.extend(rec.modified_cleared_warnings.iter().cloned());
+
+        BankReconPdfDoc {
+            report_id: req
+                .reconciliation_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("RECON-{acct_code}-{statement_date}")),
+            branding,
+            account_code: acct.code.as_str().to_string(),
+            account_name: acct.name.clone(),
+            statement_period_start: period_start,
+            statement_period_end: statement_date,
+            currency: ws.currency(),
+            statement_beginning_balance: rec.statement_opening,
+            statement_ending_balance: rec.statement_closing,
+            cleared_deposits,
+            cleared_payments,
+            uncleared_items,
+            register_balance: rec.books_balance,
+            prepared_by,
+            reviewed_by: None,
+            reconciled_date: rec.is_reconciled.then_some(statement_date),
+            notes,
+            page_size_a4: req.page_size_a4,
+        }
+    } else {
+        let report = paper_reconcile_status(
+            &ws,
+            PaperReconcileStatusRequest {
+                account_code: acct_code.clone(),
+                statement_date,
+                ending_balance: explicit_ending.unwrap_or(Decimal::ZERO),
+                opening_balance: explicit_opening,
+            },
+        )
+        .map_err(map_erp_err_v2)?;
+
+        let mut cleared_deposits = Vec::new();
+        let mut cleared_payments = Vec::new();
+        let mut uncleared_items = Vec::new();
+        let mut earliest_date: Option<NaiveDate> = None;
+
+        for entry in &report.all_entries {
+            earliest_date = Some(earliest_date.map_or(entry.date, |d| d.min(entry.date)));
+            let desc = entry
+                .display_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let raw = entry.description.trim();
+                    (!raw.is_empty()).then_some(raw)
+                })
+                .unwrap_or(entry.journal_entry_id.as_str())
+                .to_string();
+            let item = ReconLineItem {
+                date: entry.date,
+                reference: if entry.reference.trim().is_empty() {
+                    entry.journal_entry_id.clone()
+                } else {
+                    entry.reference.clone()
+                },
+                payee_or_description: desc,
+                amount: entry.amount,
+                check_number: check_no_by_je.get(&entry.journal_entry_id).cloned(),
+            };
+            if entry.cleared {
+                if entry.amount >= Decimal::ZERO {
+                    cleared_deposits.push(item);
+                } else {
+                    cleared_payments.push(item);
+                }
+            } else {
+                uncleared_items.push(item);
+            }
+        }
+
+        let month_start = NaiveDate::from_ymd_opt(statement_date.year(), statement_date.month(), 1)
+            .unwrap_or(statement_date);
+        let period_start = req
+            .statement_period_start
+            .or(earliest_date)
+            .unwrap_or(month_start)
+            .min(statement_date);
+
+        let report_id = req
+            .reconciliation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(report.reconciliation_id.clone())
+            .or(matched_recon_id)
+            .unwrap_or_else(|| format!("RECON-{}-{statement_date}", report.account_code.as_str()));
+
+        let mut notes = Vec::new();
+        if report.is_completed {
+            notes.push(
+                "Paper-statement reconciliation completed and locked in Books ledger.".to_string(),
+            );
+        } else if report.is_balanced {
+            notes.push(
+                "Paper-statement reconciliation is balanced ($0.00 difference) and ready to finalize."
+                    .to_string(),
+            );
+        } else {
+            notes.push(format!(
+                "In-progress paper-statement reconciliation (current difference: {} {}).",
+                report.difference,
+                ws.currency()
+            ));
+        }
+
+        BankReconPdfDoc {
+            report_id,
+            branding,
+            account_code: report.account_code.as_str().to_string(),
+            account_name: report.account_name,
+            statement_period_start: period_start,
+            statement_period_end: statement_date,
+            currency: ws.currency(),
+            statement_beginning_balance: report.opening_cleared_balance,
+            statement_ending_balance: report.ending_balance,
+            cleared_deposits,
+            cleared_payments,
+            uncleared_items,
+            register_balance: report.books_balance,
+            prepared_by,
+            reviewed_by: None,
+            reconciled_date: (report.is_completed || report.is_balanced).then_some(statement_date),
+            notes,
+            page_size_a4: req.page_size_a4,
+        }
+    };
+
+    let bytes = render_bank_recon_pdf(&doc).map_err(|e| {
+        ApiV2Err::validation(format!("bank reconciliation PDF rendering failed: {e}"))
+    })?;
+    pdf_response(
+        bytes,
+        &format!("bank-reconciliation-{}-{}", doc.account_code, statement_date),
+    )
+}
+
+/// Extension router hook populated for hydrated PDF, Pick List (`CO27`), Bank Reconciliation & Purchase Order routes.
 pub fn extra_router() -> axum::Router<Arc<V2State>> {
     axum::Router::new()
         .route("/tenants/{tenant}/docs/purchase-order", post(post_docs_purchase_order))
+        .route("/tenants/{tenant}/docs/pick-list", post(post_docs_pick_list))
+        .route(
+            "/tenants/{tenant}/docs/bank-reconciliation",
+            post(post_docs_bank_reconciliation),
+        )
         .route("/tenants/{tenant}/books/checks/{id}/pdf", get(get_books_check_pdf))
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/pick-list.pdf",
+            get(get_work_order_pick_list_pdf),
+        )
         .route(
             "/tenants/{tenant}/ops/work-orders/{id}/fai.pdf",
             get(get_work_order_fai_pdf),
@@ -3149,6 +4458,11 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
             "/tenants/{tenant}/ops/work-orders/{id}/cert-packet.pdf",
             get(get_work_order_cert_packet_pdf),
         )
+}
+
+/// Alias matching sibling v2 route modules.
+pub fn router() -> axum::Router<Arc<V2State>> {
+    extra_router()
 }
 
 #[cfg(test)]
@@ -3243,5 +4557,413 @@ mod tests {
         assert!(enforce_pdm_release_gate(&[&released_dwg], false, false).is_ok());
         assert!(enforce_pdm_release_gate(&[&plain_mtr], false, false).is_ok());
         assert!(enforce_pdm_release_gate(&[&draft_dwg, &obsolete_dwg], true, true).is_ok());
+    }
+
+    #[test]
+    fn balloon_dimension_parser_extracts_nominal_tolerances_and_units() {
+        let (nom, tp, tm, unit) = parse_balloon_dimension_spec("Ø25.00 ±0.05 mm Bore");
+        assert_eq!(nom, Decimal::from_str("25.00").unwrap());
+        assert_eq!(tp, Decimal::from_str("0.05").unwrap());
+        assert_eq!(tm, Decimal::from_str("0.05").unwrap());
+        assert_eq!(unit, "mm");
+
+        let (nom, tp, tm, unit) = parse_balloon_dimension_spec("12.50 +0.02/-0.01 mm Slot Width");
+        assert_eq!(nom, Decimal::from_str("12.50").unwrap());
+        assert_eq!(tp, Decimal::from_str("0.02").unwrap());
+        assert_eq!(tm, Decimal::from_str("0.01").unwrap());
+        assert_eq!(unit, "mm");
+
+        let (nom, tp, tm, unit) = parse_balloon_dimension_spec("1.250 +/- 0.005 in Flange OD");
+        assert_eq!(nom, Decimal::from_str("1.250").unwrap());
+        assert_eq!(tp, Decimal::from_str("0.005").unwrap());
+        assert_eq!(tm, Decimal::from_str("0.005").unwrap());
+        assert_eq!(unit, "in");
+
+        let (nom, tp, tm, unit) = parse_balloon_dimension_spec("45.00 mm Overall Length");
+        assert_eq!(nom, Decimal::from_str("45.00").unwrap());
+        assert_eq!(tp, Decimal::ZERO);
+        assert_eq!(tm, Decimal::ZERO);
+        assert_eq!(unit, "mm");
+    }
+
+    async fn call_raw(
+        app: &axum::Router,
+        method: axum::http::Method,
+        uri: &str,
+        auth: &str,
+        body: Option<&Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, auth);
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(v).expect("serialize JSON"))
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).expect("request"))
+            .await
+            .expect("oneshot");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body")
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    #[tokio::test]
+    async fn pick_list_pdf_bank_recon_pdf_and_drawing_balloons_in_as9102_form3() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, _, body) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_auth,
+            Some(&json!({
+                "slug": "docs-r3-test",
+                "legal_name": "Docs R3 Precision Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+
+        let db = state.open_tenant_for_master("docs-r3-test").expect("open db");
+
+        // 1. Seed a WorkOrderRecord with components and test GET /ops/work-orders/{id}/pick-list.pdf + POST /docs/pick-list
+        let parent_item: ItemRecord = serde_json::from_value(json!({
+            "id": "ASSY-PUMP-01",
+            "company": "US01",
+            "sku": "ASSY-PUMP-01",
+            "name": "Hydraulic Pump Assembly",
+            "kind": bomcad_master::ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "350.00",
+            "default_sell_price": "650.00"
+        }))
+        .expect("parent item");
+        let wo: WorkOrderRecord = serde_json::from_value(json!({
+            "id": "WO-PICK-100",
+            "company": "US01",
+            "plant_id": "US-01",
+            "item_id": "ASSY-PUMP-01",
+            "revision": "B",
+            "qty_ordered": "4",
+            "start_date": "2026-12-10",
+            "due_date": "2026-12-20",
+            "status": MasterWorkOrderStatus::Released,
+            "priority": "rush",
+            "is_rush": true,
+            "components": [
+                {
+                    "part_id": "COMP-SEAL-01",
+                    "description": "Viton Shaft Seal",
+                    "qty_required": "8",
+                    "qty_issued": "2",
+                    "unit": Unit::Ea
+                },
+                {
+                    "part_id": "COMP-BOLT-M8",
+                    "description": "M8x25 Socket Head Cap Screw",
+                    "qty_required": "16",
+                    "qty_issued": "16",
+                    "unit": Unit::Ea
+                }
+            ]
+        }))
+        .expect("work order");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &parent_item)?;
+            MasterStore::create(tx, &wo)?;
+            Ok(())
+        })
+        .expect("seed wo");
+
+        let (st_get_pl, hdr_get_pl, bytes_get_pl) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/docs-r3-test/ops/work-orders/WO-PICK-100/pick-list.pdf",
+            &owner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_get_pl,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes_get_pl)
+        );
+        assert_eq!(
+            hdr_get_pl
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert!(bytes_get_pl.starts_with(b"%PDF-1.7"));
+
+        let (st_post_pl, _, bytes_post_pl) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/docs-r3-test/docs/pick-list",
+            &owner_auth,
+            Some(&json!({
+                "work_order_id": "WO-PICK-100",
+                "notes": ["Stage at Bay 3 assembly bench"]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_post_pl,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes_post_pl)
+        );
+        assert!(bytes_post_pl.starts_with(b"%PDF-1.7"));
+
+        // 2. Test Printable Paper-Statement Bank Reconciliation PDF (`POST /docs/bank-reconciliation`)
+        let (st_chk, _, chk_body) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/docs-r3-test/books/op/books.checks.write",
+            &owner_auth,
+            Some(&json!({
+                "bank_account_code": "1100",
+                "date": "2026-12-12",
+                "payee_name": "Midwest Tool Supply",
+                "memo": "End mills for WO-PICK-100",
+                "lines": [{ "account_code": "6410", "amount": "245.50", "memo": "Carbide tooling" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_chk, StatusCode::OK, "{}", String::from_utf8_lossy(&chk_body));
+        let chk_json: Value = serde_json::from_slice(&chk_body).expect("check json");
+        let je_id = chk_json["data"]["journal_entry_id"]
+            .as_str()
+            .or_else(|| chk_json["data"]["check"]["journal_entry_id"].as_str())
+            .expect("journal_entry_id");
+
+        let (st_tog, _, tog_body) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/docs-r3-test/books/op/books.reconcile.paper_toggle",
+            &owner_auth,
+            Some(&json!({
+                "account_code": "1100",
+                "statement_date": "2026-12-31",
+                "journal_entry_id": je_id,
+                "cleared": true
+            })),
+        )
+        .await;
+        assert_eq!(st_tog, StatusCode::OK, "{}", String::from_utf8_lossy(&tog_body));
+
+        let (st_comp, _, comp_body) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/docs-r3-test/books/op/books.reconcile.paper_complete",
+            &owner_auth,
+            Some(&json!({
+                "account_code": "1100",
+                "statement_date": "2026-12-31",
+                "ending_balance": "-245.50"
+            })),
+        )
+        .await;
+        assert_eq!(st_comp, StatusCode::OK, "{}", String::from_utf8_lossy(&comp_body));
+        let comp_json: Value = serde_json::from_slice(&comp_body).expect("complete json");
+        let recon_id = comp_json["data"]["reconciliation_id"]
+            .as_str()
+            .expect("reconciliation_id");
+
+        let (st_recon_pdf, hdr_recon, bytes_recon) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/docs-r3-test/docs/bank-reconciliation",
+            &owner_auth,
+            Some(&json!({
+                "account_code": "1100",
+                "statement_date": "2026-12-31",
+                "statement_ending_balance": "-245.50",
+                "reconciliation_id": recon_id
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_recon_pdf,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes_recon)
+        );
+        assert_eq!(
+            hdr_recon
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert!(bytes_recon.starts_with(b"%PDF-1.7"));
+
+        // 3. Persist 2D drawing balloons on a file linked to ASSY-PUMP-01 and verify AS9102 Form 3 includes them!
+        let mut dwg_file = sample_file(
+            "ASSY-PUMP-01-RevB.pdf",
+            "application/pdf",
+            Some("drawing"),
+            Some("DWG-PUMP-01"),
+            Some("B"),
+            "released",
+        );
+        dwg_file.file_id = "FILE-DWG-PUMP-1".to_string();
+        dwg_file.company = CompanyCode::new("US01");
+        dwg_file.linked_entity_id = Some("ASSY-PUMP-01".to_string());
+        db.insert_tenant_file(&dwg_file).expect("insert drawing file");
+
+        db.upsert_drawing_balloon(&DrawingBalloonRow {
+            id: "BLN-1".to_string(),
+            file_id: "FILE-DWG-PUMP-1".to_string(),
+            company: CompanyCode::new("US01"),
+            plan_id: None,
+            characteristic_id: None,
+            balloon_no: 1,
+            page: 1,
+            x_pct: 32.0,
+            y_pct: 48.0,
+            label: "Ø25.00 ±0.05 mm Main Shaft Bore".to_string(),
+            created_at: "2026-12-12T00:00:00Z".to_string(),
+        })
+        .expect("upsert balloon 1");
+        db.upsert_drawing_balloon(&DrawingBalloonRow {
+            id: "BLN-2".to_string(),
+            file_id: "FILE-DWG-PUMP-1".to_string(),
+            company: CompanyCode::new("US01"),
+            plan_id: None,
+            characteristic_id: None,
+            balloon_no: 2,
+            page: 1,
+            x_pct: 64.0,
+            y_pct: 22.0,
+            label: "12.50 +0.02/-0.01 mm Keyway Width".to_string(),
+            created_at: "2026-12-12T00:01:00Z".to_string(),
+        })
+        .expect("upsert balloon 2");
+
+        let mut fai_doc = As9102FaiDoc {
+            branding: CompanyBranding::minimal("Docs R3 Precision Mfg"),
+            customer: PartyAddress {
+                name: "Aerospace Customer".to_string(),
+                attention: None,
+                street: String::new(),
+                city: "Seattle".to_string(),
+                state: "WA".to_string(),
+                postal_code: "98101".to_string(),
+                country_iso2: "US".to_string(),
+                tax_id: None,
+                email: None,
+                phone: None,
+            },
+            inspection_date: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+            inspector_name: "qa-kelly".to_string(),
+            form1: As9102Form1 {
+                fai_report_number: "FAI-WO-PICK-100".to_string(),
+                part_number: "ASSY-PUMP-01".to_string(),
+                part_name: "Hydraulic Pump Assembly".to_string(),
+                serial_number: Some("SN-001".to_string()),
+                part_revision_level: "B".to_string(),
+                drawing_number: "DWG-PUMP-01".to_string(),
+                drawing_revision_level: "B".to_string(),
+                additional_changes: None,
+                manufacturing_process_ref: "WO-PICK-100".to_string(),
+                supplier_code: Some("US-01".to_string()),
+                purchase_order_number: None,
+                detail_or_assembly: "Assembly".to_string(),
+                full_or_partial_fai: "Full FAI".to_string(),
+                reason_for_fai: None,
+                sub_assemblies: Vec::new(),
+                prepared_by: "qa-kelly".to_string(),
+                prepared_date: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+                reviewed_by: None,
+                reviewed_date: None,
+                customer_approval: None,
+                customer_approval_date: None,
+            },
+            form2: As9102Form2::default(),
+            form3_characteristics: vec![As9102Characteristic {
+                char_no: "3".to_string(),
+                reference_location: "A1".to_string(),
+                characteristic_designator: None,
+                requirement_description: "Overall Length".to_string(),
+                nominal: Decimal::from_str("100.00").unwrap(),
+                tolerance_plus: Decimal::from_str("0.10").unwrap(),
+                tolerance_minus: Decimal::from_str("0.10").unwrap(),
+                unit: "mm".to_string(),
+                measured: Decimal::from_str("100.02").unwrap(),
+                gauge_id: "CAL-001".to_string(),
+                gauge_description: Some("Mitutoyo Caliper".to_string()),
+                calibration_expiry: NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
+                non_conformance_number: None,
+                notes: None,
+            }],
+            page_size_a4: false,
+        };
+        enrich_fai_doc_with_drawing_balloons(&db, &CompanyCode::new("US01"), &mut fai_doc);
+        assert_eq!(fai_doc.form3_characteristics.len(), 3);
+        let b1 = fai_doc
+            .form3_characteristics
+            .iter()
+            .find(|c| c.char_no == "#1")
+            .expect("balloon #1 present in AS9102 Form 3");
+        assert_eq!(b1.nominal, Decimal::from_str("25.00").unwrap());
+        assert_eq!(b1.tolerance_plus, Decimal::from_str("0.05").unwrap());
+        assert_eq!(b1.tolerance_minus, Decimal::from_str("0.05").unwrap());
+        assert_eq!(b1.unit, "mm");
+        assert!(b1.requirement_description.contains("Main Shaft Bore"));
+
+        let b2 = fai_doc
+            .form3_characteristics
+            .iter()
+            .find(|c| c.char_no == "#2")
+            .expect("balloon #2 present in AS9102 Form 3");
+        assert_eq!(b2.nominal, Decimal::from_str("12.50").unwrap());
+        assert_eq!(b2.tolerance_plus, Decimal::from_str("0.02").unwrap());
+        assert_eq!(b2.tolerance_minus, Decimal::from_str("0.01").unwrap());
+
+        let (st_fai, hdr_fai, bytes_fai) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/docs-r3-test/docs/fai",
+            &owner_auth,
+            Some(&serde_json::to_value(&fai_doc).expect("serialize fai_doc")),
+        )
+        .await;
+        assert_eq!(
+            st_fai,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes_fai)
+        );
+        assert_eq!(
+            hdr_fai
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pdf")
+        );
+        assert!(bytes_fai.starts_with(b"%PDF-1.7"));
     }
 }

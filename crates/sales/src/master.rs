@@ -13,14 +13,64 @@ use bomcad_erp_core::{
 };
 
 /// Commercial segmentation tier driving automatic price list discounts.
+///
+/// Canonical vocabulary: `Standard`, `Silver` (alias `Preferred`), `Gold`,
+/// `Platinum` (alias `VIP`), `Distributor`, `Oem`, `Intercompany`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomerTier {
+    #[serde(alias = "Standard")]
     Standard,
+    #[serde(alias = "Silver")]
+    Silver,
+    #[serde(alias = "Preferred")]
     Preferred,
+    #[serde(alias = "Gold")]
+    Gold,
+    #[serde(alias = "Platinum", alias = "vip", alias = "VIP")]
+    Platinum,
+    #[serde(alias = "OEM", alias = "Oem")]
     Oem,
+    #[serde(alias = "Distributor")]
     Distributor,
+    #[serde(alias = "Intercompany")]
     Intercompany,
+}
+
+impl CustomerTier {
+    /// Parses a free-text customer tier string into a canonical [`CustomerTier`],
+    /// mapping `Preferred` -> `Silver` and `VIP` -> `Platinum`.
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "silver" | "preferred" | "silver / preferred" | "silver_preferred" => Self::Silver,
+            "gold" => Self::Gold,
+            "platinum" | "vip" | "platinum / vip" | "platinum_vip" => Self::Platinum,
+            "oem" => Self::Oem,
+            "distributor" | "dist" => Self::Distributor,
+            "intercompany" | "ic" => Self::Intercompany,
+            _ => Self::Standard,
+        }
+    }
+
+    /// Normalizes legacy alias variants (`Preferred` -> `Silver`) for tier equality checks.
+    pub const fn canonical(self) -> Self {
+        match self {
+            Self::Preferred => Self::Silver,
+            other => other,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self.canonical() {
+            Self::Standard => "standard",
+            Self::Silver | Self::Preferred => "silver",
+            Self::Gold => "gold",
+            Self::Platinum => "platinum",
+            Self::Oem => "oem",
+            Self::Distributor => "distributor",
+            Self::Intercompany => "intercompany",
+        }
+    }
 }
 
 /// Commercial and tax master record for a customer.
@@ -170,7 +220,7 @@ pub struct DiscountRule {
 impl DiscountRule {
     pub fn applies(&self, tier: CustomerTier, part_id: &PartId, qty: Decimal, as_of: NaiveDate) -> bool {
         if let Some(t) = self.customer_tier
-            && t != tier
+            && t.canonical() != tier.canonical()
         {
             return false;
         }

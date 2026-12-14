@@ -1949,6 +1949,8 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
             configured_sku: None,
             configured_file_id: None,
             is_configured_mto: false,
+            configured_bom_json: None,
+            configured_routing_json: None,
         }],
         delivery_block: None,
         billing_block: None,

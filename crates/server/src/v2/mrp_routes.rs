@@ -91,7 +91,7 @@ pub(crate) struct HydratedTenantMrp {
 
 fn is_non_stock_po_category(category: &str) -> bool {
     let c = category.trim().to_ascii_lowercase();
-    c == "non_stock" || c == "service"
+    matches!(c.as_str(), "non_stock" | "n" | "service" | "d")
 }
 
 fn list_all_master_stored<T: MasterEntity>(
@@ -154,14 +154,24 @@ fn map_master_mrp_type(mt: MasterMrpType, settings: &PlantMrpSettings) -> MrpTyp
     }
 }
 
-fn map_master_strategy(st: MasterPlanningStrategy) -> PlanningStrategy {
+fn map_master_strategy(
+    st: MasterPlanningStrategy,
+    settings: &PlantMrpSettings,
+) -> PlanningStrategy {
     match st {
         MasterPlanningStrategy::MakeToStock10 => PlanningStrategy::Mts10,
         MasterPlanningStrategy::MakeToOrder20 => PlanningStrategy::Mto20,
         MasterPlanningStrategy::PlanningWithFinalAssembly40 => {
+            let bwd = settings.bwd_consumption_days.map(i64::from).unwrap_or(10);
+            let fwd = settings.fwd_consumption_days.map(i64::from).unwrap_or(10);
+            let (backward_days, forward_days) = match settings.consumption_mode.as_deref().map(str::trim) {
+                Some("1") => (bwd, 0),
+                Some("3") => (0, fwd),
+                _ => (bwd, fwd),
+            };
             PlanningStrategy::PlanningWithFinalAssembly40 {
-                backward_days: 10,
-                forward_days: 10,
+                backward_days,
+                forward_days,
             }
         }
     }
@@ -222,29 +232,60 @@ fn build_mrp_part_v2(
     settings: &PlantMrpSettings,
     has_bom_in_plant: bool,
 ) -> MrpPartV2 {
+    let proc_type = settings
+        .procurement_type
+        .as_deref()
+        .or(item.procurement_type.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+
     let make_or_buy = match settings.special_procurement {
         SpecialProcurement::StoTransfer40 => match &settings.source_plant {
             Some(src) if src != plant => MakeOrBuyV2::Transfer {
                 source_plant: src.clone(),
-                transit_days: settings.lead_time_days,
+                transit_days: settings
+                    .planned_delivery_days
+                    .unwrap_or(settings.lead_time_days),
             },
             _ => MakeOrBuyV2::Buy,
         },
         SpecialProcurement::Subcontract30 => MakeOrBuyV2::Buy,
         SpecialProcurement::Phantom50 => MakeOrBuyV2::Make,
-        SpecialProcurement::None => match item.kind {
-            ItemKind::Manufactured | ItemKind::Phantom => MakeOrBuyV2::Make,
-            ItemKind::Purchased
-            | ItemKind::RawBarStock
-            | ItemKind::Service
-            | ItemKind::NonInventory => {
+        SpecialProcurement::None => match proc_type.as_deref() {
+            Some("E") => MakeOrBuyV2::Make,
+            Some("F") => MakeOrBuyV2::Buy,
+            Some("X") => {
                 if has_bom_in_plant {
                     MakeOrBuyV2::Make
                 } else {
                     MakeOrBuyV2::Buy
                 }
             }
+            _ => match item.kind {
+                ItemKind::Manufactured | ItemKind::Phantom => MakeOrBuyV2::Make,
+                ItemKind::Purchased
+                | ItemKind::RawBarStock
+                | ItemKind::Service
+                | ItemKind::NonInventory => {
+                    if has_bom_in_plant {
+                        MakeOrBuyV2::Make
+                    } else {
+                        MakeOrBuyV2::Buy
+                    }
+                }
+            },
         },
+    };
+
+    let effective_lead_time_days = match make_or_buy {
+        MakeOrBuyV2::Make => settings
+            .in_house_production_days
+            .unwrap_or(settings.lead_time_days),
+        MakeOrBuyV2::Buy => settings
+            .planned_delivery_days
+            .unwrap_or(settings.lead_time_days),
+        MakeOrBuyV2::Transfer { transit_days, .. } => transit_days,
     };
 
     let (lot_sizing_rule, lot_sizing_policy) = map_master_lot_sizing(settings);
@@ -252,7 +293,7 @@ fn build_mrp_part_v2(
         item.id.clone(),
         plant.clone(),
         make_or_buy,
-        settings.lead_time_days,
+        effective_lead_time_days,
         item.standard_unit_cost_6dp,
     );
     part.safety_stock = settings.safety_stock.max(Decimal::ZERO);
@@ -262,7 +303,7 @@ fn build_mrp_part_v2(
     part.mrp_type = map_master_mrp_type(settings.mrp_type, settings);
     part.mrp_controller = (!settings.mrp_controller.trim().is_empty())
         .then(|| settings.mrp_controller.trim().to_string());
-    part.planning_strategy = map_master_strategy(settings.planning_strategy);
+    part.planning_strategy = map_master_strategy(settings.planning_strategy, settings);
     part.min_lot_size = settings.min_lot_size.filter(|v| *v > Decimal::ZERO);
     part.max_lot_size = settings.max_lot_size.filter(|v| *v > Decimal::ZERO);
     part.safety_time_days = i64::from(settings.safety_time_days);
@@ -1328,6 +1369,8 @@ pub(crate) fn hydrate_live_tenant_mrp(
             PurchaseRequisitionStatus::Open | PurchaseRequisitionStatus::Approved
         ) || pr.converted_po_id.is_some()
             || pr.qty <= Decimal::ZERO
+            || is_non_stock_po_category(&pr.item_category)
+            || pr.item_id.as_str().trim().is_empty()
         {
             continue;
         }
@@ -4269,6 +4312,8 @@ fn convert_single_planned_order(
                     expense_account: None,
                     cost_center: None,
                     work_order_id: None,
+                    estimated_unit_cost: None,
+                    currency: None,
                 };
                 db.with_writer_tx(|tx| {
                     MasterStore::create(tx, &pr_rec)?;
@@ -4294,6 +4339,12 @@ fn convert_single_planned_order(
             }
             "po" | "purchase_order" => {
                 enforce_tenant_write(principal, company, Some(&plant_id), Permission::ApprovePo)?;
+                crate::v2::ops_routes::check_item_mmsta_block_db(
+                    db,
+                    part_id.as_str(),
+                    plant_id.as_str(),
+                    "PO",
+                )?;
                 let vendor = preferred_vendor.unwrap_or_else(|| VendorId::new("V-DEFAULT"));
                 let seq = db.next_sequence("PO").map_err(map_erp_err_v2)?;
                 let po_id = format!("PO-{seq:06}");
@@ -4470,6 +4521,12 @@ fn convert_single_planned_order(
                     company,
                     Some(&plant_id),
                     Permission::ReleaseProduction,
+                )?;
+                crate::v2::ops_routes::check_item_mmsta_block_db(
+                    db,
+                    part_id.as_str(),
+                    plant_id.as_str(),
+                    "WO",
                 )?;
                 let seq = db.next_sequence("WO").map_err(map_erp_err_v2)?;
                 let wo_id = format!("WO-{seq:06}");
@@ -5660,6 +5717,8 @@ mod tests {
                         configured_sku: None,
                         configured_file_id: None,
                         is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
                     }],
                     delivery_block: None,
                     billing_block: None,
@@ -5834,5 +5893,192 @@ mod tests {
         .await;
         assert_eq!(st_trl, StatusCode::OK, "{trl_res}");
         assert_eq!(trl_res["data"]["triage"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn build_mrp_part_v2_honors_beskz_and_distinct_dzeit_plifz_lead_times() {
+        let base_item = ItemRecord {
+            id: PartId::new("P-BESKZ"),
+            company: CompanyCode::new("PV01"),
+            sku: "P-BESKZ".into(),
+            name: "Valve Spool".into(),
+            description: String::new(),
+            kind: ItemKind::Purchased,
+            base_unit: Unit::Ea,
+            uom_conversions: vec![],
+            standard_unit_cost_6dp: Decimal::from(40),
+            default_sell_price: Decimal::from(90),
+            revenue_account: None,
+            cogs_account: None,
+            inventory_account: None,
+            service_tax_category: None,
+            cad_part_id: None,
+            cad_file: None,
+            cad_digest: None,
+            min_remaining_shelf_life_days: None,
+            total_shelf_life_days: None,
+            valuation_method: None,
+            plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
+        };
+        let plant = PlantId::new("US-01");
+
+        // BESKZ = "E" forces Make even on a Purchased item with no BOM and uses DZEIT.
+        let s_e = PlantMrpSettings {
+            procurement_type: Some("E".into()),
+            lead_time_days: 10,
+            in_house_production_days: Some(4),
+            planned_delivery_days: Some(21),
+            ..Default::default()
+        };
+        let p_e = build_mrp_part_v2(&base_item, &plant, &s_e, false);
+        assert_eq!(p_e.make_or_buy, MakeOrBuyV2::Make);
+        assert_eq!(p_e.lead_days, 4);
+
+        // BESKZ = "F" forces Buy even on a Manufactured item with a BOM and uses PLIFZ.
+        let mut mfg_item = base_item.clone();
+        mfg_item.kind = ItemKind::Manufactured;
+        let s_f = PlantMrpSettings {
+            procurement_type: Some("F".into()),
+            lead_time_days: 10,
+            in_house_production_days: Some(3),
+            planned_delivery_days: Some(18),
+            ..Default::default()
+        };
+        let p_f = build_mrp_part_v2(&mfg_item, &plant, &s_f, true);
+        assert_eq!(p_f.make_or_buy, MakeOrBuyV2::Buy);
+        assert_eq!(p_f.lead_days, 18);
+
+        // BESKZ = "X" falls back to BOM presence, picking DZEIT when Make and PLIFZ when Buy.
+        let s_x = PlantMrpSettings {
+            procurement_type: Some("X".into()),
+            lead_time_days: 9,
+            in_house_production_days: Some(5),
+            planned_delivery_days: Some(14),
+            ..Default::default()
+        };
+        let p_x_make = build_mrp_part_v2(&base_item, &plant, &s_x, true);
+        assert_eq!(p_x_make.make_or_buy, MakeOrBuyV2::Make);
+        assert_eq!(p_x_make.lead_days, 5);
+        let p_x_buy = build_mrp_part_v2(&mfg_item, &plant, &s_x, false);
+        assert_eq!(p_x_buy.make_or_buy, MakeOrBuyV2::Buy);
+        assert_eq!(p_x_buy.lead_days, 14);
+    }
+
+    #[tokio::test]
+    async fn md04_excludes_non_stock_service_and_empty_item_requisitions() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &auth,
+            Some(&json!({
+                "slug": "pr-filter-mrp",
+                "legal_name": "PR Filter Co",
+                "company_code": "PF01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let db = state
+            .open_tenant_for_master("pr-filter-mrp")
+            .expect("open tenant db");
+        let d_plan = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d_need = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("STK-100"),
+                    company: CompanyCode::new("PF01"),
+                    sku: "STK-100".into(),
+                    name: "Stock Bearing".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(15),
+                    default_sell_price: Decimal::from(35),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: BTreeMap::new(),
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+            for (pr_id, item_id, cat) in [
+                ("PR-STOCK-1", "STK-100", "stock"),
+                ("PR-NS-1", "STK-100", "non_stock"),
+                ("PR-NS-N", "STK-100", "N"),
+                ("PR-SVC-1", "STK-100", "service"),
+                ("PR-SVC-D", "STK-100", "D"),
+                ("PR-EMPTY-1", "", "stock"),
+            ] {
+                MasterStore::create(
+                    tx,
+                    &PurchaseRequisitionRecord {
+                        id: pr_id.into(),
+                        company: CompanyCode::new("PF01"),
+                        plant_id: PlantId::new("PF01-01"),
+                        item_id: PartId::new(item_id),
+                        qty: Decimal::from(5),
+                        unit: Unit::Ea,
+                        needed_date: d_need,
+                        source_planned_order_id: None,
+                        preferred_vendor_id: None,
+                        buyer: None,
+                        status: PurchaseRequisitionStatus::Open,
+                        converted_po_id: None,
+                        item_category: cat.into(),
+                        description: Some(format!("Req {pr_id}")),
+                        expense_account: None,
+                        cost_center: None,
+                        work_order_id: None,
+                        estimated_unit_cost: Some(Decimal::from(15)),
+                        currency: Some("USD".into()),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed PRs");
+
+        let hydrated = hydrate_live_tenant_mrp(
+            &db,
+            &CompanyCode::new("PF01"),
+            None,
+            d_plan,
+            None,
+        )
+        .expect("hydrate mrp");
+        let pr_receipt_ids: Vec<&str> = hydrated
+            .mrp_v2
+            .scheduled_receipts
+            .iter()
+            .filter(|r| matches!(r.source, SupplySource::PurchaseRequisition))
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(pr_receipt_ids, vec!["PR-STOCK-1"]);
     }
 }

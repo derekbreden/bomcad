@@ -879,6 +879,7 @@ fn to_master_plant_mrp(m: &LtmcPlantMrpSettings) -> PlantMrpSettings {
         purchasing_group: None,
         procurement_type: None,
         material_status: None,
+        ..PlantMrpSettings::default()
     }
 }
 

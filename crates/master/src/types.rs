@@ -559,6 +559,21 @@ pub struct CustomerRecord {
     pub price_list_id: Option<String>,
 }
 
+/// Normalizes free-text customer tier labels to the canonical Bomcad commercial vocabulary:
+/// `Standard`, `Silver` (alias `Preferred`), `Gold`, `Platinum` (alias `VIP`),
+/// `Distributor`, `Oem`, `Intercompany`.
+pub fn normalize_customer_tier(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "silver" | "preferred" | "silver / preferred" | "silver_preferred" => "Silver",
+        "gold" => "Gold",
+        "platinum" | "vip" | "platinum / vip" | "platinum_vip" => "Platinum",
+        "distributor" | "dist" => "Distributor",
+        "oem" => "Oem",
+        "intercompany" | "ic" => "Intercompany",
+        _ => "Standard",
+    }
+}
+
 impl MasterEntity for CustomerRecord {
     const KIND: EntityKind = EntityKind::Customer;
 
@@ -881,6 +896,33 @@ pub struct PlantMrpSettings {
     pub procurement_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_status: Option<String>,
+    /// SAP `DZEIT` in-house production time in workdays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_house_production_days: Option<u32>,
+    /// SAP `PLIFZ` planned delivery time in calendar days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_delivery_days: Option<u32>,
+    /// SAP `VRMOD` PIR consumption mode (`"1"` backward, `"2"` backward/forward, `"3"` forward).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumption_mode: Option<String>,
+    /// SAP `VINT1` backward consumption interval in workdays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bwd_consumption_days: Option<u32>,
+    /// SAP `VINT2` forward consumption interval in workdays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fwd_consumption_days: Option<u32>,
+    /// SAP `MTVFP` checking group for availability check (e.g. `"02"` individual requirements).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_check: Option<String>,
+    /// SAP `SBDKZ` individual / collective requirements indicator (`"1"` individual, `"2"` collective).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub individual_collective: Option<String>,
+    /// Require Mill Test Report (MTR) certification on goods receipt for this plant/material.
+    #[serde(default)]
+    pub require_mtr_cert: bool,
+    /// SAP `ALTSL` BOM selection method (`"2"` production version, `"3"` lot size, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_selection_method: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1319,6 +1361,10 @@ pub struct SalesOrderLineRecord {
     pub configured_file_id: Option<String>,
     #[serde(default)]
     pub is_configured_mto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_bom_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_routing_json: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1482,7 +1528,7 @@ impl QuoteStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuoteLineRecord {
     pub line_no: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1497,6 +1543,18 @@ pub struct QuoteLineRecord {
     pub line_total: Decimal,
     #[serde(default)]
     pub taxable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_file_id: Option<String>,
+    #[serde(default)]
+    pub is_configured_mto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_bom_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_routing_json: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1517,7 +1575,7 @@ pub struct QuoteQtyBreakOption {
     pub selected: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuoteEstimateRecord {
     pub id: String,
     pub company: CompanyCode,
@@ -1961,6 +2019,14 @@ pub struct PurchaseRequisitionRecord {
     pub cost_center: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_order_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub estimated_unit_cost: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
 }
 
 impl MasterEntity for PurchaseRequisitionRecord {

@@ -466,6 +466,10 @@ pub struct BooksInvoice {
     pub ship_to_country: Option<String>,
     #[serde(default)]
     pub marketplace_facilitator: bool,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub amount_paid: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub deposit_credit_applied: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -648,6 +652,116 @@ impl From<CreateInvoiceV2Request> for CreateInvoiceV3Request {
 impl From<CreateInvoiceRequest> for CreateInvoiceV3Request {
     fn from(r: CreateInvoiceRequest) -> Self {
         CreateInvoiceV2Request::from(r).into()
+    }
+}
+
+/// Extended v4 customer invoice request adding optional `deposit_credit_applied` and
+/// `deferred_revenue_account` (defaults to `2400`) so customer deposit credits are immediately
+/// applied against AR (`Dr 2400 Deferred Revenue / Cr 1200 AR`) at invoice creation time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInvoiceV4Request {
+    pub invoice_id: String,
+    pub date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<NaiveDate>,
+    #[serde(default = "default_customer_id")]
+    pub customer_id: String,
+    #[serde(default = "default_customer_name")]
+    pub customer_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_option_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_po: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<String>,
+    #[serde(default)]
+    pub lines: Vec<InvoiceLineV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub tax_amount: Option<Decimal>,
+    #[serde(default)]
+    pub tax_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_street: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_postal_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_country: Option<String>,
+    #[serde(default)]
+    pub marketplace_facilitator: bool,
+    #[serde(default)]
+    pub auto_calculate_tax: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_category: Option<TaxableCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exemption_certificate_id: Option<String>,
+    #[serde(default)]
+    pub nexus_states: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_link_url: Option<String>,
+    /// Optional customer deposit credit applied on creation (`Dr 2400 Deferred Revenue / Cr 1200 AR`).
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub deposit_credit_applied: Option<Decimal>,
+    /// Optional Deferred Revenue liability account override (defaults to `2400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_revenue_account: Option<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<CreateInvoiceV3Request> for CreateInvoiceV4Request {
+    fn from(r: CreateInvoiceV3Request) -> Self {
+        Self {
+            invoice_id: r.invoice_id,
+            date: r.date,
+            due_date: r.due_date,
+            customer_id: r.customer_id,
+            customer_name: r.customer_name,
+            shipment_id: r.shipment_id,
+            estimate_id: r.estimate_id,
+            selected_option_index: r.selected_option_index,
+            customer_po: r.customer_po,
+            revenue_account: r.revenue_account,
+            lines: r.lines,
+            dimensions: r.dimensions,
+            tax_amount: r.tax_amount,
+            tax_note: r.tax_note,
+            ship_to_street: r.ship_to_street,
+            ship_to_city: r.ship_to_city,
+            ship_to_state: r.ship_to_state,
+            ship_to_postal_code: r.ship_to_postal_code,
+            ship_to_country: r.ship_to_country,
+            marketplace_facilitator: r.marketplace_facilitator,
+            auto_calculate_tax: r.auto_calculate_tax,
+            item_category: r.item_category,
+            exemption_certificate_id: r.exemption_certificate_id,
+            nexus_states: r.nexus_states,
+            payment_link_url: r.payment_link_url,
+            deposit_credit_applied: None,
+            deferred_revenue_account: None,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
+impl From<CreateInvoiceV2Request> for CreateInvoiceV4Request {
+    fn from(r: CreateInvoiceV2Request) -> Self {
+        CreateInvoiceV3Request::from(r).into()
+    }
+}
+
+impl From<CreateInvoiceRequest> for CreateInvoiceV4Request {
+    fn from(r: CreateInvoiceRequest) -> Self {
+        CreateInvoiceV3Request::from(r).into()
     }
 }
 
@@ -1960,6 +2074,12 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
                 unit_price: l.unit_price,
                 line_total: round_ccy(l.quantity * l.unit_price, ccy),
                 taxable: !est.estimated_tax.is_zero(),
+                configuration_json: None,
+                configured_sku: None,
+                configured_file_id: None,
+                is_configured_mto: false,
+                configured_bom_json: None,
+                configured_routing_json: None,
             })
             .collect()
     } else {
@@ -1982,6 +2102,12 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
                 unit_price: l.unit_price,
                 line_total: round_ccy(l.quantity * l.unit_price, ccy),
                 taxable: !est.estimated_tax.is_zero(),
+                configuration_json: None,
+                configured_sku: None,
+                configured_file_id: None,
+                is_configured_mto: false,
+                configured_bom_json: None,
+                configured_routing_json: None,
             })
             .collect()
     };
@@ -2204,23 +2330,34 @@ struct InvoiceMetaPayload {
     marketplace_facilitator: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payment_link_url: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    deposit_credit_applied: Decimal,
 }
 
 /// Posts a customer invoice into canonical `bomcad-finance` AR (`1200`), per-line Revenue
 /// (`4000`/`4300`/custom), negative deduction expense accounts (e.g. grain drying/storage/checkoff),
-/// and Sales Tax Payable (`2200`). Accepts v1, v2, or v3 requests (`ship_to_*`, 50-state tax
-/// auto-calculation, marketplace facilitator flag, and direct payment link persistence).
+/// and Sales Tax Payable (`2200`). Accepts v1, v2, v3, or v4 requests (`ship_to_*`, 50-state tax
+/// auto-calculation, marketplace facilitator flag, deposit credit application, and direct payment
+/// link persistence).
 pub fn create_customer_invoice(
     ws: &BooksWorkspace,
-    req: impl Into<CreateInvoiceV3Request>,
+    req: impl Into<CreateInvoiceV4Request>,
 ) -> ErpResult<BooksInvoice> {
-    create_customer_invoice_v3(ws, req.into())
+    create_customer_invoice_v4(ws, req.into())
 }
 
-/// Concrete v3 entry point for JSON/FFI dispatchers.
+/// Backwards-compatible v3 entry point delegating to [`create_customer_invoice_v4`].
 pub fn create_customer_invoice_v3(
     ws: &BooksWorkspace,
-    mut req: CreateInvoiceV3Request,
+    req: CreateInvoiceV3Request,
+) -> ErpResult<BooksInvoice> {
+    create_customer_invoice_v4(ws, req.into())
+}
+
+/// Concrete v4 entry point for JSON/FFI dispatchers supporting `deposit_credit_applied`.
+pub fn create_customer_invoice_v4(
+    ws: &BooksWorkspace,
+    mut req: CreateInvoiceV4Request,
 ) -> ErpResult<BooksInvoice> {
     let actor = req
         .sign_off
@@ -2536,6 +2673,62 @@ pub fn create_customer_invoice_v3(
         ));
     }
 
+    let raw_deposit = req.deposit_credit_applied.unwrap_or(Decimal::ZERO);
+    if raw_deposit < Decimal::ZERO {
+        return Err(ErpError::Validation(
+            "deposit_credit_applied cannot be negative".into(),
+        ));
+    }
+    let deposit_credit = round_ccy(raw_deposit, ccy);
+    if deposit_credit > grand_total {
+        return Err(ErpError::Validation(format!(
+            "deposit_credit_applied ({deposit_credit}) cannot exceed invoice grand_total ({grand_total})"
+        )));
+    }
+    let deferred_acct = if deposit_credit > Decimal::ZERO {
+        let acct_code = match req
+            .deferred_revenue_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(c) => {
+                let ac = AccountCode::from(c);
+                if catalog.contains_key(&ac) {
+                    require_active_account(&catalog, c)?.code
+                } else if c == small_biz_accounts::DEFERRED_REVENUE {
+                    ac
+                } else {
+                    require_active_account(&catalog, c)?.code
+                }
+            }
+            None => resolve_account_by_role(
+                ws,
+                AccountRole::DeferredRevenue,
+                small_biz_accounts::DEFERRED_REVENUE,
+            )?,
+        };
+        if !catalog.contains_key(&acct_code) {
+            create_account(
+                ws,
+                CreateAccountV2Request {
+                    code: acct_code.as_str().to_string(),
+                    name: "Customer Deposits / Deferred Revenue".to_string(),
+                    account_type: AccountType::Liability,
+                    role: AccountRole::DeferredRevenue,
+                    parent_code: None,
+                    tax_line_hint: Some(
+                        "Balance Sheet Current Liability — Unearned Revenue".to_string(),
+                    ),
+                    sign_off: req.sign_off.clone(),
+                },
+            )?;
+        }
+        Some(acct_code)
+    } else {
+        None
+    };
+
     let due_date = req
         .due_date
         .unwrap_or_else(|| req.date + chrono::Duration::days(30));
@@ -2565,6 +2758,7 @@ pub fn create_customer_invoice_v3(
             && existing.tax_amount == tax_amount
             && existing.tax_note == tax_note
             && existing.customer_po == req.customer_po
+            && existing.deposit_credit_applied == deposit_credit
         {
             if let Some(ref est_id) = existing.estimate_id {
                 sync_estimate_conversion_to_master(ws, est_id, &existing.invoice_id);
@@ -2686,6 +2880,7 @@ pub fn create_customer_invoice_v3(
         ship_to_country: ship_to_country.clone(),
         marketplace_facilitator: req.marketplace_facilitator,
         payment_link_url: direct_payment_link_url.clone(),
+        deposit_credit_applied: deposit_credit,
     };
     batch.push(
         EventEnvelope::new(
@@ -2700,14 +2895,17 @@ pub fn create_customer_invoice_v3(
         )
         .with_occurred_at(date_to_utc(req.date)),
     );
-    if let Some(ref checkout_url) = direct_payment_link_url {
+    let net_open_after_deposit = round_ccy(grand_total - deposit_credit, ccy);
+    if let Some(ref checkout_url) = direct_payment_link_url
+        && net_open_after_deposit > Decimal::ZERO
+    {
         let link_id = format!("plink_{inv_id}");
         let link_rec = PaymentLinkRecord {
             link_id: link_id.clone(),
             invoice_id: inv_id.clone(),
             mode: "live_provider".to_string(),
             checkout_url: checkout_url.clone(),
-            amount: grand_total,
+            amount: net_open_after_deposit,
             currency: ccy.to_string(),
             notice: "Verified live payment processor checkout URL attached on invoice creation."
                 .to_string(),
@@ -2748,9 +2946,38 @@ pub fn create_customer_invoice_v3(
         ],
         &batch,
     )?;
+
+    if let Some(ref def_acct) = deferred_acct
+        && deposit_credit > Decimal::ZERO
+    {
+        engine.post_ar_receipt(
+            ws.store(),
+            &actor,
+            &ArReceiptRequest {
+                receipt_id: format!("INVDEP-{inv_id}"),
+                company: ws.company().clone(),
+                invoice_id: inv_id.clone(),
+                receipt_date: req.date,
+                amount: deposit_credit,
+                currency: ccy,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: Some(def_acct.clone()),
+                reference: format!("Customer deposit credit applied to invoice {inv_id}"),
+            },
+        )?;
+    }
+
     if let Some(ref est_id) = req.estimate_id {
         sync_estimate_conversion_to_master(ws, est_id, &inv_id);
     }
+
+    let initial_status = if net_open_after_deposit.is_zero() {
+        "paid"
+    } else if deposit_credit > Decimal::ZERO {
+        "partial"
+    } else {
+        "open"
+    };
 
     Ok(BooksInvoice {
         invoice_id: inv_id,
@@ -2766,12 +2993,16 @@ pub fn create_customer_invoice_v3(
         tax_amount,
         tax_note,
         grand_total,
-        open_amount: grand_total,
-        status: "open".to_string(),
+        open_amount: net_open_after_deposit,
+        status: initial_status.to_string(),
         days_past_due: 0,
         aging_bucket: AgingBucket::Current,
         journal_entry_id: posted.journal.entry.id,
-        payment_link_url: direct_payment_link_url,
+        payment_link_url: if net_open_after_deposit > Decimal::ZERO {
+            direct_payment_link_url
+        } else {
+            None
+        },
         customer_po: req.customer_po,
         line_details: req.lines,
         gross_revenue,
@@ -2782,6 +3013,8 @@ pub fn create_customer_invoice_v3(
         ship_to_postal_code,
         ship_to_country,
         marketplace_facilitator: req.marketplace_facilitator,
+        amount_paid: deposit_credit,
+        deposit_credit_applied: deposit_credit,
     })
 }
 
@@ -3736,6 +3969,8 @@ pub fn record_customer_credit_v3(
         ship_to_postal_code: None,
         ship_to_country: None,
         marketplace_facilitator: false,
+        amount_paid: Decimal::ZERO,
+        deposit_credit_applied: Decimal::ZERO,
     })
 }
 
@@ -4640,6 +4875,8 @@ pub fn list_customer_invoices(
             ship_to_postal_code: m.ship_to_postal_code,
             ship_to_country: m.ship_to_country,
             marketplace_facilitator: m.marketplace_facilitator,
+            amount_paid: round_ccy((m.grand_total - open_amt).max(Decimal::ZERO), ws.currency()),
+            deposit_credit_applied: m.deposit_credit_applied,
         });
     }
 
@@ -4687,6 +4924,11 @@ pub fn list_customer_invoices(
             ship_to_postal_code: None,
             ship_to_country: None,
             marketplace_facilitator: false,
+            amount_paid: round_ccy(
+                (it.original_amount - it.open_amount).max(Decimal::ZERO),
+                ws.currency(),
+            ),
+            deposit_credit_applied: Decimal::ZERO,
         });
     }
 
@@ -5056,6 +5298,119 @@ mod tests {
         assert_eq!(dep3.status, "recognized");
         let tb2 = engine.trial_balance(ws.store(), ws.company(), d(2026, 6, 30)).unwrap();
         assert_eq!(tb2.account_debit_minus_credit("2400"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn create_invoice_v4_applies_deposit_credit_against_deferred_revenue_and_ar() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            dir.path().join("inv-deposit-credit"),
+            CreateCompanyRequest {
+                legal_name: "Cedar Ridge Orchard LLC".into(),
+                company_code: "CRO1".into(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: None,
+                street: None,
+                city: Some("Traverse City".into()),
+                state: Some("MI".into()),
+                postal_code: Some("49686".into()),
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-DEP".into(),
+                date: d(2026, 5, 1),
+                memo: "Opening".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("5000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("5000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        record_customer_deposit(
+            &ws,
+            RecordCustomerDepositRequest {
+                deposit_id: "DEP-FARM-1".into(),
+                date: d(2026, 5, 5),
+                customer_id: "CUST-MILL".into(),
+                customer_name: "Cider Mill Buyer".into(),
+                amount: dec("250.00"),
+                deposit_account: "1100".into(),
+                deferred_revenue_account: Some("2400".into()),
+                target_revenue_account: Some("4000".into()),
+                reference_order_id: None,
+                description: "Prepayment".into(),
+                dimensions: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let mut req: CreateInvoiceV4Request = CreateInvoiceRequest {
+            invoice_id: "INV-DEP-100".into(),
+            date: d(2026, 5, 15),
+            due_date: Some(d(2026, 6, 14)),
+            customer_id: "CUST-MILL".into(),
+            customer_name: "Cider Mill Buyer".into(),
+            shipment_id: None,
+            estimate_id: None,
+            revenue_account: Some("4000".into()),
+            lines: vec![InvoiceLineInput {
+                part_id: "CIDER-LOT".into(),
+                description: "Fresh pressed cider".into(),
+                quantity: dec("10"),
+                unit_price: dec("100.00"),
+                is_service: false,
+            }],
+            tax_amount: Some(dec("0.00")),
+            tax_note: String::new(),
+            sign_off: owner(),
+        }
+        .into();
+        req.deposit_credit_applied = Some(dec("250.00"));
+
+        let inv = create_customer_invoice_v4(&ws, req).unwrap();
+        assert_eq!(inv.grand_total, dec("1000.00"));
+        assert_eq!(inv.deposit_credit_applied, dec("250.00"));
+        assert_eq!(inv.amount_paid, dec("250.00"));
+        assert_eq!(inv.open_amount, dec("750.00"));
+        assert_eq!(inv.status, "partial");
+
+        let report = list_customer_invoices(&ws, d(2026, 5, 31)).unwrap();
+        assert!(report.reconciles_to_gl);
+        assert_eq!(report.total_open_invoices, dec("750.00"));
+        assert_eq!(report.gl_ar_balance, dec("750.00"));
+        let listed = report
+            .invoices
+            .iter()
+            .find(|i| i.invoice_id == "INV-DEP-100")
+            .unwrap();
+        assert_eq!(listed.open_amount, dec("750.00"));
+        assert_eq!(listed.amount_paid, dec("250.00"));
+        assert_eq!(listed.deposit_credit_applied, dec("250.00"));
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine.trial_balance(ws.store(), ws.company(), d(2026, 5, 31)).unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit("2400"), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit("1200"), dec("750.00"));
     }
 
     trait WithSignOff {

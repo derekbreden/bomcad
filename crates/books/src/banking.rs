@@ -2663,6 +2663,10 @@ pub struct PaperReconcileEntry {
     pub date: NaiveDate,
     pub reference: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payee_name: Option<String>,
     #[serde(with = "rust_decimal::serde::str")]
     pub amount: Decimal,
     pub cleared: bool,
@@ -2761,6 +2765,50 @@ pub struct PaperReconcileCompleteRequest {
     pub sign_off: ActionSignOff,
 }
 
+/// Request to list completed and reopened classic paper-statement reconciliations (`books.reconcile.paper_history`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PaperReconcileHistoryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_code: Option<String>,
+}
+
+/// Summary row for a completed or reopened classic paper-statement reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperReconcileHistoryItem {
+    pub reconciliation_id: String,
+    pub account_code: AccountCode,
+    pub account_name: String,
+    pub statement_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub opening_cleared_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ending_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cleared_balance: Decimal,
+    pub cleared_count: usize,
+    pub cleared_entry_ids: Vec<String>,
+    /// `"completed"` or `"reopened"`.
+    pub status: String,
+    pub completed_by: String,
+    pub completed_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_reason: Option<String>,
+}
+
+/// Request to reopen a completed classic paper-statement reconciliation (`books.reconcile.paper_reopen`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperReconcileReopenRequest {
+    pub reconciliation_id: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PaperReconcileTogglePayload {
     account_code: AccountCode,
@@ -2783,10 +2831,25 @@ struct PaperReconciliationCompletedPayload {
     cleared_entry_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PaperReconciliationReopenedPayload {
+    reconciliation_id: String,
+    account_code: AccountCode,
+    statement_date: NaiveDate,
+    reason: String,
+}
+
 #[derive(Default)]
 struct PaperReconcileState {
     session_cleared: BTreeSet<String>,
     completed: Vec<PaperReconciliationCompletedPayload>,
+}
+
+fn is_opening_gl_movement(g: &GlAccountMovement) -> bool {
+    g.journal_entry_id.starts_with("OPEN-")
+        || g.journal_entry_id.starts_with("JE-OPEN-")
+        || g.reference.starts_with("OPEN:")
+        || g.reference.starts_with("OPEN-")
 }
 
 fn load_paper_reconcile_state(
@@ -2802,6 +2865,10 @@ fn load_paper_reconcile_state(
     events.sort_by_key(|ev| ev.seq);
 
     let mut state = PaperReconcileState::default();
+    let mut completed_by_id: BTreeMap<String, PaperReconciliationCompletedPayload> =
+        BTreeMap::new();
+    let mut completion_order: Vec<String> = Vec::new();
+
     for ev in events {
         match ev.event_type.as_str() {
             "books.paper_reconcile_toggled" => {
@@ -2821,10 +2888,32 @@ fn load_paper_reconcile_state(
                     serde_json::from_value::<PaperReconciliationCompletedPayload>(ev.payload)
                     && &c.account_code == account
                 {
-                    state.completed.push(c);
+                    let rid = c.reconciliation_id.clone();
+                    completion_order.retain(|id| id != &rid);
+                    completion_order.push(rid.clone());
+                    completed_by_id.insert(rid, c);
+                }
+            }
+            "books.paper_reconciliation_reopened" => {
+                if let Ok(r) =
+                    serde_json::from_value::<PaperReconciliationReopenedPayload>(ev.payload)
+                    && &r.account_code == account
+                {
+                    if let Some(prev) = completed_by_id.remove(&r.reconciliation_id)
+                        && prev.statement_date == statement_date
+                    {
+                        // Preserve previously checked items when reopening so the user only adjusts the mistake.
+                        state.session_cleared.extend(prev.cleared_entry_ids);
+                    }
+                    completion_order.retain(|id| id != &r.reconciliation_id);
                 }
             }
             _ => {}
+        }
+    }
+    for rid in completion_order {
+        if let Some(c) = completed_by_id.remove(&rid) {
+            state.completed.push(c);
         }
     }
     Ok(state)
@@ -2877,11 +2966,11 @@ fn paper_reconcile_baseline(
     } else if let Some((_, prev_ending)) = latest_prior {
         prev_ending
     } else {
-        // First reconciliation ever: fold opening balance entries (`OPEN-*`) on/before statement_date
-        // into opening_cleared_balance so owners only check off operating transactions!
+        // First reconciliation ever: fold opening balance entries (`OPEN-*` / `OPEN:`) on/before
+        // statement_date into opening_cleared_balance so owners only check off operating transactions!
         let open_sum: Decimal = gl_entries
             .iter()
-            .filter(|g| g.posting_date <= statement_date && g.journal_entry_id.starts_with("OPEN-"))
+            .filter(|g| g.posting_date <= statement_date && is_opening_gl_movement(g))
             .map(|g| g.signed_impact)
             .sum();
         round_ccy(open_sum, ccy)
@@ -2919,7 +3008,17 @@ pub fn paper_reconcile_status(
         _ => round_ccy(tb.account_debit_minus_credit(code.as_str()), ccy),
     };
 
-    let gl_entries = load_account_gl_entries(ws, &code, acct.account_type)?;
+    let raw_entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    let humanizer = crate::reports::JournalHumanizer::load(ws);
+    let mut je_by_id: BTreeMap<String, JournalEntry> = BTreeMap::new();
+    let mut gl_entries = Vec::new();
+    for entry in raw_entries {
+        if let Some(mv) = account_movement(entry.clone(), &code, acct.account_type) {
+            je_by_id.insert(entry.id.clone(), entry);
+            gl_entries.push(mv);
+        }
+    }
+
     let paper_state = load_paper_reconcile_state(ws, &code, req.statement_date)?;
     let (opening_cleared_balance, prior_locked_ids, current_completed) = paper_reconcile_baseline(
         ws,
@@ -2944,7 +3043,7 @@ pub fn paper_reconcile_status(
         .iter()
         .filter(|g| {
             g.posting_date <= req.statement_date
-                && !g.journal_entry_id.starts_with("OPEN-")
+                && !is_opening_gl_movement(g)
                 && !prior_locked_ids.contains(&g.journal_entry_id)
         })
         .collect();
@@ -2956,16 +3055,24 @@ pub fn paper_reconcile_status(
 
     for g in eligible {
         let is_cleared = active_cleared_set.contains(&g.journal_entry_id);
-        let desc = if g.memo.trim().is_empty() {
-            g.reference.clone()
+        let (clean_desc, payee_name) = if let Some(je) = je_by_id.get(&g.journal_entry_id) {
+            let (_raw, clean, payee) = humanizer.humanize(je);
+            (clean, payee)
         } else {
-            g.memo.clone()
+            let fallback = if g.memo.trim().is_empty() {
+                g.reference.clone()
+            } else {
+                g.memo.clone()
+            };
+            (fallback, None)
         };
         let row = PaperReconcileEntry {
             journal_entry_id: g.journal_entry_id.clone(),
             date: g.posting_date,
             reference: g.reference.clone(),
-            description: desc,
+            display_description: Some(clean_desc.clone()),
+            description: clean_desc,
+            payee_name,
             amount: round_ccy(g.signed_impact, ccy),
             cleared: is_cleared,
         };
@@ -3066,7 +3173,7 @@ pub fn paper_reconcile_toggle(
     let touches_on_or_before = gl_entries.iter().any(|g| {
         g.journal_entry_id == je_id
             && g.posting_date <= req.statement_date
-            && !g.journal_entry_id.starts_with("OPEN-")
+            && !is_opening_gl_movement(g)
     });
     if !touches_on_or_before {
         return Err(ErpError::NotFound(format!(
@@ -3197,7 +3304,7 @@ pub fn paper_reconcile_complete(
         .iter()
         .filter(|g| {
             g.posting_date <= req.statement_date
-                && !g.journal_entry_id.starts_with("OPEN-")
+                && !is_opening_gl_movement(g)
                 && !prior_locked_ids.contains(&g.journal_entry_id)
         })
         .map(|g| (g.journal_entry_id.clone(), g))
@@ -3279,6 +3386,169 @@ pub fn paper_reconcile_complete(
             opening_balance: Some(opening_cleared_balance),
         },
     )
+}
+
+/// Lists completed and reopened Classic Paper-Statement Reconciliations (`books.reconcile.paper_history`),
+/// optionally filtered to a single account, ordered newest statement date first.
+pub fn paper_reconcile_history(
+    ws: &BooksWorkspace,
+    req: PaperReconcileHistoryRequest,
+) -> ErpResult<Vec<PaperReconcileHistoryItem>> {
+    let catalog = load_accounts_catalog(ws)?;
+    let filter_code = req
+        .account_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(AccountCode::from);
+
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_paper_reconciliation".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+
+    let mut by_id: BTreeMap<String, PaperReconcileHistoryItem> = BTreeMap::new();
+    for ev in events {
+        match ev.event_type.as_str() {
+            "books.paper_reconciliation_completed" => {
+                if let Ok(c) =
+                    serde_json::from_value::<PaperReconciliationCompletedPayload>(ev.payload)
+                {
+                    if let Some(ref fc) = filter_code
+                        && &c.account_code != fc
+                    {
+                        continue;
+                    }
+                    let acct_name = catalog
+                        .get(&c.account_code)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| c.account_code.as_str().to_string());
+                    by_id.insert(
+                        c.reconciliation_id.clone(),
+                        PaperReconcileHistoryItem {
+                            reconciliation_id: c.reconciliation_id,
+                            account_code: c.account_code,
+                            account_name: acct_name,
+                            statement_date: c.statement_date,
+                            opening_cleared_balance: c.opening_cleared_balance,
+                            ending_balance: c.ending_balance,
+                            cleared_balance: c.cleared_balance,
+                            cleared_count: c.cleared_entry_ids.len(),
+                            cleared_entry_ids: c.cleared_entry_ids,
+                            status: "completed".to_string(),
+                            completed_by: ev.actor_id,
+                            completed_at: ev.recorded_at,
+                            reopened_at: None,
+                            reopened_by: None,
+                            reopen_reason: None,
+                        },
+                    );
+                }
+            }
+            "books.paper_reconciliation_reopened" => {
+                if let Ok(r) =
+                    serde_json::from_value::<PaperReconciliationReopenedPayload>(ev.payload)
+                    && let Some(item) = by_id.get_mut(&r.reconciliation_id)
+                {
+                    item.status = "reopened".to_string();
+                    item.reopened_at = Some(ev.recorded_at);
+                    item.reopened_by = Some(ev.actor_id);
+                    item.reopen_reason = Some(r.reason);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out: Vec<PaperReconcileHistoryItem> = by_id.into_values().collect();
+    out.sort_by(|a, b| {
+        b.statement_date
+            .cmp(&a.statement_date)
+            .then(b.completed_at.cmp(&a.completed_at))
+            .then(a.reconciliation_id.cmp(&b.reconciliation_id))
+    });
+    Ok(out)
+}
+
+/// Reopens a completed Classic Paper-Statement Reconciliation (`books.reconcile.paper_reopen`)
+/// with a permanent audit event (`status = "reopened"`), preserving prior cleared checkboxes so
+/// the owner can fix a mistake and re-lock.
+pub fn paper_reconcile_reopen(
+    ws: &BooksWorkspace,
+    req: PaperReconcileReopenRequest,
+) -> ErpResult<PaperReconcileHistoryItem> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.reconcile.paper_reopen")?;
+    let rid = req.reconciliation_id.trim();
+    if rid.is_empty() {
+        return Err(ErpError::Validation(
+            "reconciliation_id must not be empty".into(),
+        ));
+    }
+
+    let history = paper_reconcile_history(ws, PaperReconcileHistoryRequest::default())?;
+    let mut item = history
+        .into_iter()
+        .find(|h| h.reconciliation_id == rid)
+        .ok_or_else(|| {
+            ErpError::NotFound(format!("paper reconciliation '{rid}' not found"))
+        })?;
+
+    if item.status == "reopened" {
+        return Ok(item);
+    }
+
+    let reason = if req.reason.trim().is_empty() {
+        "Reopened for correction".to_string()
+    } else {
+        req.reason.trim().to_string()
+    };
+
+    let payload = PaperReconciliationReopenedPayload {
+        reconciliation_id: item.reconciliation_id.clone(),
+        account_code: item.account_code.clone(),
+        statement_date: item.statement_date,
+        reason: reason.clone(),
+    };
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_paper_reconciliation",
+        rid,
+        "books.paper_reconciliation_reopened",
+        serde_json::to_value(&payload)?,
+    );
+    let recorded_at = ev.recorded_at;
+    ws.store().append(&[ev])?;
+
+    item.status = "reopened".to_string();
+    item.reopened_at = Some(recorded_at);
+    item.reopened_by = Some(actor.id);
+    item.reopen_reason = Some(reason);
+    Ok(item)
+}
+
+/// Internal helper returning currently active (`status == "completed"`) paper reconciliations for
+/// `account` (used by CPA `09_bank_reconciliation.pdf` and `close_month`).
+pub(crate) fn active_paper_reconciliations_for_account(
+    ws: &BooksWorkspace,
+    account: &AccountCode,
+) -> ErpResult<Vec<PaperReconcileHistoryItem>> {
+    let items = paper_reconcile_history(
+        ws,
+        PaperReconcileHistoryRequest {
+            account_code: Some(account.as_str().to_string()),
+        },
+    )?;
+    Ok(items
+        .into_iter()
+        .filter(|i| i.status == "completed")
+        .collect())
 }
 
 /// Shared helper returning a live map of `journal_entry_id -> statement_line_id` for all currently

@@ -17,14 +17,14 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use bomcad_erp_core::{
-    CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, JournalEntry, LotId,
-    PartId, Permission, PlantId, Qty, Revision, SerialNo, Unit, WbsId, accounts,
+    Actor, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, JournalEntry,
+    LotId, PartId, Permission, PlantId, Qty, Revision, Role, SerialNo, Unit, WbsId, accounts,
 };
 use bomcad_master::{
     CompanyRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemRecord, ListQuery,
     MasterEntity, MasterStore, PlantRecord, WorkOrderRecord,
 };
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{DrawingBalloonRow, TenantDb};
 use bomcad_quality::{
     AttributeMeasurement, Capa, CapaId, Characteristic, CharacteristicKind, CorrectiveAction,
     DigitalCheckEvidence, DigitalCheckKind, Disposition, DispositionDecision,
@@ -116,6 +116,8 @@ struct NcrMetaRecord {
     ncr_id: String,
     #[serde(default)]
     work_order_id: Option<String>,
+    #[serde(default)]
+    linked_eco_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -123,6 +125,40 @@ struct CapaMetaRecord {
     capa_id: String,
     #[serde(default)]
     linked_eco_id: Option<String>,
+    #[serde(default)]
+    action_types: BTreeMap<String, String>,
+}
+
+/// Authorizes Quality (`Permission::PostStock`) OR Engineering (`Permission::ApproveEco`) human
+/// actors within their company/plant scope and returns a scoped [`Actor`] for [`QualityEngine`].
+fn enforce_quality_or_eng_write(
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+    company: &CompanyCode,
+    plant: Option<&PlantId>,
+) -> Result<Actor, ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+    if !principal.actor.can_access_scope(company, plant) {
+        return Err(ApiV2Err::forbidden(format!(
+            "insufficient company/plant scope for '{}'",
+            company.as_str()
+        )));
+    }
+    let has_qa = principal.actor.has_permission(Permission::PostStock);
+    let has_eng = principal.actor.has_permission(Permission::ApproveEco);
+    if !has_qa && !has_eng {
+        return Err(ApiV2Err::forbidden(
+            "Quality, MRB, and CAPA actions require Quality (PostStock) or Engineering (ApproveEco) permission",
+        ));
+    }
+    let mut engine_actor = principal.actor.clone();
+    if !has_qa {
+        engine_actor.roles.push(Role::QualityInspector);
+    }
+    Ok(engine_actor)
 }
 
 /// Replays registered inspection plans (`qm.plan_registered`) plus all canonical `QualityEngine`
@@ -186,10 +222,20 @@ fn load_ncr_meta(
             ..Default::default()
         })
         .map_err(map_erp_err_v2)?;
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, NcrMetaRecord> = BTreeMap::new();
     for ev in events {
         if let Ok(meta) = serde_json::from_value::<NcrMetaRecord>(ev.payload) {
-            out.insert(meta.ncr_id.clone(), meta);
+            let entry = out.entry(meta.ncr_id.clone()).or_insert_with(|| NcrMetaRecord {
+                ncr_id: meta.ncr_id.clone(),
+                work_order_id: None,
+                linked_eco_id: None,
+            });
+            if meta.work_order_id.is_some() {
+                entry.work_order_id = meta.work_order_id;
+            }
+            if meta.linked_eco_id.is_some() {
+                entry.linked_eco_id = meta.linked_eco_id;
+            }
         }
     }
     Ok(out)
@@ -207,10 +253,20 @@ fn load_capa_meta(
             ..Default::default()
         })
         .map_err(map_erp_err_v2)?;
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, CapaMetaRecord> = BTreeMap::new();
     for ev in events {
         if let Ok(meta) = serde_json::from_value::<CapaMetaRecord>(ev.payload) {
-            out.insert(meta.capa_id.clone(), meta);
+            let entry = out.entry(meta.capa_id.clone()).or_insert_with(|| CapaMetaRecord {
+                capa_id: meta.capa_id.clone(),
+                linked_eco_id: None,
+                action_types: BTreeMap::new(),
+            });
+            if meta.linked_eco_id.is_some() {
+                entry.linked_eco_id = meta.linked_eco_id;
+            }
+            for (k, v) in meta.action_types {
+                entry.action_types.insert(k, v);
+            }
         }
     }
     Ok(out)
@@ -556,6 +612,7 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
         "opened_at": ncr.opened_at.to_string(),
         "disposition": ncr.disposition,
         "capa_id": ncr.capa_id,
+        "linked_eco_id": meta.and_then(|m| m.linked_eco_id.as_deref()),
     })
 }
 
@@ -568,6 +625,30 @@ fn serialize_capa(capa: &Capa, meta: Option<&CapaMetaRecord>) -> Value {
                 .iter()
                 .find_map(|a| a.linked_eco_id.as_deref())
         });
+    let actions_json: Vec<Value> = capa
+        .corrective_actions
+        .iter()
+        .map(|a| {
+            let action_type = meta
+                .and_then(|m| m.action_types.get(&a.action_id))
+                .map(String::as_str)
+                .unwrap_or("corrective");
+            json!({
+                "action_id": a.action_id,
+                "description": a.description,
+                "owner": a.owner,
+                "due_date": a.due_date.to_string(),
+                "completed_at": a.completed_at.map(|d| d.to_string()),
+                "linked_eco_id": a.linked_eco_id,
+                "action_type": action_type,
+            })
+        })
+        .collect();
+    let preventive_action_items: Vec<Value> = actions_json
+        .iter()
+        .filter(|v| v["action_type"] == "preventive")
+        .cloned()
+        .collect();
     json!({
         "capa_id": capa.id.as_str(),
         "id": capa.id.as_str(),
@@ -579,9 +660,10 @@ fn serialize_capa(capa: &Capa, meta: Option<&CapaMetaRecord>) -> Value {
         "corrective_action": first_action.map(|a| a.description.as_str()).unwrap_or(""),
         "owner": first_action.map(|a| a.owner.as_str()),
         "due_date": first_action.map(|a| a.due_date.to_string()),
-        "corrective_actions": capa.corrective_actions,
+        "corrective_actions": actions_json,
         "containment_action": capa.containment_action,
         "preventive_actions": capa.preventive_actions,
+        "preventive_action_items": preventive_action_items,
         "status": capa.status,
         "opened_by": capa.opened_by,
         "opened_at": capa.opened_at.to_string(),
@@ -937,10 +1019,129 @@ struct CreatePlanBody {
     required_digital_checks: Vec<DigitalCheckKind>,
     #[serde(default)]
     atex_certificate_ref: Option<String>,
+    #[serde(default)]
+    import_from_drawing_file_id: Option<String>,
 }
 
 fn default_rev_a() -> String {
     "A".to_string()
+}
+
+fn parse_first_decimal_token(s: &str) -> Option<Decimal> {
+    let mut start: Option<usize> = None;
+    let mut end: Option<usize> = None;
+    let mut seen_dot = false;
+    for (idx, ch) in s.char_indices() {
+        if start.is_none() {
+            if ch.is_ascii_digit() {
+                start = Some(idx);
+                end = Some(idx + ch.len_utf8());
+            }
+        } else if ch.is_ascii_digit() {
+            end = Some(idx + ch.len_utf8());
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+            end = Some(idx + ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    let slice = s.get(start?..end?)?;
+    slice.trim_end_matches('.').parse::<Decimal>().ok()
+}
+
+fn characteristic_from_drawing_balloon(
+    b: &DrawingBalloonRow,
+    seen_ids: &mut BTreeSet<String>,
+) -> Characteristic {
+    let base_id = b
+        .characteristic_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("B{}", b.balloon_no));
+    let mut ch_id = base_id.clone();
+    let mut suffix = 2u32;
+    while !seen_ids.insert(ch_id.clone()) {
+        ch_id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+
+    let label = b.label.trim();
+    let lower = label.to_ascii_lowercase();
+    let kind = if label.contains('Ø')
+        || label.contains('ø')
+        || lower.contains("dia")
+        || lower.contains("bore")
+    {
+        CharacteristicKind::Diameter
+    } else if lower.contains("ra ") || lower.starts_with("ra") || lower.contains("surface finish") {
+        CharacteristicKind::SurfaceFinishRa
+    } else if lower.contains("thread")
+        || lower.contains("unc")
+        || lower.contains("unf")
+        || lower.contains("go/no-go")
+    {
+        CharacteristicKind::ThreadPlugGoNoGo
+    } else if lower.contains("true position") || lower.contains("tp ") {
+        CharacteristicKind::TruePositionGdt
+    } else if lower.contains("flatness") {
+        CharacteristicKind::FlatnessGdt
+    } else if lower.contains("perpendicular") || lower.contains("perp") {
+        CharacteristicKind::PerpendicularityGdt
+    } else if lower.contains("runout") {
+        CharacteristicKind::RunoutGdt
+    } else {
+        CharacteristicKind::LinearDimension
+    };
+
+    let unit = if lower.contains(" in") || lower.ends_with("in") || label.contains('"') {
+        Unit::In
+    } else {
+        Unit::Mm
+    };
+
+    let (nominal, upper_tol, lower_tol) = if let Some((lhs, rhs)) = label
+        .split_once('±')
+        .or_else(|| label.split_once("+/-"))
+        .or_else(|| label.split_once("+-"))
+    {
+        let nom = parse_first_decimal_token(lhs).unwrap_or(Decimal::ZERO);
+        let tol = parse_first_decimal_token(rhs)
+            .map(|d| d.abs())
+            .unwrap_or_else(|| Decimal::new(5, 2));
+        (nom, tol, -tol)
+    } else {
+        let nom = parse_first_decimal_token(label).unwrap_or(Decimal::ZERO);
+        let default_tol = if unit == Unit::In {
+            Decimal::new(5, 3)
+        } else {
+            Decimal::new(5, 2)
+        };
+        (nom, default_tol, -default_tol)
+    };
+
+    Characteristic {
+        id: ch_id,
+        name: if label.is_empty() {
+            format!("Balloon #{}", b.balloon_no)
+        } else {
+            label.to_string()
+        },
+        kind,
+        nominal,
+        lower_tol,
+        upper_tol,
+        unit,
+        critical: lower.contains("critical") || lower.contains("ctq") || lower.contains("key"),
+        measurement_method: Some("Drawing balloon callout".to_string()),
+        datum_refs: Vec::new(),
+        drawing_zone: Some(format!(
+            "Balloon #{} (P{} @{:.0}%,{:.0}%)",
+            b.balloon_no, b.page, b.x_pct, b.y_pct
+        )),
+    }
 }
 
 async fn get_quality_plans(
@@ -1017,11 +1218,13 @@ async fn post_quality_plan(
     let stage = parse_inspection_stage(req.stage.as_deref())?;
 
     let mut characteristics = Vec::with_capacity(req.characteristics.len());
+    let mut seen_char_ids: BTreeSet<String> = BTreeSet::new();
     for c in req.characteristics {
         let ch_id = c.id.trim().to_string();
         if ch_id.is_empty() {
             return Err(ApiV2Err::validation("characteristic id must not be empty"));
         }
+        seen_char_ids.insert(ch_id.clone());
         let name = c
             .label
             .as_deref()
@@ -1062,6 +1265,40 @@ async fn post_quality_plan(
             datum_refs: c.datum_refs,
             drawing_zone: c.drawing_zone,
         });
+    }
+
+    // Seed characteristics from persisted 2D drawing balloons when explicitly requested
+    // or automatically matched for `part_id` if no characteristics were provided.
+    let mut imported_balloon_count: usize = 0;
+    let drawing_balloons: Vec<DrawingBalloonRow> = if let Some(fid) = req
+        .import_from_drawing_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        db.list_drawing_balloons(&company, fid)
+            .map_err(map_erp_err_v2)?
+    } else if characteristics.is_empty() {
+        let linked_files = db
+            .list_tenant_files(&company, Some(part_id_str))
+            .map_err(map_erp_err_v2)?;
+        let mut collected = Vec::new();
+        for f in linked_files {
+            let mut file_balloons = db
+                .list_drawing_balloons(&company, &f.file_id)
+                .map_err(map_erp_err_v2)?;
+            collected.append(&mut file_balloons);
+        }
+        collected
+    } else {
+        Vec::new()
+    };
+    for balloon in &drawing_balloons {
+        characteristics.push(characteristic_from_drawing_balloon(
+            balloon,
+            &mut seen_char_ids,
+        ));
+        imported_balloon_count += 1;
     }
 
     let plan = InspectionPlan {
@@ -1107,6 +1344,7 @@ async fn post_quality_plan(
 
     created_v2(json!({
         "plan": serialize_plan(&plan),
+        "imported_balloon_count": imported_balloon_count,
     }))
 }
 
@@ -1258,7 +1496,7 @@ async fn post_quality_inspection(
             None => default_plant(&db, &company, None)?,
         },
     };
-    enforce_tenant_write(&principal, &company, Some(&plant), Permission::PostStock)?;
+    let mut actor = enforce_quality_or_eng_write(&principal, &company, Some(&plant))?;
 
     let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
     let gauge_meta = load_gauge_meta(&db, &company)?;
@@ -1546,7 +1784,6 @@ async fn post_quality_inspection(
         }
     };
 
-    let mut actor = principal.actor.clone();
     if let Some(insp) = req
         .inspector_id
         .as_deref()
@@ -1745,7 +1982,7 @@ async fn post_quality_ncr(
             None => default_plant(&db, &company, None)?,
         },
     };
-    enforce_tenant_write(&principal, &company, Some(&plant), Permission::PostStock)?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&plant))?;
 
     let part_id_str = req.part_id.trim();
     if part_id_str.is_empty() {
@@ -1803,7 +2040,7 @@ async fn post_quality_ncr(
     let out = qe
         .open_ncr(
             db.as_ref(),
-            &principal.actor,
+            &qe_actor,
             OpenNcrInput {
                 id: ncr_id.clone(),
                 company: company.clone(),
@@ -1854,6 +2091,7 @@ async fn post_quality_ncr(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
+        linked_eco_id: None,
     };
     if meta.work_order_id.is_some() {
         let meta_env = EventEnvelope::new(
@@ -1901,6 +2139,39 @@ struct ListCapasQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct CapaActionInput {
+    #[serde(default)]
+    action_id: Option<String>,
+    description: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    linked_eco_id: Option<String>,
+    #[serde(default, alias = "type")]
+    action_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PreventiveActionInput {
+    Text(String),
+    Structured(CapaActionInput),
+}
+
+fn normalize_capa_action_type(raw: Option<&str>, default_type: &'static str) -> String {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "preventive" | "pa" | "preventative" => "preventive".to_string(),
+        "corrective" | "ca" => "corrective".to_string(),
+        "" => default_type.to_string(),
+        _ => default_type.to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct CreateCapaBody {
     #[serde(default)]
     company: Option<String>,
@@ -1916,11 +2187,11 @@ struct CreateCapaBody {
     #[serde(default)]
     corrective_action: Option<String>,
     #[serde(default)]
-    corrective_actions: Vec<CorrectiveAction>,
+    corrective_actions: Vec<CapaActionInput>,
     #[serde(default)]
     containment_action: Option<String>,
     #[serde(default)]
-    preventive_actions: Vec<String>,
+    preventive_actions: Vec<PreventiveActionInput>,
     #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
@@ -2014,7 +2285,7 @@ async fn post_quality_capa(
             None => default_plant(&db, &company, None)?,
         },
     };
-    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&plant))?;
 
     let opened_at = match req.opened_at.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => parse_flexible_date(s, "opened_at")?,
@@ -2035,7 +2306,144 @@ async fn post_quality_capa(
         }
     };
 
-    let mut actions = req.corrective_actions;
+    let default_owner = req
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&principal.actor.id)
+        .to_string();
+    let default_due_date = match req.due_date.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "due_date")?,
+        _ => opened_at + Duration::days(14),
+    };
+
+    let mut actions: Vec<CorrectiveAction> = Vec::new();
+    let mut preventive_strings: Vec<String> = Vec::new();
+    let mut action_types: BTreeMap<String, String> = BTreeMap::new();
+    let mut ca_seq = 0usize;
+    let mut pa_seq = 0usize;
+
+    for raw in req.corrective_actions {
+        let desc = raw.description.trim();
+        if desc.is_empty() {
+            continue;
+        }
+        let kind = normalize_capa_action_type(raw.action_type.as_deref(), "corrective");
+        let action_id = match raw
+            .action_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None if kind == "preventive" => {
+                pa_seq += 1;
+                format!("PA-{pa_seq}")
+            }
+            None => {
+                ca_seq += 1;
+                format!("CA-{ca_seq}")
+            }
+        };
+        let due_date = match raw.due_date.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => parse_flexible_date(s, "due_date")?,
+            _ => default_due_date,
+        };
+        let completed_at = match raw.completed_at.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => Some(parse_flexible_date(s, "completed_at")?),
+            _ => None,
+        };
+        let owner = raw
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| default_owner.clone());
+        let linked_eco = raw
+            .linked_eco_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if kind == "preventive" && !preventive_strings.iter().any(|s| s == desc) {
+            preventive_strings.push(desc.to_string());
+        }
+        action_types.insert(action_id.clone(), kind);
+        actions.push(CorrectiveAction {
+            action_id,
+            description: desc.to_string(),
+            owner,
+            due_date,
+            completed_at,
+            linked_eco_id: linked_eco,
+        });
+    }
+
+    for pa in req.preventive_actions {
+        match pa {
+            PreventiveActionInput::Text(txt) => {
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() && !preventive_strings.iter().any(|s| s == trimmed) {
+                    preventive_strings.push(trimmed.to_string());
+                }
+            }
+            PreventiveActionInput::Structured(raw) => {
+                let desc = raw.description.trim();
+                if desc.is_empty() {
+                    continue;
+                }
+                let kind = normalize_capa_action_type(raw.action_type.as_deref(), "preventive");
+                let action_id = match raw
+                    .action_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(id) => id.to_string(),
+                    None => {
+                        pa_seq += 1;
+                        format!("PA-{pa_seq}")
+                    }
+                };
+                let due_date = match raw.due_date.as_deref().map(str::trim) {
+                    Some(s) if !s.is_empty() => parse_flexible_date(s, "due_date")?,
+                    _ => default_due_date,
+                };
+                let completed_at = match raw.completed_at.as_deref().map(str::trim) {
+                    Some(s) if !s.is_empty() => Some(parse_flexible_date(s, "completed_at")?),
+                    _ => None,
+                };
+                let owner = raw
+                    .owner
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| default_owner.clone());
+                let linked_eco = raw
+                    .linked_eco_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if !preventive_strings.iter().any(|s| s == desc) {
+                    preventive_strings.push(desc.to_string());
+                }
+                action_types.insert(action_id.clone(), kind);
+                actions.push(CorrectiveAction {
+                    action_id,
+                    description: desc.to_string(),
+                    owner,
+                    due_date,
+                    completed_at,
+                    linked_eco_id: linked_eco,
+                });
+            }
+        }
+    }
+
     if actions.is_empty()
         && let Some(desc) = req
             .corrective_action
@@ -2043,30 +2451,35 @@ async fn post_quality_capa(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        let due_date = match req.due_date.as_deref().map(str::trim) {
-            Some(s) if !s.is_empty() => parse_flexible_date(s, "due_date")?,
-            _ => opened_at + Duration::days(14),
-        };
+        action_types.insert("CA-1".to_string(), "corrective".to_string());
         actions.push(CorrectiveAction {
             action_id: "CA-1".to_string(),
             description: desc.to_string(),
-            owner: req
-                .owner
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&principal.actor.id)
-                .to_string(),
-            due_date,
+            owner: default_owner.clone(),
+            due_date: default_due_date,
             completed_at: None,
             linked_eco_id: None,
         });
+    } else if actions.is_empty() && !preventive_strings.is_empty() {
+        for desc in &preventive_strings {
+            pa_seq += 1;
+            let action_id = format!("PA-{pa_seq}");
+            action_types.insert(action_id.clone(), "preventive".to_string());
+            actions.push(CorrectiveAction {
+                action_id,
+                description: desc.clone(),
+                owner: default_owner.clone(),
+                due_date: default_due_date,
+                completed_at: None,
+                linked_eco_id: None,
+            });
+        }
     }
 
     let out = qe
         .open_capa(
             db.as_ref(),
-            &principal.actor,
+            &qe_actor,
             OpenCapaInput {
                 id: capa_id,
                 company: company.clone(),
@@ -2075,11 +2488,31 @@ async fn post_quality_capa(
                 root_cause: req.root_cause.trim().to_string(),
                 containment_action: req.containment_action,
                 corrective_actions: actions,
-                preventive_actions: req.preventive_actions,
+                preventive_actions: preventive_strings,
                 opened_at,
             },
         )
         .map_err(map_quality_err)?;
+
+    let capa_meta = CapaMetaRecord {
+        capa_id: out.capa.id.as_str().to_string(),
+        linked_eco_id: None,
+        action_types,
+    };
+    if !capa_meta.action_types.is_empty() {
+        let meta_env = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "capa",
+            out.capa.id.as_str(),
+            EVENT_CAPA_META,
+            serde_json::to_value(&capa_meta)
+                .map_err(|e| ApiV2Err::internal(format!("serializing CAPA meta: {e}")))?,
+        );
+        db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+    }
 
     state.publish_tenant_event(
         &tenant,
@@ -2092,7 +2525,7 @@ async fn post_quality_capa(
     );
 
     created_v2(json!({
-        "capa": serialize_capa(&out.capa, None),
+        "capa": serialize_capa(&out.capa, Some(&capa_meta)),
     }))
 }
 
@@ -2148,7 +2581,7 @@ async fn post_quality_ncr_disposition(
         .ncr(&ncr_id)
         .cloned()
         .ok_or_else(|| ApiV2Err::not_found(format!("NCR '{}' not found", ncr_id.as_str())))?;
-    enforce_tenant_write(&principal, &company, Some(&existing.plant), Permission::PostStock)?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&existing.plant))?;
 
     let disposition = parse_mrb_disposition(&req.disposition)?;
     let rationale = req
@@ -2194,7 +2627,7 @@ async fn post_quality_ncr_disposition(
     };
 
     let out = qe
-        .disposition_ncr(db.as_ref(), &principal.actor, &ncr_id, decision)
+        .disposition_ncr(db.as_ref(), &qe_actor, &ncr_id, decision)
         .map_err(map_quality_err)?;
 
     if let Some(ref je) = out.journal_entry {
@@ -2252,7 +2685,7 @@ async fn post_quality_capa_complete_action(
         .capa(&capa_id)
         .cloned()
         .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
-    enforce_tenant_write(&principal, &company, Some(&existing.plant), Permission::PostStock)?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&existing.plant))?;
 
     let completed_at = match req.completed_at.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => parse_flexible_date(s, "completed_at")?,
@@ -2268,7 +2701,7 @@ async fn post_quality_capa_complete_action(
     let updated = qe
         .complete_corrective_action(
             db.as_ref(),
-            &principal.actor,
+            &qe_actor,
             &capa_id,
             action_id.trim(),
             completed_at,
@@ -2278,9 +2711,11 @@ async fn post_quality_capa_complete_action(
         .clone();
 
     if let Some(ref eco_id) = linked_eco_id {
+        let prev_meta = load_capa_meta(&db, &company)?.remove(capa_id.as_str());
         let meta = CapaMetaRecord {
             capa_id: capa_id.as_str().to_string(),
             linked_eco_id: Some(eco_id.clone()),
+            action_types: prev_meta.map(|m| m.action_types).unwrap_or_default(),
         };
         let meta_env = EventEnvelope::new(
             company.clone(),
@@ -2362,7 +2797,7 @@ async fn post_quality_capa_verify_close(
         .capa(&capa_id)
         .cloned()
         .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
-    enforce_tenant_write(&principal, &company, Some(&existing.plant), Permission::PostStock)?;
+    let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&existing.plant))?;
 
     let verified_at = match req.verified_at.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => parse_flexible_date(s, "verified_at")?,
@@ -2390,7 +2825,7 @@ async fn post_quality_capa_verify_close(
     };
 
     let out = qe
-        .verify_and_close_capa(db.as_ref(), &principal.actor, &capa_id, verification)
+        .verify_and_close_capa(db.as_ref(), &qe_actor, &capa_id, verification)
         .map_err(map_quality_err)?;
 
     let capa_meta = load_capa_meta(&db, &company)?;
@@ -2575,10 +3010,33 @@ fn spawn_eco_from_quality(
     );
     db.append(&[ev]).map_err(map_erp_err_v2)?;
 
+    if let Some(ref nid) = source_ncr_id {
+        let prev_ncr_meta = load_ncr_meta(db, company)?.remove(nid);
+        let ncr_meta = NcrMetaRecord {
+            ncr_id: nid.clone(),
+            work_order_id: prev_ncr_meta.and_then(|m| m.work_order_id),
+            linked_eco_id: Some(eco_id.clone()),
+        };
+        let ncr_meta_env = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "ncr",
+            nid,
+            EVENT_NCR_META,
+            serde_json::to_value(&ncr_meta)
+                .map_err(|e| ApiV2Err::internal(format!("serializing NCR meta: {e}")))?,
+        );
+        db.append(&[ncr_meta_env]).map_err(map_erp_err_v2)?;
+    }
+
     if let Some(ref cid) = source_capa_id {
+        let prev_capa_meta = load_capa_meta(db, company)?.remove(cid);
         let meta = CapaMetaRecord {
             capa_id: cid.clone(),
             linked_eco_id: Some(eco_id.clone()),
+            action_types: prev_capa_meta.map(|m| m.action_types).unwrap_or_default(),
         };
         let meta_env = EventEnvelope::new(
             company.clone(),
@@ -2633,7 +3091,7 @@ async fn post_quality_ncr_spawn_eco(
         .ncr(&ncr_id)
         .cloned()
         .ok_or_else(|| ApiV2Err::not_found(format!("NCR '{}' not found", ncr_id.as_str())))?;
-    enforce_tenant_write(&principal, &company, Some(&ncr.plant), Permission::WriteDraft)?;
+    let _ = enforce_quality_or_eng_write(&principal, &company, Some(&ncr.plant))?;
 
     let default_title = format!(
         "Quality Fix for {} ({}): {}",
@@ -2689,7 +3147,7 @@ async fn post_quality_capa_spawn_eco(
         .capa(&capa_id)
         .cloned()
         .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
-    enforce_tenant_write(&principal, &company, Some(&capa.plant), Permission::WriteDraft)?;
+    let _ = enforce_quality_or_eng_write(&principal, &company, Some(&capa.plant))?;
 
     let linked_ncr = capa.ncr_ids.first().and_then(|nid| qe.ncr(nid)).cloned();
     let default_part = linked_ncr
@@ -2726,4 +3184,309 @@ async fn post_quality_capa_spawn_eco(
         "linked_eco_id": eco.eco_id,
         "capa": serialize_capa(&capa, capa_meta.get(capa.id.as_str())),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, header};
+    use bomcad_auth::{AuthMode, SESSION_COOKIE_NAME};
+    use bomcad_platform_db::TenantFileRow;
+    use tower::ServiceExt;
+
+    use crate::v2::v2_router;
+
+    async fn req_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        cookie: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::COOKIE, cookie);
+        let req_body = match body {
+            Some(v) => {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let resp = app.clone().oneshot(b.body(req_body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn engineer_can_run_mrb_capa_spawn_eco_and_seed_plan_from_balloons() {
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3480).expect("v2 state"),
+        );
+        let admin = state
+            .auth
+            .register_user("admin@qm.example", "Admin", "AdminPass!2026")
+            .unwrap();
+        let eng = state
+            .auth
+            .register_user("kelly@qm.example", "Kelly Engineer", "EngPass!2026")
+            .unwrap();
+        let auditor = state
+            .auth
+            .register_user("aud@qm.example", "Auditor", "AudPass!2026")
+            .unwrap();
+
+        let admin_sess = state
+            .auth
+            .authenticate_password("admin@qm.example", "AdminPass!2026")
+            .unwrap();
+        let admin_cookie = format!("{SESSION_COOKIE_NAME}={}", admin_sess.raw_token);
+
+        let app = v2_router(state.clone());
+
+        let (st_t, t_json) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &admin_cookie,
+            Some(json!({
+                "slug": "qm-test",
+                "legal_name": "QM Test Corp",
+                "company_code": "QM01",
+                "business_profile": "enterprise_mfg",
+                "currency": "USD"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{t_json}");
+
+        state
+            .auth
+            .grant_membership(&eng.user_id, "qm-test", vec![Role::Engineer], vec![], vec![])
+            .unwrap();
+        state
+            .auth
+            .grant_membership(
+                &auditor.user_id,
+                "qm-test",
+                vec![Role::Auditor],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+
+        let eng_sess = state
+            .auth
+            .authenticate_password("kelly@qm.example", "EngPass!2026")
+            .unwrap();
+        let eng_cookie = format!("{SESSION_COOKIE_NAME}={}", eng_sess.raw_token);
+        let aud_sess = state
+            .auth
+            .authenticate_password("aud@qm.example", "AudPass!2026")
+            .unwrap();
+        let aud_cookie = format!("{SESSION_COOKIE_NAME}={}", aud_sess.raw_token);
+
+        // 1. Engineer opens NCR, dispositions MRB, and spawns ECO (linked_eco_id persists on GET).
+        let (st_ncr, ncr_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qm-test/quality/ncrs",
+            &eng_cookie,
+            Some(json!({
+                "company": "QM01",
+                "part_id": "VALVE-BODY-10",
+                "work_order_id": "WO-9001",
+                "severity": "major",
+                "description": "Bore oversize by 0.04 mm"
+            })),
+        )
+        .await;
+        assert_eq!(st_ncr, StatusCode::CREATED, "{ncr_res}");
+        let ncr_id = ncr_res["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
+
+        // Auditor is still blocked on MRB disposition.
+        let (st_aud, _) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qm-test/quality/ncrs/{ncr_id}/disposition"),
+            &aud_cookie,
+            Some(json!({
+                "company": "QM01",
+                "disposition": "rework",
+                "rationale": "Attempt by auditor"
+            })),
+        )
+        .await;
+        assert_eq!(st_aud, StatusCode::FORBIDDEN);
+
+        let (st_disp, disp_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qm-test/quality/ncrs/{ncr_id}/disposition"),
+            &eng_cookie,
+            Some(json!({
+                "company": "QM01",
+                "disposition": "rework",
+                "rationale": "Re-ream bore with new fixture"
+            })),
+        )
+        .await;
+        assert_eq!(st_disp, StatusCode::OK, "{disp_res}");
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qm-test/quality/ncrs/{ncr_id}/spawn-eco"),
+            &eng_cookie,
+            Some(json!({ "company": "QM01" })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+        let eco_id = eco_res["data"]["linked_eco_id"].as_str().unwrap().to_string();
+        assert_eq!(eco_res["data"]["ncr"]["linked_eco_id"], eco_id);
+        assert_eq!(eco_res["data"]["ncr"]["work_order_id"], "WO-9001");
+
+        // Reload GET /quality/ncrs and confirm linked_eco_id + work_order_id persist.
+        let (st_list, list_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/qm-test/quality/ncrs?company=QM01",
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_res}");
+        let persisted = list_res["data"]["ncrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["ncr_id"] == ncr_id)
+            .unwrap();
+        assert_eq!(persisted["linked_eco_id"], eco_id);
+        assert_eq!(persisted["work_order_id"], "WO-9001");
+
+        // 2. Engineer opens CAPA with both corrective and preventive actions, completes & closes.
+        let (st_capa, capa_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qm-test/quality/capas",
+            &eng_cookie,
+            Some(json!({
+                "company": "QM01",
+                "ncr_id": ncr_id,
+                "root_cause": "Worn boring bar insert",
+                "corrective_actions": [
+                    {
+                        "action_id": "CA-1",
+                        "description": "Replace boring bar insert and inspect lot",
+                        "action_type": "corrective"
+                    },
+                    {
+                        "action_id": "PA-1",
+                        "description": "Add tool-life counter alarm at 500 cycles",
+                        "action_type": "preventive"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_capa, StatusCode::CREATED, "{capa_res}");
+        let capa_id = capa_res["data"]["capa"]["capa_id"].as_str().unwrap().to_string();
+        let actions = capa_res["data"]["capa"]["corrective_actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["action_type"], "corrective");
+        assert_eq!(actions[1]["action_type"], "preventive");
+
+        for aid in ["CA-1", "PA-1"] {
+            let (st_c, c_res) = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/qm-test/quality/capas/{capa_id}/actions/{aid}/complete"),
+                &eng_cookie,
+                Some(json!({ "company": "QM01" })),
+            )
+            .await;
+            assert_eq!(st_c, StatusCode::OK, "{c_res}");
+        }
+
+        let (st_cl, cl_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/qm-test/quality/capas/{capa_id}/verify-close"),
+            &eng_cookie,
+            Some(json!({
+                "company": "QM01",
+                "effective": true,
+                "method": "SPC 30-piece capability run"
+            })),
+        )
+        .await;
+        assert_eq!(st_cl, StatusCode::OK, "{cl_res}");
+        assert_eq!(cl_res["data"]["capa"]["status"], "closed");
+
+        // 3. Seed Inspection Plan characteristics directly from persisted 2D drawing balloons.
+        let db = state.open_tenant_for_master("qm-test").unwrap();
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-DWG-01".to_string(),
+            company: CompanyCode::new("QM01"),
+            filename: "VALVE-BODY-10_RevA.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            sha256: "abc123".to_string(),
+            size_bytes: 128,
+            storage_rel_path: "files/abc123".to_string(),
+            linked_entity_kind: Some("item".to_string()),
+            linked_entity_id: Some("VALVE-BODY-10".to_string()),
+            uploaded_by: eng.user_id.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            doc_number: Some("DWG-10".to_string()),
+            revision: Some("A".to_string()),
+            pdm_state: "released".to_string(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        })
+        .unwrap();
+        db.upsert_drawing_balloon(&DrawingBalloonRow {
+            id: "BLN-1".to_string(),
+            file_id: "FILE-DWG-01".to_string(),
+            company: CompanyCode::new("QM01"),
+            plan_id: None,
+            characteristic_id: Some("BORE-ID".to_string()),
+            balloon_no: 1,
+            page: 1,
+            x_pct: 42.0,
+            y_pct: 55.0,
+            label: "Ø38.100 ±0.013 mm Critical Bore".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        let (st_plan, plan_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/qm-test/quality/plans",
+            &eng_cookie,
+            Some(json!({
+                "company": "QM01",
+                "part_id": "VALVE-BODY-10",
+                "revision": "A",
+                "import_from_drawing_file_id": "FILE-DWG-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_plan, StatusCode::CREATED, "{plan_res}");
+        assert_eq!(plan_res["data"]["imported_balloon_count"], 1);
+        let chars = plan_res["data"]["plan"]["characteristics"].as_array().unwrap();
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0]["id"], "BORE-ID");
+        assert_eq!(chars[0]["nominal_mm"], "38.100");
+        assert_eq!(chars[0]["tol_plus_mm"], "0.013");
+        assert_eq!(chars[0]["critical"], true);
+        let _ = admin;
+    }
 }

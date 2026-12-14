@@ -3678,6 +3678,8 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                         configured_sku: None,
                         configured_file_id: None,
                         is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
                     });
                 }
 

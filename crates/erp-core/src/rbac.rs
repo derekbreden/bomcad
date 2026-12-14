@@ -35,6 +35,7 @@ pub enum Permission {
     ReleaseProduction,
     PostInvoice,
     ConfigureQuote,
+    WriteSales,
     ManageMasterData,
     RunSimulation,
     Admin,
@@ -53,6 +54,7 @@ impl fmt::Display for Permission {
             Self::ReleaseProduction => "release_production",
             Self::PostInvoice => "post_invoice",
             Self::ConfigureQuote => "configure_quote",
+            Self::WriteSales => "write_sales",
             Self::ManageMasterData => "manage_master_data",
             Self::RunSimulation => "run_simulation",
             Self::Admin => "admin",
@@ -67,17 +69,18 @@ impl Role {
         match self {
             Role::Admin => &[
                 ReadAll, WriteDraft, PostStock, ApprovePo, PostJournal, ClosePeriod, ApproveEco,
-                ReleaseProduction, PostInvoice, ConfigureQuote, ManageMasterData, RunSimulation,
-                Admin,
+                ReleaseProduction, PostInvoice, ConfigureQuote, WriteSales, ManageMasterData,
+                RunSimulation, Admin,
             ],
             Role::Engineer => &[ReadAll, WriteDraft, ApproveEco, ConfigureQuote, RunSimulation],
             Role::Buyer => &[ReadAll, WriteDraft, ApprovePo, ManageMasterData, RunSimulation],
             Role::Planner => &[ReadAll, WriteDraft, ReleaseProduction, RunSimulation],
             Role::WarehouseOperator => &[ReadAll, WriteDraft, PostStock],
             Role::ShopFloorOperator => &[ReadAll, WriteDraft, PostStock, ReleaseProduction],
-            Role::SalesRep => &[ReadAll, WriteDraft, ConfigureQuote, PostInvoice],
+            Role::SalesRep => &[ReadAll, WriteDraft, ConfigureQuote, WriteSales, PostInvoice],
             Role::Accountant => &[
-                ReadAll, WriteDraft, PostJournal, ClosePeriod, PostInvoice, ManageMasterData,
+                ReadAll, WriteDraft, PostJournal, ClosePeriod, PostInvoice, WriteSales,
+                ManageMasterData,
             ],
             Role::QualityInspector => &[ReadAll, WriteDraft, PostStock],
             Role::Auditor => &[ReadAll, RunSimulation],
@@ -157,5 +160,55 @@ impl Authorizer {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sales_rep_has_sales_write_without_finance_or_eng_or_admin_privileges() {
+        let rep = Actor {
+            id: "shari-sales".into(),
+            display_name: "Shari Sales".into(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::from("US01")],
+            allowed_plants: vec![],
+        };
+        let co = CompanyCode::from("US01");
+        assert!(Authorizer::check(&rep, Permission::ReadAll, &co, None).is_ok());
+        assert!(Authorizer::check(&rep, Permission::WriteDraft, &co, None).is_ok());
+        assert!(Authorizer::check(&rep, Permission::ConfigureQuote, &co, None).is_ok());
+        assert!(Authorizer::check(&rep, Permission::WriteSales, &co, None).is_ok());
+        assert!(Authorizer::check(&rep, Permission::PostInvoice, &co, None).is_ok());
+
+        for forbidden in [
+            Permission::PostJournal,
+            Permission::ApproveEco,
+            Permission::ApprovePo,
+            Permission::PostStock,
+            Permission::ClosePeriod,
+            Permission::ReleaseProduction,
+            Permission::ManageMasterData,
+            Permission::Admin,
+        ] {
+            assert!(
+                Authorizer::check(&rep, forbidden, &co, None).is_err(),
+                "Role::SalesRep must NOT have {forbidden}"
+            );
+        }
+
+        // Agent must remain strictly draft-only and must NOT receive WriteSales.
+        let agent = Actor {
+            id: "agent-1".into(),
+            display_name: "Agent".into(),
+            roles: vec![Role::Agent],
+            allowed_companies: vec![],
+            allowed_plants: vec![],
+        };
+        assert!(!agent.has_permission(Permission::WriteSales));
+        assert!(Role::Admin.permissions().contains(&Permission::WriteSales));
+        assert!(Role::Accountant.permissions().contains(&Permission::WriteSales));
     }
 }

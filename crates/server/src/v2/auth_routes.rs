@@ -692,18 +692,32 @@ struct UpdateTenantMemberBody {
     is_active: Option<bool>,
 }
 
+pub(crate) fn count_active_tenant_members(
+    state: &V2State,
+    tenant: &str,
+) -> Result<usize, ApiV2Err> {
+    let members = load_tenant_members_view(state, tenant)?;
+    Ok(members.into_iter().filter(|m| m.is_active).count())
+}
+
 /// `GET /api/v2/tenants/{tenant}/members` — lists workspace team members and their RBAC / CCB roles.
+///
+/// Readable by any authenticated workspace member (including Engineers, QA, Planners) so reviewer
+/// rosters and `@mention` pickers work without Admin privileges; mutations (`POST`/`PUT`/`DELETE`)
+/// remain strictly Admin-only.
 pub async fn list_tenant_members(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
     headers: HeaderMap,
 ) -> ApiV2Result {
-    let _principal = require_tenant_admin(&state, &headers, &tenant)?;
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let can_manage = !principal.is_agent && principal.actor.roles.contains(&Role::Admin);
     let members = load_tenant_members_view(&state, &tenant)?;
     let serialized: Vec<Value> = members.iter().map(serialize_member).collect();
     ok_v2(json!({
         "tenant": tenant,
         "members": serialized,
+        "can_manage": can_manage,
         "available_roles": [
             "admin",
             "engineer",
@@ -1075,5 +1089,137 @@ mod tests {
             .unwrap();
         let login_resp = app.oneshot(login_req).await.unwrap();
         assert_eq!(login_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn authenticated_engineer_can_read_members_roster_but_cannot_mutate() {
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3480).expect("v2 state"),
+        );
+        let admin = state
+            .auth
+            .register_user("admin@kelly.example", "Alex Admin", "AdminPass!2026")
+            .expect("register admin");
+        let eng = state
+            .auth
+            .register_user("kelly@kelly.example", "Kelly Engineer", "EngPass!2026")
+            .expect("register engineer");
+        let _outsider = state
+            .auth
+            .register_user("other@other.example", "Outsider", "OtherPass!2026")
+            .expect("register outsider");
+
+        state
+            .auth
+            .grant_membership(&admin.user_id, "kelly-org", vec![Role::Admin], vec![], vec![])
+            .expect("admin membership");
+        state
+            .auth
+            .grant_membership(&eng.user_id, "kelly-org", vec![Role::Engineer], vec![], vec![])
+            .expect("eng membership");
+
+        let admin_sess = state
+            .auth
+            .authenticate_password("admin@kelly.example", "AdminPass!2026")
+            .expect("admin login");
+        let eng_sess = state
+            .auth
+            .authenticate_password("kelly@kelly.example", "EngPass!2026")
+            .expect("eng login");
+        let outsider_sess = state
+            .auth
+            .authenticate_password("other@other.example", "OtherPass!2026")
+            .expect("outsider login");
+
+        let admin_cookie = format!("{SESSION_COOKIE_NAME}={}", admin_sess.raw_token);
+        let eng_cookie = format!("{SESSION_COOKIE_NAME}={}", eng_sess.raw_token);
+        let outsider_cookie = format!("{SESSION_COOKIE_NAME}={}", outsider_sess.raw_token);
+        let app = v2_router(state);
+
+        // Engineer gets 200 OK with can_manage=false and full member roster (no secrets).
+        let eng_get = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v2/tenants/kelly-org/members")
+            .header(header::COOKIE, &eng_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let eng_resp = app.clone().oneshot(eng_get).await.unwrap();
+        assert_eq!(eng_resp.status(), StatusCode::OK);
+        let eng_bytes = to_bytes(eng_resp.into_body(), usize::MAX).await.unwrap();
+        let eng_json: Value = serde_json::from_slice(&eng_bytes).unwrap();
+        assert_eq!(eng_json["ok"], true);
+        assert_eq!(eng_json["data"]["can_manage"], false);
+        let members = eng_json["data"]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        let dumped = eng_json.to_string();
+        assert!(!dumped.contains("password_hash"));
+        assert!(!dumped.contains("AdminPass"));
+
+        // Admin gets 200 OK with can_manage=true.
+        let admin_get = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v2/tenants/kelly-org/members")
+            .header(header::COOKIE, &admin_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let admin_resp = app.clone().oneshot(admin_get).await.unwrap();
+        assert_eq!(admin_resp.status(), StatusCode::OK);
+        let admin_bytes = to_bytes(admin_resp.into_body(), usize::MAX).await.unwrap();
+        let admin_json: Value = serde_json::from_slice(&admin_bytes).unwrap();
+        assert_eq!(admin_json["data"]["can_manage"], true);
+
+        // Non-member gets 403 FORBIDDEN.
+        let out_get = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v2/tenants/kelly-org/members")
+            .header(header::COOKIE, &outsider_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let out_resp = app.clone().oneshot(out_get).await.unwrap();
+        assert_eq!(out_resp.status(), StatusCode::FORBIDDEN);
+
+        // Engineer mutations remain strictly Admin-only (403 FORBIDDEN).
+        let eng_post = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/tenants/kelly-org/members")
+            .header(header::COOKIE, &eng_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "email": "qa@kelly.example",
+                    "role": "quality"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(eng_post).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let eng_put = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/v2/tenants/kelly-org/members/{}", admin.user_id))
+            .header(header::COOKIE, &eng_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "role": "viewer" })).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(eng_put).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let eng_del = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v2/tenants/kelly-org/members/{}", admin.user_id))
+            .header(header::COOKIE, &eng_cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(eng_del).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

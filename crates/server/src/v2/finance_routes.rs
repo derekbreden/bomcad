@@ -11,22 +11,26 @@
 //! - Host filesystem paths are never accepted from callers and never leaked in responses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_books::tax_payroll::payroll_tax_filing_summary;
 use bomcad_books::{
     AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest, JournalListRequest,
     PostManualJournalRequest, ReopenMonthRequest, ReverseJournalRequest,
-    build_accountant_zip_bytes_extended, build_finance_engine, close_month, compute_1099_summary,
-    default_books_accounts, dimension_profit_and_loss, dispatch_json_with_workspace,
-    financial_statements, import_cpa_adjusting_entries_csv_with_options, is_read_only_books_op,
-    list_journal_entries, post_manual_journal, reopen_month, reverse_journal,
+    build_1099_iris_export_with_branding, build_accountant_zip_bytes_extended,
+    build_finance_engine, close_month, compute_1099_summary, decode_base64_payload,
+    decode_safe_tar_gz_backup, default_books_accounts, dimension_profit_and_loss,
+    dispatch_json_with_workspace, financial_statements,
+    import_cpa_adjusting_entries_csv_with_options, is_read_only_books_op, list_journal_entries,
+    post_manual_journal, reopen_month, reverse_journal,
 };
 use bomcad_erp_core::{
     AccountCode, AccountType, CompanyCode, Currency, ErpError, EventEnvelope, EventId, EventStore,
@@ -38,6 +42,7 @@ use bomcad_finance::{
 use bomcad_master::{BusinessProfile, CompanyRecord, ListQuery, MasterStore};
 use bomcad_platform_db::TenantDb;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use rusqlite::{Connection, OpenFlags};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -877,7 +882,13 @@ pub async fn post_books_op(
     if is_read {
         enforce_tenant_read(&principal, &company)?;
     } else {
-        let perm = if matches!(op_trimmed, "books.period.close" | "books.period.reopen") {
+        let perm = if matches!(
+            op_trimmed,
+            "books.period.close"
+                | "books.period.reopen"
+                | "books.periods.lock_year"
+                | "books.period.lock_year"
+        ) {
             Permission::ClosePeriod
         } else {
             Permission::PostJournal
@@ -1406,7 +1417,425 @@ pub async fn post_finance_consolidation(
     }))
 }
 
-/// Extension router hook populated by Wave 2 (`BE-W2-A`) for additional `/finance/*` routes.
+// ============================================================================
+// Tenant Backup Restore (Admin/Owner Only, Fail-Closed Integrity Verification)
+// ============================================================================
+
+const MAX_BACKUP_RESTORE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Finance1099IrisRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default, alias = "year")]
+    pub tax_year: Option<i32>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default, alias = "preview_only")]
+    pub preview: bool,
+}
+
+/// `POST /api/v2/tenants/{tenant}/finance/1099-iris`
+///
+/// Generates IRS 1099-IRIS CSV/XML hydrated with company branding Payer address & EIN,
+/// failing closed (`422 PAYER_EIN_MISSING`) if Payer EIN is blank unless `preview: true`.
+pub async fn post_finance_1099_iris(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: Finance1099IrisRequest = if body.is_empty() {
+        Finance1099IrisRequest::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let tax_year = req.tax_year.unwrap_or_else(|| today_utc().year());
+    let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+    let exported = build_1099_iris_export_with_branding(&ws, tax_year, req.preview)
+        .map_err(map_erp_err_v2)?;
+    let fmt = req
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
+    let content = match fmt.as_str() {
+        "xml" => exported.xml_content.clone(),
+        "csv" | "" => exported.csv_content.clone(),
+        other => {
+            return Err(ApiV2Err::validation(format!(
+                "unsupported 1099-IRIS format '{other}'; expected 'csv' or 'xml'"
+            )));
+        }
+    };
+    ok_v2(json!({
+        "format": if fmt.is_empty() { "csv" } else { fmt.as_str() },
+        "tax_year": exported.tax_year,
+        "payer_legal_name": exported.payer_legal_name,
+        "payer_tin": exported.payer_tin,
+        "payer_address_line1": exported.payer_address_line1,
+        "payer_city": exported.payer_city,
+        "payer_state": exported.payer_state,
+        "payer_postal_code": exported.payer_postal_code,
+        "nec_count": exported.nec_count,
+        "misc_count": exported.misc_count,
+        "total_1099_nec": exported.total_1099_nec.to_string(),
+        "total_1099_misc_rent": exported.total_1099_misc_rent.to_string(),
+        "missing_w9_vendor_ids": exported.missing_w9_vendor_ids,
+        "rows": exported.rows,
+        "content": content,
+        "csv_content": exported.csv_content,
+        "xml_content": exported.xml_content,
+    }))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for param in content_type.split(';').skip(1) {
+        let trimmed = param.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("boundary")
+        {
+            let cleaned = v.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_multipart_archive_bytes(content_type: &str, body: &[u8]) -> Result<Vec<u8>, ApiV2Err> {
+    let boundary = extract_multipart_boundary(content_type).ok_or_else(|| {
+        ApiV2Err::validation("multipart/form-data upload missing boundary parameter")
+    })?;
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+
+    let mut pos = find_subslice(body, delim_bytes)
+        .ok_or_else(|| ApiV2Err::validation("malformed multipart/form-data backup payload"))?;
+    let mut fallback_part: Option<Vec<u8>> = None;
+
+    while pos + delim_bytes.len() <= body.len() {
+        pos += delim_bytes.len();
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+
+        let next_pos = find_subslice(&body[pos..], delim_bytes)
+            .map(|off| pos + off)
+            .ok_or_else(|| {
+                ApiV2Err::validation("unterminated multipart/form-data backup boundary")
+            })?;
+        let part = &body[pos..next_pos];
+        pos = next_pos;
+
+        let (hdr_bytes, mut data) = if let Some(split) = find_subslice(part, b"\r\n\r\n") {
+            (&part[..split], &part[split + 4..])
+        } else if let Some(split) = find_subslice(part, b"\n\n") {
+            (&part[..split], &part[split + 2..])
+        } else {
+            continue;
+        };
+
+        if let Some(stripped) = data.strip_suffix(b"\r\n") {
+            data = stripped;
+        } else if let Some(stripped) = data.strip_suffix(b"\n") {
+            data = stripped;
+        }
+        if data.is_empty() {
+            continue;
+        }
+
+        let hdr_str = String::from_utf8_lossy(hdr_bytes).to_ascii_lowercase();
+        let is_file_field = hdr_str.contains("filename=")
+            || hdr_str.contains("name=\"file\"")
+            || hdr_str.contains("name=\"backup\"")
+            || hdr_str.contains("name=\"archive\"");
+        if is_file_field {
+            return Ok(data.to_vec());
+        }
+        if fallback_part.is_none() {
+            fallback_part = Some(data.to_vec());
+        }
+    }
+
+    fallback_part.ok_or_else(|| {
+        ApiV2Err::validation("multipart/form-data upload contained no backup archive file")
+    })
+}
+
+fn set_owner_only_file_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn set_owner_only_dir_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// `POST /api/v2/tenants/{tenant}/backups/restore` (Admin/Owner only)
+///
+/// Accepts a `.tar.gz` tenant backup upload (`multipart/form-data`, raw gzip bytes, or JSON
+/// `{ "archive_base64": "..." }`), validates all archive entries (rejecting path traversal `..`
+/// and symlinks), verifies `workspace.sqlite` magic header + `PRAGMA integrity_check == ok` on a
+/// staging copy, creates a safety pre-restore backup snapshot, atomically restores the SQLite
+/// database & allowed attachments, and invalidates the tenant connection pool.
+pub async fn post_restore_tenant_backup(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if principal.is_agent
+        || !principal.actor.roles.contains(&Role::Admin)
+        || !principal.actor.allowed_companies.is_empty()
+        || !principal.actor.allowed_plants.is_empty()
+    {
+        return Err(ApiV2Err::forbidden(
+            "restoring a full tenant backup requires unrestricted workspace Owner/Admin privileges",
+        ));
+    }
+
+    if body.is_empty() {
+        return Err(ApiV2Err::validation("backup restore request body is empty"));
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let ct_lower = content_type.to_ascii_lowercase();
+
+    let archive_bytes: Vec<u8> = if ct_lower.starts_with("multipart/form-data") {
+        extract_multipart_archive_bytes(&content_type, &body)?
+    } else if ct_lower.starts_with("application/json") {
+        let payload: Value = parse_json_body(&body)?;
+        let b64 = payload
+            .get("archive_base64")
+            .or_else(|| payload.get("backup_base64"))
+            .or_else(|| payload.get("file_base64"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ApiV2Err::validation(
+                    "JSON backup restore requires 'archive_base64' string field",
+                )
+            })?;
+        decode_base64_payload(b64).map_err(map_erp_err_v2)?
+    } else {
+        body.to_vec()
+    };
+
+    // 1. Validate archive safety (no `..`, no symlinks, valid SQLite 3 header, valid manifest SHA-256).
+    let extracted = decode_safe_tar_gz_backup(&archive_bytes).map_err(map_erp_err_v2)?;
+    let sqlite_bytes = extracted.get("workspace.sqlite").ok_or_else(|| {
+        ApiV2Err::validation("backup archive is missing required 'workspace.sqlite'")
+    })?;
+
+    // Ensure the target tenant exists before staging and snapshotting.
+    let _existing = state.tenants.open_tenant(&tenant).map_err(map_erp_err_v2)?;
+    drop(_existing);
+
+    let tenant_dir = state.tenants.tenant_dir(&tenant).map_err(map_erp_err_v2)?;
+    let canon_tenant_dir = fs::canonicalize(&tenant_dir)
+        .map_err(|e| ApiV2Err::internal(format!("resolving tenant directory failed: {e}")))?;
+    let db_path = state
+        .tenants
+        .tenant_db_path(&tenant)
+        .map_err(map_erp_err_v2)?;
+
+    let nonce = Uuid::now_v7();
+    let staging_path = canon_tenant_dir.join(format!(".restore-staging-{nonce}.sqlite"));
+
+    // 2. Write staging copy and run strict SQLite `PRAGMA integrity_check == ok` + schema check.
+    let staging_check: Result<(), ApiV2Err> = (|| {
+        fs::write(&staging_path, sqlite_bytes)
+            .map_err(|e| ApiV2Err::internal(format!("writing staging SQLite copy failed: {e}")))?;
+        set_owner_only_file_perms(&staging_path);
+
+        let conn = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| {
+                ApiV2Err::validation(format!(
+                    "backup workspace.sqlite could not be opened by SQLite: {e}"
+                ))
+            })?;
+        let mut stmt = conn.prepare("PRAGMA integrity_check").map_err(|e| {
+            ApiV2Err::validation(format!("PRAGMA integrity_check failed to prepare: {e}"))
+        })?;
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| ApiV2Err::validation(format!("PRAGMA integrity_check failed: {e}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| ApiV2Err::validation(format!("PRAGMA integrity_check read error: {e}")))?;
+        if rows.len() != 1 || !rows[0].eq_ignore_ascii_case("ok") {
+            return Err(ApiV2Err::validation(format!(
+                "backup workspace.sqlite failed PRAGMA integrity_check: {}",
+                rows.join("; ")
+            )));
+        }
+
+        let has_events: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| ApiV2Err::validation(format!("checking workspace schema failed: {e}")))?;
+        if has_events == 0 {
+            return Err(ApiV2Err::validation(
+                "backup workspace.sqlite is not a valid Bomcad workspace database (missing events table)",
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = staging_check {
+        let _ = fs::remove_file(&staging_path);
+        return Err(err);
+    }
+
+    // 3. Take a safety pre-restore snapshot of the current tenant before replacing anything.
+    let pre_restore_dir = canon_tenant_dir.join(".pre-restore-backups");
+    if let Err(e) = fs::create_dir_all(&pre_restore_dir) {
+        let _ = fs::remove_file(&staging_path);
+        return Err(ApiV2Err::internal(format!(
+            "creating pre-restore backup directory failed: {e}"
+        )));
+    }
+    set_owner_only_dir_perms(&pre_restore_dir);
+    let snapshot_filename = format!(
+        "pre-restore-{}-{}.tar.gz",
+        Utc::now().format("%Y%m%dT%H%M%SZ"),
+        &nonce.to_string()[..8]
+    );
+    let snapshot_path = pre_restore_dir.join(&snapshot_filename);
+    let snapshot_report = match state.tenants.backup_tenant(&tenant, &snapshot_path) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = fs::remove_file(&staging_path);
+            return Err(map_erp_err_v2(e));
+        }
+    };
+
+    // 4. Invalidate cached tenant SQLite pool, purge stale WAL/SHM sidecars, and atomically swap DB!
+    if let Err(e) = state.tenants.evict_cached(&tenant) {
+        let _ = fs::remove_file(&staging_path);
+        return Err(map_erp_err_v2(e));
+    }
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = Path::new(&format!("{}{suffix}", db_path.display())).to_path_buf();
+        if sidecar.exists() {
+            let _ = fs::remove_file(&sidecar);
+        }
+    }
+
+    if let Err(e) = fs::rename(&staging_path, &db_path) {
+        let _ = fs::remove_file(&staging_path);
+        return Err(ApiV2Err::internal(format!(
+            "atomic restore rename into workspace.sqlite failed: {e}"
+        )));
+    }
+    set_owner_only_file_perms(&db_path);
+
+    // 5. Restore allowed extra assets (`attachments/**`, `files/**`) safely within tenant_dir.
+    let mut restored_extra_files = 0usize;
+    for (rel, data) in &extracted {
+        if !(rel.starts_with("attachments/") || rel.starts_with("files/")) {
+            continue;
+        }
+        let target_path = canon_tenant_dir.join(rel);
+        if let Some(parent) = target_path.parent() {
+            let _ = fs::create_dir_all(parent);
+            if let Ok(canon_parent) = fs::canonicalize(parent)
+                && canon_parent.starts_with(&canon_tenant_dir)
+            {
+                let is_symlink = fs::symlink_metadata(&target_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_symlink && fs::write(&target_path, data).is_ok() {
+                    set_owner_only_file_perms(&target_path);
+                    restored_extra_files += 1;
+                }
+            }
+        }
+    }
+
+    // 6. Re-open tenant pool on the restored database, ensure master schema, and verify health stats.
+    let restored_db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    restored_db
+        .with_writer_tx(|tx| MasterStore::init_schema(tx))
+        .map_err(map_erp_err_v2)?;
+    let stats = restored_db.health_stats().map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "tenant.backup_restored",
+            "tenant": tenant,
+            "event_count": stats.event_count,
+            "last_seq": stats.last_seq,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "tenant": tenant,
+        "restored": true,
+        "integrity_check": "ok",
+        "event_count": stats.event_count,
+        "last_seq": stats.last_seq,
+        "companies": stats.companies,
+        "business_profile": stats.business_profile,
+        "restored_attachments": restored_extra_files,
+        "pre_restore_snapshot": {
+            "filename": snapshot_filename,
+            "sha256": snapshot_report.archive_sha256,
+            "bytes": snapshot_report.archive_bytes,
+        },
+    }))
+}
+
+/// Extension router hook populated by Wave 2 (`BE-W2-A`) and Round 3 (`R3-1A`) for additional
+/// `/finance/*` and `/backups/restore` routes.
 pub fn extra_router() -> axum::Router<Arc<V2State>> {
     axum::Router::new()
         .route(
@@ -1416,6 +1845,20 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/finance/cpa-zip",
             get(download_accountant_zip),
+        )
+        .route(
+            "/tenants/{tenant}/finance/1099-iris",
+            post(post_finance_1099_iris),
+        )
+        .route(
+            "/tenants/{tenant}/backups/restore",
+            post(post_restore_tenant_backup)
+                .layer(DefaultBodyLimit::max(MAX_BACKUP_RESTORE_BODY_BYTES)),
+        )
+        .route(
+            "/tenants/{tenant}/backup/restore",
+            post(post_restore_tenant_backup)
+                .layer(DefaultBodyLimit::max(MAX_BACKUP_RESTORE_BODY_BYTES)),
         )
 }
 
@@ -1544,7 +1987,7 @@ mod tests {
         let manifest: Value = serde_json::from_str(&manifest_str).unwrap();
         assert_eq!(manifest["profile"], "ag_farm");
 
-        // Extended GET /exports/accountant/download?extended=true -> 15 files (11 + 4 supplemental)!
+        // Extended GET /exports/accountant/download?extended=true -> 19 files (11 + 4 supplemental + 4 ag_farm)!
         let (st_ext, ext_bytes) = call_raw(
             &app,
             Method::GET,
@@ -1555,10 +1998,175 @@ mod tests {
         .await;
         assert_eq!(st_ext, StatusCode::OK);
         let ext_archive = zip::ZipArchive::new(Cursor::new(&ext_bytes)).expect("valid extended zip");
-        assert_eq!(ext_archive.len(), 15);
+        assert_eq!(ext_archive.len(), 19);
 
         // Verify ZERO shadow `books_vaults/` directory was ever created!
         let tenant_dir = state.tenants.tenant_dir("callahan-farm").unwrap();
         assert!(!tenant_dir.join("books_vaults").exists());
+    }
+
+    fn make_raw_tar_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut tar = Vec::new();
+        for &(name, typeflag, data) in entries {
+            let mut hdr = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            hdr[..name_bytes.len().min(100)].copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+            hdr[100..108].copy_from_slice(b"0000600\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].fill(b' ');
+            hdr[156] = typeflag;
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let chk: u32 = hdr.iter().map(|&b| b as u32).sum();
+            let chk_str = format!("{chk:06o}\0 ");
+            hdr[148..156].copy_from_slice(chk_str.as_bytes());
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn tenant_backup_restore_enforces_safety_integrity_and_atomic_pool_swap() {
+        let state = Arc::new(V2State::open_in_temp(3481).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "restore-farm",
+                "company_code": "RF01",
+                "legal_name": "Restore Farm LLC",
+                "business_profile": "ag_farm"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // 1. Download clean baseline `.tar.gz` backup.
+        let (st_bak, backup_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/restore-farm/backup",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_bak, StatusCode::OK);
+        assert!(!backup_bytes.is_empty());
+
+        // 2. Post a journal entry AFTER backup.
+        let (st_je, _) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/restore-farm/finance/journal",
+            &owner_tok,
+            Some(&json!({
+                "company": "RF01",
+                "entry_id": "JE-POST-BACKUP",
+                "date": "2026-06-15",
+                "memo": "Post-backup test entry",
+                "lines": [
+                    { "account": "1100", "debit": "500.00", "memo": "Cash" },
+                    { "account": "3000", "credit": "500.00", "memo": "Equity" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_je, StatusCode::CREATED);
+
+        // 3. Reject path traversal (`..`), symlink (`b'2'`), and non-SQLite `workspace.sqlite` (`422`)!
+        let bad_traversal = make_raw_tar_gz(&[("../evil.txt", b'0', b"nope")]);
+        let bad_symlink = make_raw_tar_gz(&[("workspace.sqlite", b'2', b"/etc/passwd")]);
+        let bad_sqlite = make_raw_tar_gz(&[("workspace.sqlite", b'0', b"NOT_SQLITE_BYTES_AT_ALL")]);
+        for bad in [bad_traversal, bad_symlink, bad_sqlite] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v2/tenants/restore-farm/backups/restore")
+                        .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                        .header(header::CONTENT_TYPE, "application/gzip")
+                        .body(Body::from(bad))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        // 4. Restore valid backup via `multipart/form-data` -> rolls back `JE-POST-BACKUP`!
+        let boundary = "----BomcadBackupBoundary77";
+        let mut mp = Vec::new();
+        mp.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"restore-farm.tar.gz\"\r\nContent-Type: application/gzip\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(&backup_bytes);
+        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/restore-farm/backups/restore")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(mp))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let res_json: Value = serde_json::from_slice(&res_bytes).unwrap();
+        assert_eq!(res_json["data"]["restored"], true);
+        assert_eq!(res_json["data"]["integrity_check"], "ok");
+        assert!(
+            res_json["data"]["pre_restore_snapshot"]["filename"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("pre-restore-") && s.ends_with(".tar.gz"))
+        );
+
+        // Verify post-backup JE is gone after pool reload!
+        let (st_list, list_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/restore-farm/finance/journal?company=RF01",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+        let has_post_backup = list_json["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "JE-POST-BACKUP");
+        assert!(!has_post_backup, "restored backup must not contain post-backup journal");
     }
 }

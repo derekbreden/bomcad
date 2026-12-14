@@ -154,19 +154,56 @@ fn map_part_kind(part: &Part) -> ItemKind {
     }
 }
 
-fn part_revision(part: &Part) -> Revision {
-    if let Some(rev) = part
-        .more
+fn explicit_part_revision(part: &Part) -> Option<Revision> {
+    part.more
         .get("revision")
         .or_else(|| part.more.get("rev"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Revision::new(rev)
-    } else {
-        Revision::new("A")
+        .map(Revision::new)
+}
+
+fn part_revision(part: &Part) -> Revision {
+    explicit_part_revision(part).unwrap_or_else(|| Revision::new("A"))
+}
+
+fn normalize_revision_token(rev: &str) -> String {
+    let trimmed = rev.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("rev.")
+        .or_else(|| lower.strip_prefix("rev "))
+        .or_else(|| lower.strip_prefix("rev-"))
+        .or_else(|| {
+            if lower.starts_with("rev") && lower.len() > 3 {
+                Some(&lower[3..])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(&lower);
+    stripped.trim().to_ascii_uppercase()
+}
+
+/// Returns `true` when `incoming` represents a strictly newer engineering revision than `existing`
+/// (e.g. `"Rev C"` > `"Rev B"`, `"B"` > `"A"`, `"AA"` > `"Z"`, `"10"` > `"2"`).
+fn is_revision_newer(incoming: &Revision, existing: &Revision) -> bool {
+    let inc = normalize_revision_token(incoming.as_str());
+    let ex = normalize_revision_token(existing.as_str());
+    if inc.is_empty() || inc == ex {
+        return false;
     }
+    if ex.is_empty() {
+        return true;
+    }
+    if let (Ok(inc_num), Ok(ex_num)) = (inc.parse::<u64>(), ex.parse::<u64>()) {
+        return inc_num > ex_num;
+    }
+    if inc.chars().all(|c| c.is_ascii_alphabetic()) && ex.chars().all(|c| c.is_ascii_alphabetic()) {
+        return (inc.len(), inc.as_str()) > (ex.len(), ex.as_str());
+    }
+    inc > ex
 }
 
 /// Computes exact fixed-point unit cost (6dp) for every part bottom-up across the BOM DAG.
@@ -413,6 +450,18 @@ pub fn sync_cad_project_to_master(
             }
         }
 
+        let existing_rev = existing
+            .as_ref()
+            .and_then(|e| e.data.revision.as_ref())
+            .filter(|r| !r.as_str().trim().is_empty())
+            .cloned();
+        let incoming_rev = explicit_part_revision(part);
+        let resolved_revision = match (existing_rev, incoming_rev) {
+            (Some(ex), Some(inc)) if is_revision_newer(&inc, &ex) => Some(inc),
+            (Some(ex), _) => Some(ex),
+            (None, inc) => inc,
+        };
+
         let candidate = ItemRecord {
             id: PartId::new(part.id.clone()),
             company: company_code.clone(),
@@ -453,10 +502,16 @@ pub fn sync_cad_project_to_master(
                 .as_ref()
                 .and_then(|e| e.data.valuation_method.clone()),
             plant_mrp,
-            revision: None,
-            material_status: None,
-            purchasing_group: None,
-            procurement_type: None,
+            revision: resolved_revision,
+            material_status: existing
+                .as_ref()
+                .and_then(|e| e.data.material_status.clone()),
+            purchasing_group: existing
+                .as_ref()
+                .and_then(|e| e.data.purchasing_group.clone()),
+            procurement_type: existing
+                .as_ref()
+                .and_then(|e| e.data.procurement_type.clone()),
         };
 
         let action = match existing {
@@ -1473,5 +1528,90 @@ mod tests {
         assert_eq!(pm4.excluded_q_stock, Decimal::from(5));
         assert_eq!(pm4.live_shortage, Decimal::ZERO, "receiving 10x PM-0004 MUST immediately clear shortage 8 -> 0!");
         assert_eq!(pm4.shortage_cleared, Decimal::from(8));
+    }
+
+    #[test]
+    fn cad_folder_resync_preserves_eco_bumped_revision_and_mm02_attributes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_copy = tmp.path().join("pump-mount");
+        copy_dir_all(&pump_mount_dir(), &project_copy);
+
+        let db = TenantDb::open_in_memory().unwrap();
+        let initial = sync_cad_project_to_tenant_db(&project_copy, "PRIYA01", "SHOP-1", &db).unwrap();
+        assert_eq!(initial.items_created, 8);
+
+        // Simulate ECO implementing Rev B + MM02 updating material_status / purchasing_group / procurement_type.
+        db.with_writer_tx(|tx| {
+            let mut stored = MasterStore::get::<ItemRecord>(tx, "PM-0001")?.unwrap();
+            stored.data.revision = Some(Revision::new("Rev B"));
+            stored.data.material_status = Some("01".to_string());
+            stored.data.purchasing_group = Some("PG2".to_string());
+            stored.data.procurement_type = Some("E".to_string());
+            MasterStore::update(tx, &stored.data, stored.version)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Re-syncing the CAD folder MUST preserve the ECO-bumped Rev B and all MM02 attributes.
+        let resync = sync_cad_project_to_tenant_db(&project_copy, "PRIYA01", "SHOP-1", &db).unwrap();
+        assert_eq!(resync.items_created, 0);
+        assert_eq!(resync.items_updated, 0);
+        assert_eq!(resync.items_unchanged, 8);
+
+        db.with_reader(|conn| {
+            let item = MasterStore::get::<ItemRecord>(conn, "PM-0001")?.unwrap().data;
+            assert_eq!(item.revision.as_ref().map(Revision::as_str), Some("Rev B"));
+            assert_eq!(item.material_status.as_deref(), Some("01"));
+            assert_eq!(item.purchasing_group.as_deref(), Some("PG2"));
+            assert_eq!(item.procurement_type.as_deref(), Some("E"));
+            Ok(())
+        })
+        .unwrap();
+
+        // When parts.json explicitly specifies an older revision ("Rev A"), Rev B MUST STILL win.
+        let parts_path = project_copy.join("parts.json");
+        let raw_parts = std::fs::read_to_string(&parts_path).unwrap();
+        let mut parts_json: serde_json::Value = serde_json::from_str(&raw_parts).unwrap();
+        if let Some(arr) = parts_json.get_mut("parts").and_then(|v| v.as_array_mut()) {
+            for entry in arr.iter_mut() {
+                if entry.get("id").and_then(|v| v.as_str()) == Some("PM-0001") {
+                    entry.as_object_mut().unwrap().insert("revision".into(), serde_json::json!("Rev A"));
+                }
+            }
+        }
+        std::fs::write(&parts_path, serde_json::to_string_pretty(&parts_json).unwrap()).unwrap();
+
+        let resync_older = sync_cad_project_to_tenant_db(&project_copy, "PRIYA01", "SHOP-1", &db).unwrap();
+        assert_eq!(resync_older.items_updated, 0);
+        db.with_reader(|conn| {
+            let item = MasterStore::get::<ItemRecord>(conn, "PM-0001")?.unwrap().data;
+            assert_eq!(item.revision.as_ref().map(Revision::as_str), Some("Rev B"));
+            assert_eq!(item.material_status.as_deref(), Some("01"));
+            Ok(())
+        })
+        .unwrap();
+
+        // When parts.json explicitly advances revision to "Rev C", re-sync updates revision to "Rev C"
+        // while still preserving MM02 attributes.
+        if let Some(arr) = parts_json.get_mut("parts").and_then(|v| v.as_array_mut()) {
+            for entry in arr.iter_mut() {
+                if entry.get("id").and_then(|v| v.as_str()) == Some("PM-0001") {
+                    entry.as_object_mut().unwrap().insert("revision".into(), serde_json::json!("Rev C"));
+                }
+            }
+        }
+        std::fs::write(&parts_path, serde_json::to_string_pretty(&parts_json).unwrap()).unwrap();
+
+        let resync_newer = sync_cad_project_to_tenant_db(&project_copy, "PRIYA01", "SHOP-1", &db).unwrap();
+        assert_eq!(resync_newer.items_updated, 1);
+        db.with_reader(|conn| {
+            let item = MasterStore::get::<ItemRecord>(conn, "PM-0001")?.unwrap().data;
+            assert_eq!(item.revision.as_ref().map(Revision::as_str), Some("Rev C"));
+            assert_eq!(item.material_status.as_deref(), Some("01"));
+            assert_eq!(item.purchasing_group.as_deref(), Some("PG2"));
+            assert_eq!(item.procurement_type.as_deref(), Some("E"));
+            Ok(())
+        })
+        .unwrap();
     }
 }

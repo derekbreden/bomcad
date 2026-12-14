@@ -23,10 +23,11 @@ use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
     load_accounts_catalog, require_active_account, small_biz_accounts,
 };
+use crate::ag_domain::list_enterprise_acres;
 use crate::assets_loans::{LivestockClass, list_fixed_assets, list_vendor_tax_profiles};
 use crate::banking::{
-    BankStatementLineView, ReconcileStatusRequest, ReconciliationReport, list_statement_lines,
-    reconciliation_status,
+    BankStatementLineView, ReconcileStatusRequest, ReconciliationReport,
+    active_paper_reconciliations_for_account, list_statement_lines, reconciliation_status,
 };
 use crate::builds_sales::{
     BooksBuildRecord, BooksInvoice, BooksShipment, BooksStockReport, CustomerInvoicesReport,
@@ -400,6 +401,25 @@ pub struct ReopenMonthRequest {
     pub sign_off: ActionSignOff,
 }
 
+/// Request to lock all 12 calendar months of a tax year (`books.periods.lock_year`), skipping
+/// any months that are already closed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockTaxYearRequest {
+    #[serde(alias = "tax_year")]
+    pub year: i32,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Report returned after locking all 12 months of a tax year (`books.periods.lock_year`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockTaxYearReport {
+    pub year: i32,
+    pub locked_periods: Vec<String>,
+    pub already_closed_periods: Vec<String>,
+    pub closed_periods: Vec<String>,
+}
+
 fn de_opt_date_flex<'de, D>(deserializer: D) -> Result<Option<NaiveDate>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -558,6 +578,14 @@ pub struct DimensionPnlColumn {
         with = "rust_decimal::serde::str_option"
     )]
     pub avg_price_per_unit: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acres: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_per_acre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expense_per_acre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_per_acre: Option<String>,
     pub account_balances: BTreeMap<AccountCode, Decimal>,
     pub income_statement: IncomeStatement,
 }
@@ -1537,6 +1565,26 @@ pub fn dimension_profit_and_loss(
         }
     }
 
+    let enterprise_acres_map: BTreeMap<String, Decimal> = if clean_key
+        .eq_ignore_ascii_case("enterprise")
+        || clean_key.eq_ignore_ascii_case("field_tract")
+    {
+        list_enterprise_acres(ws)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|rec| {
+                let parsed = rec.acres.trim().parse::<Decimal>().ok()?;
+                if parsed > Decimal::ZERO {
+                    Some((rec.enterprise.trim().to_ascii_lowercase(), parsed))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
     let mut columns = Vec::with_capacity(by_dim.len());
     for (dim_val, mut accts) in by_dim {
         accts.retain(|_, v| !v.is_zero());
@@ -1585,6 +1633,22 @@ pub fn dimension_profit_and_loss(
             }
             _ => None,
         };
+        let (acres, revenue_per_acre, expense_per_acre, net_per_acre) = match enterprise_acres_map
+            .get(&dim_val.trim().to_ascii_lowercase())
+            .copied()
+        {
+            Some(ac) if ac > Decimal::ZERO => {
+                let ccy = ws.currency();
+                let total_exp = stmt.total_cogs + stmt.total_opex + stmt.total_variances;
+                (
+                    Some(ac.normalize().to_string()),
+                    Some(format!("{:.2}", round_ccy(stmt.total_revenue / ac, ccy))),
+                    Some(format!("{:.2}", round_ccy(total_exp / ac, ccy))),
+                    Some(format!("{:.2}", round_ccy(stmt.net_income / ac, ccy))),
+                )
+            }
+            _ => (None, None, None, None),
+        };
         columns.push(DimensionPnlColumn {
             dimension_value: dim_val,
             total_revenue: stmt.total_revenue,
@@ -1595,6 +1659,10 @@ pub fn dimension_profit_and_loss(
             physical_qty,
             physical_unit,
             avg_price_per_unit,
+            acres,
+            revenue_per_acre,
+            expense_per_acre,
+            net_per_acre,
             account_balances: accts,
             income_statement: stmt,
         });
@@ -1816,7 +1884,7 @@ fn derive_journal_description(entry: &JournalEntry) -> String {
 }
 
 #[derive(Default)]
-struct JournalHumanizer {
+pub(crate) struct JournalHumanizer {
     vendor_names: BTreeMap<String, String>,
     customer_names: BTreeMap<String, String>,
     bill_info: BTreeMap<String, (String, String, String)>,
@@ -1825,7 +1893,7 @@ struct JournalHumanizer {
 }
 
 impl JournalHumanizer {
-    fn load(ws: &BooksWorkspace) -> Self {
+    pub(crate) fn load(ws: &BooksWorkspace) -> Self {
         let mut h = Self::default();
 
         if let Some(db) = ws.tenant_db() {
@@ -2027,7 +2095,7 @@ impl JournalHumanizer {
         self.vendor_names.get(trimmed).cloned()
     }
 
-    fn humanize(&self, entry: &JournalEntry) -> (String, String, Option<String>) {
+    pub(crate) fn humanize(&self, entry: &JournalEntry) -> (String, String, Option<String>) {
         let raw = derive_journal_description(entry);
         let mut payee = entry
             .lines
@@ -2164,6 +2232,13 @@ fn account_code_matches_filter(code: &AccountCode, filter_lower: &str) -> bool {
     code_lower == filter_lower || code_lower.starts_with(filter_lower)
 }
 
+fn is_opening_balance_entry(entry: &JournalEntry) -> bool {
+    entry.id.starts_with("OPEN-")
+        || entry.id.starts_with("JE-OPEN-")
+        || entry.reference.starts_with("OPEN:")
+        || entry.reference.starts_with("OPEN-")
+}
+
 /// Lists General Ledger journal entries (`books.journal.list`) with optional account register
 /// running balances, date range filtering, full-text search, reversal tracking, ordering, and pagination.
 pub fn list_journal_entries(
@@ -2217,6 +2292,7 @@ pub fn list_journal_entries(
     let include_reversed = req.include_reversed.unwrap_or(true);
 
     let mut opening_balance = zero_ccy;
+    let mut in_range_opening_balance = zero_ccy;
     let mut running_balance = zero_ccy;
     let mut matched_views: Vec<JournalEntryView> = Vec::new();
 
@@ -2267,6 +2343,9 @@ pub fn list_journal_entries(
         }
 
         let row_running = entry_account_delta.map(|delta| {
+            if is_opening_balance_entry(entry) {
+                in_range_opening_balance = round_ccy(in_range_opening_balance + delta, ccy);
+            }
             running_balance = round_ccy(running_balance + delta, ccy);
             running_balance
         });
@@ -2345,7 +2424,8 @@ pub fn list_journal_entries(
         .collect();
 
     let (opening_out, closing_out) = if account_filter.is_some() {
-        (Some(opening_balance), Some(running_balance))
+        let eff_opening = round_ccy(opening_balance + in_range_opening_balance, ccy);
+        (Some(eff_opening), Some(running_balance))
     } else {
         (None, None)
     };
@@ -2521,6 +2601,35 @@ pub fn close_month(ws: &BooksWorkspace, req: CloseMonthRequest) -> ErpResult<Mon
                 statement_closing: None,
             },
         )?;
+        // A completed Paper-Statement Reconciliation covering this month satisfies month-end close!
+        if !rec.is_reconciled
+            && let Ok(paper_recs) = active_paper_reconciliations_for_account(ws, &acct.code)
+            && let Some(paper) = paper_recs
+                .into_iter()
+                .find(|p| (from..=to).contains(&p.statement_date))
+        {
+            verified_recs.push(ReconciliationReport {
+                account_code: acct.code.clone(),
+                account_name: acct.name.clone(),
+                cutoff_date: paper.statement_date,
+                statement_opening: paper.opening_cleared_balance,
+                statement_closing: paper.ending_balance,
+                books_balance: rec.books_balance,
+                cleared_balance: paper.cleared_balance,
+                books_minus_statement: round_ccy(
+                    rec.books_balance - paper.ending_balance,
+                    ws.currency(),
+                ),
+                reconciliation_difference: Decimal::ZERO,
+                unmatched_statement_lines: Vec::new(),
+                outstanding_book_items: rec.outstanding_book_items,
+                modified_cleared_warnings: Vec::new(),
+                is_reconciled: true,
+                status: "paper_reconciled_locked".to_string(),
+                closed_reconciliation_id: Some(paper.reconciliation_id),
+            });
+            continue;
+        }
         let has_activity = !acct.balance.is_zero()
             || lines.iter().any(|l| (from..=to).contains(&l.date) && !l.removed)
             || !rec.outstanding_book_items.is_empty();
@@ -2557,6 +2666,88 @@ pub fn close_month(ws: &BooksWorkspace, req: CloseMonthRequest) -> ErpResult<Mon
         ledger_balanced: stmts.ledger_imbalance.is_zero(),
         bank_reconciliations_verified: verified_recs,
         statements: stmts,
+    })
+}
+
+/// Lists all currently closed fiscal period keys (e.g. `["2025-01", ..., "2025-12"]`) for the
+/// workspace company, ordered chronologically (`books.periods.list_closed`).
+pub fn list_closed_periods(ws: &BooksWorkspace) -> ErpResult<Vec<String>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("period".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+
+    let mut status_by_period: BTreeMap<String, PeriodStatus> = BTreeMap::new();
+    for ev in events {
+        let key = ev.aggregate_id.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let current = status_by_period
+            .get(&key)
+            .copied()
+            .unwrap_or(PeriodStatus::Open);
+        let parsed_status = ev
+            .payload
+            .get("status")
+            .and_then(|v| serde_json::from_value::<PeriodStatus>(v.clone()).ok());
+        let next = match ev.event_type.as_str() {
+            "period.reopened" => parsed_status.unwrap_or(PeriodStatus::Open),
+            "period.opened" if current != PeriodStatus::Closed => PeriodStatus::Open,
+            "period.soft_closed" if current != PeriodStatus::Closed => PeriodStatus::SoftClosed,
+            "period.closed" => PeriodStatus::Closed,
+            _ if current != PeriodStatus::Closed => parsed_status.unwrap_or(current),
+            _ => current,
+        };
+        status_by_period.insert(key, next);
+    }
+
+    Ok(status_by_period
+        .into_iter()
+        .filter(|(_, st)| *st == PeriodStatus::Closed)
+        .map(|(k, _)| k)
+        .collect())
+}
+
+/// Locks all 12 calendar months of `req.year` (`books.periods.lock_year`), skipping any months
+/// already closed, and returns the newly locked periods plus the full list of closed periods.
+pub fn lock_tax_year(
+    ws: &BooksWorkspace,
+    req: LockTaxYearRequest,
+) -> ErpResult<LockTaxYearReport> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.periods.lock_year")?;
+    if !(1900..=2200).contains(&req.year) {
+        return Err(ErpError::Validation(format!(
+            "invalid tax year {}: expected 1900..=2200",
+            req.year
+        )));
+    }
+
+    let engine = build_finance_engine(ws)?;
+    let mut locked_periods = Vec::new();
+    let mut already_closed_periods = Vec::new();
+
+    for month in 1u8..=12 {
+        let period = FiscalPeriod::new(req.year, month)?;
+        let current = engine.period_status(ws.store(), ws.company(), period)?;
+        if current == PeriodStatus::Closed {
+            already_closed_periods.push(period.key());
+            continue;
+        }
+        engine.close_period(ws.store(), &actor, ws.company(), period)?;
+        locked_periods.push(period.key());
+    }
+
+    let closed_periods = list_closed_periods(ws)?;
+    Ok(LockTaxYearReport {
+        year: req.year,
+        locked_periods,
+        already_closed_periods,
+        closed_periods,
     })
 }
 
@@ -4188,5 +4379,173 @@ mod tests {
         assert_eq!(active_only.total, 1);
         assert_eq!(active_only.entries[0].id, "JE-DEP-1");
         assert_eq!(active_only.closing_balance, Some(dec("13500.00")));
+    }
+
+    #[test]
+    fn checkbook_opening_balance_paper_reconcile_close_month_and_lock_tax_year() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = new_vault(dir.path(), "FARM2", "Cedar Ridge Farm LLC");
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "CRO-OPEN-01".into(),
+                date: d(2026, 6, 1),
+                memo: "Opening farm checking".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("42800.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("42800.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-FUEL-JUNE".into(),
+                date: d(2026, 6, 12),
+                reference: "CHK-1001".into(),
+                memo: "Off-road diesel purchase".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6400".into(),
+                        debit: Some(dec("800.00")),
+                        credit: None,
+                        memo: "Diesel".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("800.00")),
+                        memo: "Checking outflow".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Checkbook register with no `from` filter MUST still report opening_balance = 42800.00!
+        let reg = list_journal_entries(
+            &ws,
+            JournalListRequest {
+                account: Some("1100".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(reg.opening_balance, Some(dec("42800.00")));
+        assert_eq!(reg.closing_balance, Some(dec("42000.00")));
+
+        // Complete a Paper-Statement Reconcile for June 2026 (no CSV/OFX import!), then close_month!
+        crate::banking::paper_reconcile_toggle(
+            &ws,
+            crate::banking::PaperReconcileToggleRequest {
+                account_code: "1100".into(),
+                statement_date: d(2026, 6, 30),
+                journal_entry_id: "JE-FUEL-JUNE".into(),
+                cleared: Some(true),
+                ending_balance: Some(dec("42000.00")),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let completed = crate::banking::paper_reconcile_complete(
+            &ws,
+            crate::banking::PaperReconcileCompleteRequest {
+                reconciliation_id: Some("PAPER-1100-20260630".into()),
+                account_code: "1100".into(),
+                statement_date: d(2026, 6, 30),
+                ending_balance: dec("42000.00"),
+                opening_balance: None,
+                cleared_entry_ids: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(completed.is_completed);
+        let desc = completed.all_entries[0].display_description.as_deref().unwrap_or("");
+        assert!(!desc.is_empty() && !desc.contains("::"), "expected humanized description, got '{desc}'");
+
+        let history = crate::banking::paper_reconcile_history(
+            &ws,
+            crate::banking::PaperReconcileHistoryRequest {
+                account_code: Some("1100".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "completed");
+
+        let closed_jun = close_month(
+            &ws,
+            CloseMonthRequest {
+                year: 2026,
+                month: 6,
+                require_bank_reconciliation: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(closed_jun.period, "2026-06");
+        assert_eq!(closed_jun.bank_reconciliations_verified.len(), 1);
+        assert_eq!(closed_jun.bank_reconciliations_verified[0].status, "paper_reconciled_locked");
+
+        // Reopen paper reconciliation cleanly
+        let reopened = crate::banking::paper_reconcile_reopen(
+            &ws,
+            crate::banking::PaperReconcileReopenRequest {
+                reconciliation_id: "PAPER-1100-20260630".into(),
+                reason: "Adjust uncleared check".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(reopened.status, "reopened");
+
+        // Lock prior tax year 2025 -> locks all 12 months; second run skips all 12!
+        let lock_res = lock_tax_year(
+            &ws,
+            LockTaxYearRequest {
+                year: 2025,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(lock_res.locked_periods.len(), 12);
+        assert!(lock_res.already_closed_periods.is_empty());
+
+        let closed_list = list_closed_periods(&ws).unwrap();
+        assert!(closed_list.contains(&"2025-01".to_string()));
+        assert!(closed_list.contains(&"2025-12".to_string()));
+        assert!(closed_list.contains(&"2026-06".to_string()));
+
+        let lock_again = lock_tax_year(
+            &ws,
+            LockTaxYearRequest {
+                year: 2025,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(lock_again.locked_periods.is_empty());
+        assert_eq!(lock_again.already_closed_periods.len(), 12);
     }
 }

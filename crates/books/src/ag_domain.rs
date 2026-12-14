@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -80,17 +80,17 @@ fn resolve_grain_revenue_account(
         return Ok(require_active_account(&catalog, code_str)?.code);
     }
     let low = commodity.trim().to_ascii_lowercase();
-    let preferred = if low.contains("corn") {
-        ["4010", "4000"]
+    let preferred: &[&str] = if low.contains("corn") {
+        &["4010", "4120", "4000"]
     } else if low.contains("soy") || low.contains("bean") {
-        ["4020", "4000"]
+        &["4020", "4120", "4000"]
     } else if low.contains("wheat") {
-        ["4030", "4000"]
+        &["4030", "4120", "4000"]
     } else {
-        ["4000", "4010"]
+        &["4120", "4010", "4000"]
     };
     for code_str in preferred {
-        let ac = AccountCode::from(code_str);
+        let ac = AccountCode::from(*code_str);
         if let Some(acct) = catalog.get(&ac)
             && acct.active
             && acct.account_type == AccountType::Revenue
@@ -109,17 +109,34 @@ fn resolve_grain_revenue_account(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrainDeductionKind {
+    Drying,
+    Storage,
+    Checkoff,
+    Hauling,
+    Other,
+}
+
 fn resolve_grain_deduction_account(
     ws: &BooksWorkspace,
     sign_off: &ActionSignOff,
+    kind: GrainDeductionKind,
     explicit: Option<&str>,
 ) -> ErpResult<AccountCode> {
     let catalog = load_accounts_catalog(ws)?;
     if let Some(code_str) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(require_active_account(&catalog, code_str)?.code);
     }
-    for code_str in ["6180", "6330", "6270", "6320"] {
-        let ac = AccountCode::from(code_str);
+    let preferred: &[&str] = match kind {
+        GrainDeductionKind::Drying => &["6325", "6270", "6180", "6330", "6329"],
+        GrainDeductionKind::Storage => &["6270", "6180", "6330", "6329"],
+        GrainDeductionKind::Checkoff => &["6320", "6329", "6180", "6330"],
+        GrainDeductionKind::Hauling => &["6180", "6330", "6270", "6329"],
+        GrainDeductionKind::Other => &["6329", "6180", "6330", "6270", "6320"],
+    };
+    for code_str in preferred {
+        let ac = AccountCode::from(*code_str);
         if let Some(acct) = catalog.get(&ac)
             && acct.active
             && acct.account_type == AccountType::Expense
@@ -621,11 +638,62 @@ pub fn record_grain_scale_ticket(
         &req.commodity,
         req.revenue_account.as_deref(),
     )?;
-    let ded_acct = resolve_grain_deduction_account(
-        ws,
-        &req.sign_off,
-        req.deduction_expense_account.as_deref(),
-    )?;
+    let mut primary_ded_acct: Option<AccountCode> = None;
+    let mut resolved_deductions: Vec<(&'static str, Decimal, &'static str, AccountCode)> = Vec::new();
+    for (label, amt, hint, kind) in [
+        (
+            "Grain drying dockage",
+            drying,
+            "Schedule F Line 32 (Grain Drying)",
+            GrainDeductionKind::Drying,
+        ),
+        (
+            "Elevator storage charges",
+            storage,
+            "Schedule F Line 27 (Storage & Warehousing)",
+            GrainDeductionKind::Storage,
+        ),
+        (
+            "Commodity checkoff assessment",
+            checkoff,
+            "Schedule F Line 32 (Checkoff Assessment)",
+            GrainDeductionKind::Checkoff,
+        ),
+        (
+            "Grain hauling / freight",
+            hauling,
+            "Schedule F Line 18 (Freight & Trucking)",
+            GrainDeductionKind::Hauling,
+        ),
+        (
+            "Other elevator deductions",
+            other_ded,
+            "Schedule F Line 32 (Elevator Deductions)",
+            GrainDeductionKind::Other,
+        ),
+    ] {
+        if amt > Decimal::ZERO {
+            let acct = resolve_grain_deduction_account(
+                ws,
+                &req.sign_off,
+                kind,
+                req.deduction_expense_account.as_deref(),
+            )?;
+            if primary_ded_acct.is_none() {
+                primary_ded_acct = Some(acct.clone());
+            }
+            resolved_deductions.push((label, amt, hint, acct));
+        }
+    }
+    let ded_acct = match primary_ded_acct {
+        Some(a) => a,
+        None => resolve_grain_deduction_account(
+            ws,
+            &req.sign_off,
+            GrainDeductionKind::Other,
+            req.deduction_expense_account.as_deref(),
+        )?,
+    };
 
     let commodity_norm = req.commodity.trim().to_ascii_lowercase();
     let ent_tag = req
@@ -671,28 +739,22 @@ pub fn record_grain_scale_ticket(
             dimensions: Some(base_dims.clone()),
             option_label: None,
         }];
-        for (label, amt, hint) in [
-            ("Grain drying dockage", drying, "Schedule F Line 27 (Grain Drying)"),
-            ("Elevator storage charges", storage, "Schedule F Line 27 (Storage & Warehousing)"),
-            ("Commodity checkoff assessment", checkoff, "Schedule F Line 32 (Checkoff Assessment)"),
-            ("Grain hauling / freight", hauling, "Schedule F Line 18 (Freight & Trucking)"),
-            ("Other elevator deductions", other_ded, "Schedule F Line 32 (Elevator Deductions)"),
-        ] {
-            if amt > Decimal::ZERO {
-                let mut d_dims = base_dims.clone().with_tax_line_hint(hint);
-                d_dims.custom.insert("dockage_kind".to_string(), label.to_string());
-                inv_lines.push(InvoiceLineV2 {
-                    part_id: String::new(),
-                    description: format!("{label} ({tid})"),
-                    quantity: Decimal::ONE,
-                    unit_price: -amt,
-                    is_service: true,
-                    revenue_account: None,
-                    deduction_expense_account: Some(ded_acct.as_str().to_string()),
-                    dimensions: Some(d_dims),
-                    option_label: None,
-                });
-            }
+        for (label, amt, hint, line_ded_acct) in &resolved_deductions {
+            let mut d_dims = base_dims.clone().with_tax_line_hint(*hint);
+            d_dims
+                .custom
+                .insert("dockage_kind".to_string(), (*label).to_string());
+            inv_lines.push(InvoiceLineV2 {
+                part_id: String::new(),
+                description: format!("{label} ({tid})"),
+                quantity: Decimal::ONE,
+                unit_price: -*amt,
+                is_service: true,
+                revenue_account: None,
+                deduction_expense_account: Some(line_ded_acct.as_str().to_string()),
+                dimensions: Some(d_dims),
+                option_label: None,
+            });
         }
         let inv = create_customer_invoice(
             ws,
@@ -745,24 +807,16 @@ pub fn record_grain_scale_ticket(
             )
             .with_dimensions(base_dims.clone()),
         ];
-        for (label, amt, hint) in [
-            ("Grain drying dockage", drying, "Schedule F Line 27 (Grain Drying)"),
-            ("Elevator storage charges", storage, "Schedule F Line 27 (Storage & Warehousing)"),
-            ("Commodity checkoff assessment", checkoff, "Schedule F Line 32 (Checkoff Assessment)"),
-            ("Grain hauling / freight", hauling, "Schedule F Line 18 (Freight & Trucking)"),
-            ("Other elevator deductions", other_ded, "Schedule F Line 32 (Elevator Deductions)"),
-        ] {
-            if amt > Decimal::ZERO {
-                je_lines.push(
-                    JournalLine::debit(
-                        ded_acct.clone(),
-                        amt,
-                        ccy,
-                        format!("{label} — ticket {tid}"),
-                    )
-                    .with_dimensions(base_dims.clone().with_tax_line_hint(hint)),
-                );
-            }
+        for (label, amt, hint, line_ded_acct) in &resolved_deductions {
+            je_lines.push(
+                JournalLine::debit(
+                    line_ded_acct.clone(),
+                    *amt,
+                    ccy,
+                    format!("{label} — ticket {tid}"),
+                )
+                .with_dimensions(base_dims.clone().with_tax_line_hint(*hint)),
+            );
         }
         let entry = JournalEntry {
             id: format!("GRAIN-TKT-{tid}"),
@@ -2412,6 +2466,149 @@ pub fn list_crop_share_statements(
     Ok(out)
 }
 
+// ============================================================================
+// 5. Enterprise Acreage Registry (`$/Acre` Economics on Enterprise P&L)
+// ============================================================================
+
+const ENTERPRISE_ACRES_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS books_enterprise_acres (
+        enterprise TEXT PRIMARY KEY,
+        acres TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+";
+
+/// Stored acreage allocation for a farm enterprise (e.g. `"Honeycrisp Orchard" -> "42"` acres)
+/// used to compute `$/Acre` economics on Enterprise P&L reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnterpriseAcresRecord {
+    pub enterprise: String,
+    pub acres: String,
+    pub updated_at: String,
+}
+
+/// Request to set (or clear when `acres == 0`) the acreage for a farm enterprise.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetEnterpriseAcresRequest {
+    pub enterprise: String,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub acres: Decimal,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+fn read_enterprise_acres_from_conn(
+    conn: &rusqlite::Connection,
+) -> ErpResult<Vec<EnterpriseAcresRecord>> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'books_enterprise_acres')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| ErpError::Storage(format!("failed checking books_enterprise_acres: {e}")))?;
+    if exists == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT enterprise, acres, updated_at FROM books_enterprise_acres ORDER BY enterprise COLLATE NOCASE ASC",
+        )
+        .map_err(|e| ErpError::Storage(format!("failed querying books_enterprise_acres: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(EnterpriseAcresRecord {
+                enterprise: r.get(0)?,
+                acres: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        })
+        .map_err(|e| ErpError::Storage(format!("failed mapping books_enterprise_acres: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(
+            row.map_err(|e| ErpError::Storage(format!("failed reading books_enterprise_acres: {e}")))?,
+        );
+    }
+    Ok(out)
+}
+
+fn write_enterprise_acres_to_conn(
+    conn: &rusqlite::Connection,
+    enterprise: &str,
+    acres: Decimal,
+    acres_str: &str,
+    updated_at: &str,
+) -> ErpResult<()> {
+    conn.execute_batch(ENTERPRISE_ACRES_DDL)
+        .map_err(|e| ErpError::Storage(format!("failed creating books_enterprise_acres: {e}")))?;
+    if acres.is_zero() {
+        conn.execute(
+            "DELETE FROM books_enterprise_acres WHERE enterprise = ?1",
+            rusqlite::params![enterprise],
+        )
+        .map_err(|e| ErpError::Storage(format!("failed deleting enterprise acres: {e}")))?;
+    } else {
+        conn.execute(
+            "INSERT INTO books_enterprise_acres (enterprise, acres, updated_at) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(enterprise) DO UPDATE SET acres = excluded.acres, updated_at = excluded.updated_at",
+            rusqlite::params![enterprise, acres_str, updated_at],
+        )
+        .map_err(|e| ErpError::Storage(format!("failed upserting enterprise acres: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Lists all persisted enterprise acreage entries (`books.ag.enterprise_acres.list`).
+pub fn list_enterprise_acres(ws: &BooksWorkspace) -> ErpResult<Vec<EnterpriseAcresRecord>> {
+    if let Some(db) = ws.tenant_db() {
+        db.with_reader(read_enterprise_acres_from_conn)
+    } else {
+        let conn = rusqlite::Connection::open(ws.sqlite_path())
+            .map_err(|e| ErpError::Storage(format!("failed opening vault sqlite: {e}")))?;
+        read_enterprise_acres_from_conn(&conn)
+    }
+}
+
+/// Sets or clears acreage for a farm enterprise (`books.ag.enterprise_acres.set`).
+pub fn set_enterprise_acres(
+    ws: &BooksWorkspace,
+    req: SetEnterpriseAcresRequest,
+) -> ErpResult<EnterpriseAcresRecord> {
+    let _actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.ag.enterprise_acres.set")?;
+    let enterprise = req.enterprise.trim().to_string();
+    if enterprise.is_empty() {
+        return Err(ErpError::Validation(
+            "enterprise name must not be empty".into(),
+        ));
+    }
+    if req.acres < Decimal::ZERO {
+        return Err(ErpError::Validation("acres cannot be negative".into()));
+    }
+    let acres_norm = req.acres.normalize();
+    let acres_str = acres_norm.to_string();
+    let updated_at = Utc::now().to_rfc3339();
+
+    if let Some(db) = ws.tenant_db() {
+        db.with_writer_tx(|tx| {
+            write_enterprise_acres_to_conn(tx, &enterprise, acres_norm, &acres_str, &updated_at)
+        })?;
+    } else {
+        let conn = rusqlite::Connection::open(ws.sqlite_path())
+            .map_err(|e| ErpError::Storage(format!("failed opening vault sqlite: {e}")))?;
+        write_enterprise_acres_to_conn(&conn, &enterprise, acres_norm, &acres_str, &updated_at)?;
+    }
+
+    Ok(EnterpriseAcresRecord {
+        enterprise,
+        acres: acres_str,
+        updated_at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2720,5 +2917,94 @@ mod tests {
         assert_eq!(stmt.landlord_shared_input_expenses, dec("6000.00"));
         assert_eq!(stmt.landlord_net_form_4835_income, dec("14000.00"));
         assert_eq!(stmt.operator_gross_crop_income, dec("20000.00"));
+    }
+
+    #[test]
+    fn grain_scale_ticket_routes_ag_farm_schedule_f_accounts_and_enterprise_acres_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = std::sync::Arc::new(
+            bomcad_platform_db::TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap(),
+        );
+        let ws = BooksWorkspace::open_on_tenant_db(
+            tenant_db,
+            bomcad_erp_core::CompanyCode::new("FARM1"),
+            dir.path().join("attachments"),
+            Some(bomcad_master::BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        let ticket = record_grain_scale_ticket(
+            &ws,
+            RecordGrainScaleTicketRequest {
+                ticket_id: "ST-AG-4120".into(),
+                date: d(2026, 10, 20),
+                elevator_customer_id: "C-COOP".into(),
+                elevator_name: "Prairie Grain Co-op".into(),
+                commodity: "corn".into(),
+                crop_year: 2026,
+                bin_id: None,
+                contract_id: None,
+                gross_bushels: dec("2000"),
+                moisture_pct: Some(dec("16.5")),
+                shrink_bushels: dec("0"),
+                net_bushels: Some(dec("2000")),
+                price_per_bushel: dec("4.50"),
+                drying_charge: dec("300.00"),
+                storage_charge: dec("150.00"),
+                checkoff_assessment: dec("40.00"),
+                hauling_deduction: dec("210.00"),
+                other_deductions: Decimal::ZERO,
+                deferred_payment_date: None,
+                deposit_account: "1100".into(),
+                revenue_account: None,
+                deduction_expense_account: None,
+                enterprise_tag: Some("Row Crops — Corn".into()),
+                field_tract: None,
+                notes: "Cash elevator settlement".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(ticket.revenue_account.as_str(), "4120");
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine.trial_balance(ws.store(), ws.company(), d(2026, 12, 31)).unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit("4120"), dec("-9000.00"));
+        assert_eq!(tb.account_debit_minus_credit("6325"), dec("300.00"));
+        assert_eq!(tb.account_debit_minus_credit("6270"), dec("150.00"));
+        assert_eq!(tb.account_debit_minus_credit("6320"), dec("40.00"));
+        assert_eq!(tb.account_debit_minus_credit("6180"), dec("210.00"));
+
+        // Enterprise acreage CRUD + Dimension P&L $/Acre verification
+        let saved = set_enterprise_acres(
+            &ws,
+            SetEnterpriseAcresRequest {
+                enterprise: "Row Crops — Corn".into(),
+                acres: dec("100"),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.acres, "100");
+        assert_eq!(list_enterprise_acres(&ws).unwrap().len(), 1);
+
+        let pnl = crate::reports::dimension_profit_and_loss(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            crate::types::AccountingBasis::Accrual,
+            "enterprise",
+        )
+        .unwrap();
+        let corn_col = pnl
+            .columns
+            .iter()
+            .find(|c| c.dimension_value == "Row Crops — Corn")
+            .unwrap();
+        assert_eq!(corn_col.acres.as_deref(), Some("100"));
+        assert_eq!(corn_col.revenue_per_acre.as_deref(), Some("90.00"));
+        assert_eq!(corn_col.expense_per_acre.as_deref(), Some("7.00"));
+        assert_eq!(corn_col.net_per_acre.as_deref(), Some("83.00"));
     }
 }

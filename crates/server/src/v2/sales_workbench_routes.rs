@@ -24,12 +24,13 @@ use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_books::list_customer_invoices;
 use bomcad_configurator::{
     AvailableDomain, CharacteristicValue, ConfigurationSolver, ConfiguratorError,
-    ConfiguredQuoteEngine, DynamicFamilyCatalog, DynamicProductFamily, FamilySummary, ProductModel,
-    PrunedOption, QuoteStatus as ConfiguratorQuoteStatus,
+    ConfiguredQuoteEngine, DynamicFamilyCatalog, DynamicProductFamily, FamilySummary,
+    PriceBreakdownLine, ProductModel, PrunedOption, QuotePricing,
+    QuoteStatus as ConfiguratorQuoteStatus,
 };
 use bomcad_copilots::{
-    BlockReleasePayload, CreditReleasePayload, ProposalBus, ProposalKind, StageProposalRequest,
-    StockTransferPayload, VerificationContext,
+    BlockReleasePayload, CreditReleasePayload, PricingApprovalPayload, ProposalBus, ProposalKind,
+    StageProposalRequest, StockTransferPayload, VerificationContext,
 };
 use bomcad_erp_core::contracts::{ProposalSource, WorkspaceArea};
 use bomcad_erp_core::{
@@ -109,6 +110,10 @@ pub fn sales_workbench_router() -> Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/sales/orders/{id}/blocks",
             post(post_sales_order_blocks),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/request-pricing-approval",
+            post(post_sales_order_request_pricing_approval),
         )
         .route(
             "/tenants/{tenant}/sales/orders/{id}/notes",
@@ -231,6 +236,21 @@ fn require_human_sales_writer(
 ) -> Result<(), ApiV2Err> {
     reject_agent_or_viewer_early(principal)?;
     enforce_tenant_write(principal, company, plant, Permission::WriteDraft)
+}
+
+/// Enforces human commercial write access (`Permission::WriteSales` or `Permission::ManageMasterData`)
+/// for VK11 price lists and commercial master controls (`SalesRep`, `Accountant`, `Buyer`, `Admin`).
+fn require_sales_or_master_writer(
+    principal: &AuthenticatedPrincipal,
+    company: &CompanyCode,
+    plant: Option<&PlantId>,
+) -> Result<(), ApiV2Err> {
+    reject_agent_or_viewer_early(principal)?;
+    if principal.actor.has_permission(Permission::WriteSales) {
+        enforce_tenant_write(principal, company, plant, Permission::WriteSales)
+    } else {
+        enforce_tenant_write(principal, company, plant, Permission::ManageMasterData)
+    }
 }
 
 fn list_all_master_stored<T: MasterEntity>(
@@ -414,18 +434,9 @@ fn open_ar_from_documents(
 }
 
 fn parse_customer_tier(raw: Option<&str>) -> CustomerTier {
-    match raw
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "preferred" => CustomerTier::Preferred,
-        "oem" => CustomerTier::Oem,
-        "distributor" => CustomerTier::Distributor,
-        "intercompany" => CustomerTier::Intercompany,
-        _ => CustomerTier::Standard,
-    }
+    raw.map(CustomerTier::parse)
+        .unwrap_or(CustomerTier::Standard)
+        .canonical()
 }
 
 fn default_company_currency(db: &TenantDb, company: &CompanyCode) -> Currency {
@@ -748,6 +759,185 @@ pub struct ConfigureVariantRequest {
     pub customer_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct Vk11ConfiguratorPricing {
+    price_list_id: String,
+    price_list_name: String,
+    customer_tier: String,
+    pre_discount_unit_price: Decimal,
+    applied_discount_pct: Decimal,
+    discount_amount: Decimal,
+    applied_rules: Vec<String>,
+}
+
+/// Applies active `VK11` customer price-list overrides and tier discount rules onto a configured
+/// variant's [`QuotePricing`] when `customer_id` is supplied. Leaves un-targeted calls unchanged.
+fn apply_vk11_pricing_to_configurator(
+    db: &TenantDb,
+    company: &CompanyCode,
+    customer_opt: Option<&CustomerRecord>,
+    customer_id: Option<&str>,
+    family_code: &str,
+    configured_sku: &str,
+    qty: Decimal,
+    pricing: &mut QuotePricing,
+) -> Option<Vk11ConfiguratorPricing> {
+    customer_id?;
+    let catalog = SalesMasterCatalog::rebuild_from_store(db, Some(company)).ok()?;
+    if catalog.price_lists.is_empty() {
+        return None;
+    }
+
+    let today = Utc::now().date_naive();
+    let tier = parse_customer_tier(customer_opt.and_then(|c| c.customer_tier.as_deref()));
+    let sku_part = PartId::new(configured_sku);
+    let family_part = PartId::new(family_code);
+
+    let pl_matches_sku_or_rule = |pl: &PriceList| -> bool {
+        if !pl.is_effective_on(today) {
+            return false;
+        }
+        if pl.entries.contains_key(&sku_part) || pl.entries.contains_key(&family_part) {
+            return true;
+        }
+        pl.discount_rules.iter().any(|rule| {
+            rule.applies(tier, &sku_part, qty, today)
+                || rule.applies(tier, &family_part, qty, today)
+        })
+    };
+
+    let selected_pl: &PriceList = customer_opt
+        .and_then(|c| c.price_list_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|pl_id| catalog.price_lists.get(pl_id))
+        .filter(|pl| pl.is_effective_on(today))
+        .or_else(|| catalog.price_lists.values().find(|pl| pl_matches_sku_or_rule(pl)))?;
+
+    let matched_entry = selected_pl
+        .entries
+        .get(&sku_part)
+        .or_else(|| selected_pl.entries.get(&family_part));
+
+    let pre_discount_unit_price = pricing.list_price.amount;
+    let minor_dp = pricing.currency.minor_units();
+    let mut changed = false;
+
+    // Exact configured-SKU entry on the active price list can adjust the base configured price.
+    if let Some(exact_entry) = selected_pl.entries.get(&sku_part)
+        && selected_pl.currency == pricing.currency
+    {
+        let entry_price = exact_entry.list_price_for_qty(qty).round_dp(minor_dp);
+        if entry_price > Decimal::ZERO && entry_price != pricing.list_price.amount {
+            let delta = (entry_price - pricing.list_price.amount).round_dp(minor_dp);
+            pricing.breakdown.push(PriceBreakdownLine {
+                rule_id: format!("VK11:{}:ENTRY", selected_pl.id),
+                description: format!(
+                    "Price list '{}' ({}) unit price",
+                    selected_pl.name,
+                    exact_entry.part_id.as_str()
+                ),
+                amount: Money::new(delta, pricing.currency),
+            });
+            pricing.list_price = Money::new(entry_price, pricing.currency);
+            changed = true;
+        }
+    }
+
+    let mut combined_discount_pct = Decimal::ZERO;
+    let mut applied_rules: Vec<String> = Vec::new();
+    for rule in &selected_pl.discount_rules {
+        if rule.applies(tier, &sku_part, qty, today)
+            || rule.applies(tier, &family_part, qty, today)
+        {
+            combined_discount_pct += rule.discount_pct;
+            applied_rules.push(rule.name.clone());
+        }
+    }
+    let max_cap = matched_entry
+        .map(|e| e.max_discount_pct)
+        .unwrap_or(Decimal::from(100));
+    let applied_discount_pct = combined_discount_pct
+        .min(max_cap)
+        .min(Decimal::from(100))
+        .max(Decimal::ZERO);
+
+    let mut discount_amount = Decimal::ZERO;
+    if applied_discount_pct > Decimal::ZERO {
+        let base_for_discount = pricing.list_price.amount;
+        discount_amount =
+            (base_for_discount * applied_discount_pct / Decimal::from(100)).round_dp(minor_dp);
+        let net_unit = (base_for_discount - discount_amount)
+            .max(Decimal::ZERO)
+            .round_dp(minor_dp);
+        let rule_label = if applied_rules.is_empty() {
+            format!("{} tier", tier.as_str())
+        } else {
+            applied_rules.join(", ")
+        };
+        pricing.breakdown.push(PriceBreakdownLine {
+            rule_id: format!("VK11:{}", selected_pl.id),
+            description: format!(
+                "Price list '{}' discount ({}% — {})",
+                selected_pl.name,
+                applied_discount_pct.normalize(),
+                rule_label
+            ),
+            amount: Money::new(-discount_amount, pricing.currency),
+        });
+        pricing.list_price = Money::new(net_unit, pricing.currency);
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let net_unit_price = pricing.list_price.amount;
+    let gross_margin_amt = (net_unit_price - pricing.total_cost.amount).round_dp(minor_dp);
+    pricing.gross_margin = Money::new(gross_margin_amt, pricing.currency);
+    pricing.margin_percent = if net_unit_price > Decimal::ZERO {
+        (((net_unit_price - pricing.total_cost.amount) * Decimal::from(100)) / net_unit_price)
+            .round_dp(2)
+    } else {
+        Decimal::ZERO
+    };
+
+    Some(Vk11ConfiguratorPricing {
+        price_list_id: selected_pl.id.clone(),
+        price_list_name: selected_pl.name.clone(),
+        customer_tier: tier.as_str().to_string(),
+        pre_discount_unit_price,
+        applied_discount_pct,
+        discount_amount,
+        applied_rules,
+    })
+}
+
+fn attach_vk11_fields(payload: &mut Value, vk11: Option<Vk11ConfiguratorPricing>) {
+    if let (Some(obj), Some(info)) = (payload.as_object_mut(), vk11) {
+        obj.insert("price_list_id".to_string(), json!(info.price_list_id));
+        obj.insert("price_list_name".to_string(), json!(info.price_list_name));
+        obj.insert("customer_tier".to_string(), json!(info.customer_tier));
+        obj.insert(
+            "pre_discount_unit_price".to_string(),
+            json!(info.pre_discount_unit_price.to_string()),
+        );
+        obj.insert(
+            "applied_discount_pct".to_string(),
+            json!(info.applied_discount_pct.normalize().to_string()),
+        );
+        obj.insert(
+            "discount_amount".to_string(),
+            json!(info.discount_amount.to_string()),
+        );
+        obj.insert(
+            "applied_discount_rules".to_string(),
+            json!(info.applied_rules),
+        );
+    }
+}
+
 /// `POST /api/v2/tenants/{tenant}/configurator/configure`
 ///
 /// Runs the live `bomcad-configurator` constraint solver, Super-BOM / Super-Routing explosion,
@@ -780,11 +970,11 @@ pub async fn post_configurator_configure(
     }
 
     let customer_id = normalize_opt_text(req.customer_id);
-    let customer_name = match customer_id.as_deref() {
-        Some(cid) => load_customer_for_order(&db, &company, &CustomerId::new(cid))?
-            .map(|c| c.name),
+    let customer_opt = match customer_id.as_deref() {
+        Some(cid) => load_customer_for_order(&db, &company, &CustomerId::new(cid))?,
         None => None,
     };
+    let customer_name = customer_opt.as_ref().map(|c| c.name.clone());
 
     let (catalog, custom_map) = build_family_catalog_for_company(&db, &company)?;
     let (canonical_code, model) = resolve_model_from_catalog(&catalog, &req.family_id)?;
@@ -799,15 +989,25 @@ pub async fn post_configurator_configure(
 
     if custom_without_3d {
         return match catalog.solve_and_explode(&canonical_code, &input) {
-            Ok((solved, manufacturing)) => {
+            Ok((solved, mut manufacturing)) => {
                 let configured_sku = build_configured_sku(&canonical_code, &solved.values);
                 let quote_id_str = format!("CPQ-{}", Utc::now().timestamp_millis());
+                let vk11_applied = apply_vk11_pricing_to_configurator(
+                    &db,
+                    &company,
+                    customer_opt.as_ref(),
+                    customer_id.as_deref(),
+                    &canonical_code,
+                    &configured_sku,
+                    qty,
+                    &mut manufacturing.pricing,
+                );
                 let unit_price = manufacturing.pricing.list_price.amount;
                 let unit_cost = manufacturing.pricing.total_cost.amount;
                 let extended_price = (unit_price * qty).round_dp(2);
                 let extended_cost = (unit_cost * qty).round_dp(2);
 
-                ok_v2(json!({
+                let mut resp = json!({
                     "company": company.as_str(),
                     "status": "verified",
                     "family_id": &canonical_code,
@@ -839,7 +1039,9 @@ pub async fn post_configurator_configure(
                     "geometry_violations": Vec::<Value>::new(),
                     "constraint_violations": Vec::<Value>::new(),
                     "error": Value::Null,
-                }))
+                });
+                attach_vk11_fields(&mut resp, vk11_applied);
+                ok_v2(resp)
             }
             Err(err) => map_configurator_error_response(
                 &company,
@@ -853,7 +1055,7 @@ pub async fn post_configurator_configure(
     }
 
     match catalog.configure_and_verify(&engine, &canonical_code, &input) {
-        Ok(quote) => {
+        Ok(mut quote) => {
             let status = match quote.status {
                 ConfiguratorQuoteStatus::Verified => "verified",
                 ConfiguratorQuoteStatus::BlockedByGeometry => "blocked_by_geometry",
@@ -886,6 +1088,17 @@ pub async fn post_configurator_configure(
                 (None, None)
             };
 
+            let vk11_applied = apply_vk11_pricing_to_configurator(
+                &db,
+                &company,
+                customer_opt.as_ref(),
+                customer_id.as_deref(),
+                &quote.family_code,
+                &configured_sku,
+                qty,
+                &mut quote.manufacturing.pricing,
+            );
+
             let unit_price = quote.manufacturing.pricing.list_price.amount;
             let unit_cost = quote.manufacturing.pricing.total_cost.amount;
             let extended_price = (unit_price * qty).round_dp(2);
@@ -896,7 +1109,7 @@ pub async fn post_configurator_configure(
                 .filter_map(|v| serde_json::to_value(v).ok())
                 .collect();
 
-            ok_v2(json!({
+            let mut resp = json!({
                 "company": company.as_str(),
                 "status": status,
                 "family_id": &quote.family_code,
@@ -928,7 +1141,9 @@ pub async fn post_configurator_configure(
                 "geometry_violations": &quote.violations,
                 "constraint_violations": Vec::<Value>::new(),
                 "error": Value::Null,
-            }))
+            });
+            attach_vk11_fields(&mut resp, vk11_applied);
+            ok_v2(resp)
         }
         Err(err) => map_configurator_error_response(
             &company,
@@ -1418,14 +1633,91 @@ fn is_blocking_material_status(raw: &str) -> bool {
 }
 
 fn is_engineering_block_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("eng")
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "02"
+        || lower.starts_with("02 ")
+        || lower.starts_with("02-")
+        || lower.starts_with("02:")
+        || lower.contains("eng")
         || lower.contains("eco")
         || lower.contains("cad")
         || lower.contains("design")
         || lower.contains("rev")
         || lower.contains("drawing")
         || lower.contains("spec")
+}
+
+fn configured_variant_clash_reason(cfg: &Value) -> Option<String> {
+    let obj = cfg.as_object()?;
+    let is_blocked_label = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "blocked"
+                | "blocked_by_geometry"
+                | "invalid_constraints"
+                | "invalid"
+                | "clash"
+                | "clashing"
+                | "fail"
+                | "failed"
+        )
+    };
+
+    if let Some(fit_st) = obj.get("fit_status").and_then(Value::as_str)
+        && is_blocked_label(fit_st)
+    {
+        return Some(format!("3D fit status is '{fit_st}'"));
+    }
+    if let Some(st) = obj.get("status").and_then(Value::as_str)
+        && is_blocked_label(st)
+    {
+        return Some(format!("configuration status is '{st}'"));
+    }
+    for key in ["clashes", "clash_count", "interference_count"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(n) = val.as_u64()
+                && n > 0
+            {
+                return Some(format!("{n} 3D clash(es) detected"));
+            }
+            if let Some(n) = val.as_i64()
+                && n > 0
+            {
+                return Some(format!("{n} 3D clash(es) detected"));
+            }
+            if let Some(arr) = val.as_array()
+                && !arr.is_empty()
+            {
+                return Some(format!("{} 3D clash(es) detected", arr.len()));
+            }
+        }
+    }
+    for key in ["geometry_violations", "constraint_violations", "violations"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            return Some(format!("{} configuration/geometry violation(s)", arr.len()));
+        }
+    }
+    if let Some(fit_results) = obj.get("fit_results").and_then(Value::as_array) {
+        let failed = fit_results
+            .iter()
+            .filter(|r| {
+                r.get("passed").and_then(Value::as_bool) == Some(false)
+                    || r.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_blocked_label)
+            })
+            .count();
+        if failed > 0 {
+            return Some(format!("{failed} 3D clearance/fit check(s) failed"));
+        }
+    }
+    None
 }
 
 fn evaluate_order_with_snapshot(
@@ -1888,7 +2180,13 @@ fn evaluate_order_with_snapshot(
                 .find(|pl| pl.is_effective_on(today))
         });
 
-    // Per-line checks: V.02 #2 (pricing/margin), #3 (uncataloged SKU), #6 (material_status/inactive/discontinued),
+    let pricing_override_approved = order.notes.iter().any(|n| {
+        n.resolved
+            && n.proposal_id.is_some()
+            && n.linked_blocker_code.as_deref() == Some("BELOW_MARGIN_FLOOR")
+    });
+
+    // Per-line checks: V.02 #2 (pricing/margin), #3 (uncataloged SKU & configured variant fit), #6 (material_status/inactive/discontinued),
     // #7 (open ECO holds), #9 (stock shortfall exempting MTO/Service/NonInventory).
     let mut seen_eco_holds: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_item_blocks: BTreeSet<String> = BTreeSet::new();
@@ -1934,34 +2232,62 @@ fn evaluate_order_with_snapshot(
                 / Decimal::from(100))
             .round_dp(2);
             if line.unit_price < floor_price {
-                push_blocker(
-                    &mut blockers,
-                    "BELOW_MARGIN_FLOOR",
-                    "error",
-                    "Pricing",
-                    format!(
-                        "Line {} ({}) is priced below margin floor",
-                        line.line_no,
-                        line.item_id.as_str()
-                    ),
-                    format!(
-                        "Line {} unit price ({} {}) is below the minimum allowed price of {} {} (max discount {}% off {} {} on price list '{}').",
-                        line.line_no,
-                        line.unit_price.round_dp(2),
-                        order.currency,
-                        floor_price,
-                        order.currency,
-                        entry.max_discount_pct,
-                        tier_list_price.round_dp(2),
-                        pl.currency,
-                        pl.name
-                    ),
-                    "Raise the line unit price to meet the price-list floor or request commercial pricing approval."
-                        .to_string(),
-                    None,
-                    Some("ops.sales"),
-                    Some(order.id.clone()),
-                );
+                if pricing_override_approved {
+                    push_blocker(
+                        &mut blockers,
+                        "PRICING_OVERRIDE_APPROVED",
+                        "warning",
+                        "Pricing",
+                        format!(
+                            "Approved pricing override on line {} ({})",
+                            line.line_no,
+                            line.item_id.as_str()
+                        ),
+                        format!(
+                            "Finance approved a margin-floor override for line {} ({} {} vs floor {} {} on price list '{}').",
+                            line.line_no,
+                            line.unit_price.round_dp(2),
+                            order.currency,
+                            floor_price,
+                            order.currency,
+                            pl.name
+                        ),
+                        "Proceed with shipment under the recorded commercial pricing approval."
+                            .to_string(),
+                        None,
+                        Some("ops.sales"),
+                        Some(order.id.clone()),
+                    );
+                } else {
+                    push_blocker(
+                        &mut blockers,
+                        "BELOW_MARGIN_FLOOR",
+                        "error",
+                        "Pricing",
+                        format!(
+                            "Line {} ({}) is priced below margin floor",
+                            line.line_no,
+                            line.item_id.as_str()
+                        ),
+                        format!(
+                            "Line {} unit price ({} {}) is below the minimum allowed price of {} {} (max discount {}% off {} {} on price list '{}').",
+                            line.line_no,
+                            line.unit_price.round_dp(2),
+                            order.currency,
+                            floor_price,
+                            order.currency,
+                            entry.max_discount_pct,
+                            tier_list_price.round_dp(2),
+                            pl.currency,
+                            pl.name
+                        ),
+                        "Raise the line unit price to meet the price-list floor or request commercial pricing approval."
+                            .to_string(),
+                        None,
+                        Some("ops.sales"),
+                        Some(order.id.clone()),
+                    );
+                }
             }
         } else if let Some(item_env) = stored_item
             && item_env.data.standard_unit_cost_6dp > Decimal::ZERO
@@ -2010,6 +2336,37 @@ fn evaluate_order_with_snapshot(
                 None,
                 Some("ops.master"),
                 Some(line.item_id.as_str().to_string()),
+            );
+        }
+
+        // V.02 #3b: Configured MTO variant fit/clash validation.
+        if line.is_configured_mto
+            && let Some(ref cfg) = line.configuration_json
+            && let Some(clash_reason) = configured_variant_clash_reason(cfg)
+        {
+            let sku_label = line
+                .configured_sku
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(line.item_id.as_str());
+            push_blocker(
+                &mut blockers,
+                "CONFIGURED_VARIANT_CLASH",
+                "error",
+                "Engineering",
+                format!(
+                    "Configured variant clash on line {} ({})",
+                    line.line_no, sku_label
+                ),
+                format!(
+                    "Configured make-to-order line {} ({}) cannot be released because {}.",
+                    line.line_no, sku_label, clash_reason
+                ),
+                "Open the 3D Configurator to adjust options and resolve all geometry/rule violations, or request an Engineering ETO review."
+                    .to_string(),
+                None,
+                Some("ops.sales"),
+                Some(order.id.clone()),
             );
         }
 
@@ -2557,37 +2914,29 @@ pub async fn post_sales_order_blocks(
             .as_deref()
             .is_some_and(|d| d.trim().eq_ignore_ascii_case("engineering"));
 
-    let has_finance_release_role = principal
-        .actor
-        .roles
-        .iter()
-        .any(|r| matches!(r, Role::Admin | Role::Accountant));
-    let has_eng_release_role = principal
-        .actor
-        .roles
-        .iter()
-        .any(|r| matches!(r, Role::Admin | Role::Engineer));
-    let has_ops_release_role = principal.actor.roles.iter().any(|r| {
-        matches!(
-            r,
-            Role::Admin
-                | Role::Planner
-                | Role::WarehouseOperator
-                | Role::ShopFloorOperator
-                | Role::Accountant
-        )
-    });
+    // Direct release authority (VKM3):
+    // - Credit holds, billing blocks, and finance/commercial delivery blocks require Finance (`PostJournal` = Accountant | Admin), NEVER `PostInvoice`.
+    // - Engineering delivery blocks (including SAP `"02"`) require Engineering (`ApproveEco` = Engineer | Admin).
+    let has_finance_release_perm = principal.actor.has_permission(Permission::PostJournal);
+    let has_eng_release_perm = principal.actor.has_permission(Permission::ApproveEco);
 
-    let needs_finance_approval = (is_clearing_credit || is_clearing_billing)
-        && (!has_finance_release_role || req.request_approval);
-    let needs_eng_approval =
-        is_clearing_delivery && is_eng_delivery_block && (!has_eng_release_role || req.request_approval);
-    let needs_ops_approval =
-        is_clearing_delivery && !is_eng_delivery_block && (!has_ops_release_role || req.request_approval);
+    let needs_finance_credit_approval =
+        is_clearing_credit && (!has_finance_release_perm || req.request_approval);
+    let needs_finance_billing_approval =
+        is_clearing_billing && (!has_finance_release_perm || req.request_approval);
+    let needs_eng_delivery_approval =
+        is_clearing_delivery && is_eng_delivery_block && (!has_eng_release_perm || req.request_approval);
+    let needs_finance_delivery_approval = is_clearing_delivery
+        && !is_eng_delivery_block
+        && (!has_finance_release_perm || req.request_approval);
+    let needs_finance_approval = needs_finance_credit_approval
+        || needs_finance_billing_approval
+        || needs_finance_delivery_approval;
+    let needs_eng_approval = needs_eng_delivery_approval;
 
     let reason_clean = normalize_opt_text(req.reason);
 
-    if needs_finance_approval || needs_eng_approval || needs_ops_approval {
+    if needs_finance_approval || needs_eng_approval {
         let mut updated = stored.data;
         let note_seq = db
             .next_sequence(&format!("NOTE-{}", company.as_str()))
@@ -2605,7 +2954,7 @@ pub async fn post_sales_order_blocks(
             )
         });
 
-        if is_clearing_credit && (!has_finance_release_role || req.request_approval) {
+        if needs_finance_credit_approval {
             let payload_obj = CreditReleasePayload {
                 sales_order_id: updated.id.clone(),
                 customer_id: Some(updated.customer_id.as_str().to_string()),
@@ -2623,7 +2972,7 @@ pub async fn post_sales_order_blocks(
                 title: format!("Credit release request for {}", updated.id),
                 summary: reason_text.clone(),
                 source: ProposalSource::Human,
-                required_roles: vec![Role::Accountant, Role::Admin],
+                required_roles: vec![],
                 payload: serde_json::to_value(&payload_obj)
                     .map_err(|e| ApiV2Err::internal(format!("serializing credit release: {e}")))?,
                 tenant_slug: Some(tenant.clone()),
@@ -2634,36 +2983,27 @@ pub async fn post_sales_order_blocks(
             staged_proposals.push(rec);
         }
 
-        if (is_clearing_billing && (!has_finance_release_role || req.request_approval))
-            || (is_clearing_delivery && (needs_eng_approval || needs_ops_approval))
+        if needs_finance_billing_approval
+            || needs_eng_delivery_approval
+            || needs_finance_delivery_approval
         {
-            let clear_del = is_clearing_delivery && (needs_eng_approval || needs_ops_approval);
-            let clear_bill =
-                is_clearing_billing && (!has_finance_release_role || req.request_approval);
+            let clear_del = needs_eng_delivery_approval || needs_finance_delivery_approval;
+            let clear_bill = needs_finance_billing_approval;
             let block_kind = match (clear_del, clear_bill) {
                 (true, true) => "both",
                 (true, false) => "delivery",
                 (false, true) => "billing",
                 (false, false) => "delivery",
             };
-            let (area, required_roles, dept_label) = if clear_bill && !clear_del {
-                (
-                    WorkspaceArea::Books,
-                    vec![Role::Accountant, Role::Admin],
-                    "Finance",
-                )
-            } else if clear_del && is_eng_delivery_block {
-                (
-                    WorkspaceArea::Operations,
-                    vec![Role::Engineer, Role::Admin],
-                    "Engineering",
-                )
+            let block_scope = if clear_del && is_eng_delivery_block {
+                "engineering"
             } else {
-                (
-                    WorkspaceArea::Operations,
-                    vec![Role::Planner, Role::Accountant, Role::Admin],
-                    "Operations",
-                )
+                "finance"
+            };
+            let (area, dept_label) = if block_scope == "engineering" {
+                (WorkspaceArea::Operations, "Engineering")
+            } else {
+                (WorkspaceArea::Books, "Finance")
             };
 
             let payload_obj = BlockReleasePayload {
@@ -2675,6 +3015,22 @@ pub async fn post_sales_order_blocks(
                 note_id: Some(note_id.clone()),
                 department: Some(dept_label.to_string()),
             };
+            let mut payload_val = serde_json::to_value(&payload_obj)
+                .map_err(|e| ApiV2Err::internal(format!("serializing block release: {e}")))?;
+            if let Some(obj) = payload_val.as_object_mut() {
+                obj.insert(
+                    "block_scope".to_string(),
+                    Value::String(block_scope.to_string()),
+                );
+                if clear_del
+                    && let Some(ref current_del_block) = updated.delivery_block
+                {
+                    obj.insert(
+                        "delivery_block_code".to_string(),
+                        Value::String(current_del_block.clone()),
+                    );
+                }
+            }
             let stage_req = StageProposalRequest {
                 id: None,
                 area,
@@ -2684,9 +3040,8 @@ pub async fn post_sales_order_blocks(
                 title: format!("Block release request ({block_kind}) for {}", updated.id),
                 summary: reason_text.clone(),
                 source: ProposalSource::Human,
-                required_roles,
-                payload: serde_json::to_value(&payload_obj)
-                    .map_err(|e| ApiV2Err::internal(format!("serializing block release: {e}")))?,
+                required_roles: vec![],
+                payload: payload_val,
                 tenant_slug: Some(tenant.clone()),
             };
             let rec = bus
@@ -2701,17 +3056,7 @@ pub async fn post_sales_order_blocks(
             .clone();
         let proposal_ids: Vec<String> = staged_proposals.iter().map(|p| p.id.clone()).collect();
 
-        let (target_dept, linked_code, msg) = if needs_finance_approval {
-            (
-                "Finance".to_string(),
-                if is_clearing_credit {
-                    "CREDIT_LIMIT_EXCEEDED"
-                } else {
-                    "ORDER_BILLING_BLOCK"
-                },
-                "Routed to Finance Approvals queue for sign-off",
-            )
-        } else if needs_eng_approval {
+        let (target_dept, linked_code, msg) = if needs_eng_approval && !needs_finance_approval {
             (
                 "Engineering".to_string(),
                 "ORDER_DELIVERY_BLOCK",
@@ -2719,9 +3064,15 @@ pub async fn post_sales_order_blocks(
             )
         } else {
             (
-                "Operations".to_string(),
-                "ORDER_DELIVERY_BLOCK",
-                "Routed to Operations Approvals queue for sign-off",
+                "Finance".to_string(),
+                if needs_finance_credit_approval {
+                    "CREDIT_LIMIT_EXCEEDED"
+                } else if needs_finance_billing_approval {
+                    "ORDER_BILLING_BLOCK"
+                } else {
+                    "ORDER_DELIVERY_BLOCK"
+                },
+                "Routed to Finance Approvals queue for sign-off",
             )
         };
 
@@ -2831,9 +3182,11 @@ pub async fn post_sales_order_blocks(
         audit_body.push_str(reason);
     }
 
-    let department = normalize_opt_text(req.department).or_else(|| {
+    let department = normalize_escalation_department(req.department).or_else(|| {
         if touched_finance {
             Some("Finance".to_string())
+        } else if touched_ops && is_eng_delivery_block {
+            Some("Engineering".to_string())
         } else if touched_ops {
             Some("Operations".to_string())
         } else {
@@ -2903,9 +3256,203 @@ pub async fn post_sales_order_blocks(
     }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct RequestPricingApprovalRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub line_no: Option<u32>,
+    #[serde(default, alias = "part_id")]
+    pub item_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal_flex")]
+    pub approved_margin_pct: Option<Decimal>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/sales/orders/{id}/request-pricing-approval`
+///
+/// Allows `SalesRep` (and other human commercial writers) to stage a governed
+/// `ProposalKind::PricingApproval` into Approvals (`202 Accepted`) for `BELOW_MARGIN_FLOOR`
+/// sales order lines so Finance (`Accountant` / `Admin`) can review and approve the override.
+pub async fn post_sales_order_request_pricing_approval(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    reject_agent_or_viewer_early(&principal)?;
+    let req: RequestPricingApprovalRequest = if body.is_empty() {
+        RequestPricingApprovalRequest::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    require_human_sales_writer(&principal, &company, None)?;
+
+    let stored = load_sales_order_for_company(&db, &company, &so_id)?;
+    require_human_sales_writer(&principal, &company, Some(&stored.data.plant_id))?;
+
+    let target_line = req
+        .line_no
+        .and_then(|ln| stored.data.lines.iter().find(|l| l.line_no == ln))
+        .or_else(|| {
+            req.item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|id| {
+                    stored
+                        .data
+                        .lines
+                        .iter()
+                        .find(|l| l.item_id.as_str().eq_ignore_ascii_case(id))
+                })
+        })
+        .or_else(|| stored.data.lines.first());
+
+    let resolved_line_no = req.line_no.or_else(|| target_line.map(|l| l.line_no));
+    let resolved_item_id = normalize_opt_text(req.item_id)
+        .or_else(|| target_line.map(|l| l.item_id.as_str().to_string()));
+
+    let mut updated = stored.data;
+    let note_seq = db
+        .next_sequence(&format!("NOTE-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let note_id = format!("NOTE-{note_seq:04}");
+
+    let reason_text = normalize_opt_text(req.reason).unwrap_or_else(|| {
+        let item_suffix = resolved_item_id
+            .as_deref()
+            .map(|id| format!(" ({id})"))
+            .unwrap_or_default();
+        format!(
+            "Commercial pricing margin-floor override requested by {} for sales order {}{}",
+            actor_display_label(&principal),
+            updated.id,
+            item_suffix
+        )
+    });
+
+    let payload_obj = PricingApprovalPayload {
+        sales_order_id: updated.id.clone(),
+        customer_id: Some(updated.customer_id.as_str().to_string()),
+        line_no: resolved_line_no,
+        item_id: resolved_item_id.clone(),
+        approved_margin_pct: req.approved_margin_pct,
+        reason: Some(reason_text.clone()),
+        note_id: Some(note_id.clone()),
+    };
+
+    let ctx = VerificationContext::from_tenant_db(&db, &company).map_err(map_erp_err_v2)?;
+    let mut bus = ProposalBus::replay(db.as_ref()).map_err(map_erp_err_v2)?;
+    let stage_req = StageProposalRequest {
+        id: None,
+        area: WorkspaceArea::Books,
+        kind: ProposalKind::PricingApproval.as_str().to_string(),
+        company: company.clone(),
+        plant: Some(updated.plant_id.clone()),
+        title: format!("Pricing margin-floor approval for {}", updated.id),
+        summary: reason_text.clone(),
+        source: ProposalSource::Human,
+        required_roles: vec![],
+        payload: serde_json::to_value(&payload_obj)
+            .map_err(|e| ApiV2Err::internal(format!("serializing pricing approval: {e}")))?,
+        tenant_slug: Some(tenant.clone()),
+    };
+    let proposal = bus
+        .propose(db.as_ref(), &principal.actor, stage_req, &ctx)
+        .map_err(map_erp_err_v2)?;
+
+    let escalation_note = SalesOrderNoteRecord {
+        id: note_id,
+        created_at: Utc::now().to_rfc3339(),
+        author: actor_display_label(&principal),
+        department: Some("Pricing".to_string()),
+        kind: "escalation".to_string(),
+        body: format!(
+            "Pricing override staged for Finance approval ({}) — {}",
+            proposal.id, reason_text
+        ),
+        resolved: false,
+        status: "open".to_string(),
+        assignee: Some("Finance Approvals".to_string()),
+        priority: Some("high".to_string()),
+        linked_blocker_code: Some("BELOW_MARGIN_FLOOR".to_string()),
+        workaround_summary: None,
+        proposal_id: Some(proposal.id.clone()),
+    };
+    updated.notes.push(escalation_note.clone());
+
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
+        .map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "proposal.created",
+            "proposal_id": &proposal.id,
+            "area": proposal.area.as_str(),
+            "proposal_kind": &proposal.kind,
+            "company": proposal.company.as_str(),
+            "status": proposal.status.as_str(),
+            "actor": &principal.actor.id,
+        }),
+    );
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.note_added",
+            "company": company.as_str(),
+            "sales_order_id": &updated.id,
+            "note_id": &escalation_note.id,
+            "note_kind": "escalation",
+            "proposal_id": &proposal.id,
+            "actor": &principal.actor.id,
+        }),
+    );
+
+    json_v2_with_headers(
+        StatusCode::ACCEPTED,
+        HeaderMap::new(),
+        json!({
+            "staged_for_approval": true,
+            "proposal_id": &proposal.id,
+            "proposal": &proposal,
+            "order": &updated,
+            "sales_order": &updated,
+            "audit_note": &escalation_note,
+            "message": "Routed to Finance Approvals queue for commercial pricing sign-off",
+        }),
+    )
+}
+
 // ============================================================================
 // 4. Structured Cross-Department Escalations, Workarounds & Notes
 // ============================================================================
+
+fn normalize_escalation_department(raw: Option<String>) -> Option<String> {
+    let cleaned = normalize_opt_text(raw)?;
+    let normalized = match cleaned.to_ascii_lowercase().as_str() {
+        "finance" | "accounting" | "credit" | "books" => "Finance".to_string(),
+        "engineering" | "eng" | "cad" | "plm" => "Engineering".to_string(),
+        "operations" | "ops" | "production" | "manufacturing" | "warehouse" => {
+            "Operations".to_string()
+        }
+        "sales" | "commercial" | "crm" => "Sales".to_string(),
+        "master data" | "master_data" | "master-data" | "masterdata" | "mdm" => {
+            "Master Data".to_string()
+        }
+        "pricing" | "price" | "margin" | "pricing desk" => "Pricing".to_string(),
+        "quality" | "qa" | "qc" => "Quality".to_string(),
+        _ => cleaned,
+    };
+    Some(normalized)
+}
 
 fn normalize_note_status(raw: Option<String>) -> Result<String, ApiV2Err> {
     match normalize_opt_text(raw) {
@@ -3030,7 +3577,7 @@ pub async fn post_sales_order_note(
         id: format!("NOTE-{note_seq:04}"),
         created_at: Utc::now().to_rfc3339(),
         author: actor_display_label(&principal),
-        department: normalize_opt_text(req.department),
+        department: normalize_escalation_department(req.department),
         kind,
         body: note_body.to_string(),
         resolved,
@@ -3180,7 +3727,7 @@ pub async fn patch_sales_order_note(
         target.linked_blocker_code = normalize_opt_text(code_opt);
     }
     if let Some(dept_opt) = req.department {
-        target.department = normalize_opt_text(dept_opt);
+        target.department = normalize_escalation_department(dept_opt);
     }
     if let Some(prop_opt) = req.proposal_id {
         target.proposal_id = normalize_opt_text(prop_opt);
@@ -3387,7 +3934,9 @@ pub async fn get_sales_escalations(
         .map(|c| (c.id.as_str().to_string(), c.name))
         .collect();
 
-    let dept_filter = normalize_opt_text(query.department).map(|s| s.to_ascii_lowercase());
+    let dept_filter = normalize_escalation_department(query.department)
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s != "all");
     let status_filter = normalize_opt_text(query.status).map(|s| s.to_ascii_lowercase());
     let kind_filter = normalize_opt_text(query.kind).map(|s| s.to_ascii_lowercase());
 
@@ -3431,18 +3980,6 @@ pub async fn get_sales_escalations(
                 continue;
             }
 
-            if let Some(ref df) = dept_filter {
-                let nd = note
-                    .department
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if nd != *df {
-                    continue;
-                }
-            }
-
             let effective_status = if note.resolved {
                 "resolved".to_string()
             } else if note.status.trim().is_empty() {
@@ -3467,13 +4004,20 @@ pub async fn get_sales_escalations(
                 }
             }
 
-            let dept_key = note
-                .department
+            let normalized_dept = normalize_escalation_department(note.department.clone());
+            let dept_key = normalized_dept
                 .clone()
-                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Unassigned".to_string());
+            // Tally department counts across all matching escalations BEFORE applying `dept_filter`
+            // so selecting a department filter pill in the UI preserves sibling pill counts.
             if !note.resolved {
-                *by_department.entry(dept_key).or_insert(0) += 1;
+                *by_department.entry(dept_key.clone()).or_insert(0) += 1;
+            }
+
+            if let Some(ref df) = dept_filter
+                && dept_key.to_ascii_lowercase() != *df
+            {
+                continue;
             }
 
             items.push(SalesEscalationQueueItem {
@@ -3487,7 +4031,7 @@ pub async fn get_sales_escalations(
                 currency: order.currency,
                 created_at: note.created_at.clone(),
                 author: note.author.clone(),
-                department: note.department.clone(),
+                department: normalized_dept,
                 kind: note.kind.clone(),
                 body: note.body.clone(),
                 resolved: note.resolved,
@@ -4719,7 +5263,7 @@ pub async fn post_sales_price_list(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
-    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
+    require_sales_or_master_writer(&principal, &company, None)?;
 
     let pl_id = req.id.trim();
     let pl_name = req.name.trim();
@@ -4824,17 +5368,34 @@ pub async fn post_sales_price_list(
         price_list.add_discount_rule(rule).map_err(map_erp_err_v2)?;
     }
 
-    let mut catalog = SalesMasterCatalog::rebuild_from_store(db.as_ref(), Some(&company))
-        .map_err(map_erp_err_v2)?;
-    catalog
-        .upsert_price_list(
-            price_list.clone(),
-            &company,
-            &principal.actor,
-            db.as_ref(),
+    if principal.actor.has_permission(Permission::ManageMasterData) {
+        let mut catalog = SalesMasterCatalog::rebuild_from_store(db.as_ref(), Some(&company))
+            .map_err(map_erp_err_v2)?;
+        catalog
+            .upsert_price_list(
+                price_list.clone(),
+                &company,
+                &principal.actor,
+                db.as_ref(),
+                SALES_WORKBENCH_WRITER_ID,
+            )
+            .map_err(map_erp_err_v2)?;
+    } else {
+        // Authorized via `Permission::WriteSales` (e.g. `Role::SalesRep`): append the canonical
+        // `master.price_list_upserted` event with the caller's real actor ID.
+        let env = EventEnvelope::new(
+            company.clone(),
+            None,
+            &principal.actor.id,
             SALES_WORKBENCH_WRITER_ID,
-        )
-        .map_err(map_erp_err_v2)?;
+            "master",
+            format!("price_list:{}", price_list.id),
+            "master.price_list_upserted",
+            serde_json::to_value(&price_list)
+                .map_err(|e| ApiV2Err::internal(format!("serializing price list: {e}")))?,
+        );
+        db.append(&[env]).map_err(map_erp_err_v2)?;
+    }
 
     state.publish_tenant_event(
         &tenant,
@@ -5121,5 +5682,593 @@ mod tests {
             Some("critical".to_string())
         );
         assert!(normalize_note_priority(Some("bogus".into())).is_err());
+    }
+
+    #[test]
+    fn engineering_block_and_customer_tier_and_department_normalization() {
+        // SAP delivery block "02" and engineering keywords
+        assert!(is_engineering_block_text("02"));
+        assert!(is_engineering_block_text("02 - Engineering Hold"));
+        assert!(is_engineering_block_text("02: CAD Review"));
+        assert!(is_engineering_block_text("ECO pending"));
+        assert!(!is_engineering_block_text("Credit hold"));
+        assert!(!is_engineering_block_text("SO-0200"));
+
+        // Unified CustomerTier preserves Gold, Silver/Preferred, Platinum/VIP, OEM, Distributor
+        assert_eq!(parse_customer_tier(Some("Gold")), CustomerTier::Gold);
+        assert_eq!(parse_customer_tier(Some("gold")), CustomerTier::Gold);
+        assert_eq!(parse_customer_tier(Some("Silver")), CustomerTier::Silver);
+        assert_eq!(parse_customer_tier(Some("Preferred")), CustomerTier::Silver);
+        assert_eq!(parse_customer_tier(Some("Platinum")), CustomerTier::Platinum);
+        assert_eq!(parse_customer_tier(Some("VIP")), CustomerTier::Platinum);
+        assert_eq!(parse_customer_tier(Some("OEM")), CustomerTier::Oem);
+        assert_eq!(
+            parse_customer_tier(Some("Distributor")),
+            CustomerTier::Distributor
+        );
+        assert_eq!(
+            parse_customer_tier(Some("Intercompany")),
+            CustomerTier::Intercompany
+        );
+        assert_eq!(parse_customer_tier(None), CustomerTier::Standard);
+
+        // Escalation departments include Master Data and Pricing
+        assert_eq!(
+            normalize_escalation_department(Some("master_data".into())),
+            Some("Master Data".to_string())
+        );
+        assert_eq!(
+            normalize_escalation_department(Some("Master Data".into())),
+            Some("Master Data".to_string())
+        );
+        assert_eq!(
+            normalize_escalation_department(Some("pricing".into())),
+            Some("Pricing".to_string())
+        );
+
+        // Configured variant clash detection
+        assert!(configured_variant_clash_reason(&json!({"fit_status": "blocked"})).is_some());
+        assert!(configured_variant_clash_reason(&json!({"status": "blocked_by_geometry"})).is_some());
+        assert!(configured_variant_clash_reason(&json!({"clashes": 2})).is_some());
+        assert!(configured_variant_clash_reason(&json!({"fit_status": "verified", "clashes": 0})).is_none());
+    }
+
+    async fn send_json(
+        app: &Router,
+        method: axum::http::Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(v).expect("serialize JSON"))
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).expect("req"))
+            .await
+            .expect("oneshot");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON ({status}): {e}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn sales_rep_vk11_price_list_gold_tier_and_configurator_discount() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "shari-vk11",
+                "legal_name": "Shari VK11 Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        // Mint Role::SalesRep token
+        let (st_rep, rep_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "shari-sales-rep",
+                "tenant_slug": "shari-vk11",
+                "is_agent": false,
+                "roles": ["sales_rep"]
+            })),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::CREATED, "{rep_res}");
+        let rep_auth = format!("Bearer {}", rep_res["data"]["token"].as_str().unwrap());
+
+        // Seed a catalog item and a Gold-tier customer in MasterStore
+        let db = state.open_tenant_for_master("shari-vk11").expect("open db");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PRT-GOLD-100",
+            "company": "US01",
+            "sku": "PRT-GOLD-100",
+            "name": "Precision Housing",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "200.00"
+        }))
+        .expect("item record");
+        let gold_customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-GOLD-1",
+            "company": "US01",
+            "code": "GOLD1",
+            "name": "Apex Gold OEM",
+            "customer_tier": "Gold",
+            "price_list_id": "PL-GOLD-2026"
+        }))
+        .expect("customer record");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &gold_customer)?;
+            Ok(())
+        })
+        .expect("seed item and gold customer");
+
+        // 1. Role::SalesRep succeeds creating a VK11 price list with a Gold 10% tier rule (NOT 403!)
+        let (st_pl, pl_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-vk11/sales/price-lists",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "id": "PL-GOLD-2026",
+                "name": "2026 Commercial Tiered List",
+                "currency": "USD",
+                "entries": [
+                    {
+                        "part_id": "PRT-GOLD-100",
+                        "base_unit_price": "200.00",
+                        "max_discount_pct": "20"
+                    }
+                ],
+                "discount_rules": [
+                    {
+                        "name": "Gold Partner 10%",
+                        "customer_tier": "Gold",
+                        "discount_pct": "10"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::CREATED, "SalesRep must create VK11 price list: {pl_res}");
+        assert_eq!(
+            pl_res["data"]["price_list"]["discount_rules"][0]["customer_tier"],
+            "gold"
+        );
+
+        // 2. Price Lookup for the Gold customer applies the 10% Gold discount (200 -> 180)
+        let (st_lu, lu_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-vk11/sales/price-lookup",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "customer_id": "CUST-GOLD-1",
+                "part_id": "PRT-GOLD-100",
+                "qty": "5"
+            })),
+        )
+        .await;
+        assert_eq!(st_lu, StatusCode::OK, "{lu_res}");
+        assert_eq!(lu_res["data"]["applied_discount_pct"], "10");
+        assert_eq!(lu_res["data"]["net_unit_price"], "180.00");
+
+        // 3. Configurator (CU50): un-targeted call stays at base price, customer_id call applies 10% Gold VK11 discount
+        let base_selections = json!({
+            "drum_diameter_mm": 600,
+            "motor_frame": "IEC132",
+            "bracket_profile": "Standard",
+            "travel_length_m": 100,
+            "voltage": "400V",
+            "slip_ring_poles": 8,
+            "atex_zone": "Zone1"
+        });
+        let (st_untargeted, untargeted) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-vk11/configurator/configure",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "family_id": "VT-MCR",
+                "selections": &base_selections
+            })),
+        )
+        .await;
+        assert_eq!(st_untargeted, StatusCode::OK, "{untargeted}");
+        assert!(untargeted["data"].get("applied_discount_pct").is_none());
+        let base_unit = Decimal::from_str(
+            untargeted["data"]["unit_price"].as_str().expect("base unit_price"),
+        )
+        .unwrap();
+
+        let (st_targeted, targeted) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-vk11/configurator/configure",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "family_id": "VT-MCR",
+                "customer_id": "CUST-GOLD-1",
+                "selections": &base_selections
+            })),
+        )
+        .await;
+        assert_eq!(st_targeted, StatusCode::OK, "{targeted}");
+        assert_eq!(targeted["data"]["applied_discount_pct"], "10");
+        assert_eq!(targeted["data"]["customer_tier"], "gold");
+        let discounted_unit = Decimal::from_str(
+            targeted["data"]["unit_price"]
+                .as_str()
+                .expect("discounted unit_price"),
+        )
+        .unwrap();
+        let expected_discount = (base_unit * Decimal::from(10) / Decimal::from(100)).round_dp(2);
+        let expected_unit = (base_unit - expected_discount).round_dp(2);
+        assert_eq!(discounted_unit, expected_unit);
+        assert!(
+            targeted["data"]["pricing"]["breakdown"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| line["rule_id"] == "VK11:PL-GOLD-2026"),
+            "expected VK11 discount line in configurator pricing breakdown: {targeted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sales_rep_vkm3_block_02_staging_self_approve_403_engineer_executes_and_clears_sqlite() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "shari-vkm3",
+                "legal_name": "Shari VKM3 Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        // Mint SalesRep and Engineer tokens
+        let (st_rep, rep_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "shari-sales",
+                "tenant_slug": "shari-vkm3",
+                "is_agent": false,
+                "roles": ["sales_rep"]
+            })),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::CREATED, "{rep_res}");
+        let rep_auth = format!("Bearer {}", rep_res["data"]["token"].as_str().unwrap());
+
+        let (st_eng, eng_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "kelly-eng",
+                "tenant_slug": "shari-vkm3",
+                "is_agent": false,
+                "roles": ["engineer"]
+            })),
+        )
+        .await;
+        assert_eq!(st_eng, StatusCode::CREATED, "{eng_res}");
+        let eng_auth = format!("Bearer {}", eng_res["data"]["token"].as_str().unwrap());
+
+        // Seed Plant, Customer, Item, PriceList, and SalesOrder with SAP delivery block "02" + clashing configured MTO line + escalations
+        let db = state.open_tenant_for_master("shari-vkm3").expect("open db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Main Austin Plant",
+            "address": {
+                "street": "100 Main St",
+                "city": "Austin",
+                "state": "TX",
+                "postal_code": "78701",
+                "country_iso2": "US"
+            },
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-VKM3",
+            "company": "US01",
+            "code": "CVKM3",
+            "name": "VKM3 Industrial",
+            "price_list_id": "PL-STD",
+            "shipping_address": {
+                "street": "100 Main St",
+                "city": "Austin",
+                "state": "TX",
+                "postal_code": "78701",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PRT-VALVE-01",
+            "company": "US01",
+            "sku": "PRT-VALVE-01",
+            "name": "Control Valve",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "200.00"
+        }))
+        .expect("item");
+        let order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-VKM3-001",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-VKM3",
+            "order_date": "2026-12-10",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "02",
+            "lines": [
+                {
+                    "line_no": 1,
+                    "item_id": "PRT-VALVE-01",
+                    "description": "Control Valve",
+                    "qty_ordered": "2",
+                    "unit": Unit::Ea,
+                    "unit_price": "120.00"
+                },
+                {
+                    "line_no": 2,
+                    "item_id": "VT-MCR-CLASH",
+                    "description": "Configured Cable Reel",
+                    "qty_ordered": "1",
+                    "unit": Unit::Ea,
+                    "unit_price": "1500.00",
+                    "is_configured_mto": true,
+                    "configured_sku": "VT-MCR-CLASH",
+                    "configuration_json": {
+                        "fit_status": "blocked",
+                        "clashes": 2
+                    }
+                }
+            ],
+            "notes": [
+                {
+                    "id": "NOTE-ESC-1",
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "author": "Shari",
+                    "department": "Master Data",
+                    "kind": "escalation",
+                    "body": "SKU missing customs code",
+                    "resolved": false,
+                    "status": "open"
+                },
+                {
+                    "id": "NOTE-ESC-2",
+                    "created_at": "2026-12-11T10:05:00Z",
+                    "author": "Shari",
+                    "department": "Pricing",
+                    "kind": "escalation",
+                    "body": "Margin exception needed",
+                    "resolved": false,
+                    "status": "open"
+                }
+            ]
+        }))
+        .expect("sales order");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &order)?;
+            Ok(())
+        })
+        .expect("seed vkm3 records");
+
+        // Create price list with floor 170 (200 - 15%) so line 1 (120) triggers BELOW_MARGIN_FLOOR
+        let (st_pl, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-vkm3/sales/price-lists",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "id": "PL-STD",
+                "name": "Standard List",
+                "currency": "USD",
+                "entries": [{ "part_id": "PRT-VALVE-01", "base_unit_price": "200.00", "max_discount_pct": "15" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::CREATED);
+
+        // 1. Diagnostics catches SAP block "02" (Engineering), BELOW_MARGIN_FLOOR (Pricing), and CONFIGURED_VARIANT_CLASH (Engineering)
+        let (st_diag, diag_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/shari-vkm3/sales/orders/SO-VKM3-001/diagnostics",
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_diag, StatusCode::OK, "{diag_res}");
+        let blockers = diag_res["data"]["blockers"].as_array().unwrap();
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b["code"] == "ORDER_DELIVERY_BLOCK" && b["department"] == "Engineering"),
+            "SAP 02 block must map to Engineering: {blockers:?}"
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b["code"] == "CONFIGURED_VARIANT_CLASH" && b["department"] == "Engineering"),
+            "clashing MTO config must emit CONFIGURED_VARIANT_CLASH: {blockers:?}"
+        );
+        assert!(
+            blockers.iter().any(|b| b["code"] == "BELOW_MARGIN_FLOOR"),
+            "below-floor line must emit BELOW_MARGIN_FLOOR: {blockers:?}"
+        );
+
+        // 2. Escalations `by_department` preserves all department counts even when dept filter is active
+        let (st_esc, esc_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/shari-vkm3/sales/escalations?department=Master%20Data",
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_esc, StatusCode::OK, "{esc_res}");
+        assert_eq!(esc_res["data"]["escalations"].as_array().unwrap().len(), 1);
+        assert_eq!(esc_res["data"]["by_department"]["Master Data"], 1);
+        assert_eq!(esc_res["data"]["by_department"]["Pricing"], 1);
+
+        // 3. SalesRep stages engineering delivery block "02" release -> 202 Accepted
+        let (st_stage, stage_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-vkm3/sales/orders/SO-VKM3-001/blocks",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "delivery_block": null,
+                "reason": "Customer confirmed drawing Rev B"
+            })),
+        )
+        .await;
+        assert_eq!(st_stage, StatusCode::ACCEPTED, "{stage_res}");
+        assert_eq!(stage_res["data"]["staged_for_approval"], true);
+        let proposal_id = stage_res["data"]["proposal_id"]
+            .as_str()
+            .expect("proposal_id")
+            .to_string();
+        let req_roles = stage_res["data"]["proposal"]["required_roles"]
+            .as_array()
+            .expect("required_roles");
+        assert!(req_roles.iter().any(|r| r == "engineer"), "{req_roles:?}");
+        assert!(!req_roles.iter().any(|r| r == "sales_rep"), "{req_roles:?}");
+
+        // 4. SalesRep attempting to self-approve or execute gets 403 FORBIDDEN!
+        let (st_rep_app, rep_app_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/shari-vkm3/proposals/{proposal_id}/approve"),
+            &[("Authorization", &rep_auth)],
+            Some(&json!({ "note": "attempting self-approval" })),
+        )
+        .await;
+        assert_eq!(st_rep_app, StatusCode::FORBIDDEN, "{rep_app_res}");
+
+        let (st_rep_exec, rep_exec_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/shari-vkm3/proposals/{proposal_id}/execute"),
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_rep_exec, StatusCode::FORBIDDEN, "{rep_exec_res}");
+
+        // 5. Engineer cleanly approves AND executes the proposal, clearing delivery_block in SQLite!
+        let (st_eng_app, eng_app_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/shari-vkm3/proposals/{proposal_id}/approve"),
+            &[("Authorization", &eng_auth)],
+            Some(&json!({ "note": "Drawing Rev B verified" })),
+        )
+        .await;
+        assert_eq!(st_eng_app, StatusCode::OK, "{eng_app_res}");
+
+        let (st_eng_exec, eng_exec_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/shari-vkm3/proposals/{proposal_id}/execute"),
+            &[("Authorization", &eng_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_eng_exec, StatusCode::OK, "{eng_exec_res}");
+
+        let persisted = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-VKM3-001"))
+            .expect("read sales order")
+            .expect("sales order exists");
+        assert_eq!(
+            persisted.data.delivery_block, None,
+            "Engineer execution must clear delivery_block in SQLite"
+        );
+
+        // 6. SalesRep can stage PricingApproval for BELOW_MARGIN_FLOOR line -> 202 Accepted
+        let (st_pa, pa_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/shari-vkm3/sales/orders/SO-VKM3-001/request-pricing-approval",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "line_no": 1,
+                "approved_margin_pct": "16.67",
+                "reason": "Strategic account match"
+            })),
+        )
+        .await;
+        assert_eq!(st_pa, StatusCode::ACCEPTED, "{pa_res}");
+        assert_eq!(pa_res["data"]["proposal"]["kind"], "pricing_approval");
     }
 }

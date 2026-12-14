@@ -15,23 +15,29 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use bomcad_books::{
-    AccountRole, AccountingBasis, ActionSignOff, CreateInvoiceRequest, ImportStatementRequest,
-    InvoiceLineInput, OpeningBalanceLine, OpeningBalanceRequest, PayBillRequest, RawStatementLine,
-    RecordBillRequest, RecordCustomerPaymentRequest, RecordRouteVisitRequest, RouteCadence,
-    RouteLineItem, ServiceProperty, StatementFormat, StatementSignConvention,
-    UpsertRecurringRouteRequest, UpsertServiceCustomerRequest, VisitStatus,
-    create_customer_invoice, financial_statements, import_statement, list_accounts,
-    list_customer_invoices, list_vendor_bills, pay_vendor_bill, record_customer_payment,
-    record_opening_balances, record_route_visit, record_vendor_bill, upsert_recurring_route,
-    upsert_service_customer,
+    AccountRole, AccountingBasis, ActionSignOff, CreateInvoiceRequest, CreateInvoiceV2Request,
+    DepreciationMethod, FuelKind, GrainBinDepositRequest, ImportStatementRequest,
+    InvoiceLineInput, InvoiceLineV2, LivestockClass, LoanKind, ManualJournalLineV2Input,
+    OpeningBalanceLine, OpeningBalanceRequest, PayBillRequest, PaymentFrequency,
+    PostManualJournalV2Request, RawStatementLine, RecordBillV2Request,
+    RecordCustomerPaymentRequest, RecordFuelPurchaseRequest, RecordGrainScaleTicketRequest,
+    RecordLoanPaymentRequest, RecordPatronageDividendRequest, RecordRouteVisitRequest,
+    RegisterFixedAssetV2Request, RegisterLoanRequest, RouteCadence, RouteLineItem,
+    ServiceProperty, StatementFormat, StatementSignConvention, UpsertRecurringRouteRequest,
+    UpsertServiceCustomerRequest, VisitStatus, create_customer_invoice, financial_statements,
+    import_statement, list_accounts, list_customer_invoices, list_vendor_bills, pay_vendor_bill,
+    post_manual_journal_v2, record_customer_payment, record_fuel_purchase,
+    record_grain_bin_deposit, record_grain_scale_ticket, record_loan_payment,
+    record_opening_balances, record_patronage_dividend, record_route_visit, record_vendor_bill,
+    register_fixed_asset_v2, register_loan, upsert_recurring_route, upsert_service_customer,
 };
 use bomcad_configurator::{Axis, box_solid, cylinder_solid, finalize_scene};
 use bomcad_copilots::{ProposalBus, StageProposalRequest, VerificationContext};
 use bomcad_erp_core::contracts::{ProposalSource, WorkspaceArea};
 use bomcad_erp_core::{
-    AccountCode, Actor, BinId, BusinessCalendar, CompanyCode, Currency, CustomerId, EventEnvelope,
-    EventStore, LotId, PartId, Permission, PlantId, Qty, Revision, Role, StorageLocation, Unit,
-    VendorId,
+    AccountCode, Actor, BinId, BusinessCalendar, CompanyCode, Currency, CustomerId, DimensionTags,
+    EventEnvelope, EventStore, LotId, PartId, Permission, PlantId, Qty, Revision, Role,
+    StorageLocation, Unit, VendorId,
 };
 use bomcad_ledger::{
     CrossSection, InventoryClass, LedgerPolicy, LedgerService, MovementRequest,
@@ -46,11 +52,11 @@ use bomcad_master::{
     RecurringCadence, RecurringScheduleKind, RecurringScheduleRecord, RoutingOpRecord,
     RoutingRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, ServiceItemRecord,
     ServiceRateKind, SpecialProcurement, UomConversion, VendorRecord, WarehouseBinRecord,
-    WorkCenterRecord, WorkOrderRecord, WorkOrderStatus,
+    WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus,
 };
 use bomcad_ops::{
-    CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation, WorkCenter,
-    WorkCenterId, WorkCenterKind, WorkOrderId,
+    ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
+    WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId,
 };
 use bomcad_platform_db::{TenantDb, TenantHealthStats, validate_tenant_slug};
 use bomcad_procure::{PoLine, PurchaseOrder};
@@ -1382,7 +1388,8 @@ fn seed_ag_farm_workspace(
         OpeningBalanceRequest {
             entry_id: "CRO-OPEN-01".to_string(),
             date: open_date,
-            memo: "Opening farm checking, orchard land, tractor equipment & loans".to_string(),
+            memo: "Opening farm checking, orchard land, tractor equipment, breeding herd & loans"
+                .to_string(),
             lines: vec![
                 OpeningBalanceLine {
                     account: "1100".to_string(),
@@ -1392,6 +1399,11 @@ fn seed_ag_farm_workspace(
                 OpeningBalanceLine {
                     account: "1500".to_string(),
                     amount: dec("145000.00"),
+                    side: Some("debit".to_string()),
+                },
+                OpeningBalanceLine {
+                    account: "1520".to_string(),
+                    amount: dec("54000.00"),
                     side: Some("debit".to_string()),
                 },
                 OpeningBalanceLine {
@@ -1411,7 +1423,7 @@ fn seed_ag_farm_workspace(
                 },
                 OpeningBalanceLine {
                     account: "3000".to_string(),
-                    amount: dec("324800.00"),
+                    amount: dec("378800.00"),
                     side: Some("credit".to_string()),
                 },
             ],
@@ -1420,11 +1432,210 @@ fn seed_ag_farm_workspace(
     )
     .map_err(map_erp_err_v2)?;
 
-    // Settled cash harvest sale + settled co-op seed/diesel bill so Cash-Basis P&L shows
-    // realistic Schedule F cash activity immediately alongside open wholesale invoices/bills.
+    // Register 2 Fixed Assets matching opening 1500 Machinery & 1520 Breeding Livestock balances.
+    register_fixed_asset_v2(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "FA-CRO-TRACTOR".to_string(),
+            name: "John Deere 5100M Orchard Tractor".to_string(),
+            category: "Machinery & Equipment".to_string(),
+            in_service_date: open_date,
+            cost_basis: dec("96500.00"),
+            salvage_value: dec("12000.00"),
+            method: DepreciationMethod::Macrs7,
+            useful_life_months: Some(84),
+            section_179_election: None,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: LivestockClass::None,
+            asset_account: "1500".to_string(),
+            funding_account: None,
+            enterprise_tag: Some("Honeycrisp Orchard".to_string()),
+            serial_or_vin: Some("1LV5100MPHH410822".to_string()),
+            notes: "100 HP narrow-cab orchard tractor for spraying & bin hauling".to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    register_fixed_asset_v2(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "FA-CRO-HERD-01".to_string(),
+            name: "Breeding Beef Herd (24 head)".to_string(),
+            category: "Breeding Livestock".to_string(),
+            in_service_date: open_date,
+            cost_basis: dec("54000.00"),
+            salvage_value: dec("14400.00"),
+            method: DepreciationMethod::Macrs5,
+            useful_life_months: Some(60),
+            section_179_election: None,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: Some(24),
+            livestock_class: LivestockClass::PurchasedBreeding,
+            asset_account: "1520".to_string(),
+            funding_account: None,
+            enterprise_tag: Some("Row Crops — Corn".to_string()),
+            serial_or_vin: Some("EAR-TAG-24-ANGUS".to_string()),
+            notes: "24-head registered Black Angus breeding herd ($2,250/head purchased basis)"
+                .to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    // Register 1 Equipment Loan on 2520 + 1 posted monthly principal/interest payment.
+    register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LOAN-CRO-JD5100".to_string(),
+            loan_kind: LoanKind::TermLoan,
+            lender_name: "GreenStone Farm Credit Services".to_string(),
+            liability_account: Some("2520".to_string()),
+            original_principal: dec("68000.00"),
+            credit_limit: None,
+            apr_percent: dec("6.25"),
+            origination_date: open_date,
+            maturity_date: open_date + ChronoDuration::days(365 * 5),
+            payment_frequency: PaymentFrequency::Monthly,
+            term_periods: Some(60),
+            proceeds_account: None,
+            enterprise_tag: Some("Honeycrisp Orchard".to_string()),
+            notes: "60-month orchard tractor & sprayer equipment term note".to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    record_loan_payment(
+        &ws,
+        RecordLoanPaymentRequest {
+            payment_id: "LPAY-CRO-001".to_string(),
+            loan_id: "LOAN-CRO-JD5100".to_string(),
+            date: recent_ytd_date(today, 3),
+            total_payment: Some(dec("1322.42")),
+            principal_amount: Some(dec("968.25")),
+            interest_amount: Some(dec("354.17")),
+            use_actual_365_interest: false,
+            pay_from_account: "1100".to_string(),
+            memo: "Monthly tractor equipment loan payment #1 (GreenStone Farm Credit)".to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    // Seed 1 Form 4136 off-road diesel fuel entry (420 gal tax-paid clear off-road diesel).
+    record_fuel_purchase(
+        &ws,
+        RecordFuelPurchaseRequest {
+            purchase_id: "FUEL-CRO-001".to_string(),
+            date: recent_ytd_date(today, 6),
+            vendor_name: "Lakeshore Bulk Fuel & Oil".to_string(),
+            fuel_kind: FuelKind::UndyedOffRoadDiesel,
+            gallons: dec("420"),
+            total_cost: dec("1596.00"),
+            farming_use: true,
+            post_to_ledger: true,
+            paid_from_account: "1100".to_string(),
+            linked_journal_id: None,
+            enterprise_tag: Some("Honeycrisp Orchard".to_string()),
+            notes: "420 gal clear off-road diesel for orchard sprayer & tractor (Form 4136)"
+                .to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    // Seed 1 On-Farm Bin deposit + 1 cash-settled Grain Scale Ticket + 1 1099-PATR patronage notice.
+    record_grain_bin_deposit(
+        &ws,
+        GrainBinDepositRequest {
+            deposit_id: "GDEP-CRO-001".to_string(),
+            date: recent_ytd_date(today, 10),
+            bin_id: "BIN-NORTH-01".to_string(),
+            commodity: "corn".to_string(),
+            crop_year: today.year(),
+            gross_bushels: dec("6250"),
+            moisture_pct: Some(dec("15.4")),
+            shrink_bushels: dec("125"),
+            net_bushels: Some(dec("6125")),
+            field_tract: Some("South 80 — Sec 14".to_string()),
+            enterprise_tag: Some("Row Crops — Corn".to_string()),
+            notes: "Harvest deposit into North 10,000-bu grain bin".to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    record_grain_scale_ticket(
+        &ws,
+        RecordGrainScaleTicketRequest {
+            ticket_id: "GTKT-CRO-001".to_string(),
+            date: recent_ytd_date(today, 5),
+            elevator_customer_id: "C-MARKET".to_string(),
+            elevator_name: "Grand Traverse Grain Elevator".to_string(),
+            commodity: "corn".to_string(),
+            crop_year: today.year(),
+            bin_id: Some("BIN-NORTH-01".to_string()),
+            contract_id: None,
+            gross_bushels: dec("1450"),
+            moisture_pct: Some(dec("16.2")),
+            shrink_bushels: dec("30"),
+            net_bushels: Some(dec("1420")),
+            price_per_bushel: dec("4.65"),
+            drying_charge: dec("142.00"),
+            storage_charge: Decimal::ZERO,
+            checkoff_assessment: dec("28.40"),
+            hauling_deduction: Decimal::ZERO,
+            other_deductions: Decimal::ZERO,
+            deferred_payment_date: None,
+            deposit_account: "1100".to_string(),
+            revenue_account: Some("4120".to_string()),
+            deduction_expense_account: Some("6325".to_string()),
+            enterprise_tag: Some("Row Crops — Corn".to_string()),
+            field_tract: Some("South 80 — Sec 14".to_string()),
+            notes: "Cash elevator settlement hauled from Bin North-01".to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    record_patronage_dividend(
+        &ws,
+        RecordPatronageDividendRequest {
+            dividend_id: "PATR-CRO-001".to_string(),
+            date: recent_ytd_date(today, 4),
+            tax_year: today.year(),
+            coop_name: "Heartland Ag Co-op".to_string(),
+            coop_tin: Some("38-4120987".to_string()),
+            cash_amount: dec("1450.00"),
+            qualified_retained_equity: dec("950.00"),
+            nonqualified_retained_equity: dec("300.00"),
+            section_199a_g_dpad: dec("225.00"),
+            deposit_account: "1100".to_string(),
+            enterprise_tag: Some("Row Crops — Corn".to_string()),
+            notes: "Annual cooperative patronage notice (IRS Form 1099-PATR)".to_string(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    // Settled cash harvest sale + settled co-op seed/diesel bill + Sweet Cider Mill cash activity
+    // so both Cash-Basis and Accrual By Enterprise P&L show real enterprises and $/Unit immediately.
+    let orchard_576_bu_dims = DimensionTags::new()
+        .with_enterprise("Honeycrisp Orchard")
+        .with_custom("physical_qty", "576")
+        .with_custom("unit", "bu");
+    let orchard_dims = DimensionTags::new().with_enterprise("Honeycrisp Orchard");
+    let cider_dims = DimensionTags::new().with_enterprise("Sweet Cider Mill");
+
     create_customer_invoice(
         &ws,
-        CreateInvoiceRequest {
+        CreateInvoiceV2Request {
             invoice_id: "INV-CRO-1000".to_string(),
             date: recent_ytd_date(today, 12),
             due_date: Some(recent_ytd_date(today, 2)),
@@ -1432,14 +1643,21 @@ fn seed_ag_farm_workspace(
             customer_name: "Great Lakes Harvest Market".to_string(),
             shipment_id: None,
             estimate_id: None,
+            selected_option_index: None,
+            customer_po: None,
             revenue_account: Some("4120".to_string()),
-            lines: vec![InvoiceLineInput {
+            lines: vec![InvoiceLineV2 {
                 part_id: "APPLES-GALA".to_string(),
-                description: "Early-Harvest Orchard Apples & Fresh Sweet Cider Load".to_string(),
+                description: "Early-Harvest Honeycrisp & Gala Orchard Bins (576 bu)".to_string(),
                 quantity: dec("32"),
                 unit_price: dec("400.00"),
                 is_service: false,
+                revenue_account: Some("4120".to_string()),
+                deduction_expense_account: None,
+                dimensions: Some(orchard_576_bu_dims),
+                option_label: None,
             }],
+            dimensions: Some(orchard_dims.clone()),
             tax_amount: Some(Decimal::ZERO),
             tax_note: "Wholesale agricultural food exemption".to_string(),
             sign_off: sign_off.clone(),
@@ -1460,9 +1678,83 @@ fn seed_ag_farm_workspace(
     )
     .map_err(map_erp_err_v2)?;
 
+    post_manual_journal_v2(
+        &ws,
+        PostManualJournalV2Request {
+            entry_id: "JE-CRO-CIDER-SALE".to_string(),
+            date: recent_ytd_date(today, 7),
+            reference: "FARMSTAND-CIDER-01".to_string(),
+            memo: "Farmstand fresh-pressed sweet cider cash sales (240 gal)".to_string(),
+            period_13_adjustment: false,
+            lines: vec![
+                ManualJournalLineV2Input {
+                    account: "1100".to_string(),
+                    debit: Some(dec("2280.00")),
+                    credit: None,
+                    memo: "Farmstand sweet cider cash deposit".to_string(),
+                    dimensions: Some(cider_dims.clone()),
+                    cost_center: None,
+                    wbs: None,
+                    quantity: None,
+                    unit: None,
+                },
+                ManualJournalLineV2Input {
+                    account: "4120".to_string(),
+                    debit: None,
+                    credit: Some(dec("2280.00")),
+                    memo: "Fresh-pressed sweet cider sales (240 gal @ $9.50/gal)".to_string(),
+                    dimensions: Some(cider_dims.clone()),
+                    cost_center: None,
+                    wbs: None,
+                    quantity: Some(dec("240")),
+                    unit: Some("gal".to_string()),
+                },
+            ],
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    post_manual_journal_v2(
+        &ws,
+        PostManualJournalV2Request {
+            entry_id: "JE-CRO-CIDER-SUP".to_string(),
+            date: recent_ytd_date(today, 7),
+            reference: "CIDER-JUGS-01".to_string(),
+            memo: "Cider press food-grade 1-gal jugs, caps & press cloths".to_string(),
+            period_13_adjustment: false,
+            lines: vec![
+                ManualJournalLineV2Input {
+                    account: "6280".to_string(),
+                    debit: Some(dec("640.00")),
+                    credit: None,
+                    memo: "Cider bottling jugs, caps & press cloths".to_string(),
+                    dimensions: Some(cider_dims.clone()),
+                    cost_center: None,
+                    wbs: None,
+                    quantity: None,
+                    unit: None,
+                },
+                ManualJournalLineV2Input {
+                    account: "1100".to_string(),
+                    debit: None,
+                    credit: Some(dec("640.00")),
+                    memo: "Check #1419 — Orchard Packaging Supply".to_string(),
+                    dimensions: Some(cider_dims.clone()),
+                    cost_center: None,
+                    wbs: None,
+                    quantity: None,
+                    unit: None,
+                },
+            ],
+            sign_off: sign_off.clone(),
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
     record_vendor_bill(
         &ws,
-        RecordBillRequest {
+        RecordBillV2Request {
             bill_id: "BILL-CRO-2000".to_string(),
             date: recent_ytd_date(today, 11),
             due_date: Some(recent_ytd_date(today, 1)),
@@ -1473,7 +1765,10 @@ fn seed_ag_farm_workspace(
             offset_account: Some("6260".to_string()),
             description: "Cover crop seed & spring orchard soil amendments (paid check #1418)"
                 .to_string(),
-            amount: dec("3450.00"),
+            amount: Some(dec("3450.00")),
+            lines: Vec::new(),
+            dimensions: Some(orchard_dims.clone()),
+            final_receipt_match: false,
             attachment_id: None,
             sign_off: sign_off.clone(),
         },
@@ -1496,7 +1791,7 @@ fn seed_ag_farm_workspace(
 
     create_customer_invoice(
         &ws,
-        CreateInvoiceRequest {
+        CreateInvoiceV2Request {
             invoice_id: "INV-CRO-1001".to_string(),
             date: recent_ytd_date(today, 5),
             due_date: Some(today + ChronoDuration::days(25)),
@@ -1504,23 +1799,44 @@ fn seed_ag_farm_workspace(
             customer_name: "Great Lakes Harvest Market".to_string(),
             shipment_id: None,
             estimate_id: None,
+            selected_option_index: None,
+            customer_po: None,
             revenue_account: Some("4120".to_string()),
             lines: vec![
-                InvoiceLineInput {
+                InvoiceLineV2 {
                     part_id: "APPLES-HC".to_string(),
                     description: "Honeycrisp Apple Wholesale Bins (18-bushel)".to_string(),
                     quantity: dec("12"),
                     unit_price: dec("385.00"),
                     is_service: false,
+                    revenue_account: Some("4120".to_string()),
+                    deduction_expense_account: None,
+                    dimensions: Some(
+                        DimensionTags::new()
+                            .with_enterprise("Honeycrisp Orchard")
+                            .with_custom("physical_qty", "216")
+                            .with_custom("unit", "bu"),
+                    ),
+                    option_label: None,
                 },
-                InvoiceLineInput {
+                InvoiceLineV2 {
                     part_id: "CIDER-GAL".to_string(),
                     description: "Fresh Pressed Sweet Cider Cases (4 x 1 gal)".to_string(),
                     quantity: dec("40"),
                     unit_price: dec("34.00"),
                     is_service: false,
+                    revenue_account: Some("4120".to_string()),
+                    deduction_expense_account: None,
+                    dimensions: Some(
+                        DimensionTags::new()
+                            .with_enterprise("Sweet Cider Mill")
+                            .with_custom("physical_qty", "160")
+                            .with_custom("unit", "gal"),
+                    ),
+                    option_label: None,
                 },
             ],
+            dimensions: Some(orchard_dims.clone()),
             tax_amount: Some(Decimal::ZERO),
             tax_note: "Wholesale agricultural food exemption".to_string(),
             sign_off: sign_off.clone(),
@@ -1530,7 +1846,7 @@ fn seed_ag_farm_workspace(
 
     create_customer_invoice(
         &ws,
-        CreateInvoiceRequest {
+        CreateInvoiceV2Request {
             invoice_id: "INV-CRO-1002".to_string(),
             date: recent_ytd_date(today, 2),
             due_date: Some(today + ChronoDuration::days(28)),
@@ -1538,14 +1854,26 @@ fn seed_ag_farm_workspace(
             customer_name: "Northshore Craft Bottling Co.".to_string(),
             shipment_id: None,
             estimate_id: None,
+            selected_option_index: None,
+            customer_po: None,
             revenue_account: Some("4120".to_string()),
-            lines: vec![InvoiceLineInput {
+            lines: vec![InvoiceLineV2 {
                 part_id: "CIDER-TOTE".to_string(),
                 description: "Unpasteurized Heritage Blend Cider Totes (275 gal)".to_string(),
                 quantity: dec("6"),
                 unit_price: dec("640.00"),
                 is_service: false,
+                revenue_account: Some("4120".to_string()),
+                deduction_expense_account: None,
+                dimensions: Some(
+                    DimensionTags::new()
+                        .with_enterprise("Sweet Cider Mill")
+                        .with_custom("physical_qty", "1650")
+                        .with_custom("unit", "gal"),
+                ),
+                option_label: None,
             }],
+            dimensions: Some(cider_dims),
             tax_amount: Some(Decimal::ZERO),
             tax_note: "Wholesale food processing resale".to_string(),
             sign_off: sign_off.clone(),
@@ -1555,7 +1883,7 @@ fn seed_ag_farm_workspace(
 
     record_vendor_bill(
         &ws,
-        RecordBillRequest {
+        RecordBillV2Request {
             bill_id: "BILL-CRO-2001".to_string(),
             date: recent_ytd_date(today, 4),
             due_date: Some(today + ChronoDuration::days(26)),
@@ -1565,7 +1893,10 @@ fn seed_ag_farm_workspace(
             receipt_id: None,
             offset_account: Some("6170".to_string()),
             description: "Orchard potash & dolomitic lime blend — North Block".to_string(),
-            amount: dec("2480.00"),
+            amount: Some(dec("2480.00")),
+            lines: Vec::new(),
+            dimensions: Some(orchard_dims.clone()),
+            final_receipt_match: false,
             attachment_id: None,
             sign_off: sign_off.clone(),
         },
@@ -1574,7 +1905,7 @@ fn seed_ag_farm_workspace(
 
     record_vendor_bill(
         &ws,
-        RecordBillRequest {
+        RecordBillV2Request {
             bill_id: "BILL-CRO-2002".to_string(),
             date: recent_ytd_date(today, 2),
             due_date: Some(today + ChronoDuration::days(13)),
@@ -1584,7 +1915,10 @@ fn seed_ag_farm_workspace(
             receipt_id: None,
             offset_account: Some("6190".to_string()),
             description: "Off-road dyed diesel delivery — 350 gal orchard tank".to_string(),
-            amount: dec("1190.00"),
+            amount: Some(dec("1190.00")),
+            lines: Vec::new(),
+            dimensions: Some(orchard_dims),
+            final_receipt_match: false,
             attachment_id: None,
             sign_off: sign_off.clone(),
         },
@@ -1657,6 +1991,12 @@ fn seed_ag_farm_workspace(
             "vendors": vendors.len(),
             "open_invoices": 2,
             "open_bills": 2,
+            "fixed_assets": 2,
+            "loans": 1,
+            "fuel_entries": 1,
+            "grain_bins": 1,
+            "grain_tickets": 1,
+            "patronage_notices": 1,
             "bank_transactions_imported": 4,
         }),
         Vec::new(),
@@ -3137,6 +3477,8 @@ fn seed_enterprise_mfg_workspace(
             configured_sku: None,
             configured_file_id: None,
             is_configured_mto: false,
+            configured_bom_json: None,
+            configured_routing_json: None,
         }],
         delivery_block: None,
         billing_block: None,
@@ -3147,13 +3489,55 @@ fn seed_enterprise_mfg_workspace(
 
     let wo_start = today;
     let wo_due = today + ChronoDuration::days(6);
+    let wo_qty = dec("12");
+    let item_lookup: BTreeMap<&str, &ItemRecord> =
+        items.iter().map(|it| (it.id.as_str(), it)).collect();
+    let valve_bom_lines = boms
+        .iter()
+        .find(|b| b.id == "BOM-MHC-VALVE-P100")
+        .map(|b| b.lines.as_slice())
+        .unwrap_or(&[]);
+    let wo_components: Vec<WorkOrderComponentRecord> = valve_bom_lines
+        .iter()
+        .map(|line| {
+            let desc = item_lookup
+                .get(line.component_item_id.as_str())
+                .map(|it| it.name.clone())
+                .unwrap_or_else(|| line.component_item_id.as_str().to_string());
+            WorkOrderComponentRecord {
+                part_id: line.component_item_id.clone(),
+                description: desc,
+                qty_required: (line.qty_per * wo_qty).normalize(),
+                qty_issued: Decimal::ZERO,
+                unit: line.unit,
+            }
+        })
+        .collect();
+    let wo_reservations: Vec<ComponentReservation> = valve_bom_lines
+        .iter()
+        .map(|line| {
+            let std_cost = item_lookup
+                .get(line.component_item_id.as_str())
+                .map(|it| it.standard_unit_cost_6dp)
+                .unwrap_or(Decimal::ZERO);
+            ComponentReservation {
+                part_id: line.component_item_id.clone(),
+                required_qty: Qty::new((line.qty_per * wo_qty).normalize(), line.unit),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: std_cost,
+                storage_location: StorageLocation::new("WH-MKE"),
+                backflush: false,
+            }
+        })
+        .collect();
+
     let wo_master = WorkOrderRecord {
         id: "WO-MH-3001".to_string(),
         company: company.clone(),
         plant_id: p100.clone(),
         item_id: PartId::new("MHC-VALVE-ASSY"),
         revision: Revision::new("A"),
-        qty_ordered: dec("12"),
+        qty_ordered: wo_qty,
         qty_completed: Decimal::ZERO,
         qty_scrapped: Decimal::ZERO,
         qty_remake: Decimal::ZERO,
@@ -3173,7 +3557,7 @@ fn seed_enterprise_mfg_workspace(
         actual_scrap_cost: Decimal::ZERO,
         priority: "normal".to_string(),
         is_rush: false,
-        components: Vec::new(),
+        components: wo_components,
     };
 
     db.with_writer_tx(|tx| {
@@ -3354,7 +3738,7 @@ fn seed_enterprise_mfg_workspace(
             planned_start: wo_start,
             planned_due: wo_due,
             git_commit: None,
-            reservations: Vec::new(),
+            reservations: wo_reservations,
         },
     )
     .map_err(map_erp_err_v2)?;
@@ -4284,6 +4668,70 @@ mod tests {
                 "ag_farm" => {
                     assert_eq!(ov["data"]["books"]["open_invoices_count"], 2, "{ov}");
                     assert_eq!(ov["data"]["books"]["open_bills_count"], 2, "{ov}");
+
+                    let db = state
+                        .open_tenant(expected_slug)
+                        .expect("open ag_farm tenant db");
+                    let co = CompanyCode::new("CRO1");
+                    let ws = open_synced_books_workspace(&state, expected_slug, &db, &co)
+                        .expect("open ag_farm books workspace");
+                    let assets = bomcad_books::list_fixed_assets(&ws).expect("list fixed assets");
+                    assert_eq!(assets.len(), 2, "expected 2 seeded farm fixed assets");
+                    let herd = assets
+                        .iter()
+                        .find(|a| a.asset_id == "FA-CRO-HERD-01")
+                        .expect("breeding beef herd asset");
+                    assert_eq!(herd.asset_account.as_str(), "1520");
+                    assert_eq!(herd.head_count, Some(24));
+                    assert_eq!(herd.remaining_head_count, Some(24));
+
+                    let loans = bomcad_books::list_loans(&ws).expect("list loans");
+                    assert_eq!(loans.len(), 1, "expected 1 seeded farm loan");
+                    assert!(loans[0].total_principal_paid > Decimal::ZERO);
+
+                    let fuel = bomcad_books::list_fuel_purchases(&ws, None).expect("list fuel");
+                    assert_eq!(fuel.len(), 1, "expected 1 Form 4136 fuel entry");
+                    assert_eq!(fuel[0].gallons, dec("420"));
+
+                    let bins = bomcad_books::list_grain_bins(&ws).expect("list grain bins");
+                    assert_eq!(bins.len(), 1, "expected 1 on-farm grain bin");
+                    let tickets =
+                        bomcad_books::list_grain_tickets(&ws, None).expect("list grain tickets");
+                    assert_eq!(tickets.len(), 1, "expected 1 grain scale ticket");
+                    let patr = bomcad_books::list_patronage_dividends(&ws, None)
+                        .expect("list 1099-PATR patronage");
+                    assert_eq!(patr.len(), 1, "expected 1 1099-PATR patronage notice");
+
+                    let year = Utc::now().date_naive().year();
+                    let ent_pl = bomcad_books::dimension_profit_and_loss(
+                        &ws,
+                        NaiveDate::from_ymd_opt(year, 1, 1).unwrap(),
+                        NaiveDate::from_ymd_opt(year, 12, 31).unwrap(),
+                        AccountingBasis::Cash,
+                        "enterprise",
+                    )
+                    .expect("enterprise P&L");
+                    let ent_names: Vec<&str> = ent_pl
+                        .columns
+                        .iter()
+                        .map(|c| c.dimension_value.as_str())
+                        .collect();
+                    assert!(
+                        ent_names.contains(&"Honeycrisp Orchard"),
+                        "missing Honeycrisp Orchard in {ent_names:?}"
+                    );
+                    assert!(
+                        ent_names.contains(&"Sweet Cider Mill"),
+                        "missing Sweet Cider Mill in {ent_names:?}"
+                    );
+                    assert!(
+                        ent_names.contains(&"Row Crops — Corn"),
+                        "missing Row Crops — Corn in {ent_names:?}"
+                    );
+                    assert!(
+                        !ent_names.contains(&"unassigned"),
+                        "seeded ag_farm P&L should have zero unassigned operating rows: {ent_names:?}"
+                    );
                 }
                 "cnc_job_shop" => {
                     assert_eq!(ov["data"]["remnant_count"], 2, "{ov}");
@@ -4299,6 +4747,23 @@ mod tests {
                             >= 2,
                         "{ov}"
                     );
+                    let db = state
+                        .open_tenant(expected_slug)
+                        .expect("open enterprise_mfg tenant db");
+                    let wo = db
+                        .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-MH-3001"))
+                        .expect("read WO-MH-3001")
+                        .expect("WO-MH-3001 exists")
+                        .data;
+                    assert_eq!(
+                        wo.components.len(),
+                        2,
+                        "WO-MH-3001 must hydrate BOM components from MHC-VALVE-ASSY"
+                    );
+                    assert_eq!(wo.components[0].part_id.as_str(), "MHC-SPOOL-01");
+                    assert_eq!(wo.components[0].qty_required, dec("12"));
+                    assert_eq!(wo.components[1].part_id.as_str(), "MHC-SOL-01");
+                    assert_eq!(wo.components[1].qty_required, dec("24"));
                 }
                 _ => {}
             }

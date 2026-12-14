@@ -174,6 +174,181 @@ fn require_master_write_role(principal: &AuthenticatedPrincipal) -> Result<(), A
     Ok(())
 }
 
+fn is_sales_writable_master_kind(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::SalesOrder | EntityKind::Customer | EntityKind::QuoteEstimate
+    )
+}
+
+fn require_master_write_role_for_kind(
+    principal: &AuthenticatedPrincipal,
+    kind: EntityKind,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are strictly read-only on master data mutations",
+        ));
+    }
+    if is_sales_writable_master_kind(kind) {
+        if principal.actor.has_permission(Permission::ManageMasterData)
+            || principal.actor.has_permission(Permission::WriteSales)
+        {
+            return Ok(());
+        }
+        return Err(ApiV2Err::forbidden(
+            "insufficient permission: write_sales or manage_master_data",
+        ));
+    }
+    require_master_write_role(principal)
+}
+
+fn authorize_master_write_erp(
+    principal: &AuthenticatedPrincipal,
+    company: &CompanyCode,
+    kind: EntityKind,
+) -> bomcad_erp_core::ErpResult<()> {
+    if is_sales_writable_master_kind(kind) {
+        if principal
+            .authorize(company, Permission::ManageMasterData)
+            .is_ok()
+            || principal.authorize(company, Permission::WriteSales).is_ok()
+        {
+            return Ok(());
+        }
+        return principal.authorize(company, Permission::WriteSales);
+    }
+    principal.authorize(company, Permission::ManageMasterData)
+}
+
+fn has_finance_or_admin_control(principal: &AuthenticatedPrincipal) -> bool {
+    principal.actor.has_permission(Permission::PostJournal)
+        || principal.actor.has_permission(Permission::Admin)
+}
+
+fn norm_opt_control(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn is_non_stock_po_category(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    matches!(norm.as_str(), "non_stock" | "n" | "service" | "d")
+}
+
+fn validate_master_create_governance(
+    db: &TenantDb,
+    principal: &AuthenticatedPrincipal,
+    kind: EntityKind,
+    payload: &Value,
+) -> Result<(), ApiV2Err> {
+    match kind {
+        EntityKind::Customer if !has_finance_or_admin_control(principal) => {
+            if let Ok(c) = serde_json::from_value::<CustomerRecord>(payload.clone())
+                && (c.credit_hold
+                    || c.credit_limit.is_some()
+                    || norm_opt_control(&c.delivery_block).is_some()
+                    || norm_opt_control(&c.billing_block).is_some())
+            {
+                return Err(ApiV2Err::forbidden(
+                    "Finance or Admin permission is required to set customer credit_limit, credit_hold, delivery_block, or billing_block.",
+                ));
+            }
+        }
+        EntityKind::SalesOrder if !has_finance_or_admin_control(principal) => {
+            if let Ok(so) = serde_json::from_value::<SalesOrderRecord>(payload.clone())
+                && norm_opt_control(&so.credit_status)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("released"))
+            {
+                return Err(ApiV2Err::forbidden(
+                    "Finance or Admin permission is required to set credit_status = 'released' on a sales order.",
+                ));
+            }
+        }
+        EntityKind::PurchaseOrder => {
+            if let Ok(po) = serde_json::from_value::<PurchaseOrderRecord>(payload.clone()) {
+                for line in &po.lines {
+                    if !is_non_stock_po_category(&line.item_category) {
+                        crate::v2::ops_routes::check_item_mmsta_block_db(
+                            db,
+                            line.item_id.as_str(),
+                            po.plant_id.as_str(),
+                            "PO",
+                        )?;
+                    }
+                }
+            }
+        }
+        EntityKind::WorkOrder => {
+            if let Ok(wo) = serde_json::from_value::<WorkOrderRecord>(payload.clone()) {
+                crate::v2::ops_routes::check_item_mmsta_block_db(
+                    db,
+                    wo.item_id.as_str(),
+                    wo.plant_id.as_str(),
+                    "WO",
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_master_update_governance(
+    db: &TenantDb,
+    principal: &AuthenticatedPrincipal,
+    kind: EntityKind,
+    path_id: &str,
+    payload: &Value,
+) -> Result<(), ApiV2Err> {
+    if has_finance_or_admin_control(principal) {
+        return Ok(());
+    }
+    match kind {
+        EntityKind::Customer => {
+            if let Ok(incoming) = serde_json::from_value::<CustomerRecord>(payload.clone())
+                && let Some(existing) = db
+                    .with_reader(|conn| MasterStore::get::<CustomerRecord>(conn, path_id))
+                    .map_err(map_erp_err_v2)?
+            {
+                let cur = &existing.data;
+                if incoming.credit_limit != cur.credit_limit
+                    || incoming.credit_hold != cur.credit_hold
+                    || norm_opt_control(&incoming.delivery_block)
+                        != norm_opt_control(&cur.delivery_block)
+                    || norm_opt_control(&incoming.billing_block)
+                        != norm_opt_control(&cur.billing_block)
+                {
+                    return Err(ApiV2Err::forbidden(
+                        "Finance or Admin permission is required to modify customer credit_limit, credit_hold, delivery_block, or billing_block.",
+                    ));
+                }
+            }
+        }
+        EntityKind::SalesOrder => {
+            if let Ok(incoming) = serde_json::from_value::<SalesOrderRecord>(payload.clone())
+                && let Some(existing) = db
+                    .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, path_id))
+                    .map_err(map_erp_err_v2)?
+            {
+                let cur = &existing.data;
+                if norm_opt_control(&incoming.credit_status)
+                    != norm_opt_control(&cur.credit_status)
+                    || norm_opt_control(&incoming.delivery_block)
+                        != norm_opt_control(&cur.delivery_block)
+                    || norm_opt_control(&incoming.billing_block)
+                        != norm_opt_control(&cur.billing_block)
+                {
+                    return Err(ApiV2Err::forbidden(
+                        "Finance or Admin permission is required to modify sales order credit_status, delivery_block, or billing_block. Request a governed block release instead.",
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_if_match_version(headers: &HeaderMap) -> Option<u64> {
     let raw = headers.get(header::IF_MATCH)?.to_str().ok()?.trim();
     let stripped = raw
@@ -258,9 +433,7 @@ fn create_typed<T: MasterEntity>(
     let entity: T = serde_json::from_value(payload)
         .map_err(|e| ApiV2Err::validation(format!("invalid {} payload: {e}", T::KIND)))?;
     let company = CompanyCode::new(entity.company_code());
-    principal
-        .authorize(&company, Permission::ManageMasterData)
-        .map_err(map_erp_err_v2)?;
+    authorize_master_write_erp(principal, &company, T::KIND).map_err(map_erp_err_v2)?;
 
     let stored: StoredEntity<T> = db
         .with_writer_tx(|tx| MasterStore::create(tx, &entity))
@@ -309,14 +482,12 @@ fn update_typed<T: MasterEntity>(
     }
 
     let incoming_company = CompanyCode::new(entity.company_code());
-    principal
-        .authorize(&incoming_company, Permission::ManageMasterData)
-        .map_err(map_erp_err_v2)?;
+    authorize_master_write_erp(principal, &incoming_company, T::KIND).map_err(map_erp_err_v2)?;
 
     let stored: StoredEntity<T> = db
         .with_writer_tx(|tx| {
             if let Some(existing) = MasterStore::get_raw(tx, T::KIND, path_id)? {
-                principal.authorize(&existing.company, Permission::ManageMasterData)?;
+                authorize_master_write_erp(principal, &existing.company, T::KIND)?;
             }
             MasterStore::update(tx, &entity, expected_version)
         })
@@ -469,13 +640,19 @@ pub async fn create_master_entity(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are strictly read-only on master data mutations",
+        ));
+    }
     let kind = parse_entity_slug(&kind_slug)
         .ok_or_else(|| ApiV2Err::not_found(format!("unknown master entity kind '{kind_slug}'")))?;
+    require_master_write_role_for_kind(&principal, kind)?;
     let payload: Value = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
+    validate_master_create_governance(&db, &principal, kind, &payload)?;
 
     let (stored_json, id, company, version) =
         dispatch_master_entity!(kind, create_typed, &db, &principal, payload)?;
@@ -521,15 +698,21 @@ pub async fn update_master_entity(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    require_master_write_role(&principal)?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are strictly read-only on master data mutations",
+        ));
+    }
     let kind = parse_entity_slug(&kind_slug)
         .ok_or_else(|| ApiV2Err::not_found(format!("unknown master entity kind '{kind_slug}'")))?;
+    require_master_write_role_for_kind(&principal, kind)?;
     let raw_body: Value = parse_json_body(&body)?;
     let (expected_version, payload) =
         extract_put_version_and_payload(&headers, &version_query, raw_body)?;
     let db = state
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
+    validate_master_update_governance(&db, &principal, kind, &id, &payload)?;
 
     let (stored_json, entity_id, company, new_version) = dispatch_master_entity!(
         kind,
@@ -1590,5 +1773,759 @@ mod tests {
         assert_eq!(fg["parent_rev"], "C");
         assert_eq!(fg["open_work_orders"], 0);
         assert_eq!(fg["open_sales_orders"], 1);
+    }
+
+    #[tokio::test]
+    async fn sales_rep_can_create_and_update_customer_and_sales_order_commercial_fields() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "sales-rbac-co",
+                "company_code": "SR01",
+                "legal_name": "Sales RBAC Co"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let shari = state
+            .auth
+            .register_user("shari@sales-rbac.local", "Shari Sales", "StrongPass!123")
+            .expect("register shari");
+        state
+            .auth
+            .grant_membership(
+                &shari.user_id,
+                "sales-rbac-co",
+                vec![bomcad_erp_core::Role::SalesRep],
+                vec![],
+                vec![],
+            )
+            .expect("grant SalesRep membership");
+        let sales_tok = state
+            .auth
+            .mint_api_token(
+                &shari.user_id,
+                "sales-rbac-co",
+                "shari-api",
+                vec![bomcad_erp_core::Role::SalesRep],
+                vec![],
+                vec![],
+                None,
+            )
+            .expect("mint sales token")
+            .raw_token;
+        let agent_tok = state
+            .auth
+            .mint_agent_token(&shari.user_id, "sales-rbac-co", "agent-ro", vec![], vec![], None)
+            .expect("mint agent token")
+            .raw_token;
+
+        // SalesRep creates a Customer with address & contact -> 201 CREATED
+        let (st_c, r_c) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sales-rbac-co/master/customers",
+            &sales_tok,
+            Some(&json!({
+                "id": "CUST-SR-1",
+                "company": "SR01",
+                "code": "CSR1",
+                "name": "Great Plains Hydraulics",
+                "email": "orders@gphydraulics.example",
+                "shipping_address": {
+                    "street": "100 Main St",
+                    "city": "Omaha",
+                    "state": "NE",
+                    "postal_code": "68102",
+                    "country_iso2": "US"
+                },
+                "contacts": [{
+                    "id": "CT-1",
+                    "name": "Dana Buyer",
+                    "email": "dana@gphydraulics.example",
+                    "is_primary": true
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED, "{r_c}");
+
+        // SalesRep updates Customer address & contact -> 200 OK
+        let (st_cu, r_cu) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/sales-rbac-co/master/customers/CUST-SR-1",
+            &sales_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "CUST-SR-1",
+                    "company": "SR01",
+                    "code": "CSR1",
+                    "name": "Great Plains Hydraulics",
+                    "email": "orders@gphydraulics.example",
+                    "shipping_address": {
+                        "street": "250 Dock Rd",
+                        "city": "Lincoln",
+                        "state": "NE",
+                        "postal_code": "68508",
+                        "country_iso2": "US"
+                    },
+                    "contacts": [{
+                        "id": "CT-1",
+                        "name": "Dana Buyer",
+                        "email": "dana@gphydraulics.example",
+                        "phone": "402-555-0144",
+                        "is_primary": true
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_cu, StatusCode::OK, "{r_cu}");
+        assert_eq!(r_cu["data"]["data"]["shipping_address"]["city"], "Lincoln");
+
+        // SalesRep creates & updates a SalesOrder ship-to address -> 201 / 200
+        let (st_so, r_so) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sales-rbac-co/master/sales-orders",
+            &sales_tok,
+            Some(&json!({
+                "id": "SO-SR-1",
+                "company": "SR01",
+                "plant_id": "SR01-01",
+                "customer_id": "CUST-SR-1",
+                "order_date": "2026-06-01",
+                "currency": "USD",
+                "status": "confirmed",
+                "lines": [{
+                    "line_no": 10,
+                    "item_id": "VALVE-1",
+                    "description": "Valve",
+                    "qty_ordered": "3",
+                    "unit": "ea",
+                    "unit_price": "200.00"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_so, StatusCode::CREATED, "{r_so}");
+
+        let (st_sou, r_sou) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/sales-rbac-co/master/sales-orders/SO-SR-1",
+            &sales_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "SO-SR-1",
+                    "company": "SR01",
+                    "plant_id": "SR01-01",
+                    "customer_id": "CUST-SR-1",
+                    "order_date": "2026-06-01",
+                    "currency": "USD",
+                    "status": "confirmed",
+                    "ship_to": {
+                        "street": "900 Warehouse Way",
+                        "city": "Des Moines",
+                        "state": "IA",
+                        "postal_code": "50309",
+                        "country_iso2": "US"
+                    },
+                    "lines": [{
+                        "line_no": 10,
+                        "item_id": "VALVE-1",
+                        "description": "Valve",
+                        "qty_ordered": "3",
+                        "unit": "ea",
+                        "unit_price": "200.00"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_sou, StatusCode::OK, "{r_sou}");
+        assert_eq!(r_sou["data"]["data"]["ship_to"]["city"], "Des Moines");
+
+        // SalesRep still forbidden on Item master; Agent still forbidden on Customers/SOs
+        let (st_item, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sales-rbac-co/master/items",
+            &sales_tok,
+            Some(&json!({
+                "id": "IT-DENY",
+                "company": "SR01",
+                "sku": "IT-DENY",
+                "name": "Unauthorized Item",
+                "kind": "purchased",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "1.000000",
+                "default_sell_price": "2.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_item, StatusCode::FORBIDDEN);
+
+        let (st_ag, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sales-rbac-co/master/customers",
+            &agent_tok,
+            Some(&json!({
+                "id": "CUST-AG",
+                "company": "SR01",
+                "code": "CAG",
+                "name": "Agent Blocked"
+            })),
+        )
+        .await;
+        assert_eq!(st_ag, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn sales_rep_cannot_clear_credit_hold_or_sales_order_blocks_via_master_put() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "sales-gov-co",
+                "company_code": "SG01",
+                "legal_name": "Sales Governance Co"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Admin creates Customer on credit hold and SalesOrder with delivery & credit blocks
+        let (st_c, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sales-gov-co/master/customers",
+            &owner_tok,
+            Some(&json!({
+                "id": "CUST-HOLD-1",
+                "company": "SG01",
+                "code": "CH1",
+                "name": "Past-Due Buyer LLC",
+                "credit_limit": "5000.00",
+                "credit_hold": true,
+                "delivery_block": "01",
+                "billing_block": "02"
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED);
+
+        let (st_so, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sales-gov-co/master/sales-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "SO-BLK-1",
+                "company": "SG01",
+                "plant_id": "SG01-01",
+                "customer_id": "CUST-HOLD-1",
+                "order_date": "2026-06-01",
+                "currency": "USD",
+                "status": "confirmed",
+                "credit_status": "blocked",
+                "delivery_block": "02",
+                "billing_block": "Z1",
+                "lines": [{
+                    "line_no": 10,
+                    "item_id": "P-1",
+                    "description": "Pump",
+                    "qty_ordered": "1",
+                    "unit": "ea",
+                    "unit_price": "6000.00"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_so, StatusCode::CREATED);
+
+        let shari = state
+            .auth
+            .register_user("shari@sales-gov.local", "Shari Sales", "StrongPass!123")
+            .expect("register shari");
+        state
+            .auth
+            .grant_membership(
+                &shari.user_id,
+                "sales-gov-co",
+                vec![bomcad_erp_core::Role::SalesRep],
+                vec![],
+                vec![],
+            )
+            .expect("grant SalesRep");
+        let sales_tok = state
+            .auth
+            .mint_api_token(
+                &shari.user_id,
+                "sales-gov-co",
+                "shari-gov",
+                vec![bomcad_erp_core::Role::SalesRep],
+                vec![],
+                vec![],
+                None,
+            )
+            .expect("mint sales token")
+            .raw_token;
+
+        // SalesRep attempting to set credit_limit on new Customer -> 403 FORBIDDEN
+        let (st_new_cl, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sales-gov-co/master/customers",
+            &sales_tok,
+            Some(&json!({
+                "id": "CUST-CL-BYPASS",
+                "company": "SG01",
+                "code": "CCLB",
+                "name": "Bypass Attempt",
+                "credit_limit": "50000.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_new_cl, StatusCode::FORBIDDEN);
+
+        // SalesRep attempting to clear credit_hold on Customer -> 403 FORBIDDEN
+        let (st_clr_ch, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/sales-gov-co/master/customers/CUST-HOLD-1",
+            &sales_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "CUST-HOLD-1",
+                    "company": "SG01",
+                    "code": "CH1",
+                    "name": "Past-Due Buyer LLC",
+                    "credit_limit": "5000.00",
+                    "credit_hold": false,
+                    "delivery_block": "01",
+                    "billing_block": "02"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_clr_ch, StatusCode::FORBIDDEN);
+
+        // SalesRep attempting to clear delivery_block on SalesOrder -> 403 FORBIDDEN
+        let (st_clr_db, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/sales-gov-co/master/sales-orders/SO-BLK-1",
+            &sales_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "SO-BLK-1",
+                    "company": "SG01",
+                    "plant_id": "SG01-01",
+                    "customer_id": "CUST-HOLD-1",
+                    "order_date": "2026-06-01",
+                    "currency": "USD",
+                    "status": "confirmed",
+                    "credit_status": "blocked",
+                    "delivery_block": null,
+                    "billing_block": "Z1",
+                    "lines": [{
+                        "line_no": 10,
+                        "item_id": "P-1",
+                        "description": "Pump",
+                        "qty_ordered": "1",
+                        "unit": "ea",
+                        "unit_price": "6000.00"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_clr_db, StatusCode::FORBIDDEN);
+
+        // SalesRep attempting to flip credit_status -> "released" on SalesOrder -> 403 FORBIDDEN
+        let (st_clr_cs, _) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/sales-gov-co/master/sales-orders/SO-BLK-1",
+            &sales_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "SO-BLK-1",
+                    "company": "SG01",
+                    "plant_id": "SG01-01",
+                    "customer_id": "CUST-HOLD-1",
+                    "order_date": "2026-06-01",
+                    "currency": "USD",
+                    "status": "confirmed",
+                    "credit_status": "released",
+                    "delivery_block": "02",
+                    "billing_block": "Z1",
+                    "lines": [{
+                        "line_no": 10,
+                        "item_id": "P-1",
+                        "description": "Pump",
+                        "qty_ordered": "1",
+                        "unit": "ea",
+                        "unit_price": "6000.00"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_clr_cs, StatusCode::FORBIDDEN);
+
+        // SalesRep editing commercial ship_to while leaving blocks untouched -> 200 OK
+        let (st_ok_so, r_ok_so) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/sales-gov-co/master/sales-orders/SO-BLK-1",
+            &sales_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "SO-BLK-1",
+                    "company": "SG01",
+                    "plant_id": "SG01-01",
+                    "customer_id": "CUST-HOLD-1",
+                    "customer_po": "PO-CUST-99",
+                    "order_date": "2026-06-01",
+                    "currency": "USD",
+                    "status": "confirmed",
+                    "credit_status": "blocked",
+                    "delivery_block": "02",
+                    "billing_block": "Z1",
+                    "lines": [{
+                        "line_no": 10,
+                        "item_id": "P-1",
+                        "description": "Pump",
+                        "qty_ordered": "1",
+                        "unit": "ea",
+                        "unit_price": "6000.00"
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_ok_so, StatusCode::OK, "{r_ok_so}");
+        assert_eq!(r_ok_so["data"]["data"]["customer_po"], "PO-CUST-99");
+    }
+
+    #[tokio::test]
+    async fn master_create_enforces_mmsta_blocks_for_purchase_orders_and_work_orders() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "mmsta-master-co",
+                "company_code": "MM02",
+                "legal_name": "MMSTA Master Co"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        for (id, status_code) in [
+            ("ITEM-MM01", "01"),
+            ("ITEM-MM02", "02"),
+            ("ITEM-MM04", "04"),
+        ] {
+            let (s, r) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/mmsta-master-co/master/items",
+                &owner_tok,
+                Some(&json!({
+                    "id": id,
+                    "company": "MM02",
+                    "sku": id,
+                    "name": id,
+                    "kind": "manufactured",
+                    "base_unit": "ea",
+                    "standard_unit_cost_6dp": "15.000000",
+                    "default_sell_price": "35.00",
+                    "plant_mrp": {
+                        "MM02-01": { "material_status": status_code }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::CREATED, "{r}");
+        }
+
+        // MMSTA=01 blocks PO -> 422 MATERIAL_STATUS_BLOCKED
+        let (st_po1, r_po1) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mmsta-master-co/master/purchase-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "PO-MM01-BLK",
+                "company": "MM02",
+                "plant_id": "MM02-01",
+                "vendor_id": "V-1",
+                "order_date": "2026-06-01",
+                "currency": "USD",
+                "status": "draft",
+                "lines": [{
+                    "line_no": 10,
+                    "item_id": "ITEM-MM01",
+                    "description": "Blocked PO Item",
+                    "unit_cost": "15.00",
+                    "unit": "ea",
+                    "qty_ordered": "10"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_po1, StatusCode::UNPROCESSABLE_ENTITY, "{r_po1}");
+        assert_eq!(r_po1["error"]["code"], "MATERIAL_STATUS_BLOCKED");
+
+        // MMSTA=02 blocks WO -> 422 MATERIAL_STATUS_BLOCKED
+        let (st_wo2, r_wo2) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mmsta-master-co/master/work-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "WO-MM02-BLK",
+                "company": "MM02",
+                "plant_id": "MM02-01",
+                "item_id": "ITEM-MM02",
+                "revision": "A",
+                "qty_ordered": "5",
+                "start_date": "2026-06-01",
+                "due_date": "2026-06-10",
+                "status": "planned"
+            })),
+        )
+        .await;
+        assert_eq!(st_wo2, StatusCode::UNPROCESSABLE_ENTITY, "{r_wo2}");
+        assert_eq!(r_wo2["error"]["code"], "MATERIAL_STATUS_BLOCKED");
+
+        // MMSTA=04 blocks BOTH PO and WO -> 422 MATERIAL_STATUS_BLOCKED
+        let (st_po4, r_po4) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mmsta-master-co/master/purchase-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "PO-MM04-BLK",
+                "company": "MM02",
+                "plant_id": "MM02-01",
+                "vendor_id": "V-1",
+                "order_date": "2026-06-01",
+                "currency": "USD",
+                "status": "draft",
+                "lines": [{
+                    "line_no": 10,
+                    "item_id": "ITEM-MM04",
+                    "description": "All-Blocked Item",
+                    "unit_cost": "15.00",
+                    "unit": "ea",
+                    "qty_ordered": "10"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_po4, StatusCode::UNPROCESSABLE_ENTITY, "{r_po4}");
+        assert_eq!(r_po4["error"]["code"], "MATERIAL_STATUS_BLOCKED");
+
+        let (st_wo4, r_wo4) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mmsta-master-co/master/work-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "WO-MM04-BLK",
+                "company": "MM02",
+                "plant_id": "MM02-01",
+                "item_id": "ITEM-MM04",
+                "revision": "A",
+                "qty_ordered": "5",
+                "start_date": "2026-06-01",
+                "due_date": "2026-06-10",
+                "status": "planned"
+            })),
+        )
+        .await;
+        assert_eq!(st_wo4, StatusCode::UNPROCESSABLE_ENTITY, "{r_wo4}");
+        assert_eq!(r_wo4["error"]["code"], "MATERIAL_STATUS_BLOCKED");
+    }
+
+    #[tokio::test]
+    async fn mm02_all_24_plant_mrp_settings_fields_round_trip_via_master_items() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "mm02-rt-co",
+                "company_code": "MR02",
+                "legal_name": "MM02 Round Trip Co"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st_c, r_c) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mm02-rt-co/master/items",
+            &owner_tok,
+            Some(&json!({
+                "id": "VALVE-MM02",
+                "company": "MR02",
+                "sku": "VALVE-MM02",
+                "name": "High-Pressure Control Valve",
+                "kind": "manufactured",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "125.000000",
+                "default_sell_price": "285.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED, "{r_c}");
+
+        let full_mrp_settings = json!({
+            "mrp_type": "PD",
+            "mrp_controller": "M01",
+            "planning_strategy": "40",
+            "lot_sizing": "HB",
+            "fixed_lot_size": "50",
+            "min_lot_size": "10",
+            "max_lot_size": "500",
+            "max_stock_level": "1000",
+            "reorder_point": "25",
+            "rounding_value": "5",
+            "planning_calendar": "6DAY",
+            "safety_stock": "15",
+            "safety_time_days": 2,
+            "gr_processing_days": 1,
+            "planning_time_fence_days": 14,
+            "lead_time_days": 12,
+            "assembly_scrap_pct": "2.5",
+            "special_procurement": "none",
+            "source_plant": "MR02-02",
+            "discontinuation_date": "2027-12-31",
+            "followup_item_id": "VALVE-MM03",
+            "approved_substitutes": ["VALVE-ALT-1"],
+            "preferred_vendor_id": "V-STEEL-1",
+            "purchasing_group": "PG1",
+            "procurement_type": "X",
+            "material_status": "00",
+            "in_house_production_days": 6,
+            "planned_delivery_days": 19,
+            "consumption_mode": "2",
+            "bwd_consumption_days": 15,
+            "fwd_consumption_days": 30,
+            "availability_check": "02",
+            "individual_collective": "1",
+            "require_mtr_cert": true,
+            "bom_selection_method": "2"
+        });
+
+        let (st_u, r_u) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/mm02-rt-co/master/items/VALVE-MM02",
+            &owner_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": {
+                    "id": "VALVE-MM02",
+                    "company": "MR02",
+                    "sku": "VALVE-MM02",
+                    "name": "High-Pressure Control Valve",
+                    "kind": "manufactured",
+                    "base_unit": "ea",
+                    "standard_unit_cost_6dp": "125.000000",
+                    "default_sell_price": "285.00",
+                    "plant_mrp": {
+                        "MR02-01": full_mrp_settings
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::OK, "{r_u}");
+
+        let (st_g, r_g) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/mm02-rt-co/master/items/VALVE-MM02",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_g, StatusCode::OK, "{r_g}");
+        let pm = &r_g["data"]["data"]["plant_mrp"]["MR02-01"];
+        assert_eq!(pm["mrp_type"], "PD");
+        assert_eq!(pm["mrp_controller"], "M01");
+        assert_eq!(pm["planning_strategy"], "40");
+        assert_eq!(pm["lot_sizing"], "HB");
+        assert_eq!(pm["fixed_lot_size"], "50");
+        assert_eq!(pm["min_lot_size"], "10");
+        assert_eq!(pm["max_lot_size"], "500");
+        assert_eq!(pm["max_stock_level"], "1000");
+        assert_eq!(pm["reorder_point"], "25");
+        assert_eq!(pm["rounding_value"], "5");
+        assert_eq!(pm["planning_calendar"], "6DAY");
+        assert_eq!(pm["safety_stock"], "15");
+        assert_eq!(pm["safety_time_days"], 2);
+        assert_eq!(pm["gr_processing_days"], 1);
+        assert_eq!(pm["planning_time_fence_days"], 14);
+        assert_eq!(pm["lead_time_days"], 12);
+        assert_eq!(pm["assembly_scrap_pct"], "2.5");
+        assert_eq!(pm["special_procurement"], "none");
+        assert_eq!(pm["source_plant"], "MR02-02");
+        assert_eq!(pm["discontinuation_date"], "2027-12-31");
+        assert_eq!(pm["followup_item_id"], "VALVE-MM03");
+        assert_eq!(pm["approved_substitutes"][0], "VALVE-ALT-1");
+        assert_eq!(pm["preferred_vendor_id"], "V-STEEL-1");
+        assert_eq!(pm["purchasing_group"], "PG1");
+        assert_eq!(pm["procurement_type"], "X");
+        assert_eq!(pm["material_status"], "00");
+        assert_eq!(pm["in_house_production_days"], 6);
+        assert_eq!(pm["planned_delivery_days"], 19);
+        assert_eq!(pm["consumption_mode"], "2");
+        assert_eq!(pm["bwd_consumption_days"], 15);
+        assert_eq!(pm["fwd_consumption_days"], 30);
+        assert_eq!(pm["availability_check"], "02");
+        assert_eq!(pm["individual_collective"], "1");
+        assert_eq!(pm["require_mtr_cert"], true);
+        assert_eq!(pm["bom_selection_method"], "2");
     }
 }

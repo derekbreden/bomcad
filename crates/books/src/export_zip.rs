@@ -18,8 +18,9 @@
 //! adjusting journal entries cleanly back into the canonical ledger.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 
+use base64::Engine as _;
 use bomcad_docs_pdf::{BankReconPdfDoc, ReconLineItem, merge_pdf_bytes, render_bank_recon_pdf};
 use bomcad_erp_core::{
     AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventFilter, EventStore,
@@ -27,6 +28,7 @@ use bomcad_erp_core::{
 };
 use bomcad_master::BusinessProfile;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use flate2::read::GzDecoder;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -42,11 +44,12 @@ use crate::ag_domain::{
     list_grain_contracts, list_grain_tickets, list_patronage_dividends,
 };
 use crate::assets_loans::{
-    Form1099Type, compute_1099_summary, fixed_asset_schedule, list_fixed_assets, list_loan_draws,
-    list_loan_payments, list_loans,
+    Form1099Type, Iris1099Row, build_1099_iris_export, compute_1099_summary, fixed_asset_schedule,
+    list_fixed_assets, list_loan_draws, list_loan_payments, list_loans,
 };
 use crate::banking::{
-    ReconcileStatusRequest, list_statement_lines, reconciliation_status,
+    ReconcileStatusRequest, active_paper_reconciliations_for_account, list_statement_lines,
+    reconciliation_status,
 };
 use crate::builds_sales::list_customer_invoices;
 use crate::checks::list_checks;
@@ -54,7 +57,8 @@ use crate::pdf::company_branding_from_workspace;
 use crate::purchasing::list_vendor_bills;
 use crate::receipts::list_receipts;
 use crate::reports::{
-    collect_cash_basis_pnl_lines, compute_cash_basis_income_statement, financial_statements,
+    JournalHumanizer, collect_cash_basis_pnl_lines, compute_cash_basis_income_statement,
+    financial_statements,
 };
 use crate::tax_payroll::{
     fuel_tax_credit_summary, list_fuel_purchases, list_payroll_imports, payroll_tax_filing_summary,
@@ -2687,6 +2691,7 @@ fn build_bank_reconciliation_pdf(
 ) -> ErpResult<Vec<u8>> {
     let branding = company_branding_from_workspace(ws);
     let accts = list_accounts(ws, to)?;
+    let humanizer = JournalHumanizer::load(ws);
     let je_by_id: BTreeMap<&str, &JournalEntry> =
         entries.iter().map(|e| (e.id.as_str(), e)).collect();
 
@@ -2694,7 +2699,11 @@ fn build_bank_reconciliation_pdf(
 
     for acct in accts.iter().filter(|a| a.role.is_reconcilable()) {
         let lines = list_statement_lines(ws, acct.code.as_str())?;
-        let has_activity = !lines.is_empty() || !acct.balance.is_zero();
+        let paper_recs: Vec<_> = active_paper_reconciliations_for_account(ws, &acct.code)?
+            .into_iter()
+            .filter(|p| p.statement_date <= to)
+            .collect();
+        let has_activity = !lines.is_empty() || !acct.balance.is_zero() || !paper_recs.is_empty();
         if !has_activity && acct.code.as_str() != small_biz_accounts::CHECKING {
             continue;
         }
@@ -2709,87 +2718,185 @@ fn build_bank_reconciliation_pdf(
             },
         )?;
 
-        let mut cleared_deposits = Vec::new();
-        let mut cleared_payments = Vec::new();
-        for line in &lines {
-            if line.removed || line.pending || line.date > to || line.matched_journal_id.is_none() {
-                continue;
-            }
-            let je_id = line.matched_journal_id.as_deref().unwrap_or("");
-            let signed_amt = je_by_id
-                .get(je_id)
-                .map(|je| {
-                    let net: Decimal = je
-                        .lines
-                        .iter()
-                        .filter(|l| l.account == acct.code)
-                        .map(|l| match acct.account_type {
-                            AccountType::Liability => l.functional_credit - l.functional_debit,
-                            _ => l.functional_debit - l.functional_credit,
-                        })
-                        .sum();
-                    net
+        let je_signed_impact = |je: &JournalEntry| -> Decimal {
+            je.lines
+                .iter()
+                .filter(|l| l.account == acct.code)
+                .map(|l| match acct.account_type {
+                    AccountType::Liability => l.functional_credit - l.functional_debit,
+                    _ => l.functional_debit - l.functional_credit,
                 })
-                .unwrap_or(line.amount);
+                .sum()
+        };
 
-            let item = ReconLineItem {
-                date: line.date,
-                reference: je_id.to_string(),
-                payee_or_description: line.description.clone(),
-                amount: signed_amt,
-                check_number: enrich.check_no_by_je.get(je_id).cloned(),
-            };
-            if signed_amt >= Decimal::ZERO {
-                cleared_deposits.push(item);
-            } else {
-                cleared_payments.push(item);
+        let is_open_je = |je: &JournalEntry| -> bool {
+            je.id.starts_with("OPEN-")
+                || je.id.starts_with("JE-OPEN-")
+                || je.reference.starts_with("OPEN:")
+                || je.reference.starts_with("OPEN-")
+        };
+
+        let doc = if let Some(latest_paper) = paper_recs.first()
+            && (rec.status == "missing_statement" || !rec.is_reconciled)
+        {
+            let mut cleared_deposits = Vec::new();
+            let mut cleared_payments = Vec::new();
+            let all_paper_cleared_ids: BTreeSet<&str> = paper_recs
+                .iter()
+                .flat_map(|p| p.cleared_entry_ids.iter().map(String::as_str))
+                .collect();
+
+            for je_id in &latest_paper.cleared_entry_ids {
+                if let Some(je) = je_by_id.get(je_id.as_str()) {
+                    let signed_amt = je_signed_impact(je);
+                    let (_raw, clean_desc, _payee) = humanizer.humanize(je);
+                    let item = ReconLineItem {
+                        date: je.posting_date,
+                        reference: je.id.clone(),
+                        payee_or_description: clean_desc,
+                        amount: signed_amt,
+                        check_number: enrich.check_no_by_je.get(je.id.as_str()).cloned(),
+                    };
+                    if signed_amt >= Decimal::ZERO {
+                        cleared_deposits.push(item);
+                    } else {
+                        cleared_payments.push(item);
+                    }
+                }
             }
-        }
+            cleared_deposits.sort_by(|a, b| a.date.cmp(&b.date).then(a.reference.cmp(&b.reference)));
+            cleared_payments.sort_by(|a, b| a.date.cmp(&b.date).then(a.reference.cmp(&b.reference)));
 
-        let uncleared_items: Vec<ReconLineItem> = rec
-            .outstanding_book_items
-            .iter()
-            .map(|o| ReconLineItem {
-                date: o.posting_date,
-                reference: o.journal_entry_id.clone(),
-                payee_or_description: if o.memo.trim().is_empty() {
-                    o.reference.clone()
+            let mut uncleared_items: Vec<ReconLineItem> = entries
+                .iter()
+                .filter(|je| {
+                    je.posting_date <= to
+                        && !is_open_je(je)
+                        && !all_paper_cleared_ids.contains(je.id.as_str())
+                        && je.lines.iter().any(|l| l.account == acct.code)
+                })
+                .map(|je| {
+                    let signed_amt = je_signed_impact(je);
+                    let (_raw, clean_desc, _payee) = humanizer.humanize(je);
+                    ReconLineItem {
+                        date: je.posting_date,
+                        reference: je.id.clone(),
+                        payee_or_description: clean_desc,
+                        amount: signed_amt,
+                        check_number: enrich.check_no_by_je.get(je.id.as_str()).cloned(),
+                    }
+                })
+                .collect();
+            uncleared_items.sort_by(|a, b| a.date.cmp(&b.date).then(a.reference.cmp(&b.reference)));
+
+            let notes = vec![format!(
+                "Paper-Statement Reconciliation {} completed as of {} ({} cleared items; $0.00 difference).",
+                latest_paper.reconciliation_id,
+                latest_paper.statement_date,
+                latest_paper.cleared_count
+            )];
+
+            BankReconPdfDoc {
+                report_id: format!("RECON-{}-{}", acct.code.as_str(), to),
+                branding: branding.clone(),
+                account_code: acct.code.as_str().to_string(),
+                account_name: acct.name.clone(),
+                statement_period_start: from,
+                statement_period_end: latest_paper.statement_date,
+                currency: ws.currency(),
+                statement_beginning_balance: latest_paper.opening_cleared_balance,
+                statement_ending_balance: latest_paper.ending_balance,
+                cleared_deposits,
+                cleared_payments,
+                uncleared_items,
+                register_balance: rec.books_balance,
+                prepared_by: Some(ws.meta().legal_name.clone()),
+                reviewed_by: None,
+                reconciled_date: Some(latest_paper.statement_date),
+                notes,
+                page_size_a4: false,
+            }
+        } else {
+            let mut cleared_deposits = Vec::new();
+            let mut cleared_payments = Vec::new();
+            for line in &lines {
+                if line.removed || line.pending || line.date > to || line.matched_journal_id.is_none()
+                {
+                    continue;
+                }
+                let je_id = line.matched_journal_id.as_deref().unwrap_or("");
+                let signed_amt = je_by_id
+                    .get(je_id)
+                    .map(|je| je_signed_impact(je))
+                    .unwrap_or(line.amount);
+
+                let item = ReconLineItem {
+                    date: line.date,
+                    reference: je_id.to_string(),
+                    payee_or_description: line.description.clone(),
+                    amount: signed_amt,
+                    check_number: enrich.check_no_by_je.get(je_id).cloned(),
+                };
+                if signed_amt >= Decimal::ZERO {
+                    cleared_deposits.push(item);
                 } else {
-                    o.memo.clone()
-                },
-                amount: o.signed_impact,
-                check_number: enrich.check_no_by_je.get(&o.journal_entry_id).cloned(),
-            })
-            .collect();
+                    cleared_payments.push(item);
+                }
+            }
 
-        let mut notes = Vec::new();
-        if rec.status == "missing_statement" {
-            notes.push(
-                "No bank statement was imported for this account through the cutoff date."
-                    .to_string(),
-            );
-        }
-        notes.extend(rec.modified_cleared_warnings.iter().cloned());
+            let uncleared_items: Vec<ReconLineItem> = rec
+                .outstanding_book_items
+                .iter()
+                .map(|o| {
+                    let desc = je_by_id
+                        .get(o.journal_entry_id.as_str())
+                        .map(|je| humanizer.humanize(je).1)
+                        .unwrap_or_else(|| {
+                            if o.memo.trim().is_empty() {
+                                o.reference.clone()
+                            } else {
+                                o.memo.clone()
+                            }
+                        });
+                    ReconLineItem {
+                        date: o.posting_date,
+                        reference: o.journal_entry_id.clone(),
+                        payee_or_description: desc,
+                        amount: o.signed_impact,
+                        check_number: enrich.check_no_by_je.get(&o.journal_entry_id).cloned(),
+                    }
+                })
+                .collect();
 
-        let doc = BankReconPdfDoc {
-            report_id: format!("RECON-{}-{}", acct.code.as_str(), to),
-            branding: branding.clone(),
-            account_code: acct.code.as_str().to_string(),
-            account_name: acct.name.clone(),
-            statement_period_start: from,
-            statement_period_end: to,
-            currency: ws.currency(),
-            statement_beginning_balance: rec.statement_opening,
-            statement_ending_balance: rec.statement_closing,
-            cleared_deposits,
-            cleared_payments,
-            uncleared_items,
-            register_balance: rec.books_balance,
-            prepared_by: Some(ws.meta().legal_name.clone()),
-            reviewed_by: None,
-            reconciled_date: if rec.is_reconciled { Some(to) } else { None },
-            notes,
-            page_size_a4: false,
+            let mut notes = Vec::new();
+            if rec.status == "missing_statement" {
+                notes.push(
+                    "No bank statement was imported for this account through the cutoff date."
+                        .to_string(),
+                );
+            }
+            notes.extend(rec.modified_cleared_warnings.iter().cloned());
+
+            BankReconPdfDoc {
+                report_id: format!("RECON-{}-{}", acct.code.as_str(), to),
+                branding: branding.clone(),
+                account_code: acct.code.as_str().to_string(),
+                account_name: acct.name.clone(),
+                statement_period_start: from,
+                statement_period_end: to,
+                currency: ws.currency(),
+                statement_beginning_balance: rec.statement_opening,
+                statement_ending_balance: rec.statement_closing,
+                cleared_deposits,
+                cleared_payments,
+                uncleared_items,
+                register_balance: rec.books_balance,
+                prepared_by: Some(ws.meta().legal_name.clone()),
+                reviewed_by: None,
+                reconciled_date: if rec.is_reconciled { Some(to) } else { None },
+                notes,
+                page_size_a4: false,
+            }
         };
 
         let pdf = render_bank_recon_pdf(&doc)
@@ -2803,6 +2910,380 @@ fn build_bank_reconciliation_pdf(
     let refs: Vec<&[u8]> = per_account_pdfs.iter().map(Vec::as_slice).collect();
     merge_pdf_bytes(&refs)
         .map_err(|e| ErpError::Storage(format!("bank reconciliation PDF merge error: {e}")))
+}
+
+// =============================================================================
+// IRS 1099-IRIS Export (Company Branding Address + Fail-Closed EIN)
+// =============================================================================
+
+/// IRS IRIS 1099-NEC / 1099-MISC export hydrated from [`company_branding_from_workspace`] with
+/// Payer street/city/state/postal_code columns, XML output, and fail-closed EIN enforcement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form1099IrisBrandingExport {
+    pub tax_year: i32,
+    pub payer_legal_name: String,
+    pub payer_tin: String,
+    pub payer_address_line1: String,
+    pub payer_city: String,
+    pub payer_state: String,
+    pub payer_postal_code: String,
+    pub nec_count: usize,
+    pub misc_count: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_1099_nec: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_1099_misc_rent: Decimal,
+    pub missing_w9_vendor_ids: Vec<String>,
+    pub rows: Vec<Iris1099Row>,
+    pub csv_content: String,
+    pub xml_content: String,
+}
+
+fn xml_escape_iris(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Builds an IRS 1099-IRIS CSV + XML export hydrated from `company_branding_from_workspace(ws)`
+/// including Payer `address_line1`, `city`, `state`, and `postal_code`.
+///
+/// Fails closed with `PAYER_EIN_MISSING` when `branding.tax_id` is blank unless `preview_only` is `true`.
+pub fn build_1099_iris_export_with_branding(
+    ws: &BooksWorkspace,
+    tax_year: i32,
+    preview_only: bool,
+) -> ErpResult<Form1099IrisBrandingExport> {
+    let branding = company_branding_from_workspace(ws);
+    let payer_legal_name = branding.legal_name.trim().to_string();
+    let payer_tin = branding.tax_id.trim().to_string();
+    let payer_address_line1 = branding.street.trim().to_string();
+    let payer_city = branding.city.trim().to_string();
+    let payer_state = branding.state.trim().to_ascii_uppercase();
+    let payer_postal_code = branding.postal_code.trim().to_string();
+
+    if !preview_only && payer_tin.is_empty() {
+        return Err(ErpError::Validation(
+            "PAYER_EIN_MISSING: Company EIN (Tax ID) is required before generating a 1099-IRIS filing file. Save your EIN in Company Tax Info first.".into(),
+        ));
+    }
+
+    let base = build_1099_iris_export(ws, tax_year)?;
+    let esc = |s: &str| -> String {
+        if s.contains(',') || s.contains('"') || s.contains('\n') {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+
+    let mut csv_content = String::from(
+        "TaxYear,FormType,PayerName,PayerTIN,PayerAddressLine1,PayerCity,PayerState,PayerPostalCode,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,W9OnFile\n",
+    );
+    let mut xml_content = String::new();
+    xml_content.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml_content.push_str("<IRSubmission xmlns=\"urn:us:gov:treasury:irs:ir\" version=\"1.0\">\n");
+    xml_content.push_str(&format!("  <TaxYr>{tax_year}</TaxYr>\n"));
+    xml_content.push_str("  <CorrectedInd>false</CorrectedInd>\n");
+    xml_content.push_str("  <PayerGrp>\n");
+    xml_content.push_str(&format!(
+        "    <PayerTIN>{}</PayerTIN>\n",
+        xml_escape_iris(&payer_tin)
+    ));
+    xml_content.push_str(&format!(
+        "    <PayerName>{}</PayerName>\n",
+        xml_escape_iris(&payer_legal_name)
+    ));
+    xml_content.push_str("    <USAddress>\n");
+    xml_content.push_str(&format!(
+        "      <AddressLine1Txt>{}</AddressLine1Txt>\n",
+        xml_escape_iris(&payer_address_line1)
+    ));
+    xml_content.push_str(&format!(
+        "      <CityNm>{}</CityNm>\n",
+        xml_escape_iris(&payer_city)
+    ));
+    xml_content.push_str(&format!(
+        "      <StateAbbreviationCd>{}</StateAbbreviationCd>\n",
+        xml_escape_iris(&payer_state)
+    ));
+    xml_content.push_str(&format!(
+        "      <ZIPCd>{}</ZIPCd>\n",
+        xml_escape_iris(&payer_postal_code)
+    ));
+    xml_content.push_str("    </USAddress>\n");
+    xml_content.push_str("  </PayerGrp>\n");
+    xml_content.push_str("  <FormDetails>\n");
+
+    for row in &base.rows {
+        csv_content.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            row.tax_year,
+            esc(&row.form_type),
+            esc(&payer_legal_name),
+            esc(&payer_tin),
+            esc(&payer_address_line1),
+            esc(&payer_city),
+            esc(&payer_state),
+            esc(&payer_postal_code),
+            esc(&row.recipient_vendor_id),
+            esc(&row.recipient_legal_name),
+            esc(&row.recipient_tin),
+            esc(&row.recipient_address),
+            esc(&row.box_1_amount),
+            row.w9_on_file
+        ));
+        let is_misc = row.form_type.to_ascii_uppercase().contains("MISC");
+        let tag = if is_misc {
+            "Form1099MISCDetail"
+        } else {
+            "Form1099NECDetail"
+        };
+        let amt_tag = if is_misc {
+            "RentsAmt"
+        } else {
+            "NonemployeeCompAmt"
+        };
+        xml_content.push_str(&format!("    <{tag}>\n"));
+        xml_content.push_str(&format!("      <TaxYr>{}</TaxYr>\n", row.tax_year));
+        xml_content.push_str(&format!(
+            "      <RecipientTIN>{}</RecipientTIN>\n",
+            xml_escape_iris(row.recipient_tin.trim())
+        ));
+        xml_content.push_str(&format!(
+            "      <RecipientName>{}</RecipientName>\n",
+            xml_escape_iris(row.recipient_legal_name.trim())
+        ));
+        xml_content.push_str(&format!(
+            "      <RecipientAddressTxt>{}</RecipientAddressTxt>\n",
+            xml_escape_iris(row.recipient_address.trim())
+        ));
+        xml_content.push_str(&format!(
+            "      <AccountNum>{}</AccountNum>\n",
+            xml_escape_iris(row.recipient_vendor_id.trim())
+        ));
+        xml_content.push_str(&format!(
+            "      <{amt_tag}>{}</{amt_tag}>\n",
+            xml_escape_iris(row.box_1_amount.trim())
+        ));
+        xml_content.push_str(&format!("    </{tag}>\n"));
+    }
+
+    xml_content.push_str("  </FormDetails>\n");
+    xml_content.push_str("</IRSubmission>\n");
+
+    Ok(Form1099IrisBrandingExport {
+        tax_year,
+        payer_legal_name,
+        payer_tin,
+        payer_address_line1,
+        payer_city,
+        payer_state,
+        payer_postal_code,
+        nec_count: base.nec_count,
+        misc_count: base.misc_count,
+        total_1099_nec: base.total_1099_nec,
+        total_1099_misc_rent: base.total_1099_misc_rent,
+        missing_w9_vendor_ids: base.missing_w9_vendor_ids,
+        rows: base.rows,
+        csv_content,
+        xml_content,
+    })
+}
+
+// =============================================================================
+// Safe Tenant `.tar.gz` Backup Archive Decoder (Path-Traversal & Symlink Guard)
+// =============================================================================
+
+const MAX_BACKUP_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BACKUP_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Decodes a standard base64 string (used by HTTP restore handlers accepting JSON base64 payloads).
+pub fn decode_base64_payload(raw: &str) -> ErpResult<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| ErpError::Validation(format!("invalid base64 payload: {e}")))
+}
+
+fn validate_safe_tar_path(raw: &str) -> ErpResult<String> {
+    let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+    let cleaned = trimmed.trim_end_matches('/');
+    if cleaned.is_empty()
+        || cleaned.len() > 255
+        || cleaned.starts_with('/')
+        || cleaned.contains('\\')
+        || cleaned.contains('\0')
+        || cleaned
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ErpError::Validation(format!(
+            "unsafe backup archive entry path '{raw}'"
+        )));
+    }
+    Ok(cleaned.to_string())
+}
+
+/// Safely decompresses and validates a `.tar.gz` tenant backup archive (supporting both standard
+/// DEFLATE gzip and stored-block gzip + POSIX ustar TAR):
+/// - Rejects path traversal (`..`), leading `/`, backslashes, NUL bytes, duplicate entries
+/// - Strictly rejects symlinks (`2`), hardlinks (`1`), and device/FIFO nodes
+/// - Requires `workspace.sqlite` starting with `"SQLite format 3\0"`
+/// - Verifies `manifest.json` `files_sha256` checksums whenever `manifest.json` is present
+pub fn decode_safe_tar_gz_backup(gz_bytes: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
+    if gz_bytes.is_empty() {
+        return Err(ErpError::Validation("backup archive is empty".into()));
+    }
+    if gz_bytes.len() > MAX_BACKUP_COMPRESSED_BYTES {
+        return Err(ErpError::Validation(format!(
+            "backup archive exceeds maximum allowed size ({} bytes)",
+            MAX_BACKUP_COMPRESSED_BYTES
+        )));
+    }
+
+    let mut decoder = GzDecoder::new(gz_bytes).take(MAX_BACKUP_DECOMPRESSED_BYTES + 1);
+    let mut tar = Vec::new();
+    decoder
+        .read_to_end(&mut tar)
+        .map_err(|e| ErpError::Validation(format!("invalid gzip backup archive: {e}")))?;
+    if tar.len() as u64 > MAX_BACKUP_DECOMPRESSED_BYTES {
+        return Err(ErpError::Validation(
+            "decompressed backup archive exceeds safety limit".into(),
+        ));
+    }
+
+    let mut out = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos + 512 <= tar.len() {
+        let header = &tar[pos..pos + 512];
+        pos += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let stored_chk_str = std::str::from_utf8(&header[148..156])
+            .map_err(|_| ErpError::Validation("invalid tar header checksum UTF-8".into()))?
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let stored_chk = u32::from_str_radix(stored_chk_str, 8).map_err(|e| {
+            ErpError::Validation(format!("invalid tar checksum '{stored_chk_str}': {e}"))
+        })?;
+        let computed_chk: u32 = header
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| if (148..156).contains(&i) { b' ' as u32 } else { b as u32 })
+            .sum();
+        if stored_chk != computed_chk {
+            return Err(ErpError::Validation(format!(
+                "corrupt tar header checksum: stored {stored_chk:o}, computed {computed_chk:o}"
+            )));
+        }
+
+        let typeflag = header[156];
+        let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let short_name = std::str::from_utf8(&header[..name_end])
+            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry filename".into()))?;
+        let prefix_end = header[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix = std::str::from_utf8(&header[345..345 + prefix_end])
+            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry prefix".into()))?;
+        let raw_name = if prefix.is_empty() {
+            short_name.to_string()
+        } else {
+            format!("{prefix}/{short_name}")
+        };
+
+        let size_raw = std::str::from_utf8(&header[124..136])
+            .map_err(|_| ErpError::Validation("invalid tar size header".into()))?
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size = if size_raw.is_empty() {
+            0usize
+        } else {
+            u64::from_str_radix(size_raw, 8).map_err(|e| {
+                ErpError::Validation(format!("invalid octal tar size '{size_raw}': {e}"))
+            })? as usize
+        };
+
+        if matches!(typeflag, b'1' | b'2') {
+            return Err(ErpError::Validation(format!(
+                "backup archive contains forbidden symlink or hardlink entry '{raw_name}'"
+            )));
+        }
+        if !matches!(typeflag, b'0' | 0 | b'5') {
+            return Err(ErpError::Validation(format!(
+                "backup archive contains unsupported special entry '{raw_name}' (typeflag {typeflag})"
+            )));
+        }
+
+        if pos.checked_add(size).is_none_or(|end| end > tar.len()) {
+            return Err(ErpError::Validation(format!(
+                "truncated tar entry '{raw_name}'"
+            )));
+        }
+        let padded = size.div_ceil(512).saturating_mul(512);
+
+        if typeflag == b'5' {
+            // Directory entry — validate path safety (except bare "." / "./") and advance.
+            if raw_name != "." && raw_name != "./" {
+                let _ = validate_safe_tar_path(&raw_name)?;
+            }
+            pos = pos.saturating_add(padded);
+            continue;
+        }
+
+        let clean_name = validate_safe_tar_path(&raw_name)?;
+        if out.contains_key(&clean_name) {
+            return Err(ErpError::Validation(format!(
+                "duplicate tar entry '{clean_name}'"
+            )));
+        }
+        let data = tar[pos..pos + size].to_vec();
+        pos = pos.saturating_add(padded);
+        out.insert(clean_name, data);
+    }
+
+    let sqlite_bytes = out.get("workspace.sqlite").ok_or_else(|| {
+        ErpError::Validation(
+            "backup archive is missing required 'workspace.sqlite' database file".into(),
+        )
+    })?;
+    if sqlite_bytes.len() < 16 || &sqlite_bytes[..16] != b"SQLite format 3\0" {
+        return Err(ErpError::Validation(
+            "workspace.sqlite in backup archive is not a valid SQLite 3 database".into(),
+        ));
+    }
+
+    // Verify SHA-256 checksums against `manifest.json` if present in the archive.
+    if let Some(manifest_bytes) = out.get("manifest.json") {
+        let manifest_val: serde_json::Value =
+            serde_json::from_slice(manifest_bytes).map_err(|e| {
+                ErpError::Validation(format!("corrupt manifest.json in backup archive: {e}"))
+            })?;
+        if let Some(files_map) = manifest_val
+            .get("files_sha256")
+            .and_then(|v| v.as_object())
+        {
+            for (rel, expected_val) in files_map {
+                let expected = expected_val.as_str().ok_or_else(|| {
+                    ErpError::Validation(format!("invalid SHA-256 entry for '{rel}' in manifest.json"))
+                })?;
+                let clean_rel = validate_safe_tar_path(rel)?;
+                let data = out.get(&clean_rel).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "backup archive missing manifest entry '{clean_rel}'"
+                    ))
+                })?;
+                let actual = sha256_hex(data);
+                if actual != expected {
+                    return Err(ErpError::Validation(format!(
+                        "SHA-256 checksum mismatch for '{clean_rel}': expected {expected}, got {actual}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 // =============================================================================
@@ -3367,5 +3848,69 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(p13_je.entry.period.period, 13);
+    }
+
+    #[test]
+    fn iris_1099_branding_fails_closed_without_ein_and_includes_payer_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            dir.path().join("iris-ein-check"),
+            crate::vault::CreateCompanyRequest {
+                legal_name: "Cedar Ridge Orchard LLC".into(),
+                company_code: "CRO1".into(),
+                currency: bomcad_erp_core::Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: None,
+                street: Some("1840 Peninsula Orchard Rd".into()),
+                city: Some("Traverse City".into()),
+                state: Some("MI".into()),
+                postal_code: Some("49686".into()),
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+
+        // Fail closed when Payer EIN is blank!
+        let err = build_1099_iris_export_with_branding(&ws, 2026, false).unwrap_err();
+        assert!(
+            err.to_string().contains("PAYER_EIN_MISSING"),
+            "unexpected error: {err}"
+        );
+
+        // Preview mode succeeds even when EIN is blank.
+        let preview = build_1099_iris_export_with_branding(&ws, 2026, true).unwrap();
+        assert_eq!(preview.payer_address_line1, "1840 Peninsula Orchard Rd");
+        assert_eq!(preview.payer_city, "Traverse City");
+        assert_eq!(preview.payer_state, "MI");
+        assert_eq!(preview.payer_postal_code, "49686");
+
+        // Saving EIN via company branding unblocks full export with address columns!
+        crate::accounts::update_company_branding(
+            &ws,
+            crate::accounts::UpdateCompanyBrandingRequest {
+                legal_name: Some("Cedar Ridge Orchard LLC".into()),
+                street: Some("1840 Peninsula Orchard Rd".into()),
+                city: Some("Traverse City".into()),
+                state: Some("MI".into()),
+                postal_code: Some("49686".into()),
+                country_iso2: Some("US".into()),
+                phone: None,
+                email: None,
+                website: None,
+                tax_id: Some("38-4455667".into()),
+                remit_to_note: None,
+                logo_png_base64: None,
+                show_barcode: None,
+                sign_off: ActionSignOff::owner_confirmed("jerry"),
+            },
+        )
+        .unwrap();
+
+        let exported = build_1099_iris_export_with_branding(&ws, 2026, false).unwrap();
+        assert_eq!(exported.payer_tin, "38-4455667");
+        assert!(exported.csv_content.contains("PayerAddressLine1,PayerCity,PayerState,PayerPostalCode"));
+        assert!(exported.xml_content.contains("<PayerTIN>38-4455667</PayerTIN>"));
+        assert!(exported.xml_content.contains("<AddressLine1Txt>1840 Peninsula Orchard Rd</AddressLine1Txt>"));
     }
 }

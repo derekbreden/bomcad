@@ -1738,6 +1738,7 @@ mod tests {
                 purchasing_group: None,
                 procurement_type: None,
                 material_status: None,
+                ..PlantMrpSettings::default()
             },
         );
         let item1 = ItemRecord {
@@ -1921,6 +1922,8 @@ mod tests {
                 configured_sku: None,
                 configured_file_id: None,
                 is_configured_mto: false,
+                configured_bom_json: None,
+                configured_routing_json: None,
             }],
             delivery_block: None,
             billing_block: None,
@@ -2079,6 +2082,8 @@ mod tests {
             expense_account: None,
             cost_center: None,
             work_order_id: None,
+            estimated_unit_cost: None,
+            currency: None,
         };
         let mut pr2 = pr1.clone();
         pr2.status = PurchaseRequisitionStatus::Converted;

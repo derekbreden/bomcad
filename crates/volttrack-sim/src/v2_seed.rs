@@ -3368,6 +3368,8 @@ fn seed_open_sales_orders(
                 configured_sku: None,
                 configured_file_id: None,
                 is_configured_mto: false,
+                configured_bom_json: None,
+                configured_routing_json: None,
             })
             .collect();
 
