@@ -73,8 +73,14 @@ pub struct Md07Row {
     pub total_exceptions: usize,
     pub planned_orders_count: usize,
     pub firmed_orders_count: usize,
-    /// Planned `Buy` / `Transfer` order IDs ready for collective `MD14` PR/STO conversion.
+    /// Planned external `Buy` order IDs ready for collective `MD14` PR conversion.
     pub convertible_pr_order_ids: Vec<String>,
+    /// Planned inter-plant `Transfer` (`SOBSL=40`) order IDs ready for STO conversion.
+    #[serde(default)]
+    pub convertible_sto_order_ids: Vec<String>,
+    /// Count of planned inter-plant `Transfer` (`SOBSL=40`) orders on this row.
+    #[serde(default)]
+    pub transfer_order_count: usize,
     /// Planned `Make` order IDs ready for collective `CO41` Work Order conversion.
     pub convertible_wo_order_ids: Vec<String>,
     pub action_priority: Md07ActionPriority,
@@ -101,6 +107,8 @@ pub struct Md07Cockpit {
     pub healthy_count: usize,
     pub total_planned_orders: usize,
     pub total_convertible_pr_orders: usize,
+    #[serde(default)]
+    pub total_convertible_sto_orders: usize,
     pub total_convertible_wo_orders: usize,
     pub exception_group_totals: BTreeMap<u8, usize>,
 }
@@ -288,6 +296,7 @@ pub fn build_md07_cockpit(
         let mut total_planned_order_qty = Decimal::ZERO;
         let mut firmed_orders_count = 0usize;
         let mut convertible_pr_order_ids = Vec::new();
+        let mut convertible_sto_order_ids = Vec::new();
         let mut convertible_wo_order_ids = Vec::new();
 
         for plo in key_orders {
@@ -297,11 +306,13 @@ pub fn build_md07_cockpit(
             }
             match plo.kind {
                 PlannedOrderKind::Make => convertible_wo_order_ids.push(plo.id.clone()),
-                PlannedOrderKind::Buy | PlannedOrderKind::Transfer { .. } => {
-                    convertible_pr_order_ids.push(plo.id.clone())
+                PlannedOrderKind::Buy => convertible_pr_order_ids.push(plo.id.clone()),
+                PlannedOrderKind::Transfer { .. } => {
+                    convertible_sto_order_ids.push(plo.id.clone())
                 }
             }
         }
+        let transfer_order_count = convertible_sto_order_ids.len();
 
         let action_priority = if has_critical_exc
             || on_hand < Decimal::ZERO
@@ -333,6 +344,8 @@ pub fn build_md07_cockpit(
             planned_orders_count,
             firmed_orders_count,
             convertible_pr_order_ids,
+            convertible_sto_order_ids,
+            transfer_order_count,
             convertible_wo_order_ids,
             action_priority,
         });
@@ -361,6 +374,8 @@ pub fn build_md07_cockpit(
     let total_planned_orders: usize = rows.iter().map(|r| r.planned_orders_count).sum();
     let total_convertible_pr_orders: usize =
         rows.iter().map(|r| r.convertible_pr_order_ids.len()).sum();
+    let total_convertible_sto_orders: usize =
+        rows.iter().map(|r| r.convertible_sto_order_ids.len()).sum();
     let total_convertible_wo_orders: usize =
         rows.iter().map(|r| r.convertible_wo_order_ids.len()).sum();
 
@@ -374,6 +389,7 @@ pub fn build_md07_cockpit(
         healthy_count,
         total_planned_orders,
         total_convertible_pr_orders,
+        total_convertible_sto_orders,
         total_convertible_wo_orders,
         exception_group_totals,
     }
@@ -434,4 +450,104 @@ fn compute_days_of_supply(
         return None;
     }
     Some((total_supply / avg_daily).round_dp(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::BusinessCalendar;
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    use super::*;
+    use crate::engine::run_mrp_v2;
+    use crate::model::{DemandSource, IndependentDemand, MakeOrBuyV2, MrpPartV2, MrpV2Input};
+
+    #[test]
+    fn md07_separates_stock_transfers_from_purchase_requisitions() {
+        let cal = BusinessCalendar::standard_mon_fri("GLOBAL");
+        let planning_date = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
+
+        let mut input = MrpV2Input::new(planning_date, cal)
+            .with_part(MrpPartV2::new(
+                "TRANSFER-PART",
+                "P200",
+                MakeOrBuyV2::Transfer {
+                    source_plant: PlantId::new("P100"),
+                    transit_days: 3,
+                },
+                3,
+                Decimal::from(25),
+            ))
+            .with_part(MrpPartV2::new(
+                "TRANSFER-PART",
+                "P100",
+                MakeOrBuyV2::Make,
+                4,
+                Decimal::from(25),
+            ))
+            .with_part(MrpPartV2::new(
+                "BUY-PART",
+                "P200",
+                MakeOrBuyV2::Buy,
+                2,
+                Decimal::from(15),
+            ))
+            .with_plant_stock("TRANSFER-PART", "P200", Decimal::ZERO)
+            .with_plant_stock("TRANSFER-PART", "P100", Decimal::ZERO)
+            .with_plant_stock("BUY-PART", "P200", Decimal::ZERO);
+
+        input.independent_demands = vec![
+            IndependentDemand {
+                id: "SO-STO-1".into(),
+                part_id: PartId::new("TRANSFER-PART"),
+                plant: PlantId::new("P200"),
+                source: DemandSource::SalesOrder,
+                due_date: NaiveDate::from_ymd_opt(2027, 2, 19).unwrap(),
+                qty: Decimal::from(12),
+            },
+            IndependentDemand {
+                id: "SO-BUY-1".into(),
+                part_id: PartId::new("BUY-PART"),
+                plant: PlantId::new("P200"),
+                source: DemandSource::SalesOrder,
+                due_date: NaiveDate::from_ymd_opt(2027, 2, 19).unwrap(),
+                qty: Decimal::from(8),
+            },
+        ];
+
+        let out = run_mrp_v2(&input).expect("run mrp");
+        let cockpit = build_md07_cockpit(&out, None, None);
+
+        let transfer_row = cockpit
+            .rows
+            .iter()
+            .find(|r| r.part_id.as_str() == "TRANSFER-PART" && r.plant_id.as_str() == "P200")
+            .expect("P200 transfer row");
+        assert!(transfer_row.convertible_pr_order_ids.is_empty());
+        assert_eq!(transfer_row.convertible_sto_order_ids.len(), 1);
+        assert_eq!(transfer_row.transfer_order_count, 1);
+        assert!(transfer_row.convertible_wo_order_ids.is_empty());
+
+        let make_row = cockpit
+            .rows
+            .iter()
+            .find(|r| r.part_id.as_str() == "TRANSFER-PART" && r.plant_id.as_str() == "P100")
+            .expect("P100 supplying make row");
+        assert_eq!(make_row.convertible_wo_order_ids.len(), 1);
+        assert!(make_row.convertible_sto_order_ids.is_empty());
+        assert_eq!(make_row.transfer_order_count, 0);
+
+        let buy_row = cockpit
+            .rows
+            .iter()
+            .find(|r| r.part_id.as_str() == "BUY-PART" && r.plant_id.as_str() == "P200")
+            .expect("P200 external buy row");
+        assert_eq!(buy_row.convertible_pr_order_ids.len(), 1);
+        assert!(buy_row.convertible_sto_order_ids.is_empty());
+        assert_eq!(buy_row.transfer_order_count, 0);
+
+        assert_eq!(cockpit.total_convertible_pr_orders, 1);
+        assert_eq!(cockpit.total_convertible_sto_orders, 1);
+        assert_eq!(cockpit.total_convertible_wo_orders, 1);
+    }
 }

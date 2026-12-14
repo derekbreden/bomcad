@@ -40,6 +40,9 @@ unsafe extern "C" {
     fn bomcad_macos_ocr_free(ptr: *mut std::ffi::c_char);
 }
 
+#[cfg(target_os = "macos")]
+static MACOS_OCR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Runs native offline Apple Vision OCR on image bytes (`PNG`, `JPEG`, `HEIC`, `WEBP`, `TIFF`, `BMP`)
 /// on macOS, honoring EXIF orientation and skewed phone photos. Returns `None` on other platforms
 /// or if the bytes are not a valid decodable image.
@@ -48,6 +51,7 @@ pub fn ocr_image_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
+    let _guard = MACOS_OCR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ptr = unsafe { bomcad_macos_ocr_image_bytes(bytes.as_ptr(), bytes.len()) };
     if ptr.is_null() {
         return None;
@@ -75,6 +79,7 @@ fn macos_extract_pdf_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
+    let _guard = MACOS_OCR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ptr = unsafe { bomcad_macos_extract_pdf_bytes(bytes.as_ptr(), bytes.len()) };
     if ptr.is_null() {
         return None;
@@ -153,6 +158,24 @@ pub struct ReceiptRecord {
     pub linked_journal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_statement_line_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "ocrRawText")]
+    pub ocr_raw_text: Option<String>,
+}
+
+fn truncate_ocr_raw_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_OCR_TEXT_BYTES: usize = 16_384;
+    if trimmed.len() <= MAX_OCR_TEXT_BYTES {
+        return Some(trimmed.to_string());
+    }
+    let mut end = MAX_OCR_TEXT_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_string())
 }
 
 /// Request to capture a receipt photo, PDF, or text file into the private vault inbox.
@@ -328,6 +351,7 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
         status: "needs_review".to_string(),
         linked_journal_id: None,
         linked_statement_line_id: None,
+        ocr_raw_text: truncate_ocr_raw_text(&text_for_ocr),
     };
     let ev = EventEnvelope::new(
         ws.company().clone(),
@@ -1426,7 +1450,9 @@ pub fn extract_receipt_fields_for_catalog(
 
     let subtotal = extract_labeled_amount(text, &["subtotal", "sub-total", "sub total"]);
     let tax = extract_labeled_amount(text, &["sales tax", "tax", "vat"]);
-    let total = extract_receipt_total(text);
+    let total_match = extract_receipt_total_with_source(text);
+    let total = total_match.map(|(amt, _)| amt);
+    let total_source = total_match.map(|(_, src)| src);
 
     let pick_semantic = |needles: &[&str], excludes: &[&str], no_catalog_fallback: &str| -> AccountCode {
         if let Some(cat) = catalog {
@@ -1738,14 +1764,23 @@ pub fn extract_receipt_fields_for_catalog(
         )
     };
 
-    let found_count = [vendor.is_some(), date.is_some(), total.is_some()]
-        .into_iter()
-        .filter(|b| *b)
-        .count();
-    let confidence = match found_count {
-        3 => "high",
-        2 => "medium",
-        _ => "low",
+    let confidence = match total_source {
+        Some(TotalMatchSource::LabeledTier1Or2) if vendor.is_some() && date.is_some() => "high",
+        Some(TotalMatchSource::LabeledTier1Or2) | Some(TotalMatchSource::LabeledTier3) => {
+            if vendor.is_some() || date.is_some() {
+                "medium"
+            } else {
+                "low"
+            }
+        }
+        Some(TotalMatchSource::LargestCurrencyFallback) => {
+            if vendor.is_some() && date.is_some() {
+                "medium"
+            } else {
+                "low"
+            }
+        }
+        None => "low",
     }
     .to_string();
 
@@ -1768,14 +1803,113 @@ pub fn extract_receipt_fields_for_catalog(
     }
 }
 
-// Matches signed currency or decimal figures including accounting parentheses and trailing minus/CR.
-const SIGNED_AMT_PATTERN: &str = r"(?:\(\s*\$?\s*|\$\s*\(\s*|[-−–]\$?\s*|\$\s*[-−–]\s*|\$?\s*)(?:[0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}(?:\s*\)|[-−–]|\s*(?i:cr)\b)?";
+// Matches explicit `$`-prefixed signed currency figures, including OCR-smudged or dropped
+// decimal dots such as `$24,27400`, `$24.27400`, `$24.274.00`, `$24,274 00`, and `$41400`.
+const SIGNED_DOLLAR_PATTERN: &str = concat!(
+    r"(?:\(\s*\$\s*|\$\s*\(\s*|[-−–]\s*\$\s*|\$\s*[-−–]\s*|\$\s*)",
+    r"(?:",
+    r"(?:[0-9]{1,3}(?:[,.]\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}\b",
+    r"|[0-9]{1,3}(?:[,.]\s*[0-9]{3})*[,.]\s*[0-9]{5}\b",
+    r"|(?:[0-9]{1,3}(?:[,.]\s*[0-9]{3})+|[0-9]+),[0-9]{2}\b",
+    r"|[0-9]{5,}\b",
+    r"|(?:[0-9]{1,3}(?:[,.]\s*[0-9]{3})+|[0-9]+)[ \t]+[0-9]{2}\b",
+    r")",
+    r"(?:\s*\)|[-−–]|\s*(?i:cr)\b)?",
+);
 
-// Matches explicit `$`-prefixed signed currency figures.
-const SIGNED_DOLLAR_PATTERN: &str = r"(?:\(\s*\$\s*|\$\s*\(\s*|[-−–]\s*\$\s*|\$\s*[-−–]\s*|\$\s*)(?:[0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}(?:\s*\)|[-−–]|\s*(?i:cr)\b)?";
+// Matches signed currency or decimal figures with optional `$`, accounting parentheses,
+// trailing minus/CR, and OCR-smudged decimal separators on labeled amount lines.
+const SIGNED_AMT_PATTERN: &str = concat!(
+    r"(?:",
+    r"(?:\(\s*\$\s*|\$\s*\(\s*|[-−–]\s*\$\s*|\$\s*[-−–]\s*|\$\s*)",
+    r"(?:",
+    r"(?:[0-9]{1,3}(?:[,.]\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}\b",
+    r"|[0-9]{1,3}(?:[,.]\s*[0-9]{3})*[,.]\s*[0-9]{5}\b",
+    r"|(?:[0-9]{1,3}(?:[,.]\s*[0-9]{3})+|[0-9]+),[0-9]{2}\b",
+    r"|[0-9]{5,}\b",
+    r"|(?:[0-9]{1,3}(?:[,.]\s*[0-9]{3})+|[0-9]+)[ \t]+[0-9]{2}\b",
+    r")",
+    r"|(?:(?:\(\s*|[-−–]\s*)?",
+    r"(?:",
+    r"(?:[0-9]{1,3}(?:[,.]\s*[0-9]{3})+|[0-9]+)\.[0-9]{2}\b",
+    r"|[0-9]{1,3}(?:[,.]\s*[0-9]{3})*[,.]\s*[0-9]{5}\b",
+    r"|[0-9]{1,3}(?:[,.]\s*[0-9]{3})+[ \t]+[0-9]{2}\b",
+    r"))",
+    r")",
+    r"(?:\s*\)|[-−–]|\s*(?i:cr)\b)?",
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TotalMatchSource {
+    LabeledTier1Or2,
+    LabeledTier3,
+    LargestCurrencyFallback,
+}
+
+fn is_unit_rate_amount_prefix(line: &str, match_start: usize) -> bool {
+    let before = line[..match_start].trim_end();
+    if before.ends_with('@') {
+        return true;
+    }
+    let low = before.to_ascii_lowercase();
+    let trimmed = low.trim_end_matches(|c: char| matches!(c, ':' | '-' | ' ' | '\t'));
+    if trimmed.ends_with('@') {
+        return true;
+    }
+    for slash_unit in [
+        "/gal", "/bu", "/ton", "/bag", "/lb", "/hr", "/acre", "/unit", "/ea",
+    ] {
+        if trimmed.ends_with(slash_unit) {
+            return true;
+        }
+    }
+    for word in ["ea", "each", "per"] {
+        if let Some(prefix) = trimmed.strip_suffix(word)
+            && (prefix.is_empty()
+                || !prefix
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn uses_space_separated_cents(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let Some(last) = trimmed.rfind(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    let core = &trimmed[first..=last];
+    if core.len() < 4 {
+        return false;
+    }
+    let bytes = core.as_bytes();
+    let n = bytes.len();
+    bytes[n - 1].is_ascii_digit()
+        && bytes[n - 2].is_ascii_digit()
+        && matches!(bytes[n - 3], b' ' | b'\t')
+}
+
+fn is_valid_amount_token(line: &str, m: regex::Match<'_>) -> bool {
+    if is_unit_rate_amount_prefix(line, m.start()) {
+        return false;
+    }
+    if uses_space_separated_cents(m.as_str()) {
+        let after = line[m.end()..].trim();
+        return after.is_empty() || after.eq_ignore_ascii_case("usd");
+    }
+    true
+}
 
 /// Parses a matched OCR money token into a signed [`Decimal`], preserving leading/trailing minus
-/// signs, `CR` credit suffixes, and balanced accounting parentheses such as `($320.00)`.
+/// signs, `CR` credit suffixes, balanced accounting parentheses such as `($320.00)`, and
+/// dropped or smudged decimal separators such as `$24,27400`, `$24.27400`, `$24,274 00`, and `$41400`.
 fn parse_ocr_amount_match(raw: &str) -> Option<Decimal> {
     let trimmed = raw.trim();
     let is_parens = trimmed.contains('(') && trimmed.contains(')');
@@ -1784,11 +1918,39 @@ fn parse_ocr_amount_match(raw: &str) -> Option<Decimal> {
     let has_cr = trimmed.to_ascii_lowercase().ends_with("cr");
     let is_negative = is_parens || has_minus || has_cr;
 
-    let cleaned: String = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let val = cleaned.parse::<Decimal>().ok()?;
+    let first = trimmed.find(|c: char| c.is_ascii_digit())?;
+    let last = trimmed.rfind(|c: char| c.is_ascii_digit())?;
+    let core = &trimmed[first..=last];
+    let bytes = core.as_bytes();
+    let n = bytes.len();
+
+    let trailing_two_cents = n >= 4
+        && bytes[n - 1].is_ascii_digit()
+        && bytes[n - 2].is_ascii_digit()
+        && matches!(bytes[n - 3], b'.' | b',' | b' ' | b'\t');
+
+    let dropped_dot_after_sep = core.rfind(['.', ',']).is_some_and(|sep_idx| {
+        let tail = core[sep_idx + 1..].trim_start();
+        tail.len() == 5 && tail.bytes().all(|b| b.is_ascii_digit())
+    });
+
+    let ungrouped_dollar_cents = trimmed.contains('$')
+        && core.len() >= 5
+        && core.bytes().all(|b| b.is_ascii_digit());
+
+    let digits: String = core.chars().filter(|c| c.is_ascii_digit()).collect();
+    let normalized = if (trailing_two_cents || dropped_dot_after_sep || ungrouped_dollar_cents)
+        && digits.len() >= 3
+    {
+        let split_at = digits.len() - 2;
+        format!("{}.{}", &digits[..split_at], &digits[split_at..])
+    } else {
+        core.chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect()
+    };
+
+    let val = normalized.parse::<Decimal>().ok()?;
     if is_negative && !val.is_zero() {
         Some(-val)
     } else {
@@ -1864,6 +2026,9 @@ fn parse_standalone_positive_amount(line: &str, amt_re: &Regex) -> Option<Decima
         return None;
     }
     let m = amt_re.find(line)?;
+    if !is_valid_amount_token(line, m) {
+        return None;
+    }
     let val = parse_ocr_amount_match(m.as_str())?;
     if val <= Decimal::ZERO {
         return None;
@@ -1914,6 +2079,7 @@ fn extract_positive_by_labels(
                 let tail = trim_label_separator(&line[pos + label.len()..]);
                 let candidate = amt_re
                     .find_iter(tail)
+                    .filter(|m| is_valid_amount_token(tail, *m))
                     .filter_map(|m| parse_ocr_amount_match(m.as_str()))
                     .filter(|d| *d > Decimal::ZERO)
                     .last();
@@ -1980,9 +2146,9 @@ fn extract_labeled_amount(text: &str, labels: &[&str]) -> Option<Decimal> {
     extract_positive_by_labels(&lines, labels, true, false)
 }
 
-/// Selects the invoice total by strict label priority, excluding negative credit lines and
-/// subtotal rows when higher-priority total labels exist.
-fn extract_receipt_total(text: &str) -> Option<Decimal> {
+/// Selects the invoice total by strict label priority, excluding negative credit lines,
+/// unit-rate prices, and subtotal rows when higher-priority total labels exist.
+fn extract_receipt_total_with_source(text: &str) -> Option<(Decimal, TotalMatchSource)> {
     const TIER_1_LABELS: &[&str] = &[
         "grand total",
         "total due",
@@ -1999,23 +2165,41 @@ fn extract_receipt_total(text: &str) -> Option<Decimal> {
 
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
 
-    extract_positive_by_labels(&lines, TIER_1_LABELS, true, false)
-        .or_else(|| extract_positive_by_labels(&lines, TIER_2_LABELS, true, true))
-        .or_else(|| extract_positive_by_labels(&lines, TIER_3_LABELS, true, true))
-        .or_else(|| extract_largest_currency_amount(text))
+    if let Some(amt) = extract_positive_by_labels(&lines, TIER_1_LABELS, true, false) {
+        return Some((amt, TotalMatchSource::LabeledTier1Or2));
+    }
+    if let Some(amt) = extract_positive_by_labels(&lines, TIER_2_LABELS, true, true) {
+        return Some((amt, TotalMatchSource::LabeledTier1Or2));
+    }
+    if let Some(amt) = extract_positive_by_labels(&lines, TIER_3_LABELS, true, true) {
+        return Some((amt, TotalMatchSource::LabeledTier3));
+    }
+    extract_largest_currency_amount(text).map(|amt| (amt, TotalMatchSource::LargestCurrencyFallback))
 }
 
 /// Fallback for receipts where a total label is separated from its currency figure: returns the
-/// largest positive explicit `$`-prefixed amount outside credit or adjustment rows.
+/// largest positive explicit `$`-prefixed amount outside credit, adjustment, or unit-rate tokens.
 fn extract_largest_currency_amount(text: &str) -> Option<Decimal> {
     let dollar_re = Regex::new(SIGNED_DOLLAR_PATTERN).expect("valid dollar regex");
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !is_credit_or_adjustment_line(line))
-        .flat_map(|line| dollar_re.find_iter(line))
-        .filter_map(|m| parse_ocr_amount_match(m.as_str()))
-        .filter(|d| *d > Decimal::ZERO)
-        .max()
+    let mut best: Option<Decimal> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || is_credit_or_adjustment_line(line) {
+            continue;
+        }
+        for m in dollar_re.find_iter(line) {
+            if !is_valid_amount_token(line, m) {
+                continue;
+            }
+            if let Some(val) = parse_ocr_amount_match(m.as_str())
+                && val > Decimal::ZERO
+                && best.is_none_or(|b| val > b)
+            {
+                best = Some(val);
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -2772,5 +2956,131 @@ mod tests {
             tb.account_debit_minus_credit("1100"),
             "-24274.00".parse::<Decimal>().unwrap()
         );
+    }
+
+    #[test]
+    fn ocr_smudged_decimal_parser_and_phone_photo_total_extraction() {
+        assert_eq!(
+            parse_ocr_amount_match("$24,27400"),
+            Some("24274.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("$24.27400"),
+            Some("24274.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("$24.274.00"),
+            Some("24274.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("$24,274 00"),
+            Some("24274.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(
+            parse_ocr_amount_match("$41400"),
+            Some("414.00".parse::<Decimal>().unwrap())
+        );
+
+        let smudged_vision = concat!(
+            "HEARTLAND FARMERS CO-OP\n",
+            "Invoice #HC-88412 Date: 04/14/2026\n",
+            "40 bags Pioneer P1185Q Seed Corn\n",
+            "@ $285.00 $11,40000\n",
+            "120 gal Undyed Off-Road Diesel\n",
+            "@ $3.45 $41400\n",
+            "18 tons 11-52-0 MAP Starter\n",
+            "@ $710.00 $12,78000\n",
+            "SUBTOTAL $24,59400\n",
+            "CO-OP PATRONAGE CREDIT -$320.00\n",
+            "TOTAL DUE $24,27400\n",
+        );
+        let parsed = extract_receipt_fields_locally(smudged_vision);
+        assert_eq!(parsed.subtotal, Some("24594.00".parse::<Decimal>().unwrap()));
+        assert_eq!(parsed.total, Some("24274.00".parse::<Decimal>().unwrap()));
+        assert_eq!(parsed.confidence, "high");
+
+        // Unit-rate prices preceded by `@` or `/gal` are excluded from total fallback.
+        let unit_rate_only = concat!(
+            "HEARTLAND FARMERS CO-OP\n",
+            "Date: 04/14/2026\n",
+            "120 gal Undyed Off-Road Diesel @ $3.45\n",
+            "Delivery rate /gal $3.45\n",
+        );
+        let no_total = extract_receipt_fields_locally(unit_rate_only);
+        assert_eq!(no_total.total, None);
+        assert_eq!(no_total.confidence, "low");
+
+        // Unlabeled largest-currency fallback downgrades confidence from high to medium.
+        let unlabeled_fallback = concat!(
+            "HEARTLAND FARMERS CO-OP\n",
+            "Date: 04/14/2026\n",
+            "@ $3.45 $41400\n",
+        );
+        let fallback_fields = extract_receipt_fields_locally(unlabeled_fallback);
+        assert_eq!(
+            fallback_fields.total,
+            Some("414.00".parse::<Decimal>().unwrap())
+        );
+        assert_eq!(fallback_fields.confidence, "medium");
+
+        let (_dir, ws) = open_ag_farm_workspace();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+        let text_rec = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "smudged-coop.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(smudged_vision.to_string()),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        assert!(text_rec.ocr_raw_text.as_deref().is_some_and(|s| s.contains("TOTAL DUE")));
+        assert_eq!(
+            text_rec.extracted.total,
+            Some("24274.00".parse::<Decimal>().unwrap())
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let photo_path = std::path::Path::new(
+                "/Users/derekbredensteiner/.gemini/antigravity/brain/edb69a29-e851-4068-b0e1-531f6fed1b1b/scratch/reset_audit/inputs/coop_receipt_phone.jpg",
+            );
+            if photo_path.exists() {
+                let jpg_bytes = std::fs::read(photo_path).expect("read phone photo fixture");
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg_bytes);
+                let rec = ingest_receipt(
+                    &ws,
+                    IngestReceiptRequest {
+                        filename: "coop_receipt_phone.jpg".into(),
+                        mime_type: "image/jpeg".into(),
+                        content_base64: Some(b64),
+                        raw_text: None,
+                        search_statement_account: None,
+                        sign_off: owner,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    rec.ocr_raw_text.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    "Vision OCR should persist non-empty ocr_raw_text"
+                );
+                assert_ne!(
+                    rec.extracted.total,
+                    Some("3.45".parse::<Decimal>().unwrap()),
+                    "unit price $3.45 should not be chosen as invoice total; raw OCR: {:?}",
+                    rec.ocr_raw_text
+                );
+                assert_eq!(
+                    rec.extracted.total,
+                    Some("24274.00".parse::<Decimal>().unwrap()),
+                    "phone photo total should parse as 24274.00; raw OCR: {:?}",
+                    rec.ocr_raw_text
+                );
+                assert_eq!(rec.extracted.confidence, "high");
+            }
+        }
     }
 }

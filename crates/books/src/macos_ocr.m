@@ -1,4 +1,5 @@
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <PDFKit/PDFKit.h>
@@ -81,12 +82,42 @@ static NSString *recognize_text_from_handler(VNImageRequestHandler *handler) {
         return nil;
     }
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.usesLanguageCorrection = YES;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    request.usesCPUOnly = YES;
+    request.revision = VNRecognizeTextRequestRevision2;
 #pragma clang diagnostic pop
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection = YES;
+    if (@available(macOS 14.0, *)) {
+        NSError *stageErr = nil;
+        NSDictionary<VNComputeStage, NSArray<id<MLComputeDeviceProtocol>> *> *stages =
+            [request supportedComputeStageDevicesAndReturnError:&stageErr];
+        for (VNComputeStage stage in stages) {
+            id<MLComputeDeviceProtocol> chosen = nil;
+            for (id<MLComputeDeviceProtocol> dev in stages[stage]) {
+                if ([dev isKindOfClass:[MLGPUComputeDevice class]]) {
+                    chosen = dev;
+                    break;
+                }
+            }
+            if (!chosen) {
+                for (id<MLComputeDeviceProtocol> dev in stages[stage]) {
+                    if ([dev isKindOfClass:[MLCPUComputeDevice class]]) {
+                        chosen = dev;
+                        break;
+                    }
+                }
+            }
+            if (chosen) {
+                [request setComputeDevice:chosen forComputeStage:stage];
+            }
+        }
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        request.usesCPUOnly = YES;
+#pragma clang diagnostic pop
+    }
 
     NSError *error = nil;
     BOOL ok = [handler performRequests:@[request] error:&error];

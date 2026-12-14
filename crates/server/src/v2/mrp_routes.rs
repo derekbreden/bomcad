@@ -30,19 +30,19 @@ use bomcad_master::{
     MrpLotSizing, MrpType as MasterMrpType, PlannedOrderKind as MasterPlannedOrderKind,
     PlannedOrderRecord, PlannedOrderStatus, PlanningStrategy as MasterPlanningStrategy,
     PlantMrpSettings, PlantRecord, PoExpediteNoteRecord, PoLineRecord, PurchaseOrderRecord,
-    PurchaseOrderStatus, PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingRecord, SalesOrderRecord,
-    SalesOrderStatus, SpecialProcurement, StoredEntity, WorkCenterRecord, WorkOrderRecord,
-    WorkOrderStatus as MasterWorkOrderStatus,
+    PurchaseOrderStatus, PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingRecord,
+    SalesOrderRecord, SalesOrderStatus, SpecialProcurement, StoredEntity, WorkCenterRecord,
+    WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mrp::sap_extensions::{
     BatchExpiryRecord, DateEffectiveBomEdge, QuotaArrangement, QuotaArrangementItem,
     SourceListEntry,
 };
 use bomcad_mrp::{
-    ApsConfig, DemandSource, DependentReservation, IndependentDemand, LotSizingPolicy,
+    ApsConfig, ApsSchedule, DemandSource, DependentReservation, IndependentDemand, LotSizingPolicy,
     LotSizingRule, MakeOrBuyV2, Md04ElementKind, Md04List, MrpOutput, MrpPartV2, MrpType,
-    MrpV2Input, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantBomEdge,
-    PlantPartKey, PmBreakdownOutage, ScheduledReceipt, SupplySource, WhatIfDelta,
+    MrpV2Input, PeggingLink, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy,
+    PlantBomEdge, PlantPartKey, PmBreakdownOutage, ScheduledReceipt, SupplySource, WhatIfDelta,
     build_md07_cockpit, filter_mrp_output_by_plant, run_mrp_v2, run_what_if_v2_diff_with_aps,
     schedule_finite_capacity, trace_supply_to_root_demands,
 };
@@ -87,6 +87,7 @@ pub(crate) struct HydratedTenantMrp {
     pub active_boms: BTreeMap<(PartId, PlantId), Vec<BomRecord>>,
     pub plants: Vec<PlantRecord>,
     pub wo_priority_by_id: BTreeMap<String, (String, bool)>,
+    pub cm25_wc_overrides: BTreeMap<(String, u32), WorkCenterId>,
 }
 
 fn is_non_stock_po_category(category: &str) -> bool {
@@ -2106,6 +2107,34 @@ pub(crate) fn hydrate_live_tenant_mrp(
         None
     };
 
+    // 12. Per-order CM25 work-center dispatch overrides (`aps.work_center_override`).
+    let mut cm25_wc_overrides: BTreeMap<(String, u32), WorkCenterId> = BTreeMap::new();
+    let cm25_events = store
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("cm25".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    for ev in cm25_events {
+        if matches!(
+            ev.event_type.as_str(),
+            "aps.work_center_override" | "cm25.operation_dispatched"
+        ) && let Some(order_id) = ev.payload.get("order_id").and_then(Value::as_str)
+            && let Some(wc_id) = ev.payload.get("work_center_id").and_then(Value::as_str)
+            && let Some(op_seq) = ev.payload.get("op_seq").and_then(Value::as_u64)
+        {
+            let order_trimmed = order_id.trim();
+            let wc_trimmed = wc_id.trim();
+            if !order_trimmed.is_empty() && !wc_trimmed.is_empty() {
+                cm25_wc_overrides.insert(
+                    (order_trimmed.to_string(), op_seq as u32),
+                    WorkCenterId::new(wc_trimmed),
+                );
+            }
+        }
+    }
+
     Ok(HydratedTenantMrp {
         company: company.clone(),
         default_plant,
@@ -2122,6 +2151,7 @@ pub(crate) fn hydrate_live_tenant_mrp(
         active_boms,
         plants,
         wo_priority_by_id,
+        cm25_wc_overrides,
     })
 }
 
@@ -2259,6 +2289,14 @@ pub struct ExecuteExceptionRequest {
     pub target_date: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default, alias = "plant_id")]
+    pub plant: Option<String>,
+    #[serde(default, alias = "qty")]
+    pub quantity: Option<Value>,
+    #[serde(default)]
+    pub planning_date: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3190,11 +3228,218 @@ fn split_po_line_reference(raw: &str) -> (&str, Option<u32>) {
     (raw, None)
 }
 
+fn parse_bucket_date(ref_id: &str) -> Option<NaiveDate> {
+    let rest = ref_id
+        .strip_prefix("BUCKET-")
+        .or_else(|| ref_id.strip_prefix("bucket-"))
+        .or_else(|| {
+            if ref_id.len() >= 7 && ref_id[..7].eq_ignore_ascii_case("BUCKET-") {
+                Some(&ref_id[7..])
+            } else {
+                None
+            }
+        })?;
+    let date_part = rest.get(..10).unwrap_or(rest);
+    NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()
+}
+
+fn parse_opt_positive_decimal(raw: Option<&Value>, field: &str) -> Result<Option<Decimal>, ApiV2Err> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = val.as_str()
+        && s.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    let parsed = parse_decimal_input(val, field)?;
+    if parsed <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(format!("{field} must be positive")));
+    }
+    Ok(Some(parsed))
+}
+
+fn resolve_item_planned_order_spec(
+    hydrated: &HydratedTenantMrp,
+    part_id: &PartId,
+    plant_id: &PlantId,
+) -> (MasterPlannedOrderKind, Option<PlantId>, i64) {
+    let item = hydrated.items_by_id.get(part_id);
+    let settings = item
+        .and_then(|i| i.plant_mrp.get(plant_id.as_str()))
+        .cloned()
+        .unwrap_or_default();
+    let has_bom = hydrated
+        .active_boms
+        .contains_key(&(part_id.clone(), plant_id.clone()));
+    let proc_type = settings
+        .procurement_type
+        .as_deref()
+        .or_else(|| item.and_then(|i| i.procurement_type.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+
+    let (kind, source_plant) = match settings.special_procurement {
+        SpecialProcurement::StoTransfer40 => match settings.source_plant.clone() {
+            Some(src) if src != *plant_id => (MasterPlannedOrderKind::Transfer, Some(src)),
+            _ => (MasterPlannedOrderKind::Buy, None),
+        },
+        SpecialProcurement::Subcontract30 => (MasterPlannedOrderKind::Subcontract, None),
+        SpecialProcurement::Phantom50 => (MasterPlannedOrderKind::Make, None),
+        SpecialProcurement::None => match proc_type.as_deref() {
+            Some("E") => (MasterPlannedOrderKind::Make, None),
+            Some("F") => (MasterPlannedOrderKind::Buy, None),
+            Some("X") => {
+                if has_bom {
+                    (MasterPlannedOrderKind::Make, None)
+                } else {
+                    (MasterPlannedOrderKind::Buy, None)
+                }
+            }
+            _ => match item.map(|i| i.kind) {
+                Some(ItemKind::Manufactured | ItemKind::Phantom) => {
+                    (MasterPlannedOrderKind::Make, None)
+                }
+                _ => {
+                    if has_bom {
+                        (MasterPlannedOrderKind::Make, None)
+                    } else {
+                        (MasterPlannedOrderKind::Buy, None)
+                    }
+                }
+            },
+        },
+    };
+
+    let lead_days = match kind {
+        MasterPlannedOrderKind::Make => settings
+            .in_house_production_days
+            .unwrap_or(settings.lead_time_days),
+        MasterPlannedOrderKind::Buy
+        | MasterPlannedOrderKind::Subcontract
+        | MasterPlannedOrderKind::Transfer => settings
+            .planned_delivery_days
+            .unwrap_or(settings.lead_time_days),
+    };
+    (kind, source_plant, i64::from(lead_days).max(0))
+}
+
+fn load_live_mrp<'a>(
+    cache: &'a mut Option<(HydratedTenantMrp, MrpOutput)>,
+    db: &TenantDb,
+    company: &CompanyCode,
+    planning_date: NaiveDate,
+) -> Result<&'a (HydratedTenantMrp, MrpOutput), ApiV2Err> {
+    if cache.is_none() {
+        let hydrated = hydrate_live_tenant_mrp(db, company, None, planning_date, None)?;
+        let out = run_mrp_v2(&hydrated.mrp_v2).map_err(map_erp_err_v2)?;
+        *cache = Some((hydrated, out));
+    }
+    Ok(cache.as_ref().expect("populated above"))
+}
+
+struct ExceptionExecutionOutcome {
+    entity_kind: &'static str,
+    resolved_id: String,
+    event_id: Option<String>,
+    updated_doc: Value,
+    created_order_id: Option<String>,
+    planned_order: Option<Value>,
+    work_order: Option<Value>,
+    purchase_order: Option<Value>,
+    stock_transfer_order: Option<Value>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_planned_order_for_exception(
+    db: &TenantDb,
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+    hydrated: &HydratedTenantMrp,
+    live_out: &MrpOutput,
+    plo_rec: &PlannedOrderRecord,
+    planning_date: NaiveDate,
+) -> Result<ExceptionExecutionOutcome, ApiV2Err> {
+    let can_make = !principal.is_agent
+        && (principal.actor.has_permission(Permission::ReleaseProduction)
+            || principal.actor.has_permission(Permission::Admin));
+    let can_sto = !principal.is_agent && principal.actor.has_permission(Permission::WriteDraft);
+
+    let (target, status_override) = match plo_rec.kind {
+        MasterPlannedOrderKind::Make if can_make => (Some("wo".to_string()), None),
+        MasterPlannedOrderKind::Transfer if can_sto && plo_rec.source_plant.is_some() => {
+            (Some("sto".to_string()), None)
+        }
+        MasterPlannedOrderKind::Buy | MasterPlannedOrderKind::Subcontract => {
+            (Some("po".to_string()), Some("draft".to_string()))
+        }
+        _ => {
+            let plo_val = serde_json::to_value(plo_rec).unwrap_or(Value::Null);
+            return Ok(ExceptionExecutionOutcome {
+                entity_kind: "planned_order",
+                resolved_id: plo_rec.id.clone(),
+                event_id: None,
+                updated_doc: plo_val.clone(),
+                created_order_id: Some(plo_rec.id.clone()),
+                planned_order: Some(plo_val),
+                work_order: None,
+                purchase_order: None,
+                stock_transfer_order: None,
+            });
+        }
+    };
+
+    let convert_req = ConvertPlannedOrderRequest {
+        company: Some(hydrated.company.as_str().to_string()),
+        plant: Some(plo_rec.plant_id.as_str().to_string()),
+        planning_date: Some(planning_date.to_string()),
+        target,
+        is_subcontract: Some(matches!(plo_rec.kind, MasterPlannedOrderKind::Subcontract)),
+        status: status_override,
+        source_plant: plo_rec
+            .source_plant
+            .as_ref()
+            .map(|p| p.as_str().to_string()),
+        ..Default::default()
+    };
+    let outcome = convert_single_planned_order(
+        db,
+        principal,
+        hydrated,
+        live_out,
+        &plo_rec.id,
+        planning_date,
+        &convert_req,
+    )?;
+    let plo_val = serde_json::to_value(&outcome.planned_order).unwrap_or(Value::Null);
+    let doc_val = outcome.document.clone();
+    let (work_order, purchase_order, stock_transfer_order) = match outcome.converted_kind {
+        "work_order" => (Some(doc_val.clone()), None, None),
+        "purchase_order" | "subcontract_purchase_order" => (None, Some(doc_val.clone()), None),
+        "stock_transfer_order" => (None, None, Some(doc_val.clone())),
+        _ => (None, None, None),
+    };
+    Ok(ExceptionExecutionOutcome {
+        entity_kind: outcome.converted_kind,
+        resolved_id: outcome.converted_id.clone(),
+        event_id: None,
+        updated_doc: doc_val,
+        created_order_id: Some(outcome.converted_id),
+        planned_order: Some(plo_val),
+        work_order,
+        purchase_order,
+        stock_transfer_order,
+    })
+}
+
 /// `POST /api/v2/tenants/{tenant}/mrp/exceptions/execute`
 ///
-/// One-click SAP `OMDU` exception execution (`expedite` | `defer` | `cancel`) that atomically
-/// reschedules or cancels real Purchase Orders / Work Orders / Planned Orders in `EventStore`
-/// and `MasterStore`, then marks the exception triage row as `"resolved"`.
+/// One-click SAP `OMDU` exception execution (`create_order` | `expedite` | `defer` |
+/// `reschedule` | `cancel`) covering Purchase Orders, Work Orders, persisted or live
+/// ephemeral Planned Orders, and `BUCKET-*` shortage proposals, then marking triage resolved.
 pub async fn post_mrp_exception_execute(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -3229,20 +3474,37 @@ pub async fn post_mrp_exception_execute(
         return Err(ApiV2Err::validation("reference_id must not be empty"));
     }
     let action_norm = req.action.trim().to_ascii_lowercase();
-    if !matches!(action_norm.as_str(), "expedite" | "defer" | "cancel") {
+    if !matches!(
+        action_norm.as_str(),
+        "expedite" | "defer" | "reschedule" | "cancel" | "create_order"
+    ) {
         return Err(ApiV2Err::validation(format!(
-            "unsupported exception action '{}'; expected 'expedite', 'defer', or 'cancel'",
+            "unsupported exception action '{}'; expected 'create_order', 'expedite', 'defer', 'reschedule', or 'cancel'",
             req.action
         )));
     }
 
+    let planning_date = parse_planning_date(req.planning_date.as_deref())?;
+    let req_part_opt = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PartId::new);
+    let req_plant_opt = req
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new);
+    let req_qty_opt = parse_opt_positive_decimal(req.quantity.as_ref(), "quantity")?;
+
+    let mut live_mrp_cache: Option<(HydratedTenantMrp, MrpOutput)> = None;
+
     let mut target_date = parse_opt_date(req.target_date.as_deref(), "target_date")?;
-    if matches!(action_norm.as_str(), "expedite" | "defer") && target_date.is_none() {
+    if matches!(action_norm.as_str(), "expedite" | "defer" | "reschedule") && target_date.is_none() {
         // Derive recommended date from live MRP exceptions for this reference if caller omitted it.
-        let today = Utc::now().date_naive();
-        if let Ok(hydrated) = hydrate_live_tenant_mrp(&db, &company, None, today, None)
-            && let Ok(out) = run_mrp_v2(&hydrated.mrp_v2)
-        {
+        if let Ok((_, out)) = load_live_mrp(&mut live_mrp_cache, &db, &company, planning_date) {
             target_date = out
                 .exceptions
                 .iter()
@@ -3264,21 +3526,158 @@ pub async fn post_mrp_exception_execute(
             )
         });
 
+    let is_bucket_ref = ref_id.len() >= 7 && ref_id[..7].eq_ignore_ascii_case("BUCKET-");
     let (base_po_id, line_no_opt) = split_po_line_reference(ref_id);
-    let event_po = PurchaseOrder::replay_from_store_for_company(db.as_ref(), &company, base_po_id).ok();
-    let master_po = db
-        .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, base_po_id))
-        .map_err(map_erp_err_v2)?;
+    let event_po = if is_bucket_ref {
+        None
+    } else {
+        PurchaseOrder::replay_from_store_for_company(db.as_ref(), &company, base_po_id).ok()
+    };
+    let master_po = if is_bucket_ref {
+        None
+    } else {
+        db.with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, base_po_id))
+            .map_err(map_erp_err_v2)?
+    };
 
-    let (entity_kind, resolved_id, event_id, updated_doc): (&str, String, Option<String>, Value) =
-        if event_po.is_some() || master_po.is_some() {
+    let outcome: ExceptionExecutionOutcome = if is_bucket_ref {
+        let (hydrated, live_out) =
+            load_live_mrp(&mut live_mrp_cache, &db, &company, planning_date)?;
+        let matched_exc = live_out
+            .exceptions
+            .iter()
+            .find(|e| {
+                e.reference_id.eq_ignore_ascii_case(ref_id)
+                    && req_part_opt.as_ref().is_none_or(|p| &e.part_id == p)
+                    && req_plant_opt
+                        .as_ref()
+                        .is_none_or(|pl| e.plant.as_ref() == Some(pl))
+            })
+            .or_else(|| {
+                live_out
+                    .exceptions
+                    .iter()
+                    .find(|e| e.reference_id.eq_ignore_ascii_case(ref_id))
+            });
+        let plant_id = req_plant_opt
+            .clone()
+            .or_else(|| matched_exc.and_then(|e| e.plant.clone()))
+            .unwrap_or_else(|| hydrated.default_plant.clone());
+        crate::v2::ops_routes::enforce_tenant_write_any(
+            &principal,
+            &company,
+            Some(&plant_id),
+            &[
+                Permission::EditPlanningParams,
+                Permission::ApprovePo,
+                Permission::ManageProcurementMaster,
+                Permission::ReleaseProduction,
+                Permission::ManageMasterData,
+                Permission::Admin,
+            ],
+        )?;
+
+        if action_norm == "cancel" {
+            ExceptionExecutionOutcome {
+                entity_kind: "mrp_bucket",
+                resolved_id: ref_id.to_string(),
+                event_id: None,
+                updated_doc: json!({
+                    "reference_id": ref_id,
+                    "plant_id": plant_id,
+                    "status": "cancelled",
+                }),
+                created_order_id: None,
+                planned_order: None,
+                work_order: None,
+                purchase_order: None,
+                stock_transfer_order: None,
+            }
+        } else {
+            let part_id = req_part_opt
+                .clone()
+                .or_else(|| matched_exc.map(|e| e.part_id.clone()))
+                .ok_or_else(|| {
+                    ApiV2Err::validation(format!(
+                        "bucket exception '{ref_id}' requires part_id or a matching live MRP bucket exception"
+                    ))
+                })?;
+            let qty = req_qty_opt
+                .or_else(|| matched_exc.map(|e| e.qty).filter(|q| *q > Decimal::ZERO))
+                .unwrap_or(Decimal::ONE);
+            let due_date = target_date
+                .or_else(|| matched_exc.and_then(|e| e.recommended_date))
+                .or_else(|| matched_exc.map(|e| e.date))
+                .or_else(|| parse_bucket_date(ref_id))
+                .unwrap_or(planning_date);
+            target_date = Some(due_date);
+
+            let (plo_kind, source_plant, lead_days) =
+                resolve_item_planned_order_spec(hydrated, &part_id, &plant_id);
+            let start_date = (due_date - Duration::days(lead_days)).min(due_date);
+            let seq = db.next_sequence("PLO-EXC").map_err(map_erp_err_v2)?;
+            let plo_id = format!("PLO-EXC-{seq:06}");
+            let plo_rec = PlannedOrderRecord {
+                id: plo_id.clone(),
+                company: company.clone(),
+                plant_id: plant_id.clone(),
+                part_id: part_id.clone(),
+                segment: matched_exc
+                    .filter(|e| !e.segment.is_unrestricted())
+                    .map(|e| e.segment.to_string()),
+                kind: plo_kind,
+                qty,
+                start_date,
+                due_date,
+                firmed: true,
+                root_pegging_ref: Some(ref_id.to_string()),
+                source_plant,
+                status: PlannedOrderStatus::Firmed,
+                converted_ref: None,
+            };
+            db.with_writer_tx(|tx| {
+                MasterStore::create(tx, &plo_rec)?;
+                Ok(())
+            })
+            .map_err(map_erp_err_v2)?;
+
+            if action_norm == "create_order" {
+                convert_planned_order_for_exception(
+                    &db,
+                    &principal,
+                    hydrated,
+                    live_out,
+                    &plo_rec,
+                    planning_date,
+                )?
+            } else {
+                let plo_val = serde_json::to_value(&plo_rec).unwrap_or(Value::Null);
+                ExceptionExecutionOutcome {
+                    entity_kind: "planned_order",
+                    resolved_id: plo_id.clone(),
+                    event_id: None,
+                    updated_doc: plo_val.clone(),
+                    created_order_id: Some(plo_id),
+                    planned_order: Some(plo_val),
+                    work_order: None,
+                    purchase_order: None,
+                    stock_transfer_order: None,
+                }
+            }
+        }
+    } else if event_po.is_some() || master_po.is_some() {
             let plant_id = event_po
                 .as_ref()
                 .map(|p| p.plant.clone())
                 .or_else(|| master_po.as_ref().map(|m| m.data.plant_id.clone()))
                 .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str())));
 
-            match action_norm.as_str() {
+            let (ek, rid, eid, doc) = match action_norm.as_str() {
+                "create_order" => {
+                    return Err(ApiV2Err::validation(format!(
+                        "Purchase order '{base_po_id}' already exists; create_order applies to shortages or planned orders"
+                    )));
+                }
                 "expedite" => {
                     crate::v2::ops_routes::enforce_tenant_write_any(
                         &principal,
@@ -3339,10 +3738,8 @@ pub async fn post_mrp_exception_execute(
                         None => "open lines".to_string(),
                     };
 
-                    // OMDU Expedite honesty invariant: record the requested `required_date`,
-                    // set `vendor_ack_status = "expedite_requested"`, and append an expedite note
-                    // with `confirmed_date: None`. NEVER overwrite `vendor_confirmed_date` until
-                    // an actual supplier confirmation is explicitly recorded.
+                    // Record the requested required_date and expedite note while keeping
+                    // vendor_confirmed_date untouched until supplier confirmation arrives.
                     let doc = if let Some(stored) = master_po {
                         let mut updated = stored.data;
                         updated.required_date = Some(new_date);
@@ -3380,7 +3777,7 @@ pub async fn post_mrp_exception_execute(
                     };
                     ("purchase_order", base_po_id.to_string(), ev_id, doc)
                 }
-                "defer" => {
+                "defer" | "reschedule" => {
                     crate::v2::ops_routes::enforce_tenant_write_any(
                         &principal,
                         &company,
@@ -3393,7 +3790,7 @@ pub async fn post_mrp_exception_execute(
                     )?;
                     let new_date = target_date.ok_or_else(|| {
                         ApiV2Err::validation(format!(
-                            "defer on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
+                            "{action_norm} on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
                         ))
                     })?;
                     let (mut po, _) = crate::v2::ops_routes::ensure_po_in_event_store(
@@ -3549,9 +3946,20 @@ pub async fn post_mrp_exception_execute(
                     ("purchase_order", base_po_id.to_string(), ev_id, doc)
                 }
                 _ => unreachable!(),
+            };
+            ExceptionExecutionOutcome {
+                entity_kind: ek,
+                resolved_id: rid,
+                event_id: eid,
+                updated_doc: doc,
+                created_order_id: None,
+                planned_order: None,
+                work_order: None,
+                purchase_order: None,
+                stock_transfer_order: None,
             }
         } else {
-            // Check Work Orders (EventStore `wo.*` + MasterStore `WorkOrderRecord`).
+            // Check Work Orders (`EventStore` `wo.*` + `MasterStore` `WorkOrderRecord`).
             let mut ops = OpsEngine::new("v2-mrp-exception");
             ops.replay_orders_from_store(db.as_ref(), Some(&company))
                 .map_err(map_erp_err_v2)?;
@@ -3574,8 +3982,13 @@ pub async fn post_mrp_exception_execute(
                     &[Permission::ReleaseProduction, Permission::EditPlanningParams],
                 )?;
 
-                match action_norm.as_str() {
-                    "expedite" | "defer" => {
+                let (ek, rid, eid, doc) = match action_norm.as_str() {
+                    "create_order" => {
+                        return Err(ApiV2Err::validation(format!(
+                            "Work order '{ref_id}' already exists; create_order applies to shortages or planned orders"
+                        )));
+                    }
+                    "expedite" | "defer" | "reschedule" => {
                         let new_due = target_date.ok_or_else(|| {
                             ApiV2Err::validation(format!(
                                 "{action_norm} on WO '{ref_id}' requires target_date (YYYY-MM-DD)"
@@ -3689,6 +4102,17 @@ pub async fn post_mrp_exception_execute(
                         ("work_order", ref_id.to_string(), ev_id, doc)
                     }
                     _ => unreachable!(),
+                };
+                ExceptionExecutionOutcome {
+                    entity_kind: ek,
+                    resolved_id: rid,
+                    event_id: eid,
+                    updated_doc: doc,
+                    created_order_id: None,
+                    planned_order: None,
+                    work_order: None,
+                    purchase_order: None,
+                    stock_transfer_order: None,
                 }
             } else if let Some(stored_plo) = db
                 .with_reader(|conn| MasterStore::get::<PlannedOrderRecord>(conn, ref_id))
@@ -3704,41 +4128,274 @@ pub async fn post_mrp_exception_execute(
                         Permission::ManageMasterData,
                     ],
                 )?;
-                let mut updated = stored_plo.data;
-                match action_norm.as_str() {
-                    "cancel" => {
-                        updated.status = PlannedOrderStatus::Cancelled;
-                        updated.firmed = false;
+                if action_norm == "create_order" {
+                    let (hydrated, live_out) =
+                        load_live_mrp(&mut live_mrp_cache, &db, &company, planning_date)?;
+                    convert_planned_order_for_exception(
+                        &db,
+                        &principal,
+                        hydrated,
+                        live_out,
+                        &stored_plo.data,
+                        planning_date,
+                    )?
+                } else {
+                    let mut updated = stored_plo.data;
+                    match action_norm.as_str() {
+                        "cancel" => {
+                            updated.status = PlannedOrderStatus::Cancelled;
+                            updated.firmed = false;
+                        }
+                        "expedite" | "defer" | "reschedule" => {
+                            let new_due = target_date
+                                .or_else(|| (action_norm == "expedite").then_some(planning_date))
+                                .ok_or_else(|| {
+                                    ApiV2Err::validation(format!(
+                                        "{action_norm} on planned order '{ref_id}' requires target_date"
+                                    ))
+                                })?;
+                            target_date = Some(new_due);
+                            let span = (updated.due_date - updated.start_date).num_days().max(0);
+                            updated.due_date = new_due;
+                            updated.start_date = new_due - Duration::days(span);
+                            updated.firmed = true;
+                            updated.status = PlannedOrderStatus::Firmed;
+                        }
+                        _ => unreachable!(),
                     }
-                    "expedite" | "defer" => {
-                        let new_due = target_date.ok_or_else(|| {
-                            ApiV2Err::validation(format!(
-                                "{action_norm} on planned order '{ref_id}' requires target_date"
-                            ))
-                        })?;
-                        let span = (updated.due_date - updated.start_date).num_days().max(0);
-                        updated.due_date = new_due;
-                        updated.start_date = new_due - Duration::days(span);
-                        updated.firmed = true;
-                        updated.status = PlannedOrderStatus::Firmed;
+                    db.with_writer_tx(|tx| {
+                        MasterStore::update(tx, &updated, stored_plo.version)?;
+                        Ok(())
+                    })
+                    .map_err(map_erp_err_v2)?;
+                    let plo_val = serde_json::to_value(&updated).unwrap_or(Value::Null);
+                    ExceptionExecutionOutcome {
+                        entity_kind: "planned_order",
+                        resolved_id: ref_id.to_string(),
+                        event_id: None,
+                        updated_doc: plo_val.clone(),
+                        created_order_id: None,
+                        planned_order: Some(plo_val),
+                        work_order: None,
+                        purchase_order: None,
+                        stock_transfer_order: None,
                     }
-                    _ => unreachable!(),
                 }
-                db.with_writer_tx(|tx| {
-                    MasterStore::update(tx, &updated, stored_plo.version)?;
-                    Ok(())
-                })
-                .map_err(map_erp_err_v2)?;
-                (
-                    "planned_order",
-                    ref_id.to_string(),
-                    None,
-                    serde_json::to_value(&updated).unwrap_or(Value::Null),
-                )
             } else {
-                return Err(ApiV2Err::not_found(format!(
-                    "document '{ref_id}' not found as PurchaseOrder, WorkOrder, or PlannedOrder"
-                )));
+                // Hydrate ephemeral live planned orders computed by live MD04/MD07 runs or
+                // materialize a shortage order when create_order specifies part_id.
+                let is_plo_ref = ref_id.len() >= 4 && ref_id[..4].eq_ignore_ascii_case("PLO-");
+                let (hydrated, live_out) =
+                    load_live_mrp(&mut live_mrp_cache, &db, &company, planning_date)?;
+                let live_plo = live_out
+                    .planned_orders
+                    .iter()
+                    .find(|p| p.id == ref_id)
+                    .or_else(|| {
+                        if !is_plo_ref {
+                            return None;
+                        }
+                        let pid = req_part_opt.as_ref()?;
+                        live_out.planned_orders.iter().find(|p| {
+                            &p.part_id == pid
+                                && req_plant_opt.as_ref().is_none_or(|pl| &p.plant == pl)
+                        })
+                    });
+
+                if let Some(plo) = live_plo {
+                    crate::v2::ops_routes::enforce_tenant_write_any(
+                        &principal,
+                        &company,
+                        Some(&plo.plant),
+                        &[
+                            Permission::EditPlanningParams,
+                            Permission::ReleaseProduction,
+                            Permission::ManageMasterData,
+                        ],
+                    )?;
+                    let is_sub = live_out
+                        .subcontract_orders
+                        .iter()
+                        .any(|s| s.planned_order_id == plo.id);
+                    let mut rec = PlannedOrderRecord {
+                        id: plo.id.clone(),
+                        company: company.clone(),
+                        plant_id: plo.plant.clone(),
+                        part_id: plo.part_id.clone(),
+                        segment: live_out.order_segments.get(&plo.id).map(|s| s.to_string()),
+                        kind: match plo.kind {
+                            PlannedOrderKind::Make => MasterPlannedOrderKind::Make,
+                            PlannedOrderKind::Transfer { .. } => MasterPlannedOrderKind::Transfer,
+                            PlannedOrderKind::Buy => {
+                                if is_sub {
+                                    MasterPlannedOrderKind::Subcontract
+                                } else {
+                                    MasterPlannedOrderKind::Buy
+                                }
+                            }
+                        },
+                        qty: req_qty_opt.unwrap_or(plo.qty),
+                        start_date: plo.start_date,
+                        due_date: plo.due_date,
+                        firmed: true,
+                        root_pegging_ref: live_out
+                            .pegging_for_order(&plo.id)
+                            .first()
+                            .map(|l| l.root_demand_id.clone()),
+                        source_plant: match &plo.kind {
+                            PlannedOrderKind::Transfer { source_plant } => {
+                                Some(source_plant.clone())
+                            }
+                            _ => None,
+                        },
+                        status: PlannedOrderStatus::Firmed,
+                        converted_ref: None,
+                    };
+                    match action_norm.as_str() {
+                        "cancel" => {
+                            rec.status = PlannedOrderStatus::Cancelled;
+                            rec.firmed = false;
+                            db.with_writer_tx(|tx| {
+                                MasterStore::create(tx, &rec)?;
+                                Ok(())
+                            })
+                            .map_err(map_erp_err_v2)?;
+                            let plo_val = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                            ExceptionExecutionOutcome {
+                                entity_kind: "planned_order",
+                                resolved_id: rec.id.clone(),
+                                event_id: None,
+                                updated_doc: plo_val.clone(),
+                                created_order_id: None,
+                                planned_order: Some(plo_val),
+                                work_order: None,
+                                purchase_order: None,
+                                stock_transfer_order: None,
+                            }
+                        }
+                        "expedite" | "defer" | "reschedule" => {
+                            let new_due = target_date
+                                .or_else(|| {
+                                    live_out
+                                        .exceptions
+                                        .iter()
+                                        .find(|e| e.reference_id == plo.id)
+                                        .and_then(|e| e.recommended_date)
+                                })
+                                .or_else(|| (action_norm == "expedite").then_some(planning_date))
+                                .ok_or_else(|| {
+                                    ApiV2Err::validation(format!(
+                                        "{action_norm} on planned order '{}' requires target_date",
+                                        plo.id
+                                    ))
+                                })?;
+                            target_date = Some(new_due);
+                            let span = (rec.due_date - rec.start_date).num_days().max(0);
+                            rec.due_date = new_due;
+                            rec.start_date = new_due - Duration::days(span);
+                            rec.firmed = true;
+                            rec.status = PlannedOrderStatus::Firmed;
+                            db.with_writer_tx(|tx| {
+                                MasterStore::create(tx, &rec)?;
+                                Ok(())
+                            })
+                            .map_err(map_erp_err_v2)?;
+                            let plo_val = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                            ExceptionExecutionOutcome {
+                                entity_kind: "planned_order",
+                                resolved_id: rec.id.clone(),
+                                event_id: None,
+                                updated_doc: plo_val.clone(),
+                                created_order_id: Some(rec.id.clone()),
+                                planned_order: Some(plo_val),
+                                work_order: None,
+                                purchase_order: None,
+                                stock_transfer_order: None,
+                            }
+                        }
+                        "create_order" => {
+                            if let Some(d) = target_date {
+                                let span = (rec.due_date - rec.start_date).num_days().max(0);
+                                rec.due_date = d;
+                                rec.start_date = d - Duration::days(span);
+                            }
+                            db.with_writer_tx(|tx| {
+                                MasterStore::create(tx, &rec)?;
+                                Ok(())
+                            })
+                            .map_err(map_erp_err_v2)?;
+                            convert_planned_order_for_exception(
+                                &db,
+                                &principal,
+                                hydrated,
+                                live_out,
+                                &rec,
+                                planning_date,
+                            )?
+                        }
+                        _ => unreachable!(),
+                    }
+                } else if action_norm == "create_order"
+                    && let Some(part_id) = req_part_opt.clone()
+                {
+                    let plant_id = req_plant_opt
+                        .clone()
+                        .unwrap_or_else(|| hydrated.default_plant.clone());
+                    crate::v2::ops_routes::enforce_tenant_write_any(
+                        &principal,
+                        &company,
+                        Some(&plant_id),
+                        &[
+                            Permission::EditPlanningParams,
+                            Permission::ApprovePo,
+                            Permission::ManageProcurementMaster,
+                            Permission::ReleaseProduction,
+                            Permission::ManageMasterData,
+                            Permission::Admin,
+                        ],
+                    )?;
+                    let qty = req_qty_opt.unwrap_or(Decimal::ONE);
+                    let due_date = target_date.unwrap_or(planning_date);
+                    target_date = Some(due_date);
+                    let (plo_kind, source_plant, lead_days) =
+                        resolve_item_planned_order_spec(hydrated, &part_id, &plant_id);
+                    let start_date = (due_date - Duration::days(lead_days)).min(due_date);
+                    let seq = db.next_sequence("PLO-EXC").map_err(map_erp_err_v2)?;
+                    let plo_id = format!("PLO-EXC-{seq:06}");
+                    let plo_rec = PlannedOrderRecord {
+                        id: plo_id,
+                        company: company.clone(),
+                        plant_id,
+                        part_id,
+                        segment: None,
+                        kind: plo_kind,
+                        qty,
+                        start_date,
+                        due_date,
+                        firmed: true,
+                        root_pegging_ref: Some(ref_id.to_string()),
+                        source_plant,
+                        status: PlannedOrderStatus::Firmed,
+                        converted_ref: None,
+                    };
+                    db.with_writer_tx(|tx| {
+                        MasterStore::create(tx, &plo_rec)?;
+                        Ok(())
+                    })
+                    .map_err(map_erp_err_v2)?;
+                    convert_planned_order_for_exception(
+                        &db,
+                        &principal,
+                        hydrated,
+                        live_out,
+                        &plo_rec,
+                        planning_date,
+                    )?
+                } else {
+                    return Err(ApiV2Err::not_found(format!(
+                        "document '{ref_id}' not found as PurchaseOrder, WorkOrder, or PlannedOrder"
+                    )));
+                }
             }
         };
 
@@ -3768,23 +4425,195 @@ pub async fn post_mrp_exception_execute(
             "kind": "mrp.exception_executed",
             "company": company.as_str(),
             "action": action_norm,
-            "entity_kind": entity_kind,
-            "reference_id": resolved_id,
+            "entity_kind": outcome.entity_kind,
+            "reference_id": outcome.resolved_id,
+            "created_order_id": outcome.created_order_id,
             "target_date": target_date,
             "actor": principal.actor.id,
         }),
     );
 
-    ok_v2(json!({
-        "executed": true,
-        "action": action_norm,
-        "entity_kind": entity_kind,
-        "reference_id": resolved_id,
-        "target_date": target_date,
-        "event_id": event_id,
-        "triage": triage_row,
-        "document": updated_doc,
-    }))
+    let mut resp = serde_json::Map::new();
+    resp.insert("executed".to_string(), json!(true));
+    resp.insert("status".to_string(), json!("executed"));
+    resp.insert("action".to_string(), json!(action_norm));
+    resp.insert("entity_kind".to_string(), json!(outcome.entity_kind));
+    resp.insert("order_kind".to_string(), json!(outcome.entity_kind));
+    resp.insert("reference_id".to_string(), json!(outcome.resolved_id));
+    if let Some(created_id) = outcome.created_order_id {
+        resp.insert("created_order_id".to_string(), json!(created_id));
+    }
+    if let Some(plo) = outcome.planned_order {
+        resp.insert("planned_order".to_string(), plo);
+    }
+    if let Some(wo) = outcome.work_order {
+        resp.insert("work_order".to_string(), wo);
+    }
+    if let Some(po) = outcome.purchase_order {
+        resp.insert("purchase_order".to_string(), po);
+    }
+    if let Some(sto) = outcome.stock_transfer_order {
+        resp.insert("stock_transfer_order".to_string(), sto);
+    }
+    resp.insert("target_date".to_string(), json!(target_date));
+    resp.insert("event_id".to_string(), json!(outcome.event_id));
+    resp.insert("triage".to_string(), json!(triage_row));
+    resp.insert("document".to_string(), outcome.updated_doc);
+
+    ok_v2(Value::Object(resp))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cm25_order_override(
+    cfg: &ApsConfig,
+    cfg_adj: &mut ApsConfig,
+    wc_plant_lookup: &BTreeMap<&str, &PlantId>,
+    overrides_by_order: &BTreeMap<&str, Vec<(u32, &WorkCenterId)>>,
+    synthetic_to_real: &mut BTreeMap<PartId, PartId>,
+    order_id: &str,
+    plant: &PlantId,
+    part_id: &mut PartId,
+) {
+    let Some(op_overrides) = overrides_by_order.get(order_id) else {
+        return;
+    };
+    let base_rt = cfg
+        .plant_routings
+        .get(&(plant.clone(), part_id.clone()))
+        .and_then(|v| v.first())
+        .or_else(|| cfg.routings.get(part_id));
+    let Some(base_rt) = base_rt else {
+        return;
+    };
+    let mut custom_rt = base_rt.clone();
+    let mut applied_any = false;
+    for &(op_seq, target_wc) in op_overrides {
+        if wc_plant_lookup.get(target_wc.as_str()) != Some(&plant) {
+            continue;
+        }
+        if let Some(op) = custom_rt.operations.iter_mut().find(|o| o.seq == op_seq) {
+            op.work_center_id = target_wc.clone();
+            applied_any = true;
+        } else if let Some(first_op) = custom_rt.operations.first_mut() {
+            first_op.work_center_id = target_wc.clone();
+            applied_any = true;
+        }
+    }
+    if !applied_any {
+        return;
+    }
+    let orig_part = part_id.clone();
+    let synth_part = PartId::new(format!("{}::__cm25_ov__{}", orig_part.as_str(), order_id));
+    custom_rt.part_id = synth_part.clone();
+    cfg_adj
+        .plant_routings
+        .insert((plant.clone(), synth_part.clone()), vec![custom_rt.clone()]);
+    cfg_adj.routings.insert(synth_part.clone(), custom_rt);
+    if let Some(&arrival) = cfg.component_arrival_overrides.get(orig_part.as_str()) {
+        cfg_adj
+            .component_arrival_overrides
+            .insert(synth_part.as_str().to_string(), arrival);
+    }
+    synthetic_to_real.insert(synth_part.clone(), orig_part);
+    *part_id = synth_part;
+}
+
+fn schedule_finite_capacity_with_overrides(
+    planning_date: NaiveDate,
+    cfg: &ApsConfig,
+    planned_orders: &[PlannedOrder],
+    pegging_links: &[PeggingLink],
+    overrides: &BTreeMap<(String, u32), WorkCenterId>,
+) -> Result<ApsSchedule, ApiV2Err> {
+    if overrides.is_empty() {
+        return schedule_finite_capacity(planning_date, cfg, planned_orders, pegging_links)
+            .map_err(map_erp_err_v2);
+    }
+
+    let mut overrides_by_order: BTreeMap<&str, Vec<(u32, &WorkCenterId)>> = BTreeMap::new();
+    for ((order_id, op_seq), wc_id) in overrides {
+        overrides_by_order
+            .entry(order_id.as_str())
+            .or_default()
+            .push((*op_seq, wc_id));
+    }
+
+    let wc_plant_lookup: BTreeMap<&str, &PlantId> = cfg
+        .work_centers
+        .iter()
+        .map(|wc| (wc.id.as_str(), &wc.plant))
+        .collect();
+
+    let mut cfg_adj = cfg.clone();
+    let mut plos_adj = planned_orders.to_vec();
+    let mut synthetic_to_real: BTreeMap<PartId, PartId> = BTreeMap::new();
+
+    for idx in 0..cfg_adj.open_work_orders.len() {
+        let order_id = cfg_adj.open_work_orders[idx].id.as_str().to_string();
+        let plant = cfg_adj.open_work_orders[idx].plant.clone();
+        let mut part = cfg_adj.open_work_orders[idx].part_id.clone();
+        apply_cm25_order_override(
+            cfg,
+            &mut cfg_adj,
+            &wc_plant_lookup,
+            &overrides_by_order,
+            &mut synthetic_to_real,
+            &order_id,
+            &plant,
+            &mut part,
+        );
+        cfg_adj.open_work_orders[idx].part_id = part;
+    }
+    for plo in &mut plos_adj {
+        let order_id = plo.id.clone();
+        let plant = plo.plant.clone();
+        apply_cm25_order_override(
+            cfg,
+            &mut cfg_adj,
+            &wc_plant_lookup,
+            &overrides_by_order,
+            &mut synthetic_to_real,
+            &order_id,
+            &plant,
+            &mut plo.part_id,
+        );
+    }
+
+    let mut sched =
+        schedule_finite_capacity(planning_date, &cfg_adj, &plos_adj, pegging_links)
+            .map_err(map_erp_err_v2)?;
+
+    if !synthetic_to_real.is_empty() {
+        for op in &mut sched.operations {
+            if let Some(real) = synthetic_to_real.get(&op.part_id) {
+                op.part_id = real.clone();
+            }
+        }
+        for ctp in sched.order_ctps.values_mut() {
+            if let Some(real) = synthetic_to_real.get(&ctp.part_id) {
+                ctp.part_id = real.clone();
+            }
+            if let Some(ref block_part) = ctp.blocking_component
+                && let Some(real) = synthetic_to_real.get(block_part)
+            {
+                ctp.blocking_component = Some(real.clone());
+            }
+        }
+        for mwc in &mut sched.material_wait_constraints {
+            if let Some(real) = synthetic_to_real.get(&mwc.blocking_part_id) {
+                mwc.blocking_part_id = real.clone();
+            }
+        }
+        for exc in &mut sched.exceptions {
+            for (synth, real) in &synthetic_to_real {
+                if exc.message.contains(synth.as_str()) {
+                    exc.message = exc.message.replace(synth.as_str(), real.as_str());
+                }
+            }
+        }
+    }
+
+    Ok(sched)
 }
 
 fn build_cm25_response(
@@ -3794,15 +4623,13 @@ fn build_cm25_response(
 ) -> Result<Value, ApiV2Err> {
     let mrp_out = run_mrp_v2(&hydrated.mrp_v2).map_err(map_erp_err_v2)?;
     let aps_opt = match &hydrated.aps_config {
-        Some(cfg) => Some(
-            schedule_finite_capacity(
-                planning_date,
-                cfg,
-                &mrp_out.planned_orders,
-                &mrp_out.pegging_links,
-            )
-            .map_err(map_erp_err_v2)?,
-        ),
+        Some(cfg) => Some(schedule_finite_capacity_with_overrides(
+            planning_date,
+            cfg,
+            &mrp_out.planned_orders,
+            &mrp_out.pegging_links,
+            &hydrated.cm25_wc_overrides,
+        )?),
         None => None,
     };
 
@@ -4029,6 +4856,11 @@ pub async fn post_mrp_cm25_dispatch(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if principal.is_agent || !principal.actor.has_permission(Permission::ReleaseProduction) {
+        return Err(ApiV2Err::forbidden(
+            "Dispatching CM25 operations requires human ReleaseProduction permission",
+        ));
+    }
     let req: DispatchCm25Request = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -4113,6 +4945,20 @@ pub async fn post_mrp_cm25_dispatch(
                 ),
                 (None, None) => unreachable!(),
             };
+            if target_wc.plant_id != pl {
+                return Err(ApiV2Err::validation(format!(
+                    "Work center '{}' belongs to plant '{}', not order plant '{}'",
+                    target_wc_id,
+                    target_wc.plant_id.as_str(),
+                    pl.as_str()
+                )));
+            }
+            enforce_tenant_write(
+                &principal,
+                &company,
+                Some(&pl),
+                Permission::ReleaseProduction,
+            )?;
             let span = (old_due - old_start).num_days().max(0);
             let final_start = new_start_opt.unwrap_or_else(|| {
                 new_due_opt
@@ -4152,13 +4998,6 @@ pub async fn post_mrp_cm25_dispatch(
             (wo_id.clone(), "work_order", pid, pl, final_start, final_due)
         } else {
             let plo_id = plo_id_opt.as_ref().expect("checked non-empty");
-            let hydrated = hydrate_live_tenant_mrp(
-                &db,
-                &company,
-                Some(target_wc.plant_id.as_str()),
-                planning_date,
-                None,
-            )?;
             let existing_plo = db
                 .with_reader(|conn| MasterStore::get::<PlannedOrderRecord>(conn, plo_id))
                 .map_err(map_erp_err_v2)?;
@@ -4175,6 +5014,8 @@ pub async fn post_mrp_cm25_dispatch(
                         stored.data.source_plant.clone(),
                     )
                 } else {
+                    let hydrated =
+                        hydrate_live_tenant_mrp(&db, &company, None, planning_date, None)?;
                     let live = run_mrp_v2(&hydrated.mrp_v2).map_err(map_erp_err_v2)?;
                     let plo = live
                         .planned_orders
@@ -4203,6 +5044,20 @@ pub async fn post_mrp_cm25_dispatch(
                         sp,
                     )
                 };
+            if target_wc.plant_id != pl {
+                return Err(ApiV2Err::validation(format!(
+                    "Work center '{}' belongs to plant '{}', not order plant '{}'",
+                    target_wc_id,
+                    target_wc.plant_id.as_str(),
+                    pl.as_str()
+                )));
+            }
+            enforce_tenant_write(
+                &principal,
+                &company,
+                Some(&pl),
+                Permission::ReleaseProduction,
+            )?;
             let span = (old_due - old_start).num_days().max(0);
             let final_start = new_start_opt.unwrap_or_else(|| {
                 new_due_opt
@@ -4251,32 +5106,29 @@ pub async fn post_mrp_cm25_dispatch(
             )
         };
 
-    // Update the matching RoutingRecord operation to dispatch onto `target_wc_id`.
+    // Resolve operation sequence read-only from the matching routing and persist a per-order
+    // `aps.work_center_override` event so the master RoutingRecord stays unchanged.
     let all_routings = list_all_master_stored::<RoutingRecord>(&db, &company)?;
     let target_routing = all_routings
         .iter()
         .find(|r| r.data.item_id == part_id && r.data.plant_id == plant_id)
         .or_else(|| all_routings.iter().find(|r| r.data.item_id == part_id));
 
-    let mut dispatched_op_seq = req.op_seq.unwrap_or(10);
-    if let Some(stored_rt) = target_routing {
-        let mut updated_rt = stored_rt.data.clone();
-        if let Some(op) = match req.op_seq {
-            Some(seq) => updated_rt.ops.iter_mut().find(|o| o.op_seq == seq),
-            None => updated_rt.ops.first_mut(),
-        } {
-            dispatched_op_seq = op.op_seq;
-            op.work_center_id = target_wc_id.to_string();
-        } else if !updated_rt.ops.is_empty() {
-            dispatched_op_seq = updated_rt.ops[0].op_seq;
-            updated_rt.ops[0].work_center_id = target_wc_id.to_string();
+    let dispatched_op_seq = if let Some(stored_rt) = target_routing {
+        match req.op_seq {
+            Some(seq) => stored_rt
+                .data
+                .ops
+                .iter()
+                .find(|o| o.op_seq == seq)
+                .map(|o| o.op_seq)
+                .or_else(|| stored_rt.data.ops.first().map(|o| o.op_seq))
+                .unwrap_or(seq),
+            None => stored_rt.data.ops.first().map(|o| o.op_seq).unwrap_or(10),
         }
-        db.with_writer_tx(|tx| {
-            MasterStore::update(tx, &updated_rt, stored_rt.version)?;
-            Ok(())
-        })
-        .map_err(map_erp_err_v2)?;
-    }
+    } else {
+        req.op_seq.unwrap_or(10)
+    };
 
     let ev = EventEnvelope::new(
         company.clone(),
@@ -4285,7 +5137,7 @@ pub async fn post_mrp_cm25_dispatch(
         "v2-cm25-dispatch",
         "cm25",
         &dispatched_order_id,
-        "cm25.operation_dispatched",
+        "aps.work_center_override",
         json!({
             "order_id": dispatched_order_id,
             "order_kind": order_kind,
@@ -4531,6 +5383,132 @@ fn explode_wo_component_reservations(
                 unit_standard_cost: comp_cost,
                 storage_location: StorageLocation::new("MAIN"),
                 backflush: false,
+            }
+        })
+        .collect()
+}
+
+fn build_wo_components_from_active_bom(
+    hydrated: &HydratedTenantMrp,
+    matched_bom: Option<&BomRecord>,
+    plant_id: &PlantId,
+    order_qty: Decimal,
+    start_date: NaiveDate,
+) -> Vec<WorkOrderComponentRecord> {
+    let Some(root_bom) = matched_bom else {
+        return Vec::new();
+    };
+    let mut totals_by_part: BTreeMap<PartId, (Decimal, Unit)> = BTreeMap::new();
+    let mut visited: BTreeSet<PartId> = BTreeSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn explode_bom(
+        hydrated: &HydratedTenantMrp,
+        bom: &BomRecord,
+        plant: &PlantId,
+        parent_qty: Decimal,
+        start_date: NaiveDate,
+        visited: &mut BTreeSet<PartId>,
+        totals: &mut BTreeMap<PartId, (Decimal, Unit)>,
+    ) {
+        if !visited.insert(bom.parent_item_id.clone()) {
+            return;
+        }
+        let base_qty = if bom.base_qty > Decimal::ZERO {
+            bom.base_qty
+        } else {
+            Decimal::ONE
+        };
+        for line in &bom.lines {
+            if line.is_optional || line.is_by_product || line.qty_per <= Decimal::ZERO {
+                continue;
+            }
+            if line.effective_from.is_some_and(|ef| start_date < ef)
+                || line.effective_to.is_some_and(|et| start_date > et)
+            {
+                continue;
+            }
+            let scrap_factor = Decimal::ONE + pct_points_to_fraction(line.component_scrap_pct);
+            let line_qty = ((line.qty_per / base_qty) * scrap_factor * parent_qty)
+                .round_dp(6)
+                .normalize();
+            if line_qty <= Decimal::ZERO {
+                continue;
+            }
+            let child_is_phantom = line.is_phantom
+                || hydrated
+                    .items_by_id
+                    .get(&line.component_item_id)
+                    .is_some_and(|it| {
+                        matches!(it.kind, ItemKind::Phantom)
+                            || it.plant_mrp.get(plant.as_str()).is_some_and(|s| {
+                                matches!(s.special_procurement, SpecialProcurement::Phantom50)
+                            })
+                    });
+            if child_is_phantom
+                && let Some(child_bom) = hydrated
+                    .active_boms
+                    .get(&(line.component_item_id.clone(), plant.clone()))
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|b| {
+                                b.valid_from.is_none_or(|vf| start_date >= vf)
+                                    && b.valid_to.is_none_or(|vt| start_date <= vt)
+                            })
+                            .or_else(|| list.first())
+                    })
+            {
+                explode_bom(
+                    hydrated,
+                    child_bom,
+                    plant,
+                    line_qty,
+                    start_date,
+                    visited,
+                    totals,
+                );
+            } else {
+                let entry = totals
+                    .entry(line.component_item_id.clone())
+                    .or_insert((Decimal::ZERO, line.unit));
+                entry.0 = (entry.0 + line_qty).round_dp(6).normalize();
+            }
+        }
+        visited.remove(&bom.parent_item_id);
+    }
+
+    explode_bom(
+        hydrated,
+        root_bom,
+        plant_id,
+        order_qty,
+        start_date,
+        &mut visited,
+        &mut totals_by_part,
+    );
+
+    totals_by_part
+        .into_iter()
+        .map(|(part_id, (req_qty, unit))| {
+            let description = hydrated
+                .items_by_id
+                .get(&part_id)
+                .map(|i| {
+                    if !i.name.trim().is_empty() {
+                        i.name.trim().to_string()
+                    } else if !i.description.trim().is_empty() {
+                        i.description.trim().to_string()
+                    } else {
+                        i.id.as_str().to_string()
+                    }
+                })
+                .unwrap_or_else(|| part_id.as_str().to_string());
+            WorkOrderComponentRecord {
+                part_id,
+                description,
+                qty_required: req_qty,
+                qty_issued: Decimal::ZERO,
+                unit,
             }
         })
         .collect()
@@ -5070,6 +6048,13 @@ fn convert_single_planned_order(
                     .or_else(|| req.routing_id.clone())
                     .unwrap_or_else(|| format!("RT-{}", part_id.as_str()));
 
+                let wo_components = build_wo_components_from_active_bom(
+                    hydrated,
+                    matched_bom,
+                    &plant_id,
+                    qty,
+                    start_date,
+                );
                 let wo_rec = WorkOrderRecord {
                     id: wo_id.clone(),
                     company: company.clone(),
@@ -5096,7 +6081,7 @@ fn convert_single_planned_order(
                     actual_scrap_cost: Decimal::ZERO,
                     priority: "normal".to_string(),
                     is_rush: false,
-                    components: Vec::new(),
+                    components: wo_components,
                 };
                 db.with_writer_tx(|tx| {
                     MasterStore::create(tx, &wo_rec)?;
@@ -7192,5 +8177,735 @@ mod tests {
         .await;
         assert_eq!(st_can_issued_ok, StatusCode::OK, "{r_can_issued_ok}");
         assert_eq!(r_can_issued_ok["data"]["document"]["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn mrp_exception_execute_handles_bucket_shortages_and_ephemeral_live_planned_orders() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_auth,
+            Some(&json!({
+                "slug": "bucket-plo-co",
+                "legal_name": "Bucket and Live PLO Co",
+                "company_code": "BP01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_tok, r_tok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &owner_auth,
+            Some(&json!({
+                "name": "planner-bp",
+                "tenant_slug": "bucket-plo-co",
+                "is_agent": false,
+                "roles": ["planner"]
+            })),
+        )
+        .await;
+        assert_eq!(st_tok, StatusCode::CREATED, "{r_tok}");
+        let planner_auth = format!("Bearer {}", r_tok["data"]["token"].as_str().unwrap());
+
+        let db = state
+            .open_tenant_for_master("bucket-plo-co")
+            .expect("open db");
+        let d_plan = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d_due = NaiveDate::from_ymd_opt(2026, 6, 5).unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: CompanyCode::new("BP01"),
+                    name: "Austin Main".into(),
+                    address: Default::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            let mut buy_mrp = BTreeMap::new();
+            buy_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    mrp_type: MasterMrpType::PD,
+                    safety_stock: Decimal::from(10),
+                    lead_time_days: 5,
+                    preferred_vendor_id: Some(VendorId::new("V-BUY-1")),
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("BUY-EXC"),
+                    company: CompanyCode::new("BP01"),
+                    sku: "BUY-EXC".into(),
+                    name: "Purchased Sensor".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(30),
+                    default_sell_price: Decimal::from(60),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: buy_mrp,
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+            let mut make_mrp = BTreeMap::new();
+            make_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    mrp_type: MasterMrpType::PD,
+                    safety_stock: Decimal::from(4),
+                    lead_time_days: 5,
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("MAKE-EXC"),
+                    company: CompanyCode::new("BP01"),
+                    sku: "MAKE-EXC".into(),
+                    name: "Assembled Actuator".into(),
+                    description: String::new(),
+                    kind: ItemKind::Manufactured,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(110),
+                    default_sell_price: Decimal::from(220),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: make_mrp,
+                    revision: Some(Revision::new("A")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("E".into()),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-MAKE-EXC".into(),
+                    company: CompanyCode::new("BP01"),
+                    plant_id: PlantId::new("P100"),
+                    parent_item_id: PartId::new("MAKE-EXC"),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: None,
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![BomLineRecord {
+                        component_item_id: PartId::new("BUY-EXC"),
+                        qty_per: Decimal::from(2),
+                        unit: Unit::Ea,
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: Some(10),
+                        is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    }],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-BP-1".into(),
+                    company: CompanyCode::new("BP01"),
+                    plant_id: PlantId::new("P100"),
+                    customer_id: CustomerId::new("CUST-BP"),
+                    customer_po: None,
+                    order_date: d_plan,
+                    requested_date: Some(d_due),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: SalesOrderStatus::Confirmed,
+                    lines: vec![
+                        SalesOrderLineRecord {
+                            line_no: 10,
+                            item_id: PartId::new("BUY-EXC"),
+                            description: "Purchased Sensor".into(),
+                            qty_ordered: Decimal::from(6),
+                            qty_shipped: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(60),
+                            requested_date: Some(d_due),
+                            wbs_id: None,
+                            configuration_json: None,
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        },
+                        SalesOrderLineRecord {
+                            line_no: 20,
+                            item_id: PartId::new("MAKE-EXC"),
+                            description: "Assembled Actuator".into(),
+                            qty_ordered: Decimal::from(3),
+                            qty_shipped: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(220),
+                            requested_date: Some(d_due),
+                            wbs_id: None,
+                            configuration_json: None,
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        },
+                    ],
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: None,
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed bucket/plo tenant");
+
+        // Read live MD04 without calling /mrp/run so planned orders remain ephemeral.
+        let (st_md04, md04) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/bucket-plo-co/mrp/md04?company=BP01&planning_date=2026-06-01",
+            &planner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_md04, StatusCode::OK, "{md04}");
+        let excs = md04["data"]["mrp"]["exceptions"]
+            .as_array()
+            .expect("live exceptions");
+        let buy_bucket = excs
+            .iter()
+            .find(|e| {
+                e["part_id"] == "BUY-EXC"
+                    && e["reference_id"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("BUCKET-"))
+            })
+            .expect("BUY-EXC bucket exception");
+        let make_bucket = excs
+            .iter()
+            .find(|e| {
+                e["part_id"] == "MAKE-EXC"
+                    && e["reference_id"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("BUCKET-"))
+            })
+            .expect("MAKE-EXC bucket exception");
+        let live_plo_id = md04["data"]["mrp"]["planned_orders"]
+            .as_array()
+            .expect("live planned orders")
+            .iter()
+            .find(|p| p["part_id"] == "BUY-EXC")
+            .expect("ephemeral BUY-EXC PLO")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Execute create_order on BUY-EXC BUCKET-* -> Draft PO.
+        let (st_b1, r_b1) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/bucket-plo-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "BP01",
+                "planning_date": "2026-06-01",
+                "exception_code": "safety_stock_breach",
+                "reference_id": buy_bucket["reference_id"],
+                "action": "create_order",
+                "part_id": "BUY-EXC",
+                "plant_id": "P100"
+            })),
+        )
+        .await;
+        assert_eq!(st_b1, StatusCode::OK, "{r_b1}");
+        assert_eq!(r_b1["data"]["status"], "executed");
+        assert_eq!(r_b1["data"]["order_kind"], "purchase_order");
+        assert!(
+            r_b1["data"]["created_order_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("PO-"))
+        );
+        assert_eq!(r_b1["data"]["purchase_order"]["status"], "draft");
+
+        // Execute expedite on ephemeral live PLO-* -> persisted and firmed in MasterStore.
+        let (st_plo, r_plo) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/bucket-plo-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "BP01",
+                "planning_date": "2026-06-01",
+                "exception_code": "past_due",
+                "reference_id": live_plo_id,
+                "action": "expedite",
+                "target_date": "2026-06-03"
+            })),
+        )
+        .await;
+        assert_eq!(st_plo, StatusCode::OK, "{r_plo}");
+        assert_eq!(r_plo["data"]["status"], "executed");
+        assert_eq!(r_plo["data"]["order_kind"], "planned_order");
+        let stored_plo = db
+            .with_reader(|conn| MasterStore::get::<PlannedOrderRecord>(conn, &live_plo_id))
+            .unwrap()
+            .expect("ephemeral PLO persisted into MasterStore");
+        assert!(stored_plo.data.firmed);
+        assert_eq!(stored_plo.data.status, PlannedOrderStatus::Firmed);
+        assert_eq!(
+            stored_plo.data.due_date,
+            NaiveDate::from_ymd_opt(2026, 6, 3).unwrap()
+        );
+
+        // Execute create_order on MAKE-EXC BUCKET-* -> WorkOrder with hydrated BOM components.
+        let (st_b2, r_b2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/bucket-plo-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "BP01",
+                "planning_date": "2026-06-01",
+                "exception_code": "safety_stock_breach",
+                "reference_id": make_bucket["reference_id"],
+                "action": "create_order",
+                "part_id": "MAKE-EXC",
+                "plant": "P100",
+                "qty": "5"
+            })),
+        )
+        .await;
+        assert_eq!(st_b2, StatusCode::OK, "{r_b2}");
+        assert_eq!(r_b2["data"]["status"], "executed");
+        assert_eq!(r_b2["data"]["order_kind"], "work_order");
+        assert_eq!(
+            r_b2["data"]["work_order"]["components"][0]["part_id"],
+            "BUY-EXC"
+        );
+        assert_eq!(
+            r_b2["data"]["work_order"]["components"][0]["qty_required"],
+            "10"
+        );
+    }
+
+    #[tokio::test]
+    async fn cm25_dispatch_isolates_per_order_override_without_mutating_routing_and_blocks_cross_plant() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &auth,
+            Some(&json!({
+                "slug": "cm25-guard-co",
+                "legal_name": "CM25 Guard Corp",
+                "company_code": "CG01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let db = state
+            .open_tenant_for_master("cm25-guard-co")
+            .expect("open db");
+        let d_start = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d_due = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        db.with_writer_tx(|tx| {
+            for (pid, name) in [("P100", "Milwaukee"), ("P200", "Stuttgart")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: CompanyCode::new("CG01"),
+                        name: name.into(),
+                        address: Default::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "STD".into(),
+                    },
+                )?;
+            }
+            for (wc_id, plant_id, code, alt) in [
+                ("WC-MKE-1", "P100", "MKE1", Some("WC-MKE-2".to_string())),
+                ("WC-MKE-2", "P100", "MKE2", None),
+                ("WC-STG-1", "P200", "STG1", None),
+            ] {
+                MasterStore::create(
+                    tx,
+                    &WorkCenterRecord {
+                        id: wc_id.into(),
+                        company: CompanyCode::new("CG01"),
+                        plant_id: PlantId::new(plant_id),
+                        code: code.into(),
+                        name: wc_id.into(),
+                        daily_capacity_minutes: 480,
+                        shifts_per_day: 1,
+                        machine_count: 1,
+                        labor_rate_per_hr: Decimal::from(70),
+                        setup_rate_per_hr: None,
+                        machine_overhead_rate_per_hr: Decimal::from(45),
+                        alternate_wc_id: alt,
+                        equipment_ids: vec![],
+                    },
+                )?;
+            }
+            let mut item_mrp = BTreeMap::new();
+            item_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    mrp_type: MasterMrpType::PD,
+                    lead_time_days: 5,
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("SHAFT-CM25"),
+                    company: CompanyCode::new("CG01"),
+                    sku: "SHAFT-CM25".into(),
+                    name: "Drive Shaft".into(),
+                    description: String::new(),
+                    kind: ItemKind::Manufactured,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(90),
+                    default_sell_price: Decimal::from(200),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: item_mrp,
+                    revision: Some(Revision::new("A")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("E".into()),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &RoutingRecord {
+                    id: "RTG-CM25-1".into(),
+                    company: CompanyCode::new("CG01"),
+                    plant_id: PlantId::new("P100"),
+                    item_id: PartId::new("SHAFT-CM25"),
+                    revision: Revision::new("A"),
+                    ops: vec![RoutingOpRecord {
+                        op_seq: 10,
+                        name: "CNC Turn".into(),
+                        work_center_id: "WC-MKE-1".into(),
+                        setup_minutes: Decimal::from(20),
+                        run_minutes_per_unit: Decimal::from(15),
+                        is_outside_process: false,
+                        subcontract_vendor_id: None,
+                        outside_min_lot_charge: None,
+                        outside_per_unit_charge: None,
+                        inspection_plan_id: None,
+                    }],
+                },
+            )?;
+            for wo_id in ["WO-CM25-1", "WO-CM25-2"] {
+                MasterStore::create(
+                    tx,
+                    &WorkOrderRecord {
+                        id: wo_id.into(),
+                        company: CompanyCode::new("CG01"),
+                        plant_id: PlantId::new("P100"),
+                        item_id: PartId::new("SHAFT-CM25"),
+                        revision: Revision::new("A"),
+                        qty_ordered: Decimal::from(5),
+                        qty_completed: Decimal::ZERO,
+                        qty_scrapped: Decimal::ZERO,
+                        qty_remake: Decimal::ZERO,
+                        sales_order_id: None,
+                        wbs_id: None,
+                        bom_id: None,
+                        routing_id: Some("RTG-CM25-1".into()),
+                        start_date: d_start,
+                        due_date: d_due,
+                        status: MasterWorkOrderStatus::Released,
+                        cad_commit: None,
+                        quoted_total: None,
+                        actual_material_cost: Decimal::ZERO,
+                        actual_labor_cost: Decimal::ZERO,
+                        actual_overhead_cost: Decimal::ZERO,
+                        actual_outside_cost: Decimal::ZERO,
+                        actual_scrap_cost: Decimal::ZERO,
+                        priority: "normal".into(),
+                        is_rush: false,
+                        components: vec![],
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed cm25 guard tenant");
+
+        // Cross-plant dispatch (P200 WC for P100 WO) returns 422 Validation Error.
+        let (st_xplant, r_xplant) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/cm25-guard-co/mrp/cm25/dispatch",
+            &auth,
+            Some(&json!({
+                "company": "CG01",
+                "work_order_id": "WO-CM25-1",
+                "work_center_id": "WC-STG-1",
+                "op_seq": 10,
+                "planning_date": "2026-06-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_xplant, StatusCode::UNPROCESSABLE_ENTITY, "{r_xplant}");
+
+        // Same-plant dispatch moves only WO-CM25-1 onto WC-MKE-2 without mutating RTG-CM25-1.
+        let (st_ok, r_ok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/cm25-guard-co/mrp/cm25/dispatch",
+            &auth,
+            Some(&json!({
+                "company": "CG01",
+                "work_order_id": "WO-CM25-1",
+                "work_center_id": "WC-MKE-2",
+                "op_seq": 10,
+                "planning_date": "2026-06-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{r_ok}");
+
+        let ops = r_ok["data"]["schedule"]["scheduled_operations"]
+            .as_array()
+            .expect("scheduled operations");
+        let wo1_op = ops
+            .iter()
+            .find(|o| o["order_id"] == "WO-CM25-1" && o["op_seq"] == 10)
+            .expect("WO-CM25-1 op 10");
+        let wo2_op = ops
+            .iter()
+            .find(|o| o["order_id"] == "WO-CM25-2" && o["op_seq"] == 10)
+            .expect("WO-CM25-2 op 10");
+        assert_eq!(wo1_op["work_center_id"], "WC-MKE-2");
+        assert_eq!(wo1_op["part_id"], "SHAFT-CM25");
+        assert_eq!(wo2_op["work_center_id"], "WC-MKE-1");
+        assert_eq!(wo2_op["part_id"], "SHAFT-CM25");
+
+        let stored_rtg = db
+            .with_reader(|conn| MasterStore::get::<RoutingRecord>(conn, "RTG-CM25-1"))
+            .unwrap()
+            .expect("routing record");
+        assert_eq!(stored_rtg.version, 1);
+        assert_eq!(stored_rtg.data.ops[0].work_center_id, "WC-MKE-1");
+    }
+
+    #[tokio::test]
+    async fn mrp_convert_planned_order_hydrates_work_order_components() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &auth,
+            Some(&json!({
+                "slug": "mrp-wo-comp-co",
+                "legal_name": "MRP WO Component Hydration Co",
+                "company_code": "MC01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let db = state
+            .open_tenant_for_master("mrp-wo-comp-co")
+            .expect("open db");
+        let d_start = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d_due = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: CompanyCode::new("MC01"),
+                    name: "Austin Plant".into(),
+                    address: Default::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            for (id, name, kind) in [
+                ("ASSY-HYD", "Hydraulic Assembly", ItemKind::Manufactured),
+                ("COMP-HYD", "Seal Kit", ItemKind::Purchased),
+            ] {
+                MasterStore::create(
+                    tx,
+                    &ItemRecord {
+                        id: PartId::new(id),
+                        company: CompanyCode::new("MC01"),
+                        sku: id.into(),
+                        name: name.into(),
+                        description: String::new(),
+                        kind,
+                        base_unit: Unit::Ea,
+                        uom_conversions: vec![],
+                        standard_unit_cost_6dp: Decimal::from(20),
+                        default_sell_price: Decimal::from(50),
+                        revenue_account: None,
+                        cogs_account: None,
+                        inventory_account: None,
+                        service_tax_category: None,
+                        cad_part_id: None,
+                        cad_file: None,
+                        cad_digest: None,
+                        min_remaining_shelf_life_days: None,
+                        total_shelf_life_days: None,
+                        valuation_method: None,
+                        plant_mrp: BTreeMap::new(),
+                        revision: Some(Revision::new("A")),
+                        material_status: None,
+                        purchasing_group: None,
+                        procurement_type: None,
+                    },
+                )?;
+            }
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-ASSY-HYD".into(),
+                    company: CompanyCode::new("MC01"),
+                    plant_id: PlantId::new("P100"),
+                    parent_item_id: PartId::new("ASSY-HYD"),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: None,
+                    valid_to: None,
+                    base_qty: Decimal::from(2),
+                    lines: vec![BomLineRecord {
+                        component_item_id: PartId::new("COMP-HYD"),
+                        qty_per: Decimal::from(6),
+                        unit: Unit::Ea,
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: Some(10),
+                        is_optional: false,
+                        effective_from: None,
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    }],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PlannedOrderRecord {
+                    id: "PLO-HYD-1".into(),
+                    company: CompanyCode::new("MC01"),
+                    plant_id: PlantId::new("P100"),
+                    part_id: PartId::new("ASSY-HYD"),
+                    segment: None,
+                    kind: MasterPlannedOrderKind::Make,
+                    qty: Decimal::from(5),
+                    start_date: d_start,
+                    due_date: d_due,
+                    firmed: true,
+                    root_pegging_ref: None,
+                    source_plant: None,
+                    status: PlannedOrderStatus::Firmed,
+                    converted_ref: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed mrp wo comp tenant");
+
+        let (st_conv, r_conv) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mrp-wo-comp-co/mrp/planned-orders/PLO-HYD-1/convert",
+            &auth,
+            Some(&json!({
+                "company": "MC01",
+                "planning_date": "2026-06-01",
+                "target": "wo"
+            })),
+        )
+        .await;
+        assert_eq!(st_conv, StatusCode::CREATED, "{r_conv}");
+        let wo_id = r_conv["data"]["converted_id"].as_str().unwrap().to_string();
+        let stored_wo = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, &wo_id))
+            .unwrap()
+            .expect("persisted WorkOrderRecord");
+        assert_eq!(stored_wo.data.components.len(), 1);
+        assert_eq!(stored_wo.data.components[0].part_id.as_str(), "COMP-HYD");
+        assert_eq!(stored_wo.data.components[0].qty_required, Decimal::from(15));
+        assert_eq!(stored_wo.data.components[0].qty_issued, Decimal::ZERO);
     }
 }

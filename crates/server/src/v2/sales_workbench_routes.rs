@@ -73,9 +73,10 @@ use sha2::{Digest, Sha256};
 
 use crate::ops_api::{
     ConfiguratorFamilyInfo, decimal_from_json, deserialize_decimal_flex,
-    deserialize_opt_decimal_flex, list_configurator_families, parse_configuration_selections,
-    resolve_family,
+    deserialize_opt_decimal_flex, list_scoped_configurator_families,
+    parse_configuration_selections, resolve_family,
 };
+use crate::v2::auth_routes::{TenantMemberView, load_tenant_members_view};
 use crate::v2::finance_routes::{
     enforce_tenant_read, enforce_tenant_write, enforce_tenant_write_any,
     open_synced_books_workspace, resolve_company_code,
@@ -573,6 +574,29 @@ fn document_matches_customer(
     false
 }
 
+fn is_credit_note_doc(doc: &DocumentRow) -> bool {
+    serde_json::from_str::<Value>(&doc.payload_json)
+        .ok()
+        .and_then(|v| {
+            v.get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        })
+        .is_some_and(|k| matches!(k.as_str(), "credit_note" | "creditnote" | "credit_memo"))
+}
+
+fn unapplied_credit_from_doc(doc: &DocumentRow) -> Decimal {
+    if let Ok(val) = serde_json::from_str::<Value>(&doc.payload_json)
+        && let Some(raw) = val.get("unapplied_credit").and_then(Value::as_str)
+        && let Ok(d) = Decimal::from_str(raw.trim())
+    {
+        return d.max(Decimal::ZERO);
+    }
+    Decimal::from_str(doc.balance_str.trim())
+        .unwrap_or(Decimal::ZERO)
+        .abs()
+}
+
 fn open_ar_from_documents(
     docs: &[DocumentRow],
     customer_id: &CustomerId,
@@ -588,8 +612,15 @@ fn open_ar_from_documents(
             !matches!(st.as_str(), "paid" | "voided" | "cancelled" | "credited")
         })
         .filter(|doc| document_matches_customer(doc, cust_id, cust_code, cust_name))
-        .filter_map(|doc| Decimal::from_str(doc.balance_str.trim()).ok())
-        .filter(|bal| *bal > Decimal::ZERO)
+        .map(|doc| {
+            if is_credit_note_doc(doc) {
+                -unapplied_credit_from_doc(doc)
+            } else {
+                Decimal::from_str(doc.balance_str.trim())
+                    .unwrap_or(Decimal::ZERO)
+                    .max(Decimal::ZERO)
+            }
+        })
         .sum()
 }
 
@@ -2645,15 +2676,23 @@ fn resolve_model_from_catalog(
 // 1. 3D Variant Configurator on v2 (CU50: Families, Configure, Domains, Custom Families)
 // ============================================================================
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ConfiguratorFamiliesQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub include_samples: bool,
+}
+
 /// `GET /api/v2/tenants/{tenant}/configurator/families`
 ///
-/// Lists all live configurable product families backed by `bomcad-configurator`
-/// (built-in families plus any active tenant-defined `DynamicProductFamily` records).
+/// Lists active tenant-defined `DynamicProductFamily` records plus any built-in sample
+/// families matching the tenant's industry/catalog (or all samples when `include_samples=true`).
 pub async fn get_configurator_families(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
     headers: HeaderMap,
-    Query(query): Query<CompanyQuery>,
+    Query(query): Query<ConfiguratorFamiliesQuery>,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
     let db = state
@@ -2662,12 +2701,9 @@ pub async fn get_configurator_families(
     let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
     enforce_tenant_read(&principal, &company)?;
 
-    let mut families = list_configurator_families();
     let custom_families = load_custom_families_for_company(&db, &company)?;
-    let mut existing_codes: BTreeSet<String> = families
-        .iter()
-        .map(|f| f.family_id.to_ascii_uppercase())
-        .collect();
+    let mut families: Vec<ConfiguratorFamilyInfo> = Vec::new();
+    let mut existing_codes: BTreeSet<String> = BTreeSet::new();
     for fam in custom_families {
         if !fam.active {
             continue;
@@ -2687,6 +2723,31 @@ pub async fn get_configurator_families(
                 super_bom_items: m.super_bom.len(),
                 super_routing_ops: m.super_routing.len(),
             });
+        }
+    }
+
+    let company_name = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                .map(|s| s.data.legal_name))
+        })
+        .ok()
+        .flatten();
+    let item_codes: Vec<String> = list_all_master::<ItemRecord>(&db, &company)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|item| [item.id.as_str().to_string(), item.sku])
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+
+    for builtin in list_scoped_configurator_families(
+        &tenant,
+        company_name.as_deref(),
+        &item_codes,
+        query.include_samples,
+    ) {
+        if existing_codes.insert(builtin.family_id.to_ascii_uppercase()) {
+            families.push(builtin);
         }
     }
 
@@ -3522,6 +3583,7 @@ pub struct SalesOrderDiagnosticsResult {
 struct DiagnosticsCompanySnapshot {
     company: CompanyCode,
     company_contact: Option<String>,
+    members: Vec<TenantMemberView>,
     ledger: StockLedger,
     ecos: Vec<EcoRecord>,
     customers_by_id: BTreeMap<String, CustomerRecord>,
@@ -3536,6 +3598,14 @@ struct DiagnosticsCompanySnapshot {
 
 impl DiagnosticsCompanySnapshot {
     fn load(db: &TenantDb, company: &CompanyCode) -> Result<Self, ApiV2Err> {
+        Self::load_with_members(db, company, Vec::new())
+    }
+
+    fn load_with_members(
+        db: &TenantDb,
+        company: &CompanyCode,
+        members: Vec<TenantMemberView>,
+    ) -> Result<Self, ApiV2Err> {
         let company_contact = db
             .with_reader(|conn| {
                 Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
@@ -3600,6 +3670,7 @@ impl DiagnosticsCompanySnapshot {
         Ok(Self {
             company: company.clone(),
             company_contact,
+            members,
             ledger,
             ecos,
             customers_by_id,
@@ -3633,7 +3704,91 @@ impl DiagnosticsCompanySnapshot {
             .or_else(|| self.items_by_sku.get(&trimmed.to_ascii_uppercase()))
     }
 
+    fn member_is_eligible(&self, m: &TenantMemberView) -> bool {
+        m.is_active
+            && !m.roles.is_empty()
+            && !m.roles.iter().all(|r| *r == Role::Agent)
+            && (m.allowed_companies.is_empty()
+                || m.allowed_companies.iter().any(|c| c == &self.company))
+            && !m.display_name.trim().is_empty()
+            && !m.display_name.trim().eq_ignore_ascii_case("local-owner")
+            && !m.user_id.trim().eq_ignore_ascii_case("local-owner")
+    }
+
+    fn resolve_member_by_ref(&self, raw: &str) -> Option<&TenantMemberView> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.members.iter().filter(|m| self.member_is_eligible(m)).find(|m| {
+            m.user_id.eq_ignore_ascii_case(trimmed)
+                || m.email.eq_ignore_ascii_case(trimmed)
+                || m.display_name.trim().eq_ignore_ascii_case(trimmed)
+        })
+    }
+
+    fn resolve_department_member(&self, department: &str) -> Option<&TenantMemberView> {
+        let primary_roles: &[Role] = match department {
+            "Finance" | "Pricing" => &[Role::Accountant],
+            "Engineering" => &[Role::Engineer],
+            "Operations" => &[
+                Role::Planner,
+                Role::WarehouseOperator,
+                Role::ShopFloorOperator,
+                Role::Buyer,
+            ],
+            "Sales" => &[Role::SalesRep],
+            "Master Data" => &[Role::Admin],
+            _ => &[Role::SalesRep],
+        };
+        for role in primary_roles {
+            if let Some(found) = self
+                .members
+                .iter()
+                .filter(|m| self.member_is_eligible(m))
+                .find(|m| {
+                    !m.is_local_owner
+                        && m.roles.contains(role)
+                        && (!m.roles.contains(&Role::Admin) || *role == Role::Admin)
+                })
+            {
+                return Some(found);
+            }
+        }
+        for role in primary_roles {
+            if let Some(found) = self
+                .members
+                .iter()
+                .filter(|m| self.member_is_eligible(m))
+                .find(|m| !m.is_local_owner && m.roles.contains(role))
+            {
+                return Some(found);
+            }
+        }
+        if let Some(admin) = self
+            .members
+            .iter()
+            .filter(|m| self.member_is_eligible(m))
+            .find(|m| !m.is_local_owner && m.roles.contains(&Role::Admin))
+        {
+            return Some(admin);
+        }
+        self.members
+            .iter()
+            .filter(|m| self.member_is_eligible(m))
+            .find(|m| {
+                primary_roles.iter().any(|r| m.roles.contains(r))
+                    || m.roles.contains(&Role::Admin)
+            })
+    }
+
     fn default_owner(&self, department: &str) -> (String, Option<String>) {
+        if let Some(member) = self.resolve_department_member(department) {
+            let contact = (!member.email.trim().is_empty())
+                .then(|| member.email.trim().to_string())
+                .or_else(|| self.company_contact.clone());
+            return (member.display_name.trim().to_string(), contact);
+        }
         let name = match department {
             "Master Data" => "Master Data Team",
             "Pricing" => "Pricing & Commercial Desk",
@@ -3838,7 +3993,20 @@ fn evaluate_order_with_snapshot(
                         owner_override: Option<String>,
                         target_route: Option<&str>,
                         target_id: Option<String>| {
-        let (default_owner, contact) = snap.default_owner(department);
+        let (default_owner, default_contact) = snap.default_owner(department);
+        let (owner_name, owner_contact) = match owner_override {
+            Some(raw) => {
+                if let Some(member) = snap.resolve_member_by_ref(&raw) {
+                    let email = (!member.email.trim().is_empty())
+                        .then(|| member.email.trim().to_string())
+                        .or(default_contact);
+                    (member.display_name.trim().to_string(), email)
+                } else {
+                    (raw, default_contact)
+                }
+            }
+            None => (default_owner, default_contact),
+        };
         blockers.push(SalesOrderBlocker {
             code: code.to_string(),
             severity: severity.to_string(),
@@ -3846,9 +4014,9 @@ fn evaluate_order_with_snapshot(
             title,
             detail,
             suggested_action,
-            owner_name: owner_override.unwrap_or(default_owner),
+            owner_name,
             owner_role: Some(default_owner_role(department)),
-            owner_contact: contact,
+            owner_contact,
             target_route: target_route.map(ToOwned::to_owned),
             target_id,
         });
@@ -4570,11 +4738,7 @@ fn evaluate_order_with_snapshot(
                     "ops.planning",
                 )
             };
-            let severity = if available > Decimal::ZERO {
-                "warning"
-            } else {
-                "error"
-            };
+            let severity = "error";
             let title = if available > Decimal::ZERO {
                 format!("Partial stock available for {}", line.item_id.as_str())
             } else {
@@ -4825,6 +4989,19 @@ pub fn evaluate_sales_order_diagnostics(
     Ok(evaluate_order_with_snapshot(&snap, order))
 }
 
+fn evaluate_sales_order_diagnostics_with_members(
+    state: &V2State,
+    tenant: &str,
+    db: &TenantDb,
+    company: &str,
+    order: &SalesOrderRecord,
+) -> Result<SalesOrderDiagnosticsResult, ApiV2Err> {
+    let co = CompanyCode::new(company);
+    let members = load_tenant_members_view(state, tenant).unwrap_or_default();
+    let snap = DiagnosticsCompanySnapshot::load_with_members(db, &co, members)?;
+    Ok(evaluate_order_with_snapshot(&snap, order))
+}
+
 /// `GET /api/v2/tenants/{tenant}/sales/orders/{id}/diagnostics`
 ///
 /// Aggregates live order header blocks, full payer credit & open-SO/AR exposure, tax-exemption,
@@ -4855,14 +5032,15 @@ pub async fn get_sales_order_diagnostics(
         )));
     }
 
-    let diag = evaluate_sales_order_diagnostics(&db, company.as_str(), &order)?;
+    let diag =
+        evaluate_sales_order_diagnostics_with_members(&state, &tenant, &db, company.as_str(), &order)?;
     ok_v2(diag)
 }
 
 /// `GET /api/v2/tenants/{tenant}/sales/orders/readiness-summary`
 ///
-/// Batch-evaluates `evaluate_sales_order_diagnostics` for EVERY open Sales Order in one fast pass
-/// so table badges and KPI cards are 100% accurate without clicking individual rows.
+/// Batch-evaluates `evaluate_sales_order_diagnostics` for every open Sales Order in one pass
+/// so table badges, department chips, and KPI cards stay consistent with order diagnostics.
 pub async fn get_sales_orders_readiness_summary(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -4876,7 +5054,8 @@ pub async fn get_sales_orders_readiness_summary(
     let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
     enforce_tenant_read(&principal, &company)?;
 
-    let snap = DiagnosticsCompanySnapshot::load(&db, &company)?;
+    let members = load_tenant_members_view(&state, &tenant).unwrap_or_default();
+    let snap = DiagnosticsCompanySnapshot::load_with_members(&db, &company, members)?;
     let mut open_orders = 0usize;
     let mut ready_to_ship = 0usize;
     let mut needs_attention = 0usize;
@@ -4907,6 +5086,17 @@ pub async fn get_sales_orders_readiness_summary(
             .iter()
             .find(|b| b.severity == "error")
             .or_else(|| diag.blockers.first());
+        let mut blocker_departments: Vec<String> = Vec::new();
+        for b in &diag.blockers {
+            if b.severity == "error" && !blocker_departments.contains(&b.department) {
+                blocker_departments.push(b.department.clone());
+            }
+        }
+        for b in &diag.blockers {
+            if b.severity != "error" && !blocker_departments.contains(&b.department) {
+                blocker_departments.push(b.department.clone());
+            }
+        }
 
         by_order.insert(
             order.id.clone(),
@@ -4918,6 +5108,7 @@ pub async fn get_sales_orders_readiness_summary(
                 "top_blocker_code": top_blocker.map(|b| b.code.as_str()),
                 "top_blocker_department": top_blocker.map(|b| b.department.as_str()),
                 "top_blocker_title": top_blocker.map(|b| b.title.as_str()),
+                "blocker_departments": blocker_departments,
             }),
         );
     }
@@ -5921,7 +6112,13 @@ pub async fn post_sales_order_split_line(
         }),
     );
 
-    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+    let diagnostics = evaluate_sales_order_diagnostics_with_members(
+        &state,
+        &tenant,
+        &db,
+        company.as_str(),
+        &updated,
+    )?;
 
     ok_v2(json!({
         "sales_order": &updated,
@@ -6135,7 +6332,13 @@ pub async fn post_sales_order_line_swap_sku(
         }),
     );
 
-    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+    let diagnostics = evaluate_sales_order_diagnostics_with_members(
+        &state,
+        &tenant,
+        &db,
+        company.as_str(),
+        &updated,
+    )?;
 
     ok_v2(json!({
         "sales_order": &updated,
@@ -6335,7 +6538,13 @@ pub async fn patch_sales_order_line_plant(
         }),
     );
 
-    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+    let diagnostics = evaluate_sales_order_diagnostics_with_members(
+        &state,
+        &tenant,
+        &db,
+        company.as_str(),
+        &updated,
+    )?;
 
     ok_v2(json!({
         "sales_order": &updated,
@@ -6739,7 +6948,13 @@ pub async fn post_sales_order_line_reconfigure(
         }),
     );
 
-    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+    let diagnostics = evaluate_sales_order_diagnostics_with_members(
+        &state,
+        &tenant,
+        &db,
+        company.as_str(),
+        &updated,
+    )?;
     let config_resp = outcome.to_response_json(
         &company,
         effective_qty,
@@ -7461,15 +7676,21 @@ pub async fn get_sales_customer_360(
         && let Ok(report) = list_customer_invoices(&ws, Utc::now().date_naive())
     {
         for inv in report.invoices {
-            if inv.open_amount <= Decimal::ZERO {
-                continue;
-            }
             let matches = inv.customer_id.eq_ignore_ascii_case(customer.id.as_str())
                 || (!customer.code.is_empty()
                     && inv.customer_id.eq_ignore_ascii_case(&customer.code))
                 || inv.customer_name.eq_ignore_ascii_case(&customer.name);
-            if matches && seen_invoice_ids.insert(inv.invoice_id.clone()) {
-                open_ar += inv.open_amount;
+            if !matches {
+                continue;
+            }
+            if !seen_invoice_ids.insert(inv.invoice_id.clone()) {
+                continue;
+            }
+            if inv.open_amount == Decimal::ZERO {
+                continue;
+            }
+            open_ar += inv.open_amount;
+            if inv.open_amount > Decimal::ZERO {
                 open_invoices.push(json!({
                     "invoice_id": inv.invoice_id,
                     "date": inv.date,
@@ -7481,6 +7702,20 @@ pub async fn get_sales_customer_360(
                     "status": inv.status,
                     "days_past_due": inv.days_past_due,
                     "customer_po": inv.customer_po,
+                }));
+            } else {
+                open_invoices.push(json!({
+                    "invoice_id": inv.invoice_id,
+                    "date": inv.date,
+                    "due_date": inv.due_date,
+                    "subtotal": inv.subtotal.round_dp(2).to_string(),
+                    "tax_amount": inv.tax_amount.round_dp(2).to_string(),
+                    "grand_total": inv.grand_total.round_dp(2).to_string(),
+                    "open_amount": inv.open_amount.round_dp(2).to_string(),
+                    "status": inv.status,
+                    "days_past_due": 0,
+                    "customer_po": inv.customer_po,
+                    "kind": "credit_note",
                 }));
             }
         }
@@ -7502,6 +7737,26 @@ pub async fn get_sales_customer_360(
                 (!customer.code.is_empty()).then_some(customer.code.as_str()),
                 Some(customer.name.as_str()),
             ) {
+                continue;
+            }
+            if is_credit_note_doc(&doc) {
+                let credit_amt = unapplied_credit_from_doc(&doc);
+                if credit_amt <= Decimal::ZERO {
+                    continue;
+                }
+                seen_invoice_ids.insert(doc.doc_id.clone());
+                open_ar -= credit_amt;
+                open_invoices.push(json!({
+                    "invoice_id": doc.doc_id,
+                    "date": doc.doc_date,
+                    "due_date": doc.due_date,
+                    "grand_total": (-credit_amt).round_dp(2).to_string(),
+                    "open_amount": (-credit_amt).round_dp(2).to_string(),
+                    "status": doc.status,
+                    "currency": doc.currency,
+                    "days_past_due": 0,
+                    "kind": "credit_note",
+                }));
                 continue;
             }
             let bal = Decimal::from_str(doc.balance_str.trim()).unwrap_or(Decimal::ZERO);
@@ -7534,7 +7789,11 @@ pub async fn get_sales_customer_360(
     let utilization_pct = customer
         .credit_limit
         .filter(|lim| *lim > Decimal::ZERO)
-        .map(|lim| ((total_exposure * Decimal::from(100)) / lim).round_dp(1).to_string());
+        .map(|lim| {
+            ((total_exposure.max(Decimal::ZERO) * Decimal::from(100)) / lim)
+                .round_dp(1)
+                .to_string()
+        });
     let available_credit = customer
         .credit_limit
         .map(|lim| (lim - total_exposure).round_dp(2).to_string());
@@ -7559,7 +7818,9 @@ pub async fn get_sales_customer_360(
                     | "so.note_resolved"
                     | "ar.invoice_posted"
                     | "ar.receipt_posted"
+                    | "ar.credit_note_applied"
                     | "books.invoice_recorded"
+                    | "crm.rma_credit_memo_issued"
                     | "proposal.created"
                     | "proposal.approved"
                     | "proposal.executed"
@@ -11346,5 +11607,333 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn readiness_summary_reports_all_blocker_departments_partial_shortage_error_and_member_contacts() {
+        use axum::http::Method;
+        use bomcad_auth::AuthMode;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3488).expect("open V2State"),
+        );
+        let admin = state
+            .auth
+            .register_user("dana@mhc.example", "Dana Admin", "AdminPass!2026")
+            .expect("register admin");
+        let diane = state
+            .auth
+            .register_user("diane@mhc.example", "Diane Accountant", "AcctPass!2026")
+            .expect("register accountant");
+        let alan = state
+            .auth
+            .register_user("alan@mhc.example", "Alan Engineer", "EngPass!2026")
+            .expect("register engineer");
+        let pat = state
+            .auth
+            .register_user("pat@mhc.example", "Pat Planner", "PlanPass!2026")
+            .expect("register planner");
+        let admin_sess = state
+            .auth
+            .authenticate_password("dana@mhc.example", "AdminPass!2026")
+            .expect("login admin");
+        let admin_cookie = format!("bomcad_session={}", admin_sess.raw_token);
+        let app = v2_router(state.clone());
+
+        let (st_t, t_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Cookie", &admin_cookie)],
+            Some(&json!({
+                "slug": "mhc-readiness",
+                "legal_name": "Midwest Hydraulic Components Inc.",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{t_res}");
+        let _ = &admin;
+
+        for (uid, role) in [
+            (&diane.user_id, Role::Accountant),
+            (&alan.user_id, Role::Engineer),
+            (&pat.user_id, Role::Planner),
+        ] {
+            state
+                .auth
+                .grant_membership(uid, "mhc-readiness", vec![role], vec![], vec![])
+                .expect("grant membership");
+        }
+
+        let db = state
+            .open_tenant_for_master("mhc-readiness")
+            .expect("open tenant db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Milwaukee Hydraulic Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-MULTI",
+            "company": "US01",
+            "code": "MULTI1",
+            "name": "Northstar Heavy Equipment",
+            "credit_hold": true,
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            },
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "MHC-VALVE-900",
+            "company": "US01",
+            "sku": "MHC-VALVE-900",
+            "name": "Proportional Control Valve",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "150.00",
+            "default_sell_price": "400.00"
+        }))
+        .expect("item");
+        let eco: EcoRecord = serde_json::from_value(json!({
+            "eco_id": "ECO-MULTI-1",
+            "company": "US01",
+            "part_id": "MHC-VALVE-900",
+            "from_rev": "A",
+            "to_rev": "B",
+            "title": "Tighten Spool Clearance",
+            "status": "in_review"
+        }))
+        .expect("eco");
+        let order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-MULTI-01",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-MULTI",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "MHC-VALVE-900",
+                "description": "Proportional Control Valve",
+                "qty_ordered": "10",
+                "unit": Unit::Ea,
+                "unit_price": "400.00"
+            }]
+        }))
+        .expect("sales order");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::upsert_eco(tx, &eco)?;
+            MasterStore::create(tx, &order)?;
+            Ok(())
+        })
+        .expect("seed order");
+
+        // Receive 4 of 10 units so line 1 triggers STOCK_PARTIAL_SHORTAGE.
+        let (st_gr, gr_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mhc-readiness/ledger/movements",
+            &[("Cookie", &admin_cookie)],
+            Some(&json!({
+                "movement_type": "101",
+                "plant": "US-01",
+                "part_id": "MHC-VALVE-900",
+                "qty": "4",
+                "unit": "ea",
+                "unit_cost": "150.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_gr, StatusCode::CREATED, "{gr_res}");
+
+        let (st_diag, diag_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/mhc-readiness/sales/orders/SO-MULTI-01/diagnostics",
+            &[("Cookie", &admin_cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(st_diag, StatusCode::OK, "{diag_res}");
+        let blockers = diag_res["data"]["blockers"].as_array().unwrap();
+        let partial = blockers
+            .iter()
+            .find(|b| b["code"] == "STOCK_PARTIAL_SHORTAGE")
+            .expect("STOCK_PARTIAL_SHORTAGE blocker present");
+        assert_eq!(partial["severity"], "error");
+        assert_eq!(partial["owner_name"], "Pat Planner");
+        assert_eq!(partial["owner_contact"], "pat@mhc.example");
+
+        let credit = blockers
+            .iter()
+            .find(|b| b["department"] == "Finance")
+            .expect("Finance blocker present");
+        assert_eq!(credit["owner_name"], "Diane Accountant");
+        assert_eq!(credit["owner_contact"], "diane@mhc.example");
+
+        let eng = blockers
+            .iter()
+            .find(|b| b["department"] == "Engineering")
+            .expect("Engineering blocker present");
+        assert_eq!(eng["owner_name"], "Alan Engineer");
+        assert_eq!(eng["owner_contact"], "alan@mhc.example");
+
+        let (st_sum, sum_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/mhc-readiness/sales/orders/readiness-summary",
+            &[("Cookie", &admin_cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(st_sum, StatusCode::OK, "{sum_res}");
+        let entry = &sum_res["data"]["by_order"]["SO-MULTI-01"];
+        assert_eq!(entry["can_ship"], false);
+        let depts: Vec<&str> = entry["blocker_departments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(depts.contains(&"Finance"), "expected Finance in {depts:?}");
+        assert!(
+            depts.contains(&"Operations"),
+            "expected Operations in {depts:?}"
+        );
+        assert!(
+            depts.contains(&"Engineering"),
+            "expected Engineering in {depts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configurator_families_scope_built_ins_to_tenant_industry_and_support_sample_opt_in() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3489).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        for (slug, legal_name, profile) in [
+            ("midwest-hydraulics", "Midwest Hydraulic Components Inc.", "enterprise_mfg"),
+            ("volttrack-demo", "VoltTrack Industrial Reels", "enterprise_mfg"),
+            ("homesodamachine", "HomeSodaMachine Co.", "hardware_d2c"),
+        ] {
+            let (st, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants",
+                &[("Authorization", &owner_auth)],
+                Some(&json!({
+                    "slug": slug,
+                    "legal_name": legal_name,
+                    "company_code": "US01",
+                    "business_profile": profile
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{body}");
+        }
+
+        // Midwest Hydraulics receives no unrelated VT-MCR or HSM-CFG sample families by default.
+        let (st_mhc, mhc_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/midwest-hydraulics/configurator/families",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_mhc, StatusCode::OK, "{mhc_res}");
+        let mhc_ids: Vec<&str> = mhc_res["data"]["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["family_id"].as_str())
+            .collect();
+        assert!(!mhc_ids.contains(&"VT-MCR"), "{mhc_ids:?}");
+        assert!(!mhc_ids.contains(&"HSM-CFG"), "{mhc_ids:?}");
+
+        // Explicit opt-in returns built-in samples on demand.
+        let (st_opt, opt_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/midwest-hydraulics/configurator/families?include_samples=true",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_opt, StatusCode::OK, "{opt_res}");
+        let opt_ids: Vec<&str> = opt_res["data"]["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["family_id"].as_str())
+            .collect();
+        assert!(opt_ids.contains(&"VT-MCR"), "{opt_ids:?}");
+        assert!(opt_ids.contains(&"HSM-CFG"), "{opt_ids:?}");
+
+        // VoltTrack tenant sees VT-MCR only; HomeSodaMachine sees HSM-CFG only.
+        let (st_vt, vt_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/volttrack-demo/configurator/families",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_vt, StatusCode::OK, "{vt_res}");
+        let vt_ids: Vec<&str> = vt_res["data"]["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["family_id"].as_str())
+            .collect();
+        assert!(vt_ids.contains(&"VT-MCR"), "{vt_ids:?}");
+        assert!(!vt_ids.contains(&"HSM-CFG"), "{vt_ids:?}");
+
+        let (st_hsm, hsm_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/homesodamachine/configurator/families",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_hsm, StatusCode::OK, "{hsm_res}");
+        let hsm_ids: Vec<&str> = hsm_res["data"]["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["family_id"].as_str())
+            .collect();
+        assert!(hsm_ids.contains(&"HSM-CFG"), "{hsm_ids:?}");
+        assert!(!hsm_ids.contains(&"VT-MCR"), "{hsm_ids:?}");
     }
 }

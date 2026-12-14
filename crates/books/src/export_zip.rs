@@ -45,7 +45,7 @@ use crate::ag_domain::{
     list_crop_share_leases, list_crop_share_splits, list_grain_tickets, list_patronage_dividends,
 };
 use crate::assets_loans::{
-    Form1099Type, Iris1099Row, LoanKind, build_1099_iris_export, compute_1099_summary,
+    Form1099Type, Iris1099Row, LoanKind, build_1099_iris_export, collect_1099_summary_and_journals,
     fixed_asset_schedule, form_1099_threshold, list_fixed_assets, list_loan_draws,
     list_loan_payments, list_loans,
 };
@@ -1859,6 +1859,26 @@ fn build_1099_summary_csv(
         catalog.get(code).is_none() && code.as_str() == small_biz_accounts::CONTRACTORS_EXPENSE
     };
     let form_type_for_account = |code: &AccountCode| -> &'static str {
+        let is_medical = catalog.get(code).is_some_and(|a| {
+            let name_lc = a.name.to_ascii_lowercase();
+            let hint_lc = a
+                .tax_line_hint
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name_lc.contains("software") || name_lc.contains("subscription") {
+                return false;
+            }
+            name_lc.contains("veterinary")
+                || name_lc.contains("breeding & medicine")
+                || name_lc.contains("medical")
+                || name_lc.contains("health care")
+                || hint_lc.contains("line 31")
+                || hint_lc.contains("medical")
+        }) || (is_ag_farm && code.as_str() == "6310");
+        if is_medical {
+            return "1099-MISC Box 6";
+        }
         let is_rent = code.as_str() == "6245"
             || catalog.get(code).is_some_and(|a| {
                 a.tax_line_hint
@@ -1876,20 +1896,31 @@ fn build_1099_summary_csv(
     let threshold = form_1099_threshold(to.year());
     let mut aggs: BTreeMap<String, Vendor1099Agg> = BTreeMap::new();
     let mut tracked_vendor_ids: BTreeSet<String> = BTreeSet::new();
+    let mut tracked_vendor_names: BTreeSet<String> = BTreeSet::new();
+    let mut tracked_vendor_slugs: BTreeSet<String> = BTreeSet::new();
+    let mut counted_je_ids: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Pull canonical IRS 1099-NEC / 1099-MISC Box 1 summary from `assets_loans::compute_1099_summary`.
-    if let Ok(summary_1099) = compute_1099_summary(ws, to.year()) {
+    // 1. Pull canonical IRS 1099-NEC / 1099-MISC Box 1 & Box 6 summary from `assets_loans`.
+    if let Ok((summary_1099, summary_jes)) = collect_1099_summary_and_journals(ws, to.year()) {
+        counted_je_ids.extend(summary_jes);
         let all_lines = summary_1099
             .nec_vendors
             .into_iter()
             .chain(summary_1099.misc_rent_vendors)
+            .chain(summary_1099.misc_medical_vendors)
             .chain(summary_1099.below_threshold_vendors)
             .chain(summary_1099.excluded_corporate_vendors);
         for line in all_lines {
-            tracked_vendor_ids.insert(line.vendor_id.clone());
+            tracked_vendor_ids.insert(line.vendor_id.trim().to_ascii_uppercase());
+            let name_lc = line.legal_name.trim().to_ascii_lowercase();
+            if !name_lc.is_empty() {
+                tracked_vendor_slugs.insert(sanitize_slug(&name_lc));
+                tracked_vendor_names.insert(name_lc);
+            }
             let ftype = match line.form_1099_type {
                 Form1099Type::Nec => "1099-NEC".to_string(),
                 Form1099Type::MiscRent => "1099-MISC (Box 1 Rent)".to_string(),
+                Form1099Type::MiscMedical => "1099-MISC Box 6".to_string(),
             };
             let mut notes = Vec::new();
             if let Some(ref reason) = line.exclusion_reason {
@@ -1901,7 +1932,7 @@ fn build_1099_summary_csv(
                     fmt_money_2(line.excluded_card_or_pse_amount)
                 ));
             }
-            if !line.w9_on_file {
+            if line.missing_w9 || !line.w9_on_file {
                 notes.push("W-9 missing".to_string());
             }
             aggs.insert(
@@ -1920,7 +1951,7 @@ fn build_1099_summary_csv(
         }
     }
 
-    // 2. Also include non-credit-card AP bill payments for contractor bills (`6360`) not yet tracked in 1099 profiles.
+    // 2. Also include non-credit-card AP bill payments for contractor bills not yet tracked in 1099 profiles.
     let bills = list_vendor_bills(ws, NaiveDate::MAX)?;
     let mut bill_by_id: BTreeMap<String, &crate::purchasing::BooksBill> = BTreeMap::new();
     for b in &bills.bills {
@@ -1945,7 +1976,7 @@ fn build_1099_summary_csv(
             let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            if reversed_je_ids.contains(je_id) {
+            if reversed_je_ids.contains(je_id) || counted_je_ids.contains(je_id) {
                 continue;
             }
             let Some(je) = je_by_id.get(je_id) else {
@@ -1954,7 +1985,7 @@ fn build_1099_summary_csv(
             if je.posting_date < from || je.posting_date > to {
                 continue;
             }
-            // Exclude credit-card payments (IRS Form 1099-K handles card settlements!).
+            // Exclude credit-card payments (IRS Form 1099-K handles card settlements).
             let paid_by_card = je.lines.iter().any(|l| {
                 catalog
                     .get(&l.account)
@@ -1973,12 +2004,14 @@ fn build_1099_summary_csv(
             let Some(bill) = bill_ref.and_then(|r| bill_by_id.get(r)) else {
                 continue;
             };
-            if tracked_vendor_ids.contains(&bill.vendor_id) {
+            if tracked_vendor_ids.contains(&bill.vendor_id.trim().to_ascii_uppercase())
+                || tracked_vendor_names.contains(&bill.vendor_name.trim().to_ascii_lowercase())
+            {
                 continue;
             }
 
-            // Determine 1099-eligible accounts purely from live CoA `AccountRole::Contractors1099`
-            // (which on `ag_farm` includes 6130 Custom Hire, 6245 Cash Rent, AND 6310 Veterinary!).
+            // Determine 1099-eligible accounts from live CoA `AccountRole::Contractors1099`
+            // (on `ag_farm`: 6130 Custom Hire, 6245 Cash Rent, and 6310 Veterinary).
             let matched_1099_acct = if !bill.lines.is_empty() {
                 bill.lines
                     .iter()
@@ -2007,6 +2040,7 @@ fn build_1099_summary_csv(
                 continue;
             }
 
+            counted_je_ids.insert(je_id.to_string());
             let ftype = form_type_for_account(&matched_acct).to_string();
             let entry = aggs
                 .entry(bill.vendor_id.clone())
@@ -2018,21 +2052,22 @@ fn build_1099_summary_csv(
                     total_paid: Decimal::ZERO,
                     payment_count: 0,
                     filing_required_override: None,
-                    notes: Vec::new(),
+                    notes: vec!["W-9 missing".into()],
                 });
             entry.total_paid += paid_amt;
             entry.payment_count += 1;
         }
     }
 
-    // 3. Also detect direct check/bank/LOC postings to any live `AccountRole::Contractors1099` account
-    // (including 6130 Custom Hire, 6245 Cash Rent, 6310 Vet on ag_farm, and 6360 Contractors on SMB).
+    // 3. Detect remaining direct check/bank/LOC postings to any live `AccountRole::Contractors1099`
+    // account whose journal entry and vendor are not already represented in `aggs`.
     for e in entries {
         if e.posting_date < from
             || e.posting_date > to
             || e.id.starts_with("AP-PAY-")
             || e.reverses_entry_id.is_some()
             || reversed_je_ids.contains(e.id.as_str())
+            || counted_je_ids.contains(&e.id)
         {
             continue;
         }
@@ -2046,6 +2081,21 @@ fn build_1099_summary_csv(
         }
         for l in &e.lines {
             if is_1099_account(&l.account) && l.functional_debit > Decimal::ZERO {
+                let dim_vid = l
+                    .dimensions
+                    .as_ref()
+                    .and_then(|d| {
+                        d.custom
+                            .get("vendor_id")
+                            .or_else(|| d.custom.get("payee_vendor_id"))
+                            .map(String::as_str)
+                    })
+                    .unwrap_or("");
+                if !dim_vid.trim().is_empty()
+                    && tracked_vendor_ids.contains(&dim_vid.trim().to_ascii_uppercase())
+                {
+                    continue;
+                }
                 let payee = l
                     .dimensions
                     .as_ref()
@@ -2070,7 +2120,14 @@ fn build_1099_summary_csv(
                             e.reference.clone()
                         }
                     });
-                let key = format!("DIRECT-{}", sanitize_slug(&payee));
+                let payee_lc = payee.trim().to_ascii_lowercase();
+                let payee_slug = sanitize_slug(&payee);
+                if tracked_vendor_names.contains(&payee_lc)
+                    || tracked_vendor_slugs.contains(&payee_slug)
+                {
+                    continue;
+                }
+                let key = format!("DIRECT-{payee_slug}");
                 let ftype = form_type_for_account(&l.account).to_string();
                 let entry = aggs.entry(key.clone()).or_insert_with(|| Vendor1099Agg {
                     vendor_id: key,
@@ -2080,7 +2137,10 @@ fn build_1099_summary_csv(
                     total_paid: Decimal::ZERO,
                     payment_count: 0,
                     filing_required_override: None,
-                    notes: vec!["Direct contractor / 1099 disbursement (non-card)".into()],
+                    notes: vec![
+                        "W-9 missing".into(),
+                        "Direct contractor / 1099 disbursement (non-card)".into(),
+                    ],
                 });
                 entry.total_paid += l.functional_debit;
                 entry.payment_count += 1;
@@ -2801,7 +2861,7 @@ fn build_grain_tickets_and_contracts_csv(
         "gross_proceeds",
         "total_deductions",
         "net_settlement_amount",
-        "is_deferred_sec451d",
+        "is_deferred_sec453",
         "deferred_payment_date",
         "enterprise_tag",
         "field_tract",
@@ -2840,7 +2900,7 @@ fn build_grain_tickets_and_contracts_csv(
             t.enterprise_tag.as_deref().unwrap_or(""),
             t.field_tract.as_deref().unwrap_or(""),
             if t.is_deferred_payment {
-                "deferred_sec451d"
+                "deferred_sec453"
             } else {
                 "settled"
             },
@@ -3520,6 +3580,8 @@ pub struct Form1099IrisBrandingExport {
     pub total_1099_nec: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_1099_misc_rent: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub total_1099_misc_medical: Decimal,
     pub missing_w9_vendor_ids: Vec<String>,
     pub rows: Vec<Iris1099Row>,
     pub csv_content: String,
@@ -3622,13 +3684,18 @@ pub fn build_1099_iris_export_with_branding(
             esc(&row.box_1_amount),
             row.w9_on_file
         ));
-        let is_misc = row.form_type.to_ascii_uppercase().contains("MISC");
+        let form_upper = row.form_type.to_ascii_uppercase();
+        let is_misc = form_upper.contains("MISC");
+        let is_misc_medical =
+            is_misc && (form_upper.contains("BOX 6") || form_upper.contains("MED"));
         let tag = if is_misc {
             "Form1099MISCDetail"
         } else {
             "Form1099NECDetail"
         };
-        let amt_tag = if is_misc {
+        let amt_tag = if is_misc_medical {
+            "MedicalHealthCarePymtAmt"
+        } else if is_misc {
             "RentsAmt"
         } else {
             "NonemployeeCompAmt"
@@ -3673,6 +3740,7 @@ pub fn build_1099_iris_export_with_branding(
         misc_count: base.misc_count,
         total_1099_nec: base.total_1099_nec,
         total_1099_misc_rent: base.total_1099_misc_rent,
+        total_1099_misc_medical: base.total_1099_misc_medical,
         missing_w9_vendor_ids: base.missing_w9_vendor_ids,
         rows: base.rows,
         csv_content,
@@ -5163,5 +5231,166 @@ mod tests {
         let mut arc_2026 = ZipArchive::new(Cursor::new(zip_2026.zip_bytes.as_slice())).unwrap();
         let f1099_2026 = String::from_utf8(read_zip_entry(&mut arc_2026, "07_1099_summary.csv")).unwrap();
         assert!(f1099_2026.contains("1200.00,2000.00,false"), "{f1099_2026}");
+        assert!(f1099_2026.contains("1099-MISC Box 6"), "{f1099_2026}");
+    }
+
+    #[test]
+    fn cpa_1099_summary_csv_deduplicates_tracked_vendors_paid_by_check_and_receipt() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_master::{BusinessProfile, MasterStore};
+        use bomcad_platform_db::TenantDb;
+        use crate::assets_loans::{
+            Form1099Type, UpsertVendorTaxProfileRequest, VendorEntityType,
+            upsert_vendor_tax_profile,
+        };
+        use crate::checks::{CheckSplitLine, WriteCheckRequest, write_check};
+        use crate::receipts::{
+            ApproveReceiptRequest, IngestReceiptRequest, ReceiptSplitLine, approve_receipt,
+            ingest_receipt,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("DEDUP1099");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+
+        crate::accounts::record_opening_balances(
+            &ws,
+            crate::accounts::OpeningBalanceRequest {
+                entry_id: "OPEN-DEDUP".into(),
+                date: nd(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    crate::accounts::OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("80000.00"),
+                        side: Some("debit".into()),
+                    },
+                    crate::accounts::OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("80000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-NOVAK".into(),
+                legal_name: "Merle Novak".into(),
+                tin_or_ein: "123-45-6789".into(),
+                entity_type: VendorEntityType::Individual,
+                track_1099: true,
+                form_1099_type: Form1099Type::MiscRent,
+                is_attorney_or_medical: false,
+                address: Some("RR 2, Wahoo, NE 68066".into()),
+                w9_on_file: true,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-VET-1".into(),
+                legal_name: "Platte Veterinary Clinic".into(),
+                tin_or_ein: "47-9876543".into(),
+                entity_type: VendorEntityType::CCorp,
+                track_1099: true,
+                form_1099_type: Form1099Type::MiscMedical,
+                is_attorney_or_medical: true,
+                address: None,
+                w9_on_file: true,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        write_check(
+            &ws,
+            WriteCheckRequest {
+                check_id: Some("CHK-NOVAK-1".into()),
+                check_number: Some("2001".into()),
+                bank_account_code: "1100".into(),
+                date: nd(2026, 3, 15),
+                payee_vendor_id: Some("V-NOVAK".into()),
+                payee_name: "Merle Novak".into(),
+                memo: "Spring farmland rent".into(),
+                lines: vec![CheckSplitLine {
+                    account_code: "6245".into(),
+                    amount: dec("12000.00"),
+                    memo: "Farmland cash rent".into(),
+                    dimensions: None,
+                }],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        let vet_rcpt = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "vet-visit.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Platte Veterinary Clinic\nDate: 2026-06-10\nHerd health\nTOTAL DUE: $2,350.00"
+                        .into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: vet_rcpt.receipt_id,
+                date: nd(2026, 6, 10),
+                vendor: "Platte Veterinary Clinic".into(),
+                paid_from_account: "1100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6310".into(),
+                    amount: dec("2350.00"),
+                    job_or_wbs: None,
+                    memo: "Herd vaccinations".into(),
+                }],
+                sign_off: owner,
+            },
+        )
+        .unwrap();
+
+        let zip =
+            build_accountant_zip_bytes(&ws, nd(2026, 1, 1), nd(2026, 12, 31), "ag_farm").unwrap();
+        let mut arc = ZipArchive::new(Cursor::new(zip.zip_bytes.as_slice())).unwrap();
+        let csv = String::from_utf8(read_zip_entry(&mut arc, "07_1099_summary.csv")).unwrap();
+
+        assert_eq!(csv.matches("Merle Novak").count(), 1, "{csv}");
+        assert_eq!(csv.matches("Platte Veterinary Clinic").count(), 1, "{csv}");
+        assert!(!csv.contains("DIRECT-merle-novak"), "{csv}");
+        assert!(!csv.contains("DIRECT-platte-veterinary-clinic"), "{csv}");
+        assert!(csv.contains("1099-MISC Box 6,2350.00,2000.00,true"), "{csv}");
+        assert!(csv.contains("1099-MISC (Box 1 Rent),12000.00,2000.00,true"), "{csv}");
     }
 }

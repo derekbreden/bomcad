@@ -1165,10 +1165,10 @@ pub fn build_schedule_f_report_from_is(
     }
 
     // Under IRS Pub. 225, qualified cooperative distributions (3a), agricultural program
-    // payments (4a), and crop insurance proceeds (6a) default to taxable on 3b/4b/6b when
-    // no explicit taxable sub-account is posted and the account is not marked non-taxable
-    // or deferred.
-    for &(gross_key, taxable_key) in &[("3a", "3b"), ("4a", "4b"), ("6a", "6b")] {
+    // payments (4a), CCC loans forfeited (5b), and crop insurance proceeds (6a) default to
+    // taxable on 3b/4b/5c/6b when no explicit taxable sub-account is posted and the account
+    // is not marked non-taxable, deferred, or already reported under IRC § 77.
+    for &(gross_key, taxable_key) in &[("3a", "3b"), ("4a", "4b"), ("5b", "5c"), ("6a", "6b")] {
         let has_explicit_taxable = buckets
             .get(taxable_key)
             .is_some_and(|list| !list.is_empty());
@@ -1182,6 +1182,11 @@ pub fn build_schedule_f_report_from_is(
                     || lc.contains("deferred")
                     || lc.contains("exempt")
                     || lc.contains("personal")
+                    || lc.contains("already reported")
+                    || lc.contains("sec. 77")
+                    || lc.contains("section 77")
+                    || lc.contains("§ 77")
+                    || lc.contains("§77")
             };
             let default_taxable: Vec<ScheduleFAccountDetail> = gross_accounts
                 .into_iter()
@@ -2116,14 +2121,98 @@ pub(crate) fn collect_cash_basis_pnl_lines(
             continue;
         }
 
-        // 5. All other journals: evaluate EACH JournalLine individually!
+        // 5. All other journals: evaluate each journal line individually.
         let touches_settlement = entry.lines.iter().any(|l| is_settlement_acct(&l.account));
+        let touches_accrual_subledger = entry.lines.iter().any(|l| {
+            matches!(
+                l.account.as_str(),
+                accounts::ACCOUNTS_RECEIVABLE
+                    | accounts::ACCOUNTS_PAYABLE
+                    | accounts::DEFERRED_REVENUE
+            ) || catalog.get(&l.account).is_some_and(|a| {
+                matches!(
+                    a.role,
+                    AccountRole::Receivable | AccountRole::Payable | AccountRole::DeferredRevenue
+                )
+            })
+        });
+        let touches_opening_equity = entry.lines.iter().any(|l| {
+            matches!(
+                l.account.as_str(),
+                accounts::COMMON_STOCK | accounts::RETAINED_EARNINGS
+            )
+        });
+        let is_pnl_reclass_entry = !entry.lines.is_empty()
+            && entry.lines.iter().all(|l| {
+                matches!(
+                    engine.coa().classify(&l.account),
+                    AccountType::Revenue | AccountType::Expense
+                )
+            });
+        let ref_upper = entry.reference.trim().to_ascii_uppercase();
+        let is_cpa_adjusting_entry = !touches_accrual_subledger
+            && !touches_opening_equity
+            && (entry.id.starts_with("CPA-ADJ-")
+                || entry.id.starts_with("AJE-")
+                || ref_upper.starts_with("CPA-ADJ")
+                || ref_upper.starts_with("AJE")
+                || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
+                    orig.starts_with("CPA-ADJ-") || orig.starts_with("AJE-")
+                }));
+        let is_qualified_patronage_entry = !touches_accrual_subledger
+            && entry.lines.iter().any(|l| {
+                l.account.as_str() == small_biz_accounts::COOP_PATRONAGE_DIVIDENDS
+                    || catalog
+                        .get(&l.account)
+                        .is_some_and(|a| a.role == AccountRole::PatronageIncome)
+            })
+            && (entry
+                .lines
+                .iter()
+                .any(|l| l.account.as_str() == small_biz_accounts::COOP_RETAINED_EQUITY)
+                || entry.id.starts_with("PATR-")
+                || entry.reference.starts_with("PATR:")
+                || entry
+                    .reverses_entry_id
+                    .as_deref()
+                    .is_some_and(|orig| orig.starts_with("PATR-")));
+        let touches_liability = entry
+            .lines
+            .iter()
+            .any(|l| engine.coa().classify(&l.account) == AccountType::Liability);
+        let is_ccc_forfeiture_entry = !touches_accrual_subledger
+            && touches_liability
+            && entry.lines.iter().any(|l| {
+                if matches!(
+                    l.account.as_str(),
+                    small_biz_accounts::CCC_COMMODITY_LOANS | "4151" | "4152"
+                ) {
+                    return true;
+                }
+                let hint_matches = |s: &str| {
+                    let lc = s.to_ascii_lowercase();
+                    lc.contains("ccc")
+                        && (lc.contains("forfeit") || lc.contains("5b") || lc.contains("5c"))
+                };
+                catalog
+                    .get(&l.account)
+                    .and_then(|a| a.tax_line_hint.as_deref())
+                    .is_some_and(hint_matches)
+                    || l.dimensions
+                        .as_ref()
+                        .and_then(|d| d.tax_line_hint.as_deref())
+                        .is_some_and(hint_matches)
+            });
         for l in &entry.lines {
             let acct_type = engine.coa().classify(&l.account);
             if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
                 continue;
             }
             let include = touches_settlement
+                || is_pnl_reclass_entry
+                || is_cpa_adjusting_entry
+                || is_qualified_patronage_entry
+                || is_ccc_forfeiture_entry
                 || is_non_cash_tax_deduction(&l.account)
                 || is_inventory_cogs_line(&l.account);
             if !include {
@@ -3906,7 +3995,7 @@ fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> ErpResult<()> {
 mod tests {
     use super::*;
     use crate::accounts::{
-        CreateAccountV2Request, DeactivateAccountRequest, OpeningBalanceLine,
+        CreateAccountRequest, CreateAccountV2Request, DeactivateAccountRequest, OpeningBalanceLine,
         OpeningBalanceRequest, TransferRequest, create_account, list_accounts,
         record_opening_balances, record_transfer, set_account_active,
     };
@@ -5719,5 +5808,235 @@ mod tests {
         assert_eq!(line_amt("3a"), dec("2400.00"));
         assert_eq!(line_amt("3b"), dec("2400.00"));
         assert_eq!(sf.gross_farm_income_line_9, dec("2400.00"));
+    }
+
+    #[test]
+    fn cash_basis_schedule_f_includes_reclass_retained_patronage_and_ccc_forfeiture() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+        use crate::ag_domain::{
+            CccLoanTaxElection, CccSettlementKind, RecordCccLoanRequest,
+            RecordPatronageDividendRequest, SettleCccLoanRequest, record_ccc_loan,
+            record_patronage_dividend, settle_ccc_loan,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("SFCASH");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        create_account(
+            &ws,
+            CreateAccountRequest {
+                code: "2420".into(),
+                name: "CCC Commodity Loan Payable".into(),
+                account_type: AccountType::Liability,
+                role: AccountRole::LoanPayable,
+                tax_line_hint: Some("USDA CCC Loan Liability".into()),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner().require_confirmed(&company, "test.sfcash").unwrap();
+        let ccy = ws.currency();
+        let dt = d(2026, 11, 15);
+
+        // 1. Pure P&L reclassification (Dr 6310 Vet / Cr 6280 Supplies) and CPA adjusting entry.
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-RECLASS-1".into(),
+                    company: company.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: "RECLASS-VET".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6310", dec("400.00"), ccy, "Reclass to veterinary"),
+                        JournalLine::credit("6280", dec("400.00"), ccy, "Reclass out of supplies"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "CPA-ADJ-SEED-1".into(),
+                    company: company.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: "CPA-ADJ:SEED-1".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6260", dec("300.00"), ccy, "Apply prepaid seed"),
+                        JournalLine::credit("1370", dec("300.00"), ccy, "Prepaid supplies used"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // 2. 100% qualified retained-equity 1099-PATR patronage dividend (Dr 1820 / Cr 4130).
+        record_patronage_dividend(
+            &ws,
+            RecordPatronageDividendRequest {
+                dividend_id: "PATR-RETAINED-ONLY".into(),
+                date: dt,
+                tax_year: 2026,
+                coop_name: "Heartland Farmers Co-op".into(),
+                coop_tin: Some("47-1234567".into()),
+                cash_amount: Decimal::ZERO,
+                qualified_retained_equity: dec("1800.00"),
+                nonqualified_retained_equity: Decimal::ZERO,
+                section_199a_g_dpad: Decimal::ZERO,
+                deposit_account: "1100".into(),
+                enterprise_tag: Some("CORN-2026".into()),
+                notes: "Qualified written notice of allocation".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 3. CCC loan origination (LoanLiability -> 2420) followed by commodity forfeiture (Dr 2420 / Cr 4151).
+        record_ccc_loan(
+            &ws,
+            RecordCccLoanRequest {
+                loan_id: "CCC-FORF-01".into(),
+                date: d(2026, 10, 1),
+                maturity_date: d(2027, 7, 1),
+                commodity: "corn".into(),
+                crop_year: 2026,
+                pledged_bushels: dec("4000"),
+                loan_rate_per_bushel: dec("2.25"),
+                principal_amount: None,
+                apr_percent: dec("5.00"),
+                tax_election: CccLoanTaxElection::LoanLiability,
+                deposit_account: "1100".into(),
+                liability_account: Some("2420".into()),
+                enterprise_tag: Some("CORN-2026".into()),
+                notes: "USDA CCC loan".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        settle_ccc_loan(
+            &ws,
+            SettleCccLoanRequest {
+                settlement_id: "CCC-FORF-SET-01".into(),
+                loan_id: "CCC-FORF-01".into(),
+                date: dt,
+                settlement_kind: CccSettlementKind::CommodityForfeiture,
+                principal_retired: dec("9000.00"),
+                cash_paid_or_received: Decimal::ZERO,
+                interest_paid: Decimal::ZERO,
+                bank_account: "1100".into(),
+                notes: "Commodity forfeited to CCC".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 4. Unpaid AR invoice and unpaid AP bill remain excluded on cash basis.
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-UNPAID-AR".into(),
+                    company: company.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: "INV-UNPAID".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1200", dec("5000.00"), ccy, "Unpaid grain receivable"),
+                        JournalLine::credit("4120", dec("5000.00"), ccy, "Accrual grain sale"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-UNPAID-AP".into(),
+                    company: company.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: "BILL-UNPAID".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6170", dec("2000.00"), ccy, "Unpaid fertilizer bill"),
+                        JournalLine::credit("2100", dec("2000.00"), ccy, "Accounts payable"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        let sf_cash =
+            build_schedule_f_report(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        let line_amt = |sf: &ScheduleFReport, code: &str| {
+            sf.part_i_income
+                .iter()
+                .chain(sf.part_ii_expenses.iter())
+                .find(|l| l.line == code)
+                .map(|l| l.amount)
+                .unwrap_or(Decimal::ZERO)
+        };
+
+        assert_eq!(line_amt(&sf_cash, "3a"), dec("1800.00"));
+        assert_eq!(line_amt(&sf_cash, "3b"), dec("1800.00"));
+        assert_eq!(line_amt(&sf_cash, "5b"), dec("9000.00"));
+        assert_eq!(line_amt(&sf_cash, "5c"), dec("9000.00"));
+        assert_eq!(line_amt(&sf_cash, "2"), Decimal::ZERO);
+        assert_eq!(sf_cash.gross_farm_income_line_9, dec("10800.00"));
+        assert_eq!(line_amt(&sf_cash, "31"), dec("400.00"));
+        assert_eq!(line_amt(&sf_cash, "28"), dec("-400.00"));
+        assert_eq!(line_amt(&sf_cash, "26"), dec("300.00"));
+        assert_eq!(line_amt(&sf_cash, "17"), Decimal::ZERO);
+
+        let sf_accrual = build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            AccountingBasis::Accrual,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_accrual, "5b"), dec("9000.00"));
+        assert_eq!(line_amt(&sf_accrual, "5c"), dec("9000.00"));
+        assert_eq!(sf_accrual.gross_farm_income_line_9, dec("15800.00"));
     }
 }

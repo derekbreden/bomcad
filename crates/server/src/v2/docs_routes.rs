@@ -35,12 +35,13 @@ use bomcad_docs_pdf::{
     QaSignOff, QuotePdfDoc, ReconLineItem, SalesOrderAckDoc, SalesOrderAckLine, TableColumn,
     TableRow, TravelerContext, VoucherCheckDoc, VoucherCheckRenderOptions, merge_pdf_bytes,
     render_as9102_fai_pdf, render_bank_recon_pdf, render_capa_8d_pdf, render_coc_pdf,
-    render_commercial_invoice_pdf, render_eco_release_packet_pdf, render_ncr_report_pdf,
-    render_packing_slip_pdf, render_purchase_order_pdf_with_meta, render_quote_pdf,
-    render_sales_order_ack_pdf, render_shop_floor_traveler_pdf, render_voucher_check_batch_pdf,
-    render_voucher_check_pdf_with_options, validate_coc_doc,
+    render_commercial_invoice_pdf, render_packing_slip_pdf, render_purchase_order_pdf_with_meta,
+    render_quote_pdf, render_sales_order_ack_pdf, render_shop_floor_traveler_pdf,
+    render_voucher_check_batch_pdf, render_voucher_check_pdf_with_options, validate_coc_doc,
 };
+use bomcad_docs_pdf::eco_packet::{EcoPacketSigners, render_eco_release_packet_pdf_with_signers};
 use bomcad_docs_pdf::po_doc::normalize_incoterms_2020;
+use bomcad_docs_pdf::quality_reports::{NcrQuarantineInfo, render_ncr_report_pdf_with_quarantine};
 use bomcad_erp_core::{
     AccountType, CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, LotId, PartId,
     PlantId, Qty, Revision, SerialNo, Unit, VendorId, WbsId,
@@ -57,7 +58,7 @@ use bomcad_ops::{
     OpsEngine, OutsideProcessRecord, Routing, RoutingId, RoutingOperation, WorkCenterId, WorkOrder,
     WorkOrderId, WorkOrderStatus,
 };
-use bomcad_platform_db::{DrawingBalloonRow, TenantDb, TenantFileRow};
+use bomcad_platform_db::{DrawingBalloonRow, EcoWorkflowRow, TenantDb, TenantFileRow};
 use bomcad_procure::{PoLine, PoStatus, PurchaseOrder, SourcingCatalog};
 use bomcad_quality::{
     CapaId, Characteristic, InspectionPlanId, InspectionRecord, NcrId, QualityEngine,
@@ -70,6 +71,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::ops_api::{deserialize_decimal_flex, deserialize_opt_decimal_flex};
+use crate::v2::cad_routes::{
+    EcoWorkflowChecklistTemplate, EcoWorkflowSnapshot, EcoWorkflowStage,
+    ensure_default_eco_workflows,
+};
 use crate::v2::finance_routes::{
     enforce_tenant_read, open_synced_books_workspace, resolve_company_code,
 };
@@ -4814,6 +4819,7 @@ fn render_hydrated_work_order_pick_list_pdf(
             CellContent::Text(comp.description.clone()),
             CellContent::Monospace(bin_lot_cell),
             CellContent::Monospace(format!("{} {}", comp.qty_required.normalize(), comp.unit)),
+            CellContent::Monospace(format!("{} {}", comp.qty_issued.normalize(), comp.unit)),
             CellContent::Bold(format!("{} {}", remaining.normalize(), comp.unit)),
             CellContent::Monospace(avail_cell),
             CellContent::WriteBox {
@@ -4838,6 +4844,7 @@ fn render_hydrated_work_order_pick_list_pdf(
             CellContent::Monospace("-".into()),
             CellContent::Text("No BOM components assigned to this work order.".into()),
             CellContent::Monospace(plant_id.as_str().to_string()),
+            CellContent::Monospace("0".into()),
             CellContent::Monospace("0".into()),
             CellContent::Monospace("0".into()),
             CellContent::Monospace("0".into()),
@@ -4920,16 +4927,17 @@ fn render_hydrated_work_order_pick_list_pdf(
         if components.len() == 1 { "" } else { "s" }
     ));
     let columns = vec![
-        TableColumn::new("Op", 22.0, Align::Center),
-        TableColumn::new("Part / Rev", 68.0, Align::Left),
-        TableColumn::new("Description", 62.0, Align::Left),
-        TableColumn::new("Bin / Lot", 62.0, Align::Left),
-        TableColumn::new("Req", 36.0, Align::Right),
-        TableColumn::new("To Pick", 40.0, Align::Right),
-        TableColumn::new("Avail", 46.0, Align::Right),
-        TableColumn::new("Actual Lot", 64.0, Align::Center),
-        TableColumn::new("Picked", 46.0, Align::Center),
-        TableColumn::new("Verified", 48.0, Align::Center),
+        TableColumn::new("Op", 20.0, Align::Center),
+        TableColumn::new("Part / Rev", 66.0, Align::Left),
+        TableColumn::new("Item Desc", 53.0, Align::Left),
+        TableColumn::new("Bin / Lot", 64.0, Align::Left),
+        TableColumn::new("Req", 33.0, Align::Right),
+        TableColumn::new("Issued", 37.0, Align::Right),
+        TableColumn::new("To Pick", 39.0, Align::Right),
+        TableColumn::new("Avail", 42.0, Align::Right),
+        TableColumn::new("Actual Lot", 58.0, Align::Center),
+        TableColumn::new("Picked", 40.0, Align::Center),
+        TableColumn::new("Verified", 42.0, Align::Center),
         TableColumn::new("Status", 46.0, Align::Center),
     ];
     pdf.draw_table(&columns, &rows);
@@ -5608,6 +5616,40 @@ async fn get_sales_order_acknowledgement_pdf(
     let diagnostics =
         crate::v2::sales_workbench_routes::evaluate_sales_order_diagnostics(&db, company.as_str(), &so)?;
 
+    let has_credit_blocker = diagnostics.customer.credit_hold
+        || diagnostics.blockers.iter().any(|b| {
+            matches!(
+                b.code.as_str(),
+                "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
+            )
+        });
+    let credit_status = if has_credit_blocker {
+        Some("On Credit Hold".to_string())
+    } else {
+        so.credit_status.as_deref().and_then(format_so_credit_status)
+    };
+    let delivery_block = so
+        .delivery_block
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| diagnostics.customer.delivery_block.clone());
+    let billing_block = so
+        .billing_block
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| diagnostics.customer.billing_block.clone());
+
+    let has_any_blocker = !diagnostics.blockers.is_empty()
+        || has_credit_blocker
+        || delivery_block.is_some()
+        || billing_block.is_some()
+        || !has_ship_to
+        || !has_bill_to;
+
+    let is_cancelled = so.status == MasterSalesOrderStatus::Cancelled;
+    let is_draft = so.status == MasterSalesOrderStatus::Draft;
+    let suppress_promised_dates = is_cancelled || is_draft || has_any_blocker;
+
     let mut lines = Vec::with_capacity(so.lines.len());
     for line in &so.lines {
         let item_opt = db
@@ -5645,7 +5687,11 @@ async fn get_sales_order_acknowledgement_pdf(
             qty: line.qty_ordered,
             unit: line.unit.code().to_string(),
             unit_price: line.unit_price,
-            promised_date: line.requested_date.or(so.requested_date),
+            promised_date: if suppress_promised_dates {
+                None
+            } else {
+                line.requested_date.or(so.requested_date)
+            },
         });
     }
 
@@ -5692,38 +5738,6 @@ async fn get_sales_order_acknowledgement_pdf(
         }
     }
 
-    let has_credit_blocker = diagnostics.customer.credit_hold
-        || diagnostics.blockers.iter().any(|b| {
-            matches!(
-                b.code.as_str(),
-                "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
-            )
-        });
-    let credit_status = if has_credit_blocker {
-        Some("Credit Review Required".to_string())
-    } else {
-        so.credit_status.clone()
-    };
-    let delivery_block = so
-        .delivery_block
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| diagnostics.customer.delivery_block.clone());
-    let billing_block = so
-        .billing_block
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| diagnostics.customer.billing_block.clone());
-
-    let has_any_blocker = !diagnostics.blockers.is_empty()
-        || has_credit_blocker
-        || delivery_block.is_some()
-        || billing_block.is_some()
-        || !has_ship_to
-        || !has_bill_to;
-
-    let is_cancelled = so.status == MasterSalesOrderStatus::Cancelled;
-    let is_draft = so.status == MasterSalesOrderStatus::Draft;
     let ack_status = if is_cancelled {
         "cancelled".to_string()
     } else if is_draft || has_any_blocker {
@@ -5798,7 +5812,11 @@ async fn get_sales_order_acknowledgement_pdf(
         order_date: so.order_date,
         customer_po: so.customer_po.clone(),
         requested_ship_date: so.requested_date,
-        promised_ship_date: so.requested_date,
+        promised_ship_date: if suppress_promised_dates {
+            None
+        } else {
+            so.requested_date
+        },
         currency: so.currency,
         status: ack_status,
         payment_terms,
@@ -5819,6 +5837,47 @@ async fn get_sales_order_acknowledgement_pdf(
         ApiV2Err::validation(format!("sales order acknowledgement PDF failed: {e}"))
     })?;
     pdf_response(bytes, &format!("sales-order-ack-{}", so.id))
+}
+
+fn format_so_credit_status(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let formatted = match trimmed
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "ok" | "approved" | "cleared" | "pass" | "passed" | "good" => "Approved".to_string(),
+        "released" | "credit_released" => "Released".to_string(),
+        "hold" | "credit_hold" | "on_hold" | "on_credit_hold" | "blocked" | "credit_blocked"
+        | "credit_exceeded" | "exceeded" => "On Credit Hold".to_string(),
+        "pending" | "pending_review" | "review" | "credit_review" | "under_review" => {
+            "Pending Review".to_string()
+        }
+        _ => {
+            if trimmed.contains('_') || trimmed == trimmed.to_ascii_lowercase() {
+                trimmed
+                    .split(['_', ' '])
+                    .filter(|w| !w.is_empty())
+                    .map(|w| {
+                        let mut chars = w.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                            }
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                trimmed.to_string()
+            }
+        }
+    };
+    Some(formatted)
 }
 
 fn format_signed_currency(raw: &str, currency: Currency) -> String {
@@ -5881,6 +5940,261 @@ fn resolve_eco_drafted_by(
         }
     }
     None
+}
+
+fn format_eco_stage_roles(roles: &[String]) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    let mut has_domain_role = false;
+    for raw in roles {
+        let label = match raw.trim().to_ascii_lowercase().as_str() {
+            "engineer" | "engineering" => {
+                has_domain_role = true;
+                "Engineering".to_string()
+            }
+            "quality" | "quality_inspector" | "qa" => {
+                has_domain_role = true;
+                "Quality".to_string()
+            }
+            "manufacturing" | "planner" | "shop_floor_operator" | "operations" => {
+                has_domain_role = true;
+                "Manufacturing".to_string()
+            }
+            "accountant" | "finance" => {
+                has_domain_role = true;
+                "Finance".to_string()
+            }
+            "buyer" | "purchasing" | "procurement" => {
+                has_domain_role = true;
+                "Procurement".to_string()
+            }
+            "sales_rep" | "sales" => {
+                has_domain_role = true;
+                "Sales".to_string()
+            }
+            "admin" => "Admin".to_string(),
+            "" => continue,
+            other => {
+                has_domain_role = true;
+                other
+                    .split(['_', '-'])
+                    .filter(|w| !w.is_empty())
+                    .map(|w| {
+                        let mut chars = w.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                            }
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    if has_domain_role {
+        labels.retain(|l| l != "Admin");
+    }
+    if labels.is_empty() {
+        "CCB".to_string()
+    } else {
+        labels.join(" / ")
+    }
+}
+
+fn parse_eco_workflow_stages_and_checklist(
+    row: &EcoWorkflowRow,
+) -> (Vec<EcoWorkflowStage>, Vec<EcoWorkflowChecklistTemplate>) {
+    let trimmed = row.stages_json.trim();
+    let stages = if trimmed.starts_with('{') {
+        serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("stages").cloned())
+            .and_then(|s| serde_json::from_value::<Vec<EcoWorkflowStage>>(s).ok())
+            .unwrap_or_default()
+    } else {
+        serde_json::from_str::<Vec<EcoWorkflowStage>>(trimmed).unwrap_or_default()
+    };
+
+    let checklist = if let Ok(typed) =
+        serde_json::from_str::<Vec<EcoWorkflowChecklistTemplate>>(&row.required_checklist_json)
+    {
+        typed
+    } else if let Ok(labels) = serde_json::from_str::<Vec<String>>(&row.required_checklist_json) {
+        labels
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|label| EcoWorkflowChecklistTemplate {
+                label,
+                required: true,
+                linked_rule_id: None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    (stages, checklist)
+}
+
+fn resolve_eco_packet_workflow_definition(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+) -> (Vec<EcoWorkflowStage>, Vec<EcoWorkflowChecklistTemplate>) {
+    if let Ok(mut events) = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("eco".to_string()),
+        aggregate_id: Some(eco.eco_id.clone()),
+        event_type: Some("eco.workflow_snapshot_captured".to_string()),
+        ..Default::default()
+    }) {
+        events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+        let latest = events
+            .into_iter()
+            .filter_map(|ev| serde_json::from_value::<EcoWorkflowSnapshot>(ev.payload).ok())
+            .last();
+        if let Some(snap) = latest {
+            let matches_requested = eco
+                .workflow_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|wf_id| wf_id == snap.workflow_id);
+            if matches_requested {
+                return (snap.stages, snap.required_checklist);
+            }
+        }
+    }
+
+    if let Some(wf_id) = eco
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(Some(wf)) = db.get_eco_workflow(wf_id)
+        && wf.company == *company
+    {
+        return parse_eco_workflow_stages_and_checklist(&wf);
+    }
+
+    let workflows = match db.list_eco_workflows(company, None) {
+        Ok(list) if !list.is_empty() => list,
+        _ => ensure_default_eco_workflows(db, company).unwrap_or_default(),
+    };
+    let chosen = eco
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|wf_id| workflows.iter().find(|w| w.workflow_id == wf_id))
+        .or_else(|| {
+            eco.lane
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|lane| workflows.iter().find(|w| w.lane.eq_ignore_ascii_case(lane)))
+        })
+        .or_else(|| workflows.iter().find(|w| w.is_default))
+        .or_else(|| workflows.first());
+
+    match chosen {
+        Some(row) => parse_eco_workflow_stages_and_checklist(row),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+fn format_signer_with_date(name: &str, raw_ts: &str) -> String {
+    let date_prefix: String = raw_ts.trim().chars().take(10).collect();
+    if date_prefix.len() == 10 && date_prefix.chars().nth(4) == Some('-') {
+        format!("{name} ({date_prefix})")
+    } else {
+        name.to_string()
+    }
+}
+
+fn resolve_eco_packet_signers(
+    state: &V2State,
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+    approvals: &[EcoApprovalSignoff],
+) -> EcoPacketSigners {
+    let mut ccb_chair = approvals
+        .iter()
+        .rev()
+        .find(|a| {
+            let dec = a.decision.trim().replace('_', " ").to_ascii_uppercase();
+            let rev = a.reviewer.trim();
+            matches!(dec.as_str(), "APPROVED" | "APPROVE" | "SIGNED")
+                && !rev.is_empty()
+                && rev != "-"
+                && !is_placeholder_owner(rev)
+        })
+        .map(|a| format_signer_with_date(a.reviewer.trim(), &a.timestamp));
+
+    let mut document_control: Option<String> = None;
+    if let Ok(mut events) = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("eco".to_string()),
+        aggregate_id: Some(eco.eco_id.clone()),
+        ..Default::default()
+    }) {
+        events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+        if ccb_chair.is_none() {
+            for ev in events.iter().rev() {
+                if ev.event_type == "eco.approved" {
+                    let raw = ev
+                        .payload
+                        .get("approved_by")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&ev.actor_id);
+                    if let Some(name) = resolve_actor_id_label_opt(state, raw) {
+                        ccb_chair = Some(format!(
+                            "{name} ({})",
+                            ev.occurred_at.format("%Y-%m-%d")
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in events.iter().rev() {
+            if matches!(ev.event_type.as_str(), "eco.implemented" | "eco.released") {
+                let raw = ev
+                    .payload
+                    .get("implemented_by")
+                    .or_else(|| ev.payload.get("released_by"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&ev.actor_id);
+                if let Some(name) = resolve_actor_id_label_opt(state, raw) {
+                    document_control = Some(format!(
+                        "{name} ({})",
+                        ev.occurred_at.format("%Y-%m-%d")
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    if document_control.is_none()
+        && matches!(
+            eco.status.trim().to_ascii_lowercase().as_str(),
+            "implemented" | "released"
+        )
+        && let Some(ref chair) = ccb_chair
+    {
+        document_control = Some(chair.clone());
+    }
+
+    EcoPacketSigners {
+        ccb_chair,
+        document_control,
+    }
 }
 
 /// `GET /api/v2/tenants/{tenant}/ecm/ecos/{id}/packet.pdf`
@@ -6058,64 +6372,6 @@ async fn get_eco_packet_pdf(
         Ok(())
     });
 
-    let approvals: Vec<EcoApprovalSignoff> = db
-        .list_eco_signoffs(&company, &eco_row.eco_id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| {
-            let reviewer = if !is_placeholder_owner(&s.actor_name) {
-                s.actor_name
-            } else if !is_placeholder_owner(&s.actor_id) {
-                s.actor_id
-            } else {
-                "CCB Reviewer".to_string()
-            };
-            EcoApprovalSignoff {
-                stage_name: s.stage_name,
-                role: s.role,
-                reviewer,
-                decision: s.decision,
-                timestamp: s.created_at,
-                comment: s.comment,
-            }
-        })
-        .collect();
-
-    let approvals: Vec<EcoApprovalSignoff> = approvals
-        .into_iter()
-        .map(|mut a| {
-            if !a.reviewer.trim().is_empty() && a.reviewer.trim() != "-" {
-                a.reviewer = resolve_actor_id_label(&state, &a.reviewer, "CCB Reviewer");
-            }
-            a
-        })
-        .collect();
-    let checklist: Vec<EcoChecklistEntry> = db
-        .list_eco_checklist_items(&company, &eco_row.eco_id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| EcoChecklistEntry {
-            label: c.label,
-            required: c.required,
-            completed: c.completed,
-            completed_by: c
-                .completed_by
-                .filter(|s| !is_placeholder_owner(s))
-                .map(|s| resolve_actor_id_label(&state, &s, "Engineering")),
-            completed_at: c.completed_at,
-        })
-        .collect();
-
-    let branding = company_branding_from_master(&db, &company)?;
-    let base_currency = db
-        .with_reader(|conn| {
-            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
-                .map(|s| s.data.base_currency))
-        })
-        .ok()
-        .flatten()
-        .unwrap_or(Currency::USD);
-
     let effective_eco = eco_rec.clone().unwrap_or_else(|| EcoRecord {
         eco_id: eco_row.eco_id.clone(),
         company: company.clone(),
@@ -6150,6 +6406,137 @@ async fn get_eco_packet_pdf(
         changes_requested_note: None,
         created_at: Some(eco_row.created_at.clone()),
     });
+
+    let (mut configured_stages, configured_checklist) =
+        resolve_eco_packet_workflow_definition(&db, &company, &effective_eco);
+    configured_stages.sort_by(|a, b| a.order.cmp(&b.order).then(a.stage_id.cmp(&b.stage_id)));
+
+    let recorded_signoffs = db
+        .list_eco_signoffs(&company, &eco_row.eco_id)
+        .unwrap_or_default();
+    let mut used_signoff_ids: BTreeSet<String> = BTreeSet::new();
+    let mut approvals: Vec<EcoApprovalSignoff> = Vec::new();
+    let is_draft_eco = effective_eco.status.trim().eq_ignore_ascii_case("draft");
+
+    for stage in &configured_stages {
+        let mut stage_matched = false;
+        for s in &recorded_signoffs {
+            let matches_stage = s.stage_id == stage.stage_id
+                || s.stage_name.trim().eq_ignore_ascii_case(stage.name.trim());
+            if matches_stage {
+                stage_matched = true;
+                used_signoff_ids.insert(s.id.clone());
+                let raw_reviewer = if !is_placeholder_owner(&s.actor_name) {
+                    s.actor_name.as_str()
+                } else if !is_placeholder_owner(&s.actor_id) {
+                    s.actor_id.as_str()
+                } else {
+                    ""
+                };
+                let reviewer = if raw_reviewer.is_empty() {
+                    "CCB Reviewer".to_string()
+                } else {
+                    resolve_actor_id_label(&state, raw_reviewer, "CCB Reviewer")
+                };
+                approvals.push(EcoApprovalSignoff {
+                    stage_name: s.stage_name.clone(),
+                    role: if s.role.trim().is_empty() {
+                        format_eco_stage_roles(&stage.roles)
+                    } else {
+                        s.role.clone()
+                    },
+                    reviewer,
+                    decision: s.decision.clone(),
+                    timestamp: s.created_at.clone(),
+                    comment: s.comment.clone(),
+                });
+            }
+        }
+        if !stage_matched {
+            approvals.push(EcoApprovalSignoff {
+                stage_name: stage.name.clone(),
+                role: format_eco_stage_roles(&stage.roles),
+                reviewer: "-".to_string(),
+                decision: "pending".to_string(),
+                timestamp: "-".to_string(),
+                comment: Some(if is_draft_eco {
+                    "Required upon submission".to_string()
+                } else {
+                    "Awaiting CCB review".to_string()
+                }),
+            });
+        }
+    }
+    for s in recorded_signoffs {
+        if used_signoff_ids.contains(&s.id) {
+            continue;
+        }
+        let raw_reviewer = if !is_placeholder_owner(&s.actor_name) {
+            s.actor_name.as_str()
+        } else if !is_placeholder_owner(&s.actor_id) {
+            s.actor_id.as_str()
+        } else {
+            ""
+        };
+        let reviewer = if raw_reviewer.is_empty() {
+            "CCB Reviewer".to_string()
+        } else {
+            resolve_actor_id_label(&state, raw_reviewer, "CCB Reviewer")
+        };
+        approvals.push(EcoApprovalSignoff {
+            stage_name: s.stage_name,
+            role: s.role,
+            reviewer,
+            decision: s.decision,
+            timestamp: s.created_at,
+            comment: s.comment,
+        });
+    }
+
+    let mut checklist: Vec<EcoChecklistEntry> = db
+        .list_eco_checklist_items(&company, &eco_row.eco_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| EcoChecklistEntry {
+            label: c.label,
+            required: c.required,
+            completed: c.completed,
+            completed_by: c
+                .completed_by
+                .filter(|s| !is_placeholder_owner(s))
+                .map(|s| resolve_actor_id_label(&state, &s, "Engineering")),
+            completed_at: c.completed_at,
+        })
+        .collect();
+    let mut seen_checklist_labels: BTreeSet<String> = checklist
+        .iter()
+        .map(|c| c.label.trim().to_ascii_lowercase())
+        .collect();
+    for tmpl in configured_checklist {
+        let key = tmpl.label.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen_checklist_labels.insert(key) {
+            checklist.push(EcoChecklistEntry {
+                label: tmpl.label,
+                required: tmpl.required,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            });
+        }
+    }
+
+    let packet_signers =
+        resolve_eco_packet_signers(&state, &db, &company, &effective_eco, &approvals);
+
+    let branding = company_branding_from_master(&db, &company)?;
+    let base_currency = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                .map(|s| s.data.base_currency))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(Currency::USD);
 
     let drafted_by = resolve_eco_drafted_by(
         &state,
@@ -6651,7 +7038,7 @@ async fn get_eco_packet_pdf(
         page_size_a4: false,
     };
 
-    let bytes = render_eco_release_packet_pdf(&doc)
+    let bytes = render_eco_release_packet_pdf_with_signers(&doc, Some(&packet_signers))
         .map_err(|e| ApiV2Err::validation(format!("ECO release packet PDF failed: {e}")))?;
     pdf_response(bytes, &format!("eco-packet-{}", eco_row.eco_id))
 }
@@ -6687,16 +7074,21 @@ async fn get_ncr_report_pdf(
         return Err(ApiV2Err::forbidden("NCR plant is outside caller scope"));
     }
 
-    if ncr.work_order_id.is_none()
-        && let Ok(meta_events) = db.query(&EventFilter {
-            company: Some(company.clone()),
-            aggregate_type: Some("ncr".to_string()),
-            event_type: Some("qm.ncr_meta".to_string()),
-            ..Default::default()
-        })
-    {
+    let mut quarantine = NcrQuarantineInfo::default();
+    if let Ok(mut meta_events) = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("ncr".to_string()),
+        event_type: Some("qm.ncr_meta".to_string()),
+        ..Default::default()
+    }) {
+        meta_events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
         for ev in meta_events {
-            if ev.payload.get("ncr_id").and_then(Value::as_str) == Some(ncr.id.as_str())
+            let matches_ncr = ev.aggregate_id == ncr.id.as_str()
+                || ev.payload.get("ncr_id").and_then(Value::as_str) == Some(ncr.id.as_str());
+            if !matches_ncr {
+                continue;
+            }
+            if ncr.work_order_id.is_none()
                 && let Some(wo) = ev
                     .payload
                     .get("work_order_id")
@@ -6706,7 +7098,84 @@ async fn get_ncr_report_pdf(
             {
                 ncr.work_order_id = Some(wo.to_string());
             }
+            if ev
+                .payload
+                .get("quarantined_in_stock_ledger")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                quarantine.quarantined_in_stock_ledger = true;
+            }
+            if let Some(status) = ev
+                .payload
+                .get("quarantine_status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                quarantine.quarantine_status = Some(status.to_string());
+            }
+            if let Some(warning) = ev
+                .payload
+                .get("quarantine_warning")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                quarantine.quarantine_warning = Some(warning.to_string());
+            }
+            if let Some(qty) = ev
+                .payload
+                .get("quarantined_qty")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                quarantine.quarantined_qty = Some(qty.to_string());
+            }
+            if let Some(val) = ev
+                .payload
+                .get("quarantined_value")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                quarantine.quarantined_value = Some(val.to_string());
+            }
+            if let Some(je) = ev
+                .payload
+                .get("gl_journal_entry_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                quarantine.gl_journal_entry_id = Some(je.to_string());
+            }
+            if ev
+                .payload
+                .get("quarantine_released")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                quarantine.quarantine_released = true;
+            }
+            if let Some(dje) = ev
+                .payload
+                .get("disposition_journal_entry_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                quarantine.disposition_journal_entry_id = Some(dje.to_string());
+            }
         }
+    }
+    if quarantine.quarantine_status.is_none() {
+        quarantine.quarantine_status = Some(if quarantine.quarantined_in_stock_ledger {
+            "quarantined".to_string()
+        } else {
+            "not_in_stock".to_string()
+        });
     }
 
     let part_name = db
@@ -6728,15 +7197,16 @@ async fn get_ncr_report_pdf(
             .as_deref()
             .map(|a| resolve_actor_id_label(&state, a, "Engineering"));
     }
-    let bytes = render_ncr_report_pdf(&NcrReportPdfDoc {
+    let doc = NcrReportPdfDoc {
         branding,
         ncr,
         part_name,
         quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
         notes: Vec::new(),
         page_size_a4: false,
-    })
-    .map_err(|e| ApiV2Err::validation(format!("NCR report PDF failed: {e}")))?;
+    };
+    let bytes = render_ncr_report_pdf_with_quarantine(&doc, Some(&quarantine))
+        .map_err(|e| ApiV2Err::validation(format!("NCR report PDF failed: {e}")))?;
     pdf_response(bytes, &format!("ncr-{}", ncr_id.trim()))
 }
 
@@ -8123,6 +8593,8 @@ mod tests {
         assert!(pl_text.contains("Printed:"));
         assert!(pl_text.contains("UTC"));
         assert!(pl_text.contains("OP"));
+        assert!(pl_text.contains("ISSUED"));
+        assert!(pl_text.contains("TO PICK"));
         assert!(pl_text.contains("ACTUAL LOT"));
         assert!(pl_text.contains("2026-05-12 \u{2013} 2026-05-20"));
         assert!(!pl_text.contains("2026-05-12 -> 2026-05-20"));
@@ -8141,6 +8613,8 @@ mod tests {
         assert!(!so_text.contains("INTERNAL ESCALATION"));
         assert!(!so_text.contains("overdue 60 days"));
         assert!(so_text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(so_text.contains("Pending Clearance"));
+        assert!(so_text.contains("TBD"));
         assert!(!so_text.contains("CONFIRMED"));
         assert!(!so_text.contains("Cleared for Scheduled Shipment"));
         assert!(!so_text.contains("Downloader Bob"));
@@ -8170,7 +8644,7 @@ mod tests {
         assert!(capa_text.contains("Linked ECO: ECO-2026-001"));
         assert!(capa_text.contains("CA-1"));
 
-        // 5. Complete ECO Release Packet PDF
+        // 5. Complete ECO Release Packet PDF (configured CCB stages and checklist before sign-off)
         let (st_eco, _, eco_bytes) = call_raw(
             &app,
             Method::GET,
@@ -8197,5 +8671,173 @@ mod tests {
         assert!(eco_text.contains("3D / CAD Revision Delta"));
         assert!(eco_text.contains("FITRUN-000001"));
         assert!(eco_text.contains("0.350"));
+        assert!(eco_text.contains("Engineering Review"));
+        assert!(eco_text.contains("Quality Review"));
+        assert!(eco_text.contains("Manufacturing Release"));
+        assert!(eco_text.contains("3D CAD model and drawing revision updated"));
+        assert!(!eco_text.contains("Pending CCB Review"));
+        assert!(!eco_text.contains("No custom workflow checklist items attached."));
+
+        // Record actual CCB sign-off and implementation event, then verify populated signers.
+        db.insert_eco_signoff(&bomcad_platform_db::EcoSignoffRow {
+            id: "SOFF-ECO-1".to_string(),
+            eco_id: "ECO-2026-001".to_string(),
+            company: company.clone(),
+            stage_id: "stage-eng-review".to_string(),
+            stage_name: "Engineering Review".to_string(),
+            role: "Engineering".to_string(),
+            actor_id: "eng-elena".to_string(),
+            actor_name: "Elena Rostova".to_string(),
+            decision: "approved".to_string(),
+            comment: Some("Approved after pressure test.".to_string()),
+            created_at: "2026-05-12T10:00:00Z".to_string(),
+        })
+        .expect("insert eco signoff");
+        db.append(&[EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            "Dana Document Control",
+            "test-writer",
+            "eco",
+            "ECO-2026-001",
+            "eco.implemented",
+            json!({
+                "eco_id": "ECO-2026-001",
+                "implemented_by": "Dana Document Control"
+            }),
+        )])
+        .expect("append eco implemented event");
+
+        let (st_eco_rel, _, eco_rel_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/prod-pdf-audit/ecm/ecos/ECO-2026-001/packet.pdf",
+            &downloader_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_eco_rel, StatusCode::OK);
+        let eco_rel_text = extract_pdf_text_for_test(&eco_rel_bytes);
+        assert!(eco_rel_text.contains("Elena Rostova (2026-05-12)"));
+        assert!(eco_rel_text.contains("Dana Document Control"));
+
+        // 6. NCR PDF for non-shelf-stock lot vs physically quarantined lot
+        qe.open_ncr(
+            db.as_ref(),
+            &actor,
+            bomcad_quality::OpenNcrInput {
+                id: NcrId::new("NCR-NO-STK-01"),
+                company: company.clone(),
+                plant: plant.clone(),
+                inspection_record_id: None,
+                part_id: PartId::new("MHC-CAST-01"),
+                revision: Revision::new("A"),
+                lot_id: Some(LotId::new("LOT-UNREC-9")),
+                serial_no: None,
+                affected_qty: Qty::new(Decimal::from(5), Unit::Ea),
+                unit_cost: Decimal::from(49),
+                currency: Currency::USD,
+                source_inventory_account: "1320".to_string(),
+                severity: bomcad_quality::NcrSeverity::Major,
+                description: "Porosity detected on incoming sample prior to receipt.".to_string(),
+                defect_codes: vec!["CAST-POROSITY".to_string()],
+                opened_at: today,
+                wbs_id: None,
+            },
+        )
+        .expect("open non-stock ncr");
+        db.append(&[EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            "qa-kelly",
+            "test-writer",
+            "ncr",
+            "NCR-NO-STK-01",
+            "qm.ncr_meta",
+            json!({
+                "ncr_id": "NCR-NO-STK-01",
+                "quarantined_in_stock_ledger": false,
+                "quarantine_status": "not_in_stock",
+                "quarantine_warning": "Lot LOT-UNREC-9 is not in unrestricted shelf stock.",
+                "quarantined_qty": "0",
+                "quarantined_value": "0",
+                "gl_journal_entry_id": null
+            }),
+        )])
+        .expect("append non-stock ncr meta");
+
+        let (st_ncr1, _, ncr1_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/prod-pdf-audit/quality/ncrs/NCR-NO-STK-01/report.pdf",
+            &downloader_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_ncr1, StatusCode::OK);
+        let ncr1_text = extract_pdf_text_for_test(&ncr1_bytes);
+        assert!(ncr1_text.contains("OPEN \u{2014} NOT IN SHELF STOCK"));
+        assert!(!ncr1_text.contains("QUARANTINED / OPEN"));
+        assert!(ncr1_text.contains("$0.00 (Not in shelf stock)"));
+        assert!(!ncr1_text.contains("245.00"));
+        assert!(ncr1_text.contains("None \u{2014} No GL 1340 transfer"));
+        assert!(ncr1_text.contains("Lot LOT-UNREC-9 is not in unrestricted shelf stock."));
+
+        qe.open_ncr(
+            db.as_ref(),
+            &actor,
+            bomcad_quality::OpenNcrInput {
+                id: NcrId::new("NCR-QUAR-02"),
+                company: company.clone(),
+                plant: plant.clone(),
+                inspection_record_id: None,
+                part_id: PartId::new("MHC-CAST-01"),
+                revision: Revision::new("A"),
+                lot_id: Some(LotId::new("LOT-SHELF-2")),
+                serial_no: None,
+                affected_qty: Qty::new(Decimal::from(3), Unit::Ea),
+                unit_cost: Decimal::from(48),
+                currency: Currency::USD,
+                source_inventory_account: "1320".to_string(),
+                severity: bomcad_quality::NcrSeverity::Major,
+                description: "Surface finish exceeds Ra limit on 3 shelf castings.".to_string(),
+                defect_codes: vec!["SURF-RA".to_string()],
+                opened_at: today,
+                wbs_id: None,
+            },
+        )
+        .expect("open quarantined ncr");
+        db.append(&[EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            "qa-kelly",
+            "test-writer",
+            "ncr",
+            "NCR-QUAR-02",
+            "qm.ncr_meta",
+            json!({
+                "ncr_id": "NCR-QUAR-02",
+                "quarantined_in_stock_ledger": true,
+                "quarantine_status": "quarantined",
+                "quarantined_qty": "3",
+                "quarantined_value": "144.00",
+                "gl_journal_entry_id": "JE-QUAR-4012"
+            }),
+        )])
+        .expect("append quarantined ncr meta");
+
+        let (st_ncr2, _, ncr2_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/prod-pdf-audit/quality/ncrs/NCR-QUAR-02/report.pdf",
+            &downloader_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_ncr2, StatusCode::OK);
+        let ncr2_text = extract_pdf_text_for_test(&ncr2_bytes);
+        assert!(ncr2_text.contains("QUARANTINED / OPEN"));
+        assert!(ncr2_text.contains("144.00 USD"));
+        assert!(ncr2_text.contains("JE JE-QUAR-4012"));
     }
 }

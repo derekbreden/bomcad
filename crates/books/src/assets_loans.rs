@@ -276,8 +276,12 @@ impl StatutoryDepreciationOptions {
                 "OBBBA 2025 ({tax_year}: ${obbba_179} §179 cap, {}% bonus)",
                 (obbba_bonus * Decimal::from(100)).round()
             ),
-            farm_default_macrs_convention: "150% DB MACRS (IRC §168(b)(2)(B) — IRS Pub. 946 Table A-14)"
-                .to_string(),
+            farm_default_macrs_convention: if tax_year >= 2018 {
+                "200% DB MACRS for 3/5/7/10-yr farm machinery & equipment (post-TCJA IRC §168(b)(2)(B) / IRS Pub. 225); 150% DB for 15/20-yr farm property or by election"
+                    .to_string()
+            } else {
+                "150% DB MACRS (pre-TCJA IRC §168(b)(2)(B) — IRS Pub. 946 Table A-14)".to_string()
+            },
         }
     }
 }
@@ -410,9 +414,15 @@ impl DepreciationMethod {
         }
     }
 
-    /// Returns the IRS default MACRS method for a recovery class & tenant business profile:
-    /// `ag_farm` defaults to 150% DB per IRC §168(b)(2)(B); other profiles default to 200% DB GDS.
-    pub fn default_for_profile(profile: Option<BusinessProfile>, recovery_years: u32) -> Self {
+    /// Returns the IRS default MACRS method for a recovery class, tenant business profile,
+    /// and placed-in-service tax year. Post-TCJA (`>= 2018`) `ag_farm` 3/5/7/10-year farm
+    /// machinery and equipment default to 200% DB GDS under IRS Pub. 225, while 15- and
+    /// 20-year farm property and pre-2018 farm property default to 150% DB.
+    pub fn default_for_profile_in_year(
+        profile: Option<BusinessProfile>,
+        recovery_years: u32,
+        placed_in_service_year: i32,
+    ) -> Self {
         let base = match recovery_years {
             3 => Self::Macrs3,
             5 => Self::Macrs5,
@@ -423,10 +433,20 @@ impl DepreciationMethod {
             _ => Self::Macrs7,
         };
         if profile == Some(BusinessProfile::AgFarm) {
-            base.to_150_db()
+            if placed_in_service_year < 2018 || matches!(recovery_years, 15 | 20) {
+                base.to_150_db()
+            } else {
+                base
+            }
         } else {
             base
         }
+    }
+
+    /// Returns the current-law post-TCJA IRS default MACRS method for a recovery class and
+    /// tenant business profile.
+    pub fn default_for_profile(profile: Option<BusinessProfile>, recovery_years: u32) -> Self {
+        Self::default_for_profile_in_year(profile, recovery_years, 2025)
     }
 
     pub fn is_bonus_eligible(self) -> bool {
@@ -1146,7 +1166,19 @@ pub fn register_fixed_asset_v2(
                 "declining_balance_pct must be 150 or 200 (got {other})"
             )));
         }
-        None => req.method,
+        None => {
+            if ws.business_profile() == Some(BusinessProfile::AgFarm)
+                && (req.in_service_date.year() < 2018
+                    || matches!(
+                        req.method,
+                        DepreciationMethod::Macrs15 | DepreciationMethod::Macrs20
+                    ))
+            {
+                req.method.to_150_db()
+            } else {
+                req.method
+            }
+        }
     };
 
     if let Some(hc) = req.head_count
@@ -3942,6 +3974,9 @@ pub enum Form1099Type {
     Nec,
     /// Form 1099-MISC Box 1 (Rents: cash-rent landlords, equipment/shop leases).
     MiscRent,
+    /// Form 1099-MISC Box 6 (Medical and Health Care Payments, including veterinary clinics).
+    #[serde(alias = "misc_box6", alias = "misc_box_6", alias = "medical")]
+    MiscMedical,
 }
 
 impl Form1099Type {
@@ -3949,6 +3984,7 @@ impl Form1099Type {
         match self {
             Self::Nec => "Form 1099-NEC Box 1 (Nonemployee Compensation)",
             Self::MiscRent => "Form 1099-MISC Box 1 (Rents)",
+            Self::MiscMedical => "1099-MISC Box 6 (Medical and Health Care Payments)",
         }
     }
 }
@@ -4010,7 +4046,9 @@ pub struct VendorTaxProfile {
 
 impl VendorTaxProfile {
     pub fn is_exempt_corporate_entity(&self) -> bool {
-        self.entity_type.is_corporate_exempt_default() && !self.is_attorney_or_medical
+        self.entity_type.is_corporate_exempt_default()
+            && !self.is_attorney_or_medical
+            && self.form_1099_type != Form1099Type::MiscMedical
     }
 }
 
@@ -4060,6 +4098,8 @@ pub struct Vendor1099Line {
     pub box_label: String,
     pub is_attorney_or_medical: bool,
     pub w9_on_file: bool,
+    #[serde(default)]
+    pub missing_w9: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub reportable_amount: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -4071,17 +4111,20 @@ pub struct Vendor1099Line {
     pub exclusion_reason: Option<String>,
 }
 
-/// Complete IRS 1099-NEC & 1099-MISC Box 1 annual summary for `tax_year`.
+/// Complete IRS 1099-NEC, 1099-MISC Box 1 (Rent), and 1099-MISC Box 6 (Medical/Vet) summary for `tax_year`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Form1099Summary {
     pub tax_year: i32,
     #[serde(with = "rust_decimal::serde::str")]
     pub reporting_threshold: Decimal,
-    /// Eligible vendors `>= $600.00` reportable on Form 1099-NEC Box 1.
+    /// Eligible vendors meeting threshold reportable on Form 1099-NEC Box 1.
     pub nec_vendors: Vec<Vendor1099Line>,
-    /// Eligible vendors `>= $600.00` reportable on Form 1099-MISC Box 1 (Rents).
+    /// Eligible vendors meeting threshold reportable on Form 1099-MISC Box 1 (Rents).
     pub misc_rent_vendors: Vec<Vendor1099Line>,
-    /// Tracked eligible vendors whose cash/check/ACH payments stayed below `$600.00`.
+    /// Eligible medical and veterinary vendors meeting threshold reportable on Form 1099-MISC Box 6.
+    #[serde(default)]
+    pub misc_medical_vendors: Vec<Vendor1099Line>,
+    /// Eligible vendors whose cash/check/ACH payments stayed below the reporting threshold.
     pub below_threshold_vendors: Vec<Vendor1099Line>,
     /// C-Corp / S-Corp vendors excluded under IRS corporate exemption (non-attorney/non-medical).
     pub excluded_corporate_vendors: Vec<Vendor1099Line>,
@@ -4089,8 +4132,12 @@ pub struct Form1099Summary {
     pub total_1099_nec: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_1099_misc_rent: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub total_1099_misc_medical: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub excluded_card_1099k_total: Decimal,
+    #[serde(default)]
+    pub missing_w9_vendor_ids: Vec<String>,
     pub compliance_note: String,
 }
 
@@ -4268,15 +4315,42 @@ pub fn record_vendor_1099_payment(
     Ok(rec)
 }
 
+fn sanitize_1099_vendor_slug(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "payee".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
 /// Aggregates all unreversed vendor payments in `tax_year` across AP bill settlements, direct
-/// 1099 vendor payments, check register disbursements, and approved receipts, strictly excluding
-/// credit card & PayPal/Stripe/Venmo/Square 1099-K payments (IRC § 6050W) and excluding C-Corp /
-/// S-Corp entities unless `is_attorney_or_medical == true` (IRC § 6045(f)).
-///
-/// Flags every eligible vendor with `>= $600.00` in reportable cash/check/ACH/wire payments into
-/// separate `nec_vendors` (`Form 1099-NEC Box 1`) and `misc_rent_vendors` (`Form 1099-MISC Box 1`)
-/// buckets.
+/// 1099 vendor payments, check register disbursements, approved receipts, and quick-entry cash/ACH
+/// journal disbursements, excluding credit card & PayPal/Stripe/Venmo/Square 1099-K payments
+/// (IRC § 6050W) and excluding C-Corp / S-Corp entities unless attorney or medical/veterinary
+/// services apply (IRC § 6045(f) / Form 1099-MISC Box 6).
 pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Form1099Summary> {
+    let (summary, _) = collect_1099_summary_and_journals(ws, tax_year)?;
+    Ok(summary)
+}
+
+/// Internal helper returning both the annual [`Form1099Summary`] and the set of journal entry IDs
+/// counted across all sources so `07_1099_summary.csv` avoids emitting duplicate rows.
+pub(crate) fn collect_1099_summary_and_journals(
+    ws: &BooksWorkspace,
+    tax_year: i32,
+) -> ErpResult<(Form1099Summary, BTreeSet<String>)> {
     let profiles = list_vendor_tax_profiles(ws)?;
     let profile_by_id: BTreeMap<String, VendorTaxProfile> = profiles
         .iter()
@@ -4288,9 +4362,10 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         .collect();
 
     let catalog = load_accounts_catalog(ws)?;
+    let is_ag_farm = crate::reports::is_ag_farm_workspace(ws, &catalog);
 
-    // Build lookup of all posted journals & reversed journal IDs so voided/reversed entries are excluded
-    // and we can inspect exact credited payment accounts & memos.
+    // Build lookup of all posted journals and reversed journal IDs so voided/reversed entries are excluded
+    // and we can inspect exact credited payment accounts and memos.
     let mut journals_by_id: BTreeMap<String, JournalEntry> = BTreeMap::new();
     let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
     let journal_events = ws.store().query(&EventFilter {
@@ -4356,17 +4431,21 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         reportable: Decimal,
         excluded_1099k: Decimal,
         payment_count: usize,
+        hit_medical_account: bool,
+        hit_non_medical_account: bool,
     }
     let mut totals_by_vendor: BTreeMap<String, VendorTotals> = BTreeMap::new();
     let mut counted_je_ids: BTreeSet<String> = BTreeSet::new();
 
     let resolve_profile_key = |vendor_id: &str, vendor_name: &str| -> Option<String> {
         let up = vendor_id.trim().to_ascii_uppercase();
-        if profile_by_id.contains_key(&up) {
+        if !up.is_empty() && profile_by_id.contains_key(&up) {
             return Some(up);
         }
         let low_name = vendor_name.trim().to_ascii_lowercase();
-        if let Some(vid) = profile_id_by_name.get(&low_name) {
+        if !low_name.is_empty()
+            && let Some(vid) = profile_id_by_name.get(&low_name)
+        {
             return Some(vid.to_ascii_uppercase());
         }
         None
@@ -4386,6 +4465,74 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         }
     };
 
+    let is_cash_check_loc_settlement = |acct_code: &AccountCode| -> bool {
+        if let Some(acct) = catalog.get(acct_code) {
+            matches!(acct.role, AccountRole::Bank | AccountRole::OperatingLoc)
+        } else {
+            matches!(
+                acct_code.as_str(),
+                accounts::CASH | "1110" | accounts::OPERATING_LOC | "2510"
+            )
+        }
+    };
+
+    let is_1099_eligible_account = |code: &AccountCode| -> bool {
+        if let Some(acct) = catalog.get(code)
+            && acct.role == AccountRole::Contractors1099
+        {
+            return true;
+        }
+        if is_ag_farm
+            && bomcad_master::ag_farm_template_account(code.as_str()).and_then(|t| t.role)
+                == Some("contractors_1099")
+        {
+            return true;
+        }
+        catalog.get(code).is_none() && code.as_str() == small_biz_accounts::CONTRACTORS_EXPENSE
+    };
+
+    let is_medical_1099_account = |code: &AccountCode| -> bool {
+        if let Some(acct) = catalog.get(code) {
+            let name_lc = acct.name.to_ascii_lowercase();
+            let hint_lc = acct
+                .tax_line_hint
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name_lc.contains("software") || name_lc.contains("subscription") {
+                return false;
+            }
+            if name_lc.contains("veterinary")
+                || name_lc.contains("breeding & medicine")
+                || name_lc.contains("medical")
+                || name_lc.contains("health care")
+                || hint_lc.contains("line 31")
+                || hint_lc.contains("medical")
+            {
+                return true;
+            }
+        }
+        is_ag_farm && code.as_str() == "6310"
+    };
+
+    let infer_form_1099_type = |code: &AccountCode| -> Form1099Type {
+        if is_medical_1099_account(code) {
+            return Form1099Type::MiscMedical;
+        }
+        let is_rent = code.as_str() == "6245"
+            || catalog.get(code).is_some_and(|a| {
+                a.tax_line_hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("24b") || h.contains("Rent"))
+                    || a.name.to_ascii_lowercase().contains("cash rent")
+            });
+        if is_rent {
+            Form1099Type::MiscRent
+        } else {
+            Form1099Type::Nec
+        }
+    };
+
     // Source 1: Explicit 1099 direct vendor payments (`books.vendor_payment_recorded`).
     let vpay_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -4398,16 +4545,21 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         if rec.date.year() != tax_year || reversed_je_ids.contains(&rec.journal_entry_id) {
             continue;
         }
-        if !counted_je_ids.insert(rec.journal_entry_id.clone()) {
-            continue;
-        }
         let Some(pkey) = resolve_profile_key(&rec.vendor_id, "") else {
             continue;
         };
+        if !counted_je_ids.insert(rec.journal_entry_id.clone()) {
+            continue;
+        }
         let excluded_1099k = rec.payment_channel.is_1099_k_excluded()
             || is_account_1099k_excluded(&rec.paid_from_account)
             || text_indicates_1099k_processor(&rec.memo);
         let entry = totals_by_vendor.entry(pkey).or_default();
+        if is_medical_1099_account(&rec.expense_account) {
+            entry.hit_medical_account = true;
+        } else {
+            entry.hit_non_medical_account = true;
+        }
         if excluded_1099k {
             entry.excluded_1099k += rec.amount;
         } else {
@@ -4439,9 +4591,6 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         if pay_date.year() != tax_year || reversed_je_ids.contains(je_id) {
             continue;
         }
-        if !counted_je_ids.insert(je_id.to_string()) {
-            continue;
-        }
         let amt = ev
             .payload
             .get("cash_functional_amount")
@@ -4460,6 +4609,9 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         let Some(pkey) = resolve_profile_key(&vid, &vname) else {
             continue;
         };
+        if !counted_je_ids.insert(je_id.to_string()) {
+            continue;
+        }
 
         // Inspect posted JE to see if paid from Credit Card / Processor Clearing or PayPal/Stripe ref.
         let excluded_1099k = if let Some(je) = journals_by_id.get(je_id) {
@@ -4487,7 +4639,7 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         }
     }
 
-    // Source 3: Written Checks (`books_check` events if present, excluding voided checks).
+    // Source 3: Written Checks (`books_check` events, excluding voided checks).
     let check_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_check".to_string()),
@@ -4499,6 +4651,7 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
             voided_check_ids.insert(ev.aggregate_id.clone());
         }
     }
+    let mut check_payee_by_je: BTreeMap<String, (String, String)> = BTreeMap::new();
     for ev in check_events {
         if ev.event_type != "books.check_written" || voided_check_ids.contains(&ev.aggregate_id) {
             continue;
@@ -4508,7 +4661,7 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
             .get("journal_entry_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if !je_id.is_empty() && (reversed_je_ids.contains(je_id) || !counted_je_ids.insert(je_id.to_string())) {
+        if !je_id.is_empty() && reversed_je_ids.contains(je_id) {
             continue;
         }
         let pay_date = ev
@@ -4534,9 +4687,15 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
             .or_else(|| ev.payload.get("vendor_name"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        if !je_id.is_empty() {
+            check_payee_by_je.insert(je_id.to_string(), (vid.to_string(), vname.to_string()));
+        }
         let Some(pkey) = resolve_profile_key(vid, vname) else {
             continue;
         };
+        if !je_id.is_empty() && !counted_je_ids.insert(je_id.to_string()) {
+            continue;
+        }
         let amt = ev
             .payload
             .get("amount")
@@ -4548,22 +4707,34 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
             continue;
         }
         let entry = totals_by_vendor.entry(pkey).or_default();
+        if let Some(je) = journals_by_id.get(je_id) {
+            for l in je.lines.iter().filter(|l| l.functional_debit > Decimal::ZERO) {
+                if is_medical_1099_account(&l.account) {
+                    entry.hit_medical_account = true;
+                } else {
+                    entry.hit_non_medical_account = true;
+                }
+            }
+        }
         entry.reportable += amt;
         entry.payment_count += 1;
     }
 
     // Source 4: Approved receipts (`books.receipt_approved`) matching a tracked vendor profile.
+    // Sums only cash/bank/LOC settlement credits, excluding patronage credits (4130), unpaid AP (2100),
+    // and IRC § 6050W credit-card/PSE payments.
     let rcpt_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_receipt_doc".to_string()),
         event_type: Some("books.receipt_approved".to_string()),
         ..Default::default()
     })?;
+    let mut receipt_vendor_by_je: BTreeMap<String, String> = BTreeMap::new();
     for ev in rcpt_events {
         let Some(je_id) = ev.payload.get("linked_journal_id").and_then(|v| v.as_str()) else {
             continue;
         };
-        if reversed_je_ids.contains(je_id) || !counted_je_ids.insert(je_id.to_string()) {
+        if reversed_je_ids.contains(je_id) {
             continue;
         }
         let Some(je) = journals_by_id.get(je_id) else {
@@ -4578,27 +4749,199 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
             .and_then(|e| e.get("vendor"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        if !extracted_vendor.trim().is_empty() {
+            receipt_vendor_by_je.insert(je_id.to_string(), extracted_vendor.trim().to_string());
+        }
         let Some(pkey) = resolve_profile_key("", extracted_vendor) else {
             continue;
         };
-        let credit_lines: Vec<&JournalLine> =
-            je.lines.iter().filter(|l| l.credit > Decimal::ZERO).collect();
-        let total_amt: Decimal = credit_lines.iter().map(|l| l.functional_credit).sum();
-        if total_amt <= Decimal::ZERO {
+        if counted_je_ids.contains(je_id) {
             continue;
         }
-        let excluded_1099k = credit_lines
-            .iter()
-            .any(|l| is_account_1099k_excluded(&l.account))
-            || credit_lines
-                .iter()
-                .any(|l| text_indicates_1099k_processor(&l.memo));
+        let je_is_pse_ref = text_indicates_1099k_processor(&je.reference);
+        let mut cash_settlement_amt = Decimal::ZERO;
+        let mut card_pse_amt = Decimal::ZERO;
+        for l in je.lines.iter().filter(|l| l.functional_credit > Decimal::ZERO) {
+            let line_is_pse = je_is_pse_ref || text_indicates_1099k_processor(&l.memo);
+            if is_account_1099k_excluded(&l.account) {
+                card_pse_amt += l.functional_credit;
+            } else if is_cash_check_loc_settlement(&l.account) {
+                if line_is_pse {
+                    card_pse_amt += l.functional_credit;
+                } else {
+                    cash_settlement_amt += l.functional_credit;
+                }
+            }
+        }
+        if cash_settlement_amt <= Decimal::ZERO && card_pse_amt <= Decimal::ZERO {
+            continue;
+        }
+        counted_je_ids.insert(je_id.to_string());
         let entry = totals_by_vendor.entry(pkey).or_default();
-        if excluded_1099k {
-            entry.excluded_1099k += total_amt;
-        } else {
-            entry.reportable += total_amt;
+        for l in je.lines.iter().filter(|l| l.functional_debit > Decimal::ZERO) {
+            if is_medical_1099_account(&l.account) {
+                entry.hit_medical_account = true;
+            } else {
+                entry.hit_non_medical_account = true;
+            }
+        }
+        if card_pse_amt > Decimal::ZERO {
+            entry.excluded_1099k += card_pse_amt;
+        }
+        if cash_settlement_amt > Decimal::ZERO {
+            entry.reportable += cash_settlement_amt;
             entry.payment_count += 1;
+        }
+    }
+
+    // Source 5: Quick-Entry / direct cash, check, ACH, EFT, and Operating LOC journal payments
+    // hitting 1099-eligible expense accounts (including unprofiled payees flagged for missing W-9).
+    struct UnprofiledTotals {
+        vendor_id: String,
+        legal_name: String,
+        form_1099_type: Form1099Type,
+        reportable: Decimal,
+        payment_count: usize,
+    }
+    let mut unprofiled_by_key: BTreeMap<String, UnprofiledTotals> = BTreeMap::new();
+
+    for je in journals_by_id.values() {
+        if je.posting_date.year() != tax_year
+            || je.reverses_entry_id.is_some()
+            || reversed_je_ids.contains(&je.id)
+            || counted_je_ids.contains(&je.id)
+            || je.id.starts_with("AP-PAY-")
+            || je.id.starts_with("OPEN-")
+            || je.id.starts_with("JE-OPEN-")
+            || je.reference.starts_with("OPEN:")
+            || je.reference.starts_with("OPEN-")
+        {
+            continue;
+        }
+        let je_is_pse_ref = text_indicates_1099k_processor(&je.reference);
+        let mut cash_settled_total = Decimal::ZERO;
+        let mut card_pse_total = Decimal::ZERO;
+        for l in je.lines.iter().filter(|l| l.functional_credit > Decimal::ZERO) {
+            let line_is_pse = je_is_pse_ref || text_indicates_1099k_processor(&l.memo);
+            if is_account_1099k_excluded(&l.account) {
+                card_pse_total += l.functional_credit;
+            } else if is_cash_check_loc_settlement(&l.account) {
+                if line_is_pse {
+                    card_pse_total += l.functional_credit;
+                } else {
+                    cash_settled_total += l.functional_credit;
+                }
+            }
+        }
+        if cash_settled_total <= Decimal::ZERO && card_pse_total <= Decimal::ZERO {
+            continue;
+        }
+        let eligible_debits: Vec<&JournalLine> = je
+            .lines
+            .iter()
+            .filter(|l| is_1099_eligible_account(&l.account) && l.functional_debit > Decimal::ZERO)
+            .collect();
+        if eligible_debits.is_empty() {
+            continue;
+        }
+
+        let mut remaining_cash = cash_settled_total;
+        let mut remaining_card = card_pse_total;
+        for l in eligible_debits {
+            let dim_vid = l
+                .dimensions
+                .as_ref()
+                .and_then(|d| {
+                    d.custom
+                        .get("vendor_id")
+                        .or_else(|| d.custom.get("payee_vendor_id"))
+                        .map(String::as_str)
+                })
+                .unwrap_or("");
+            let dim_name = l
+                .dimensions
+                .as_ref()
+                .and_then(|d| {
+                    d.custom
+                        .get("payee")
+                        .or_else(|| d.custom.get("vendor_name"))
+                        .map(String::as_str)
+                })
+                .unwrap_or("");
+            let (chk_vid, chk_name) = check_payee_by_je
+                .get(&je.id)
+                .map(|(v, n)| (v.as_str(), n.as_str()))
+                .unwrap_or(("", ""));
+            let rcpt_name = receipt_vendor_by_je
+                .get(&je.id)
+                .map(String::as_str)
+                .unwrap_or("");
+
+            let raw_vid = if !dim_vid.trim().is_empty() {
+                dim_vid.trim()
+            } else {
+                chk_vid.trim()
+            };
+            let raw_name = if !dim_name.trim().is_empty() {
+                dim_name.trim()
+            } else if !chk_name.trim().is_empty() {
+                chk_name.trim()
+            } else if !rcpt_name.trim().is_empty() {
+                rcpt_name.trim()
+            } else if !je.reference.trim().is_empty() {
+                je.reference.trim()
+            } else {
+                l.memo.trim()
+            };
+
+            let line_cash = l.functional_debit.min(remaining_cash);
+            remaining_cash -= line_cash;
+            let line_card = (l.functional_debit - line_cash).min(remaining_card);
+            remaining_card -= line_card;
+
+            if let Some(pkey) = resolve_profile_key(raw_vid, raw_name) {
+                counted_je_ids.insert(je.id.clone());
+                let entry = totals_by_vendor.entry(pkey).or_default();
+                if is_medical_1099_account(&l.account) {
+                    entry.hit_medical_account = true;
+                } else {
+                    entry.hit_non_medical_account = true;
+                }
+                if line_cash > Decimal::ZERO {
+                    entry.reportable += line_cash;
+                    entry.payment_count += 1;
+                }
+                if line_card > Decimal::ZERO {
+                    entry.excluded_1099k += line_card;
+                }
+            } else if line_cash > Decimal::ZERO {
+                counted_je_ids.insert(je.id.clone());
+                let payee_name = if !raw_name.is_empty() {
+                    raw_name.to_string()
+                } else if !raw_vid.is_empty() {
+                    raw_vid.to_string()
+                } else {
+                    je.id.clone()
+                };
+                let vid = if !raw_vid.is_empty() {
+                    raw_vid.to_string()
+                } else {
+                    format!("DIRECT-{}", sanitize_1099_vendor_slug(&payee_name))
+                };
+                let inferred_type = infer_form_1099_type(&l.account);
+                let ukey = format!("{}::{:?}", vid.to_ascii_uppercase(), inferred_type);
+                let agg = unprofiled_by_key
+                    .entry(ukey)
+                    .or_insert_with(|| UnprofiledTotals {
+                        vendor_id: vid,
+                        legal_name: payee_name,
+                        form_1099_type: inferred_type,
+                        reportable: Decimal::ZERO,
+                        payment_count: 0,
+                    });
+                agg.reportable += line_cash;
+                agg.payment_count += 1;
+            }
         }
     }
 
@@ -4606,11 +4949,14 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
     let ccy = ws.currency();
     let mut nec_vendors = Vec::new();
     let mut misc_rent_vendors = Vec::new();
+    let mut misc_medical_vendors = Vec::new();
     let mut below_threshold_vendors = Vec::new();
     let mut excluded_corporate_vendors = Vec::new();
     let mut total_1099_nec = Decimal::ZERO;
     let mut total_1099_misc_rent = Decimal::ZERO;
+    let mut total_1099_misc_medical = Decimal::ZERO;
     let mut excluded_card_1099k_total = Decimal::ZERO;
+    let mut missing_w9_vendor_ids: Vec<String> = Vec::new();
 
     for profile in profiles {
         let pkey = profile.vendor_id.to_ascii_uppercase();
@@ -4623,9 +4969,18 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
             continue;
         }
 
-        let corp_exempt = profile.is_exempt_corporate_entity();
+        let effective_form_type = if agg.hit_medical_account && !agg.hit_non_medical_account {
+            Form1099Type::MiscMedical
+        } else {
+            profile.form_1099_type
+        };
+        let is_attorney_or_medical =
+            profile.is_attorney_or_medical || effective_form_type == Form1099Type::MiscMedical;
+        let corp_exempt =
+            profile.entity_type.is_corporate_exempt_default() && !is_attorney_or_medical;
         let meets_threshold = reportable_amt >= threshold;
         let is_reportable = profile.track_1099 && !corp_exempt && meets_threshold;
+        let missing_w9 = !profile.w9_on_file;
 
         let exclusion_reason = if !profile.track_1099 {
             Some("Vendor profile has track_1099 = false".to_string())
@@ -4653,10 +5008,11 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
             legal_name: profile.legal_name,
             tin_or_ein: profile.tin_or_ein,
             entity_type: profile.entity_type,
-            form_1099_type: profile.form_1099_type,
-            box_label: profile.form_1099_type.box_label().to_string(),
-            is_attorney_or_medical: profile.is_attorney_or_medical,
+            form_1099_type: effective_form_type,
+            box_label: effective_form_type.box_label().to_string(),
+            is_attorney_or_medical,
             w9_on_file: profile.w9_on_file,
+            missing_w9,
             reportable_amount: reportable_amt,
             excluded_card_or_pse_amount: excluded_1099k,
             payment_count: agg.payment_count,
@@ -4668,6 +5024,9 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
         if corp_exempt {
             excluded_corporate_vendors.push(line);
         } else if is_reportable {
+            if line.missing_w9 {
+                missing_w9_vendor_ids.push(line.vendor_id.clone());
+            }
             match line.form_1099_type {
                 Form1099Type::Nec => {
                     total_1099_nec += line.reportable_amount;
@@ -4677,26 +5036,88 @@ pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<For
                     total_1099_misc_rent += line.reportable_amount;
                     misc_rent_vendors.push(line);
                 }
+                Form1099Type::MiscMedical => {
+                    total_1099_misc_medical += line.reportable_amount;
+                    misc_medical_vendors.push(line);
+                }
             }
         } else if profile.track_1099 {
             below_threshold_vendors.push(line);
         }
     }
 
-    Ok(Form1099Summary {
-        tax_year,
-        reporting_threshold: threshold,
-        nec_vendors,
-        misc_rent_vendors,
-        below_threshold_vendors,
-        excluded_corporate_vendors,
-        total_1099_nec: round_ccy(total_1099_nec, ccy),
-        total_1099_misc_rent: round_ccy(total_1099_misc_rent, ccy),
-        excluded_card_1099k_total: round_ccy(excluded_card_1099k_total, ccy),
-        compliance_note: format!(
-            "IRS 1099-NEC / 1099-MISC Box 1 summary (${threshold:.2} threshold for tax year {tax_year}): includes cash, check, ACH, and wire payments; excludes credit card and third-party network (PayPal/Stripe/Venmo/Square) payments reported on Form 1099-K per IRC § 6050W; excludes C-Corp/S-Corp payees except attorney/medical services per IRC § 6045(f)."
-        ),
-    })
+    for agg in unprofiled_by_key.into_values() {
+        let reportable_amt = round_ccy(agg.reportable, ccy);
+        if reportable_amt.is_zero() {
+            continue;
+        }
+        let meets_threshold = reportable_amt >= threshold;
+        let is_attorney_or_medical = agg.form_1099_type == Form1099Type::MiscMedical;
+        let exclusion_reason = if !meets_threshold {
+            Some(format!(
+                "Reportable total ({reportable_amt}) is below ${threshold:.2} IRS threshold for tax year {tax_year}"
+            ))
+        } else {
+            None
+        };
+        let line = Vendor1099Line {
+            vendor_id: agg.vendor_id,
+            legal_name: agg.legal_name,
+            tin_or_ein: String::new(),
+            entity_type: VendorEntityType::Individual,
+            form_1099_type: agg.form_1099_type,
+            box_label: agg.form_1099_type.box_label().to_string(),
+            is_attorney_or_medical,
+            w9_on_file: false,
+            missing_w9: true,
+            reportable_amount: reportable_amt,
+            excluded_card_or_pse_amount: Decimal::ZERO,
+            payment_count: agg.payment_count,
+            meets_threshold,
+            reportable: meets_threshold,
+            exclusion_reason,
+        };
+        if meets_threshold {
+            missing_w9_vendor_ids.push(line.vendor_id.clone());
+            match line.form_1099_type {
+                Form1099Type::Nec => {
+                    total_1099_nec += line.reportable_amount;
+                    nec_vendors.push(line);
+                }
+                Form1099Type::MiscRent => {
+                    total_1099_misc_rent += line.reportable_amount;
+                    misc_rent_vendors.push(line);
+                }
+                Form1099Type::MiscMedical => {
+                    total_1099_misc_medical += line.reportable_amount;
+                    misc_medical_vendors.push(line);
+                }
+            }
+        } else {
+            below_threshold_vendors.push(line);
+        }
+    }
+
+    Ok((
+        Form1099Summary {
+            tax_year,
+            reporting_threshold: threshold,
+            nec_vendors,
+            misc_rent_vendors,
+            misc_medical_vendors,
+            below_threshold_vendors,
+            excluded_corporate_vendors,
+            total_1099_nec: round_ccy(total_1099_nec, ccy),
+            total_1099_misc_rent: round_ccy(total_1099_misc_rent, ccy),
+            total_1099_misc_medical: round_ccy(total_1099_misc_medical, ccy),
+            excluded_card_1099k_total: round_ccy(excluded_card_1099k_total, ccy),
+            missing_w9_vendor_ids,
+            compliance_note: format!(
+                "IRS 1099-NEC / 1099-MISC Box 1 (Rent) / 1099-MISC Box 6 (Medical & Veterinary) summary (${threshold:.2} threshold for tax year {tax_year}): includes cash, check, ACH, and wire payments; excludes credit card and third-party network (PayPal/Stripe/Venmo/Square) payments reported on Form 1099-K per IRC § 6050W; excludes C-Corp/S-Corp payees except attorney and medical/veterinary services per IRC § 6045(f)."
+            ),
+        },
+        counted_je_ids,
+    ))
 }
 
 /// Single recipient row formatted for IRS IRIS CSV bulk upload (1099-NEC / 1099-MISC).
@@ -4724,6 +5145,8 @@ pub struct Form1099IrisExport {
     pub total_1099_nec: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_1099_misc_rent: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub total_1099_misc_medical: Decimal,
     pub missing_w9_vendor_ids: Vec<String>,
     pub rows: Vec<Iris1099Row>,
     pub csv_content: String,
@@ -4761,6 +5184,7 @@ pub fn build_1099_iris_export(
     for (form_code, list) in [
         ("1099-NEC", &summary.nec_vendors),
         ("1099-MISC", &summary.misc_rent_vendors),
+        ("1099-MISC Box 6", &summary.misc_medical_vendors),
     ] {
         for v in list {
             if !v.w9_on_file {
@@ -4799,9 +5223,10 @@ pub fn build_1099_iris_export(
         payer_legal_name: payer_name,
         payer_tin,
         nec_count: summary.nec_vendors.len(),
-        misc_count: summary.misc_rent_vendors.len(),
+        misc_count: summary.misc_rent_vendors.len() + summary.misc_medical_vendors.len(),
         total_1099_nec: summary.total_1099_nec,
         total_1099_misc_rent: summary.total_1099_misc_rent,
+        total_1099_misc_medical: summary.total_1099_misc_medical,
         missing_w9_vendor_ids: missing_w9,
         rows,
         csv_content: csv,
@@ -6008,13 +6433,34 @@ mod tests {
             }
         }
 
-        // Verify ag_farm defaults to 150% DB under IRC §168(b)(2)(B).
+        // Verify post-TCJA (>= 2018) ag_farm defaults to 200% DB for 3/5/7/10-yr machinery
+        // and 150% DB for 15/20-yr structures, while pre-2018 ag_farm defaults to 150% DB.
+        assert_eq!(
+            DepreciationMethod::default_for_profile(Some(BusinessProfile::AgFarm), 5),
+            DepreciationMethod::Macrs5
+        );
         assert_eq!(
             DepreciationMethod::default_for_profile(Some(BusinessProfile::AgFarm), 7),
-            DepreciationMethod::Macrs7_150Db
+            DepreciationMethod::Macrs7
         );
         assert_eq!(
             DepreciationMethod::default_for_profile(Some(BusinessProfile::AgFarm), 10),
+            DepreciationMethod::Macrs10
+        );
+        assert_eq!(
+            DepreciationMethod::default_for_profile(Some(BusinessProfile::AgFarm), 15),
+            DepreciationMethod::Macrs15_150Db
+        );
+        assert_eq!(
+            DepreciationMethod::default_for_profile(Some(BusinessProfile::AgFarm), 20),
+            DepreciationMethod::Macrs20_150Db
+        );
+        assert_eq!(
+            DepreciationMethod::default_for_profile_in_year(Some(BusinessProfile::AgFarm), 7, 2017),
+            DepreciationMethod::Macrs7_150Db
+        );
+        assert_eq!(
+            DepreciationMethod::default_for_profile_in_year(Some(BusinessProfile::AgFarm), 10, 2017),
             DepreciationMethod::Macrs10_150Db
         );
         assert_eq!(
@@ -6308,5 +6754,345 @@ mod tests {
                 .unwrap_or("")
                 .contains("$2000.00")
         );
+    }
+
+    #[test]
+    fn form_1099_misc_box6_vet_receipt_cash_only_quick_entry_and_post_tcja_farm_macrs() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+        use crate::receipts::{
+            ApproveReceiptRequest, IngestReceiptRequest, ReceiptSplitLine, approve_receipt,
+            ingest_receipt,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("AG1099");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-AG1099".into(),
+                date: d(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("100000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("100000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 1. Incorporated vet clinic (C-Corp) paid on 6310 -> reportable on 1099-MISC Box 6.
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-VET-CORP".into(),
+                legal_name: "Cedar Valley Veterinary Clinic PC".into(),
+                tin_or_ein: "47-5556667".into(),
+                entity_type: VendorEntityType::CCorp,
+                track_1099: true,
+                form_1099_type: Form1099Type::MiscMedical,
+                is_attorney_or_medical: false,
+                address: Some("100 Vet Way, Ames, IA 50010".into()),
+                w9_on_file: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_vendor_1099_payment(
+            &ws,
+            RecordVendorPaymentRequest {
+                payment_id: "VP-VET-CORP".into(),
+                vendor_id: "V-VET-CORP".into(),
+                date: d(2026, 4, 10),
+                amount: dec("2600.00"),
+                payment_channel: PaymentChannel::Check,
+                expense_account: "6310".into(),
+                paid_from_account: "1100".into(),
+                enterprise_tag: Some("CATTLE-2026".into()),
+                memo: "Herd pregnancy checks".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 2. Unprofiled quick-entry ACH vet payment on 6310 -> 1099-MISC Box 6 + missing_w9 flagged.
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner().require_confirmed(&company, "test.vet_qe").unwrap();
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "QE-VET-ACH-1".into(),
+                    company: company.clone(),
+                    posting_date: d(2026, 5, 12),
+                    document_date: d(2026, 5, 12),
+                    period: FiscalPeriod::from_date(d(2026, 5, 12)),
+                    reference: "ACH-VET-1".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6310", dec("2400.00"), Currency::USD, "Vet call")
+                            .with_dimensions(
+                                DimensionTags::new().with_custom("payee", "Prairie Animal Clinic"),
+                            ),
+                        JournalLine::credit("1100", dec("2400.00"), Currency::USD, "ACH payment"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        // 3. Tracked custom-hire vendor paid via approved receipt with patronage credit (-$320 on 4130)
+        // and a second receipt booked to unpaid AP (2100): only net cash settlement counts on cash basis.
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-COOP-HIRE".into(),
+                legal_name: "Heartland Custom Application".into(),
+                tin_or_ein: "47-8889990".into(),
+                entity_type: VendorEntityType::Llc,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: None,
+                w9_on_file: false,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let rcpt_cash = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "custom-hire-cash.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Heartland Custom Application\nDate: 2026-06-01\nCustom spraying $2,500.00\nPatronage credit -$320.00\nTOTAL DUE: $2,180.00"
+                        .into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: rcpt_cash.receipt_id,
+                date: d(2026, 6, 1),
+                vendor: "Heartland Custom Application".into(),
+                paid_from_account: "1100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![
+                    ReceiptSplitLine {
+                        category_account: "6130".into(),
+                        amount: dec("2500.00"),
+                        job_or_wbs: None,
+                        memo: "Custom spraying".into(),
+                    },
+                    ReceiptSplitLine {
+                        category_account: "4130".into(),
+                        amount: dec("-320.00"),
+                        job_or_wbs: None,
+                        memo: "Patronage credit".into(),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let rcpt_ap = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "custom-hire-ap.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Heartland Custom Application\nDate: 2026-06-15\nCustom baling\nTOTAL DUE: $900.00"
+                        .into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: rcpt_ap.receipt_id,
+                date: d(2026, 6, 15),
+                vendor: "Heartland Custom Application".into(),
+                paid_from_account: "2100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6130".into(),
+                    amount: dec("900.00"),
+                    job_or_wbs: None,
+                    memo: "Unpaid custom baling".into(),
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let summary = compute_1099_summary(&ws, 2026).unwrap();
+        assert_eq!(summary.misc_medical_vendors.len(), 2);
+        assert_eq!(summary.total_1099_misc_medical, dec("5000.00"));
+        assert!(summary.excluded_corporate_vendors.is_empty());
+
+        let unprofiled_vet = summary
+            .misc_medical_vendors
+            .iter()
+            .find(|v| v.legal_name == "Prairie Animal Clinic")
+            .expect("unprofiled vet row");
+        assert_eq!(unprofiled_vet.form_1099_type, Form1099Type::MiscMedical);
+        assert!(unprofiled_vet.missing_w9);
+        assert!(!unprofiled_vet.w9_on_file);
+        assert!(summary.missing_w9_vendor_ids.contains(&unprofiled_vet.vendor_id));
+
+        let coop_nec = summary
+            .nec_vendors
+            .iter()
+            .find(|v| v.vendor_id == "V-COOP-HIRE")
+            .expect("coop custom hire row");
+        assert_eq!(coop_nec.reportable_amount, dec("2180.00"));
+        assert!(coop_nec.missing_w9);
+        assert!(summary.missing_w9_vendor_ids.contains(&"V-COOP-HIRE".to_string()));
+
+        // 4. Post-TCJA ag_farm 7-yr tractor defaults to 200% DB (14.29% Year 1); 20-yr barn stays 150% DB;
+        // pre-2018 7-yr equipment defaults to 150% DB; explicit 150% DB election is honored.
+        let tractor_2026 = register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "TRACTOR-2026".into(),
+                name: "Row Crop Tractor".into(),
+                category: "machinery".into(),
+                in_service_date: d(2026, 3, 1),
+                cost_basis: dec("100000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: None,
+                enterprise_tag: None,
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "Post-TCJA 200% DB default".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(tractor_2026.method, DepreciationMethod::Macrs7);
+
+        let shed_2026 = register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "SHED-2026".into(),
+                name: "Machine Shed".into(),
+                category: "buildings".into(),
+                in_service_date: d(2026, 4, 1),
+                cost_basis: dec("80000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs20,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1510".into(),
+                funding_account: None,
+                enterprise_tag: None,
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "20-yr farm building stays 150% DB".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(shed_2026.method, DepreciationMethod::Macrs20_150Db);
+
+        let pre_tcja_disk = register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "DISK-2017".into(),
+                name: "2017 Field Disk".into(),
+                category: "machinery".into(),
+                in_service_date: d(2017, 5, 1),
+                cost_basis: dec("40000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: None,
+                enterprise_tag: None,
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "Pre-TCJA 150% DB default".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(pre_tcja_disk.method, DepreciationMethod::Macrs7_150Db);
+
+        let dep_run = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "DEP-TCJA-2026".into(),
+                tax_year: 2026,
+                posting_date: d(2026, 12, 31),
+                asset_ids: vec!["TRACTOR-2026".into()],
+                business_income_limit: None,
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(dep_run.lines[0].regular_depreciation, dec("14290.00"));
     }
 }

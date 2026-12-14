@@ -125,6 +125,27 @@ fn enforce_ccb_reviewer_write(
     })
 }
 
+fn enforce_ccb_signoff_actor_before_parse(
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "Agent tokens cannot sign off engineering change orders",
+        ));
+    }
+    let has_human_ccb_role = principal
+        .actor
+        .roles
+        .iter()
+        .any(|r| !matches!(r, Role::Auditor | Role::Agent));
+    if !has_human_ccb_role {
+        return Err(ApiV2Err::forbidden(
+            "Read-only auditors and agents cannot sign off engineering change orders",
+        ));
+    }
+    Ok(())
+}
+
 fn enforce_pdm_write(
     principal: &bomcad_auth::AuthenticatedPrincipal,
     company: &CompanyCode,
@@ -6052,7 +6073,9 @@ fn actor_matches_stage_roles(actor_roles: &[Role], stage_roles: &[String]) -> bo
         return true;
     }
     if stage_roles.is_empty() {
-        return true;
+        return actor_roles
+            .iter()
+            .any(|r| !matches!(r, Role::Auditor | Role::Agent));
     }
     for raw in stage_roles {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -6080,6 +6103,11 @@ fn actor_matches_stage_roles(actor_roles: &[Role], stage_roles: &[String]) -> bo
             }
             "operator" | "shop_floor_operator" => {
                 if actor_roles.contains(&Role::ShopFloorOperator) {
+                    return true;
+                }
+            }
+            "warehouse" | "warehouse_operator" => {
+                if actor_roles.contains(&Role::WarehouseOperator) {
                     return true;
                 }
             }
@@ -6174,12 +6202,24 @@ fn is_pdf_file(row: &TenantFileRow) -> bool {
         || row.mime_type.to_ascii_lowercase().contains("pdf")
 }
 
+fn is_passing_fit_verdict(verdict: &str) -> bool {
+    matches!(
+        verdict.trim().to_ascii_lowercase().as_str(),
+        "pass" | "passed" | "fits" | "clear"
+    )
+}
+
+struct MissingRequiredArtifact {
+    code: String,
+    reason: String,
+}
+
 fn check_missing_required_artifacts(
     db: &TenantDb,
     company: &CompanyCode,
     eco: &EcoRecord,
     workflow: Option<&EcoWorkflowRow>,
-) -> Result<Vec<String>, ApiV2Err> {
+) -> Result<Vec<MissingRequiredArtifact>, ApiV2Err> {
     let required = workflow.map(parse_workflow_artifacts).unwrap_or_default();
     if required.is_empty() {
         return Ok(Vec::new());
@@ -6199,33 +6239,132 @@ fn check_missing_required_artifacts(
         })
         .collect();
 
+    let needs_quality = required.iter().any(|r| {
+        matches!(
+            r.trim().to_ascii_lowercase().as_str(),
+            "ncr_record" | "capa_record" | "inspection_plan"
+        )
+    });
+    let quality_evidence = if needs_quality {
+        Some(
+            crate::v2::quality_routes::load_quality_artifact_evidence_for_eco(
+                db,
+                company,
+                &eco.eco_id,
+                &eco.part_id,
+                eco.source_ncr_id.as_deref(),
+                eco.source_capa_id.as_deref(),
+            )?,
+        )
+    } else {
+        None
+    };
+
+    let after_file_id = eco
+        .after_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut missing = Vec::new();
     for raw_art in required {
         let art = raw_art.trim().to_ascii_lowercase();
         if art.is_empty() {
             continue;
         }
-        let present = match art.as_str() {
+        let failure_reason: Option<String> = match art.as_str() {
             "cad_model" => {
-                eco.after_file_id.is_some()
+                let present = after_file_id.is_some()
                     || linked_files
                         .iter()
-                        .any(|f| is_cad_model_filename(&f.filename))
+                        .any(|f| is_cad_model_filename(&f.filename));
+                (!present).then(|| {
+                    "Attach a revised 3D CAD model (.mesh, .step, .glb, .stl, or .3mf) to this ECO or part".to_string()
+                })
             }
-            "drawing_pdf" => linked_files.iter().any(|f| is_pdf_file(f)),
-            "capa_record" => eco.source_capa_id.is_some() || eco.source_ncr_id.is_some(),
-            other => linked_files.iter().any(|f| {
-                f.filename.to_ascii_lowercase().contains(other)
-                    || f.linked_entity_kind
-                        .as_deref()
-                        .is_some_and(|k| k.eq_ignore_ascii_case(other))
-                    || f.doc_number
-                        .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(other))
-            }),
+            "drawing_pdf" | "drawing" => {
+                let present = linked_files.iter().any(|f| is_pdf_file(f));
+                (!present).then(|| {
+                    "Attach a 2D engineering drawing PDF linked to this ECO or part".to_string()
+                })
+            }
+            "fit_check" => match after_file_id {
+                None => Some(
+                    "Attach a revised 3D CAD model (after_file_id) and run a passing 3D clearance fit check on it".to_string(),
+                ),
+                Some(after_fid) => {
+                    let runs = db
+                        .list_cad_fit_runs(company, None, Some(after_fid))
+                        .map_err(map_erp_err_v2)?;
+                    match runs.first() {
+                        Some(latest) if is_passing_fit_verdict(&latest.verdict) => None,
+                        Some(latest) => Some(format!(
+                            "Latest 3D clearance fit check on attached CAD file '{after_fid}' did not pass (verdict: '{}')",
+                            latest.verdict
+                        )),
+                        None => Some(format!(
+                            "Run a passing 3D clearance fit check on the attached revised CAD file '{after_fid}'"
+                        )),
+                    }
+                }
+            },
+            "ncr_record" => {
+                let present = quality_evidence
+                    .as_ref()
+                    .is_some_and(|q| q.has_linked_ncr);
+                (!present).then(|| {
+                    "Link an existing Non-Conformance Report (NCR) to this ECO".to_string()
+                })
+            }
+            "capa_record" => {
+                let present = quality_evidence
+                    .as_ref()
+                    .is_some_and(|q| q.has_linked_capa);
+                (!present).then(|| {
+                    "Link an existing Corrective and Preventive Action (CAPA) record to this ECO"
+                        .to_string()
+                })
+            }
+            "inspection_plan" => {
+                let present = quality_evidence
+                    .as_ref()
+                    .is_some_and(|q| q.has_inspection_plan);
+                (!present).then(|| {
+                    format!(
+                        "Register an active quality inspection plan for part '{}'",
+                        eco.part_id.as_str()
+                    )
+                })
+            }
+            "bom_redline" => {
+                let present = !eco.bom_changes.is_empty();
+                (!present)
+                    .then(|| "Add at least one BOM redline change to this ECO".to_string())
+            }
+            "routing_redline" => {
+                let present = !eco.routing_changes.is_empty();
+                (!present)
+                    .then(|| "Add at least one routing redline change to this ECO".to_string())
+            }
+            other => {
+                let present = linked_files.iter().any(|f| {
+                    f.filename.to_ascii_lowercase().contains(other)
+                        || f.linked_entity_kind
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case(other))
+                        || f.doc_number
+                            .as_deref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(other))
+                });
+                (!present)
+                    .then(|| format!("Attach required artifact '{raw_art}' to this ECO or part"))
+            }
         };
-        if !present {
-            missing.push(raw_art);
+        if let Some(reason) = failure_reason {
+            missing.push(MissingRequiredArtifact {
+                code: raw_art,
+                reason,
+            });
         }
     }
     Ok(missing)
@@ -6613,6 +6752,7 @@ struct WorkflowApprovalProgress {
     incomplete_required_checklist_items: Vec<String>,
     incomplete_required_checklist_count: usize,
     missing_required_artifacts: Vec<String>,
+    missing_required_artifact_reasons: Vec<Value>,
 }
 
 fn stage_approved_actor_count(stage_id: &str, signoffs: &[EcoSignoffRow]) -> usize {
@@ -6652,7 +6792,18 @@ fn evaluate_workflow_approval_progress(
             .collect()
     };
     let incomplete_required_checklist_count = incomplete_required_checklist_items.len();
-    let missing_required_artifacts = check_missing_required_artifacts(db, company, eco, workflow)?;
+    let missing_checks = check_missing_required_artifacts(db, company, eco, workflow)?;
+    let missing_required_artifacts: Vec<String> =
+        missing_checks.iter().map(|m| m.code.clone()).collect();
+    let missing_required_artifact_reasons: Vec<Value> = missing_checks
+        .iter()
+        .map(|m| {
+            json!({
+                "artifact": m.code,
+                "reason": m.reason,
+            })
+        })
+        .collect();
 
     let stages = workflow.map(parse_workflow_stages).unwrap_or_default();
     if stages.is_empty() {
@@ -6671,6 +6822,7 @@ fn evaluate_workflow_approval_progress(
             incomplete_required_checklist_items,
             incomplete_required_checklist_count,
             missing_required_artifacts,
+            missing_required_artifact_reasons,
         });
     }
 
@@ -6691,6 +6843,7 @@ fn evaluate_workflow_approval_progress(
         incomplete_required_checklist_items,
         incomplete_required_checklist_count,
         missing_required_artifacts,
+        missing_required_artifact_reasons,
     })
 }
 
@@ -6758,6 +6911,8 @@ struct CreateEcoBody {
 struct PatchEcoBody {
     #[serde(default)]
     company: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -8317,6 +8472,7 @@ async fn get_ecm_eco_detail(
             "incomplete_required_checklist_items": progress.incomplete_required_checklist_items,
             "incomplete_required_checklist_count": progress.incomplete_required_checklist_count,
             "missing_required_artifacts": progress.missing_required_artifacts,
+            "missing_required_artifact_reasons": progress.missing_required_artifact_reasons,
             "fit_gate_failures": fit_gate_failures,
         },
     }))
@@ -9578,6 +9734,7 @@ async fn patch_ecm_eco(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_write_role_before_parse(&principal, Permission::WriteDraft)?;
     let req: PatchEcoBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -9590,28 +9747,35 @@ async fn patch_ecm_eco(
     if status_lower == "implemented" {
         return Err(ApiV2Err::conflict("Implemented ECOs are immutable"));
     }
-    if !matches!(status_lower.as_str(), "draft" | "changes_requested") {
-        let touches_substantive = req.title.is_some()
-            || req.reason.is_some()
-            || req.from_rev.is_some()
-            || req.to_rev.is_some()
-            || req.process_kind.is_some()
-            || req.before_file_id.is_some()
-            || req.after_file_id.is_some()
-            || req.affected_op_seq.is_some()
-            || req.bom_changes.is_some()
-            || req.routing_changes.is_some()
-            || req.effective_date.is_some()
-            || req.workflow_id.is_some()
-            || req.lane.is_some()
-            || req.sales_order_id.is_some()
-            || req.customer_id.is_some();
-        if touches_substantive {
-            return Err(ApiV2Err::conflict(format!(
-                "ECO cannot be modified while in status '{}'; request changes first to edit substantive fields",
-                eco.status
-            )));
+    let touches_substantive = req.title.is_some()
+        || req.reason.is_some()
+        || req.part_id.is_some()
+        || req.from_rev.is_some()
+        || req.to_rev.is_some()
+        || req.process_kind.is_some()
+        || req.before_file_id.is_some()
+        || req.after_file_id.is_some()
+        || req.affected_op_seq.is_some()
+        || req.bom_changes.is_some()
+        || req.routing_changes.is_some()
+        || req.effective_date.is_some()
+        || req.workflow_id.is_some()
+        || req.lane.is_some()
+        || req.sales_order_id.is_some()
+        || req.customer_id.is_some();
+    if !matches!(status_lower.as_str(), "draft" | "changes_requested") && touches_substantive {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO cannot be modified while in status '{}'; request changes first to edit substantive fields",
+            eco.status
+        )));
+    }
+
+    if let Some(ref pid) = req.part_id {
+        let trimmed = pid.trim();
+        if trimmed.is_empty() {
+            return Err(ApiV2Err::validation("part_id must not be empty"));
         }
+        eco.part_id = PartId::new(trimmed);
     }
 
     if let Some(ref title) = req.title {
@@ -9695,6 +9859,12 @@ async fn patch_ecm_eco(
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
         .map_err(map_erp_err_v2)?;
 
+    let superseded_signoffs = if touches_substantive {
+        supersede_approved_signoffs(&db, &company, &eco_id)?
+    } else {
+        0
+    };
+
     let ev = EventEnvelope::new(
         company.clone(),
         None,
@@ -9725,7 +9895,10 @@ async fn patch_ecm_eco(
         }),
     );
 
-    ok_v2(json!({ "eco": eco }))
+    ok_v2(json!({
+        "eco": eco,
+        "superseded_signoffs": superseded_signoffs,
+    }))
 }
 
 async fn post_ecm_eco_submit(
@@ -9795,13 +9968,8 @@ async fn post_ecm_eco_submit(
     eco.status = "in_review".to_string();
     eco.changes_requested_note = None;
 
-    // Resubmitting after a revision request invalidates any prior cycle approvals
-    // while keeping full historical signoff records marked as "superseded".
-    let superseded_signoffs = if current_lower == "changes_requested" {
-        supersede_approved_signoffs(&db, &company, &eco_id)?
-    } else {
-        0
-    };
+    // Submitting into review invalidates any stale prior approvals while retaining history as superseded.
+    let superseded_signoffs = supersede_approved_signoffs(&db, &company, &eco_id)?;
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
         .map_err(map_erp_err_v2)?;
@@ -9975,10 +10143,21 @@ async fn post_ecm_eco_approve(
                     ));
                 }
                 if !progress.missing_required_artifacts.is_empty() {
-                    reasons.push(format!(
-                        "missing required artifact(s): {}",
+                    let art_reasons: Vec<String> = progress
+                        .missing_required_artifact_reasons
+                        .iter()
+                        .filter_map(|v| {
+                            let art = v["artifact"].as_str()?;
+                            let reason = v["reason"].as_str()?;
+                            Some(format!("{art} ({reason})"))
+                        })
+                        .collect();
+                    let summary = if art_reasons.is_empty() {
                         progress.missing_required_artifacts.join(", ")
-                    ));
+                    } else {
+                        art_reasons.join("; ")
+                    };
+                    reasons.push(format!("missing required artifact(s): {summary}"));
                 }
                 return Err(ApiV2Err {
                     status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -9996,6 +10175,7 @@ async fn post_ecm_eco_approve(
                         "incomplete_required_checklist_items": progress.incomplete_required_checklist_items,
                         "incomplete_required_checklist_count": progress.incomplete_required_checklist_count,
                         "missing_required_artifacts": progress.missing_required_artifacts,
+                        "missing_required_artifact_reasons": progress.missing_required_artifact_reasons,
                         "active_member_count": active_member_count,
                         "single_owner_override_allowed": is_admin && active_member_count <= 1,
                     }),
@@ -10223,12 +10403,18 @@ async fn post_ecm_eco_signoff(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_ccb_signoff_actor_before_parse(&principal)?;
     let req: EcoSignoffBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
-    enforce_ccb_reviewer_write(&principal, &company)?;
+    if !principal.actor.can_access_scope(&company, None) {
+        return Err(ApiV2Err::forbidden(format!(
+            "Insufficient company scope for '{}'",
+            company.as_str()
+        )));
+    }
 
     let decision = match req.decision.trim().to_ascii_lowercase().as_str() {
         "approved" | "approve" => "approved".to_string(),
@@ -10246,14 +10432,10 @@ async fn post_ecm_eco_signoff(
     }
 
     let mut eco = find_company_eco(&db, &company, &eco_id)?;
-    if eco.status.eq_ignore_ascii_case("implemented") {
+    if !eco.status.eq_ignore_ascii_case("in_review") {
         return Err(ApiV2Err::conflict(format!(
-            "ECO '{eco_id}' is already implemented"
-        )));
-    }
-    if eco.status.eq_ignore_ascii_case("rejected") {
-        return Err(ApiV2Err::conflict(format!(
-            "ECO '{eco_id}' was rejected and cannot be signed off"
+            "ECO must be submitted for review before CCB sign-off; current status is '{}'",
+            eco.status
         )));
     }
 
@@ -10482,6 +10664,7 @@ async fn post_ecm_eco_signoff(
         "incomplete_required_checklist_items": progress.incomplete_required_checklist_items,
         "incomplete_required_checklist_count": progress.incomplete_required_checklist_count,
         "missing_required_artifacts": progress.missing_required_artifacts,
+        "missing_required_artifact_reasons": progress.missing_required_artifact_reasons,
         "fit_gate_failures": fit_gate_failures,
     }))
 }
@@ -10950,6 +11133,59 @@ fn select_single_bom_for_work_order<'a>(
     })
 }
 
+fn merge_ops_issued_into_wo_components(
+    components: &mut Vec<WorkOrderComponentRecord>,
+    ops_wo: Option<&WorkOrder>,
+    item_name_by_id: &BTreeMap<String, String>,
+) {
+    let Some(ops_wo) = ops_wo else {
+        return;
+    };
+    let mut ops_by_part: BTreeMap<String, (Decimal, Decimal, Unit)> = BTreeMap::new();
+    for r in &ops_wo.reservations {
+        let entry = ops_by_part
+            .entry(r.part_id.as_str().to_string())
+            .or_insert((Decimal::ZERO, Decimal::ZERO, r.required_qty.unit));
+        entry.0 += r.issued_qty.max(Decimal::ZERO);
+        entry.1 += r.required_qty.value.max(Decimal::ZERO);
+    }
+    let components_started_empty = components.is_empty();
+    for (part_id, (ops_issued, ops_required, ops_unit)) in ops_by_part {
+        let existing_indices: Vec<usize> = components
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.part_id.as_str() == part_id).then_some(i))
+            .collect();
+        if let Some(&first_idx) = existing_indices.first() {
+            let existing_issued: Decimal = existing_indices
+                .iter()
+                .map(|&i| components[i].qty_issued)
+                .sum();
+            if ops_issued > existing_issued {
+                components[first_idx].qty_issued += ops_issued - existing_issued;
+            }
+            let eff_issued = components[first_idx].qty_issued;
+            if components[first_idx].qty_required < eff_issued {
+                components[first_idx].qty_required = eff_issued;
+            }
+        } else if ops_issued > Decimal::ZERO
+            || (components_started_empty && ops_required > Decimal::ZERO)
+        {
+            let desc = item_name_by_id
+                .get(&part_id)
+                .cloned()
+                .unwrap_or_else(|| part_id.clone());
+            components.push(WorkOrderComponentRecord {
+                part_id: PartId::new(&part_id),
+                description: desc,
+                qty_required: ops_required.max(ops_issued),
+                qty_issued: ops_issued,
+                unit: ops_unit,
+            });
+        }
+    }
+}
+
 async fn post_ecm_eco_push_work_orders(
     State(state): State<Arc<V2State>>,
     AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
@@ -11012,6 +11248,9 @@ async fn post_ecm_eco_push_work_orders(
         .collect();
     let boms = list_all_master_cad::<BomRecord>(&db, &company)?;
     let today = Utc::now().date_naive();
+    let mut ops = OpsEngine::new("v2-ecm-push-wo");
+    ops.replay_orders_from_store(db.as_ref(), Some(&company))
+        .map_err(map_erp_err_v2)?;
 
     let mut updated_ids = Vec::new();
     let mut skipped_ids = Vec::new();
@@ -11028,7 +11267,15 @@ async fn post_ecm_eco_push_work_orders(
                 skipped_ids.push(wo_id.to_string());
                 continue;
             };
+            let ops_wo = ops.work_order(&WorkOrderId::new(wo_id));
+            let ops_closed = ops_wo.is_some_and(|o| {
+                matches!(
+                    o.status,
+                    bomcad_ops::WorkOrderStatus::Completed | bomcad_ops::WorkOrderStatus::Closed
+                )
+            });
             if stored.data.company != company
+                || ops_closed
                 || matches!(
                     stored.data.status,
                     MasterWorkOrderStatus::Completed
@@ -11086,6 +11333,13 @@ async fn post_ecm_eco_push_work_orders(
                     });
                 }
             }
+
+            // Merge issued component WIP from OpsEngine reservations before applying BOM redlines.
+            merge_ops_issued_into_wo_components(
+                &mut stored.data.components,
+                ops_wo,
+                &item_name_by_id,
+            );
 
             let wo_warnings = apply_eco_bom_redlines_to_wo_components(
                 wo_id,
@@ -16771,5 +17025,976 @@ mod eco_governance_and_pdm_tests {
         assert_eq!(matching[0]["assignee_role"], "Admin");
         assert_eq!(matching[0]["entity_kind"], "eco");
         assert_eq!(matching[0]["entity_id"], "ECO-SLA-ESC-1");
+    }
+
+    #[tokio::test]
+    async fn draft_eco_signoff_is_rejected_and_substantive_edits_supersede_stale_approvals() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Single Stage Review",
+                "lane": "standard_ccb",
+                "stages": [{
+                    "stage_id": "stage-eng",
+                    "name": "Engineering Review",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer", "admin"],
+                    "min_approvals": 1
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-DRAFT-LOCK-1",
+                "part_id": "VALVE-LOCK-1",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Increase housing wall thickness",
+                "workflow_id": wf_id
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        // Signing off a draft ECO returns 409 Conflict.
+        let (st_draft_sg, draft_sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-LOCK-1/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_draft_sg, StatusCode::CONFLICT, "{draft_sg_res}");
+        assert!(
+            draft_sg_res["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ECO must be submitted for review before CCB sign-off"),
+            "{draft_sg_res}"
+        );
+
+        // Substantive PATCH in draft supersedes any stale approved signoff rows.
+        db.insert_eco_signoff(&EcoSignoffRow {
+            id: "SGN-STALE-PATCH".to_string(),
+            eco_id: "ECO-DRAFT-LOCK-1".to_string(),
+            company: co.clone(),
+            stage_id: "stage-eng".to_string(),
+            stage_name: "Engineering Review".to_string(),
+            role: "engineer".to_string(),
+            actor_id: "kelly".to_string(),
+            actor_name: "Kelly Engineer".to_string(),
+            decision: "approved".to_string(),
+            comment: None,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        let (st_patch, patch_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-LOCK-1",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "title": "Increase housing wall thickness to 8 mm"
+            })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK, "{patch_res}");
+        assert_eq!(patch_res["data"]["superseded_signoffs"], 1);
+        let after_patch = db.list_eco_signoffs(&co, "ECO-DRAFT-LOCK-1").unwrap();
+        assert_eq!(after_patch[0].decision, "superseded");
+
+        // Submitting from draft into in_review also supersedes stale approved signoffs.
+        db.insert_eco_signoff(&EcoSignoffRow {
+            id: "SGN-STALE-SUBMIT".to_string(),
+            eco_id: "ECO-DRAFT-LOCK-1".to_string(),
+            company: co.clone(),
+            stage_id: "stage-eng".to_string(),
+            stage_name: "Engineering Review".to_string(),
+            role: "engineer".to_string(),
+            actor_id: "kelly".to_string(),
+            actor_name: "Kelly Engineer".to_string(),
+            decision: "approved".to_string(),
+            comment: None,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-LOCK-1/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+        assert_eq!(sub_res["data"]["superseded_signoffs"], 1);
+        let after_sub = db.list_eco_signoffs(&co, "ECO-DRAFT-LOCK-1").unwrap();
+        assert!(after_sub.iter().all(|s| s.decision == "superseded"));
+
+        // Fresh sign-off while in_review succeeds and transitions to approved.
+        let (st_ok_sg, ok_sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-LOCK-1/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_ok_sg, StatusCode::OK, "{ok_sg_res}");
+        assert_eq!(ok_sg_res["data"]["eco"]["status"], "approved");
+
+        // Signing off an already-approved ECO returns 409 Conflict.
+        let (st_dup_sg, dup_sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-LOCK-1/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_dup_sg, StatusCode::CONFLICT, "{dup_sg_res}");
+    }
+
+    #[tokio::test]
+    async fn multi_dept_ccb_signoff_allows_stage_roles_and_blocks_auditor_agent_and_mismatches() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let shop = state
+            .auth
+            .register_user("shane@ccb.example", "Shane ShopFloor", "ShopPass!2026")
+            .unwrap();
+        let sales = state
+            .auth
+            .register_user("sam@ccb.example", "Sam Sales", "SalesPass!2026")
+            .unwrap();
+        let acct = state
+            .auth
+            .register_user("alice@ccb.example", "Alice Accountant", "AcctPass!2026")
+            .unwrap();
+        let auditor = state
+            .auth
+            .register_user("audrey@ccb.example", "Audrey Auditor", "AuditPass!2026")
+            .unwrap();
+
+        state
+            .auth
+            .grant_membership(
+                &shop.user_id,
+                "ccb-org",
+                vec![Role::ShopFloorOperator],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&sales.user_id, "ccb-org", vec![Role::SalesRep], vec![], vec![])
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&acct.user_id, "ccb-org", vec![Role::Accountant], vec![], vec![])
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&auditor.user_id, "ccb-org", vec![Role::Auditor], vec![], vec![])
+            .unwrap();
+
+        let shop_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("shane@ccb.example", "ShopPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let sales_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("sam@ccb.example", "SalesPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let acct_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("alice@ccb.example", "AcctPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let auditor_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("audrey@ccb.example", "AuditPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let agent_tok = state
+            .auth
+            .mint_agent_token(&shop.user_id, "ccb-org", "CCB Agent", vec![], vec![], None)
+            .unwrap();
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Cross-Department CCB",
+                "lane": "standard_ccb",
+                "stages": [
+                    {
+                        "stage_id": "stage-shop",
+                        "name": "Shop Floor Readiness",
+                        "order": 1,
+                        "mode": "parallel",
+                        "roles": ["shop_floor_operator"],
+                        "min_approvals": 1
+                    },
+                    {
+                        "stage_id": "stage-commercial",
+                        "name": "Commercial Impact",
+                        "order": 1,
+                        "mode": "parallel",
+                        "roles": ["sales_rep"],
+                        "min_approvals": 1
+                    },
+                    {
+                        "stage_id": "stage-finance",
+                        "name": "Cost Accounting Sign-Off",
+                        "order": 2,
+                        "mode": "sequential",
+                        "roles": ["accountant"],
+                        "min_approvals": 1
+                    }
+                ],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-XDEPT-1",
+                "part_id": "MANIFOLD-X",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Cross-department manifold cutover",
+                "workflow_id": wf_id
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-XDEPT-1/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+
+        // Auditor and Agent are rejected before JSON body parsing with 403 Forbidden.
+        let (st_aud, aud_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-XDEPT-1/signoff",
+            &auditor_cookie,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_aud, StatusCode::FORBIDDEN, "{aud_res}");
+
+        let (st_ag, ag_res) = req_json_bearer(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-XDEPT-1/signoff",
+            &agent_tok.raw_token,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_ag, StatusCode::FORBIDDEN, "{ag_res}");
+
+        // SalesRep cannot sign the shop-floor stage.
+        let (st_mismatch, mismatch_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-XDEPT-1/signoff",
+            &sales_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-shop",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_mismatch, StatusCode::FORBIDDEN, "{mismatch_res}");
+
+        // ShopFloorOperator, SalesRep, and Accountant each sign their matching stage.
+        for (stage, cookie) in [
+            ("stage-shop", &shop_cookie),
+            ("stage-commercial", &sales_cookie),
+            ("stage-finance", &acct_cookie),
+        ] {
+            let (st_sg, sg_res) = req_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/ccb-org/ecm/ecos/ECO-XDEPT-1/signoff",
+                cookie,
+                Some(json!({
+                    "company": "CCB1",
+                    "stage_id": stage,
+                    "decision": "approved"
+                })),
+            )
+            .await;
+            assert_eq!(st_sg, StatusCode::OK, "stage {stage}: {sg_res}");
+        }
+
+        let (st_det, det_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-XDEPT-1/detail?company=CCB1",
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_det, StatusCode::OK, "{det_res}");
+        assert_eq!(det_res["data"]["eco"]["status"], "approved");
+    }
+
+    #[tokio::test]
+    async fn eco_required_artifact_gates_enforce_all_six_artifact_types() {
+        let (state, app, admin_cookie, eng_cookie, qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Full Six-Artifact Gate Workflow",
+                "lane": "quality_capa_fix",
+                "stages": [{
+                    "stage_id": "stage-eng",
+                    "name": "Engineering",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer", "admin"],
+                    "min_approvals": 1
+                }],
+                "required_checklist": [],
+                "required_artifacts": [
+                    "cad_model",
+                    "drawing_pdf",
+                    "fit_check",
+                    "ncr_record",
+                    "capa_record",
+                    "inspection_plan"
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Open a real NCR and spawn an ECO linked only to that NCR (no CAPA yet).
+        let (st_ncr, ncr_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/quality/ncrs",
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "part_id": "VALVE-ART-6",
+                "severity": "major",
+                "description": "Out-of-round spool bore"
+            })),
+        )
+        .await;
+        assert_eq!(st_ncr, StatusCode::CREATED, "{ncr_res}");
+        let ncr_id = ncr_res["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/quality/ncrs/{ncr_id}/spawn-eco"),
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-ART-6",
+                "workflow_id": wf_id
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        // A passing fit run on an unrelated older file does not satisfy fit_check without after_file_id.
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-OLD-REVA".to_string(),
+            company: co.clone(),
+            file_id: "FILE-OLD-REVA".to_string(),
+            part_id: "VALVE-ART-6".to_string(),
+            verdict: "pass".to_string(),
+            results_json: json!({ "kind": "clash_scan", "clash_count": 0 }).to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            actor_id: "kelly".to_string(),
+        })
+        .unwrap();
+
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-ART-6/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+
+        let (st_sg, sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-ART-6/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_sg, StatusCode::OK, "{sg_res}");
+        assert_eq!(sg_res["data"]["auto_approved"], false);
+
+        // ncr_record is satisfied, while the other 5 gates (including capa_record) fail closed.
+        let missing: Vec<&str> = sg_res["data"]["missing_required_artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!missing.contains(&"ncr_record"), "{missing:?}");
+        for expected in [
+            "cad_model",
+            "drawing_pdf",
+            "fit_check",
+            "capa_record",
+            "inspection_plan",
+        ] {
+            assert!(missing.contains(&expected), "missing {expected} in {missing:?}");
+        }
+
+        // Request changes to attach after_file_id, then add all remaining 5 artifacts.
+        let (st_rc, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-ART-6/request-changes",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "note": "Attach revised CAD, drawing, fit check, CAPA, and inspection plan" })),
+        )
+        .await;
+        assert_eq!(st_rc, StatusCode::OK);
+
+        let (st_cad, cad_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-ART-6_RevB.mesh",
+                "mime_type": "application/octet-stream",
+                "content_base64": "TUVTSF9SRVZCXw==",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-ART-6",
+                "eco_id": "ECO-ART-6"
+            })),
+        )
+        .await;
+        assert_eq!(st_cad, StatusCode::CREATED, "{cad_res}");
+        let after_file_id = cad_res["data"]["file_id"].as_str().unwrap().to_string();
+
+        let (st_pdf, pdf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-ART-6_RevB.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": "JVBERi0xLjQK",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-ART-6",
+                "eco_id": "ECO-ART-6"
+            })),
+        )
+        .await;
+        assert_eq!(st_pdf, StatusCode::CREATED, "{pdf_res}");
+
+        let (st_patch, patch_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-ART-6",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "after_file_id": after_file_id
+            })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK, "{patch_res}");
+
+        // A failing fit run on after_file_id still blocks fit_check.
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-ART6-FAIL".to_string(),
+            company: co.clone(),
+            file_id: after_file_id.clone(),
+            part_id: "VALVE-ART-6".to_string(),
+            verdict: "fail".to_string(),
+            results_json: json!({ "kind": "clash_scan", "clash_count": 1 }).to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            actor_id: "kelly".to_string(),
+        })
+        .unwrap();
+
+        let (st_capa, capa_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/quality/capas",
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "ncr_id": ncr_id,
+                "linked_eco_id": "ECO-ART-6",
+                "root_cause": "Bore honing spindle runout",
+                "corrective_action": "Rebuild spindle and verify bore concentricity"
+            })),
+        )
+        .await;
+        assert_eq!(st_capa, StatusCode::CREATED, "{capa_res}");
+
+        let (st_plan, plan_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/quality/plans",
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "part_id": "VALVE-ART-6",
+                "revision": "B",
+                "stage": "final_fat",
+                "title": "Valve Rev B Bore Inspection Plan",
+                "characteristics": [{
+                    "id": "CH-BORE",
+                    "label": "Spool Bore Diameter",
+                    "nominal_mm": "36.00",
+                    "tol_plus_mm": "0.02",
+                    "tol_minus_mm": "0.02"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_plan, StatusCode::CREATED, "{plan_res}");
+
+        let (st_resub, resub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-ART-6/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_resub, StatusCode::OK, "{resub_res}");
+
+        let (st_sg2, sg2_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-ART-6/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_sg2, StatusCode::OK, "{sg2_res}");
+        assert_eq!(sg2_res["data"]["auto_approved"], false);
+        assert_eq!(sg2_res["data"]["missing_required_artifacts"], json!(["fit_check"]));
+
+        // Recording a newer passing fit run on after_file_id unblocks approval.
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "FITRUN-ART6-PASS".to_string(),
+            company: co,
+            file_id: after_file_id,
+            part_id: "VALVE-ART-6".to_string(),
+            verdict: "pass".to_string(),
+            results_json: json!({ "kind": "clash_scan", "clash_count": 0 }).to_string(),
+            created_at: (Utc::now() + Duration::seconds(2)).to_rfc3339(),
+            actor_id: "kelly".to_string(),
+        })
+        .unwrap();
+
+        let (st_app, app_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-ART-6/approve",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_app, StatusCode::OK, "{app_res}");
+        assert_eq!(app_res["data"]["eco"]["status"], "approved");
+    }
+
+    #[tokio::test]
+    async fn push_work_orders_merges_ops_engine_issued_wip_before_cutover() {
+        use bomcad_erp_core::{Actor, BusinessCalendar};
+        use bomcad_ops::{
+            ComponentReservation, CreateWorkOrderInput, KitIssueLine, Routing, RoutingId,
+            RoutingOperation, WorkCenter, WorkCenterId, WorkCenterKind,
+        };
+
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+        let plant_id = resolve_default_plant(&db, &co, None).unwrap();
+        let today = Utc::now().date_naive();
+
+        db.with_writer_tx(|tx| {
+            let bom_a = BomRecord {
+                id: "BOM-OPSWIP-A".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                parent_item_id: PartId::new("VALVE-OPSWIP"),
+                revision: Revision::new("A"),
+                alt_bom: "01".to_string(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![BomLineRecord {
+                    component_item_id: PartId::new("SEAL-OLD"),
+                    qty_per: Decimal::from(1),
+                    unit: Unit::Ea,
+                    component_scrap_pct: Decimal::ZERO,
+                    is_phantom: false,
+                    operation_seq: Some(10),
+                    is_optional: false,
+                    effective_from: None,
+                    effective_to: None,
+                    alt_group: None,
+                    usage_probability_pct: None,
+                    is_co_product: false,
+                    is_by_product: false,
+                }],
+            };
+            let _ = MasterStore::create(tx, &bom_a)?;
+
+            // MasterStore WO starts with empty components while OpsEngine holds issued 261 WIP.
+            let wo = WorkOrderRecord {
+                id: "WO-OPSWIP-1".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                item_id: PartId::new("VALVE-OPSWIP"),
+                revision: Revision::new("A"),
+                qty_ordered: Decimal::from(10),
+                qty_completed: Decimal::ZERO,
+                qty_scrapped: Decimal::ZERO,
+                qty_remake: Decimal::ZERO,
+                sales_order_id: None,
+                wbs_id: None,
+                bom_id: Some("BOM-OPSWIP-A".to_string()),
+                routing_id: Some("RT-OPSWIP-A".to_string()),
+                start_date: today,
+                due_date: today + Duration::days(7),
+                status: MasterWorkOrderStatus::Released,
+                cad_commit: None,
+                quoted_total: None,
+                actual_material_cost: Decimal::ZERO,
+                actual_labor_cost: Decimal::ZERO,
+                actual_overhead_cost: Decimal::ZERO,
+                actual_outside_cost: Decimal::ZERO,
+                actual_scrap_cost: Decimal::ZERO,
+                priority: "normal".to_string(),
+                is_rush: false,
+                components: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &wo)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let sys_actor = Actor::system_admin("seed");
+        let mut ops = OpsEngine::new("test-ops-wip");
+        ops.register_work_center(WorkCenter {
+            id: WorkCenterId::new("WC-OPSWIP"),
+            plant: plant_id.clone(),
+            name: "Assembly Cell".to_string(),
+            kind: WorkCenterKind::Assembly,
+            daily_capacity_minutes: 480,
+            labor_rate_per_hr: Decimal::from(60),
+            machine_rate_per_hr: Decimal::from(30),
+            currency: Currency::USD,
+            cost_center: None,
+            calendar: BusinessCalendar::standard_mon_fri("STD"),
+        })
+        .unwrap();
+        ops.register_routing(Routing {
+            id: RoutingId::new("RT-OPSWIP-A"),
+            part_id: PartId::new("VALVE-OPSWIP"),
+            revision: Revision::new("A"),
+            plant: plant_id.clone(),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-OPSWIP"),
+                description: "Assemble valve".to_string(),
+                setup_minutes: Decimal::from(15),
+                run_minutes_per_unit: Decimal::from(10),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        })
+        .unwrap();
+        let wo_id = WorkOrderId::new("WO-OPSWIP-1");
+        ops.create_work_order(
+            db.as_ref(),
+            &sys_actor,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: co.clone(),
+                plant: plant_id.clone(),
+                part_id: PartId::new("VALVE-OPSWIP"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::new(Decimal::from(10), Unit::Ea),
+                routing_id: RoutingId::new("RT-OPSWIP-A"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(100)),
+                planned_start: today,
+                planned_due: today + Duration::days(7),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: PartId::new("SEAL-OLD"),
+                    required_qty: Qty::new(Decimal::from(10), Unit::Ea),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(5),
+                    storage_location: StorageLocation::new("MAIN"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap();
+        ops.release_work_order(db.as_ref(), &sys_actor, &wo_id, today)
+            .unwrap();
+        ops.issue_kit(
+            db.as_ref(),
+            &sys_actor,
+            &wo_id,
+            today,
+            Some(vec![KitIssueLine {
+                part_id: PartId::new("SEAL-OLD"),
+                qty: Decimal::from(4),
+                actual_unit_cost: None,
+            }]),
+        )
+        .unwrap();
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "WIP Cutover WF",
+                "lane": "standard_ccb",
+                "stages": [{
+                    "stage_id": "stage-eng",
+                    "name": "Engineering",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer", "admin"],
+                    "min_approvals": 1
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-OPSWIP-1",
+                "part_id": "VALVE-OPSWIP",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Replace Buna-N seal with Viton",
+                "workflow_id": wf_id,
+                "bom_changes": [{
+                    "action": "replace_part",
+                    "part_id": "SEAL-OLD",
+                    "replacement_part_id": "SEAL-FKM",
+                    "qty_per": "1"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        let (st_sub, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-OPSWIP-1/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK);
+
+        let (st_sg, sg_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-OPSWIP-1/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-eng",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_sg, StatusCode::OK, "{sg_res}");
+        assert_eq!(sg_res["data"]["eco"]["status"], "approved");
+
+        let (st_push, push_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-OPSWIP-1/push-work-orders",
+            &planner_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "work_order_ids": ["WO-OPSWIP-1"]
+            })),
+        )
+        .await;
+        assert_eq!(st_push, StatusCode::OK, "{push_res}");
+        assert_eq!(
+            push_res["data"]["wip_cutover_warnings"].as_array().unwrap().len(),
+            1,
+            "{push_res}"
+        );
+
+        let updated_wo = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-OPSWIP-1"))
+            .unwrap()
+            .unwrap()
+            .data;
+        let old_seal = updated_wo
+            .components
+            .iter()
+            .find(|c| c.part_id.as_str() == "SEAL-OLD")
+            .expect("issued SEAL-OLD line preserved");
+        assert_eq!(old_seal.qty_issued, Decimal::from(4));
+        assert_eq!(old_seal.qty_required, Decimal::from(4));
+        let new_seal = updated_wo
+            .components
+            .iter()
+            .find(|c| c.part_id.as_str() == "SEAL-FKM")
+            .expect("replacement SEAL-FKM line appended");
+        assert_eq!(new_seal.qty_issued, Decimal::ZERO);
+        assert_eq!(new_seal.qty_required, Decimal::from(6));
+
+        // Replaying OpsEngine after wo.components_updated retains the 4 issued units.
+        let mut replayed = OpsEngine::new("test-ops-replay");
+        replayed
+            .replay_orders_from_store(db.as_ref(), Some(&co))
+            .unwrap();
+        let replayed_wo = replayed.work_order(&wo_id).expect("replayed work order");
+        let replayed_old = replayed_wo
+            .reservations
+            .iter()
+            .find(|r| r.part_id.as_str() == "SEAL-OLD")
+            .expect("replayed SEAL-OLD reservation");
+        assert_eq!(replayed_old.issued_qty, Decimal::from(4));
+        assert_eq!(replayed_old.required_qty.value, Decimal::from(4));
     }
 }

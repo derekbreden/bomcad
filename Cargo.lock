@@ -824,6 +824,7 @@ dependencies = [
  "base64 0.22.1",
  "bomcad-auth",
  "bomcad-books",
+ "bomcad-configurator",
  "bomcad-copilots",
  "bomcad-crm",
  "bomcad-erp-core",
@@ -832,6 +833,8 @@ dependencies = [
  "bomcad-issues",
  "bomcad-master",
  "bomcad-platform-db",
+ "bomcad-quality",
+ "bomcad-sales",
  "bomcad-samples",
  "bomcad-sap-bridge",
  "bomcad-wire",
@@ -1115,11 +1118,15 @@ name = "bomcad-quality"
 version = "0.1.0"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-ledger",
+ "bomcad-master",
+ "bomcad-platform-db",
  "chrono",
  "proptest",
  "rust_decimal",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1187,16 +1194,21 @@ dependencies = [
 name = "bomcad-sales"
 version = "0.1.0"
 dependencies = [
+ "bomcad-configurator",
  "bomcad-erp-core",
  "bomcad-finance",
  "bomcad-ledger",
+ "bomcad-master",
  "bomcad-mrp",
  "bomcad-ops",
+ "bomcad-platform-db",
  "chrono",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -1210,6 +1222,7 @@ dependencies = [
  "bomcad-io",
  "bomcad-ledger",
  "bomcad-master",
+ "bomcad-mrp",
  "bomcad-ops",
  "bomcad-platform-db",
  "bomcad-procure",
@@ -1302,6 +1315,7 @@ dependencies = [
  "bomcad-quality",
  "bomcad-query",
  "bomcad-sales",
+ "bomcad-samples",
  "bomcad-sap-bridge",
  "bomcad-scene",
  "bomcad-wire",

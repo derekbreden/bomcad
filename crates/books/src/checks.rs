@@ -1101,7 +1101,7 @@ pub fn checks_batch(
 
 /// Voids an issued (uncleared) check by posting an append-only balanced journal reversal and
 /// recording a `books.check_voided` event. Refuses to void a check that has already cleared a
-/// bank statement until the statement line is unmatched.
+/// bank statement or completed paper reconciliation until unmatched or reopened.
 pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<CheckRecord> {
     let actor = req
         .sign_off
@@ -1129,11 +1129,16 @@ pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<Check
         )));
     }
     if rec.status == CheckStatus::Cleared {
+        let cleared_ref = rec.cleared_statement_line_id.as_deref().unwrap_or("");
+        if let Some(recon_id) = cleared_ref.strip_prefix("paper_reconciliation:") {
+            return Err(ErpError::Validation(format!(
+                "cannot void check '{}' (#{}) because it is locked in completed paper reconciliation '{}'; reopen that reconciliation first",
+                rec.check_id, rec.check_number, recon_id
+            )));
+        }
         return Err(ErpError::Validation(format!(
             "cannot void check '{}' (#{}) because it cleared statement line '{}'; unmatch statement line first",
-            rec.check_id,
-            rec.check_number,
-            rec.cleared_statement_line_id.as_deref().unwrap_or("")
+            rec.check_id, rec.check_number, cleared_ref
         )));
     }
     if req.void_date < rec.date {
@@ -1268,7 +1273,7 @@ pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<Check
 }
 
 /// Returns the full Check Register for the company with live `Issued | Cleared | Voided` status
-/// derived from `books_check` events and active bank statement matches.
+/// derived from `books_check` events, active bank statement matches, and completed paper reconciliations.
 pub fn list_checks(ws: &BooksWorkspace) -> ErpResult<Vec<CheckRecord>> {
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),

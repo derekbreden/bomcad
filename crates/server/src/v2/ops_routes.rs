@@ -710,6 +710,29 @@ fn sync_wo_to_master(db: &TenantDb, ops: &OpsEngine, order: &WorkOrder) {
                     .find(|c| c.part_id == res.part_id)
                 {
                     comp.qty_issued = comp.qty_issued.max(res.issued_qty);
+                    if comp.qty_required <= Decimal::ZERO && res.required_qty.value > Decimal::ZERO
+                    {
+                        comp.qty_required = res.required_qty.value;
+                    }
+                } else {
+                    let description = MasterStore::get::<ItemRecord>(tx, res.part_id.as_str())?
+                        .map(|item| {
+                            if !item.data.name.trim().is_empty() {
+                                item.data.name.trim().to_string()
+                            } else if !item.data.description.trim().is_empty() {
+                                item.data.description.trim().to_string()
+                            } else {
+                                item.data.id.as_str().to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| res.part_id.as_str().to_string());
+                    stored.data.components.push(WorkOrderComponentRecord {
+                        part_id: res.part_id.clone(),
+                        description,
+                        qty_required: res.required_qty.value,
+                        qty_issued: res.issued_qty,
+                        unit: res.required_qty.unit,
+                    });
                 }
             }
             let _ = MasterStore::update(tx, &stored.data, stored.version);
@@ -8039,6 +8062,8 @@ struct ShipSoLineBody {
     #[serde(alias = "quantity")]
     quantity_shipped: FlexDec,
     #[serde(default)]
+    storage_location: Option<String>,
+    #[serde(default)]
     lot_id: Option<String>,
     #[serde(default)]
     serial_nos: Vec<String>,
@@ -8052,8 +8077,8 @@ struct ShipSoBody {
     shipment_id: Option<String>,
     #[serde(default)]
     posting_date: Option<String>,
-    #[serde(default = "default_sloc")]
-    storage_location: String,
+    #[serde(default)]
+    storage_location: Option<String>,
     #[serde(default)]
     carrier: Option<String>,
     #[serde(default)]
@@ -8245,14 +8270,139 @@ async fn post_sales_ship_order(
         ));
     }
 
+    let ledger = StockLedger::project(db.as_ref(), &so.company).map_err(map_erp_err_v2)?;
+    let mut avail_by_plant_part_bucket: BTreeMap<
+        (PlantId, PartId, StockBucket, Option<LotId>),
+        BTreeMap<StorageLocation, Decimal>,
+    > = BTreeMap::new();
+    for pos in ledger.positions() {
+        let avail = pos.available();
+        if avail <= Decimal::ZERO {
+            continue;
+        }
+        *avail_by_plant_part_bucket
+            .entry((
+                pos.key.plant.clone(),
+                pos.key.part_id.clone(),
+                pos.key.bucket.clone(),
+                None,
+            ))
+            .or_default()
+            .entry(pos.key.storage_location.clone())
+            .or_insert(Decimal::ZERO) += avail;
+        if let Some(ref lot) = pos.key.lot_id {
+            *avail_by_plant_part_bucket
+                .entry((
+                    pos.key.plant.clone(),
+                    pos.key.part_id.clone(),
+                    pos.key.bucket.clone(),
+                    Some(lot.clone()),
+                ))
+                .or_default()
+                .entry(pos.key.storage_location.clone())
+                .or_insert(Decimal::ZERO) += avail;
+        }
+    }
+
+    let header_sloc = req
+        .storage_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(StorageLocation::new);
+
     let mut plant_groups: Vec<(PlantId, Vec<ShipmentLineInput>)> = Vec::new();
     for l in &req.lines {
         let line_plant = effective_so_line_plant(master_so_opt.as_ref(), &so.plant, l.line_no);
+        let ship_qty = l.quantity_shipped.parse("quantity_shipped")?;
+        let line_lot = l
+            .lot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(LotId::new);
+        let explicit_line_sloc = l
+            .storage_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(StorageLocation::new);
+
+        let so_line_opt = so.lines.iter().find(|sl| sl.line_no == l.line_no);
+        let resolved_sloc = if let Some(explicit) = explicit_line_sloc {
+            explicit
+        } else if let Some(so_line) = so_line_opt {
+            let bucket = match &so_line.wbs_id {
+                Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+                None => StockBucket::Unrestricted,
+            };
+            let key = (
+                line_plant.clone(),
+                so_line.part_id.clone(),
+                bucket,
+                line_lot.clone(),
+            );
+            let sloc_map = avail_by_plant_part_bucket.get(&key);
+            let best_stocked = |require_full_qty: bool| -> Option<StorageLocation> {
+                sloc_map.and_then(|m| {
+                    m.iter()
+                        .filter(|(_, avail)| {
+                            if require_full_qty {
+                                **avail >= ship_qty
+                            } else {
+                                **avail > Decimal::ZERO
+                            }
+                        })
+                        .max_by(|(sl_a, qty_a), (sl_b, qty_b)| {
+                            qty_a.cmp(qty_b).then_with(|| sl_b.cmp(sl_a))
+                        })
+                        .map(|(sl, _)| sl.clone())
+                })
+            };
+            if let Some(ref hdr) = header_sloc {
+                let hdr_avail = sloc_map
+                    .and_then(|m| m.get(hdr))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                if hdr_avail > Decimal::ZERO {
+                    hdr.clone()
+                } else {
+                    best_stocked(true).unwrap_or_else(|| hdr.clone())
+                }
+            } else {
+                best_stocked(true)
+                    .or_else(|| best_stocked(false))
+                    .unwrap_or_else(|| StorageLocation::new("MAIN"))
+            }
+        } else {
+            header_sloc
+                .clone()
+                .unwrap_or_else(|| StorageLocation::new("MAIN"))
+        };
+
+        if let Some(so_line) = so_line_opt {
+            let bucket = match &so_line.wbs_id {
+                Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+                None => StockBucket::Unrestricted,
+            };
+            for lot_key in [None, line_lot.clone()] {
+                if let Some(m) = avail_by_plant_part_bucket.get_mut(&(
+                    line_plant.clone(),
+                    so_line.part_id.clone(),
+                    bucket.clone(),
+                    lot_key,
+                )) && let Some(bal) = m.get_mut(&resolved_sloc)
+                {
+                    *bal = (*bal - ship_qty).max(Decimal::ZERO);
+                }
+            }
+        }
+
         let input = ShipmentLineInput {
             so_line_no: l.line_no,
-            quantity: l.quantity_shipped.parse("quantity_shipped")?,
-            storage_location: StorageLocation::new(&req.storage_location),
-            lot_id: l.lot_id.clone().map(LotId::new),
+            quantity: ship_qty,
+            storage_location: resolved_sloc,
+            lot_id: line_lot,
             serial_nos: l.serial_nos.iter().map(SerialNo::new).collect(),
             source_bucket: None,
             consume_reservation: false,
@@ -10120,6 +10270,11 @@ async fn post_ops_split_work_order(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if principal.is_agent || !principal.actor.has_permission(Permission::ReleaseProduction) {
+        return Err(ApiV2Err::forbidden(
+            "Splitting a work order requires human ReleaseProduction permission",
+        ));
+    }
     let req: SplitWorkOrderBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -10216,7 +10371,7 @@ async fn post_ops_split_work_order(
         })
         .map_err(map_erp_err_v2)?;
 
-    // Resolve existing parent components and scale unissued qty_required proportionally.
+    // Resolve parent components and split per-assembly requirements while protecting issued WIP.
     let mut base_components = if !orig_stored.data.components.is_empty() {
         orig_stored.data.components.clone()
     } else {
@@ -10229,9 +10384,38 @@ async fn post_ops_split_work_order(
         )?
     };
     if let Some(ops_wo) = ops.work_order(&orig_wo_id) {
-        for comp in &mut base_components {
-            if let Some(res) = ops_wo.reservations.iter().find(|r| r.part_id == comp.part_id) {
+        for res in &ops_wo.reservations {
+            if let Some(comp) = base_components
+                .iter_mut()
+                .find(|c| c.part_id == res.part_id)
+            {
                 comp.qty_issued = comp.qty_issued.max(res.issued_qty);
+            } else if res.required_qty.value > Decimal::ZERO || res.issued_qty > Decimal::ZERO {
+                let description = db
+                    .with_reader(|conn| {
+                        Ok(
+                            MasterStore::get::<ItemRecord>(conn, res.part_id.as_str())?.map(
+                                |item| {
+                                    if !item.data.name.trim().is_empty() {
+                                        item.data.name.trim().to_string()
+                                    } else if !item.data.description.trim().is_empty() {
+                                        item.data.description.trim().to_string()
+                                    } else {
+                                        item.data.id.as_str().to_string()
+                                    }
+                                },
+                            ),
+                        )
+                    })
+                    .map_err(map_erp_err_v2)?
+                    .unwrap_or_else(|| res.part_id.as_str().to_string());
+                base_components.push(WorkOrderComponentRecord {
+                    part_id: res.part_id.clone(),
+                    description,
+                    qty_required: res.required_qty.value,
+                    qty_issued: res.issued_qty,
+                    unit: res.required_qty.unit,
+                });
             }
         }
     }
@@ -10239,19 +10423,30 @@ async fn post_ops_split_work_order(
     let mut parent_components = Vec::with_capacity(base_components.len());
     let mut child_components = Vec::with_capacity(base_components.len());
     for comp in base_components {
-        let unissued = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
-        let child_req = if unissued > Decimal::ZERO && remaining_qty > Decimal::ZERO {
-            (unissued * split_qty / remaining_qty).round_dp(4).normalize()
+        let qty_per_assembly = if orig_qty > Decimal::ZERO {
+            comp.qty_required / orig_qty
         } else {
             Decimal::ZERO
         };
-        let parent_unissued = (unissued - child_req).max(Decimal::ZERO);
-        let parent_req = (comp.qty_issued + parent_unissued).round_dp(4).normalize();
-        if parent_req > Decimal::ZERO {
+        let child_req = (qty_per_assembly * split_qty).round_dp(6).normalize();
+        let new_parent_req = (comp.qty_required - child_req).round_dp(6).normalize();
+        if new_parent_req < comp.qty_issued {
+            return Err(ApiV2Err::validation(format!(
+                "Cannot split {} units off work order '{}': component '{}' already has {} {} issued to WIP, exceeding the reduced parent requirement ({} {}). Return excess kitted stock before splitting.",
+                split_qty.normalize(),
+                orig_stored.data.id,
+                comp.part_id.as_str(),
+                comp.qty_issued.normalize(),
+                comp.unit.code(),
+                new_parent_req.normalize(),
+                comp.unit.code(),
+            )));
+        }
+        if new_parent_req > Decimal::ZERO {
             parent_components.push(WorkOrderComponentRecord {
                 part_id: comp.part_id.clone(),
                 description: comp.description.clone(),
-                qty_required: parent_req,
+                qty_required: new_parent_req,
                 qty_issued: comp.qty_issued,
                 unit: comp.unit,
             });
@@ -15793,5 +15988,446 @@ mod tests {
         assert_eq!(stored_so2.data.status, MasterSalesOrderStatus::Shipped);
         assert_eq!(stored_so2.data.lines[0].qty_shipped, Decimal::from(3));
         assert_eq!(stored_so2.data.lines[1].qty_shipped, Decimal::from(4));
+    }
+
+    #[tokio::test]
+    async fn mixed_plant_shipping_resolves_per_line_and_auto_stocked_storage_locations() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "mix-sloc-co",
+                "company_code": "MX01",
+                "legal_name": "Mixed Storage Location Ship Co",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{r_t}");
+
+        let db = state.open_tenant_for_master("mix-sloc-co").expect("open db");
+        let order_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let addr = PostalAddress {
+            street: "100 Harbor Way".to_string(),
+            street2: None,
+            city: "Milwaukee".to_string(),
+            state: "WI".to_string(),
+            postal_code: "53202".to_string(),
+            country_iso2: "US".to_string(),
+        };
+        db.with_writer_tx(|tx| {
+            for (pid, name) in [("P100", "Milwaukee"), ("P200", "Stuttgart")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: CompanyCode::new("MX01"),
+                        name: name.to_string(),
+                        address: addr.clone(),
+                        country_iso2: "US".to_string(),
+                        timezone: "America/Chicago".to_string(),
+                        calendar_code: "STD".to_string(),
+                    },
+                )?;
+            }
+            MasterStore::create(
+                tx,
+                &CustomerRecord {
+                    id: CustomerId::new("CUST-MX"),
+                    company: CompanyCode::new("MX01"),
+                    code: "CUST-MX".to_string(),
+                    name: "Mixed Plant Customer".to_string(),
+                    email: Some("orders@mixed.example".to_string()),
+                    phone: None,
+                    sms_opt_in: false,
+                    billing_address: Some(addr.clone()),
+                    shipping_address: Some(addr.clone()),
+                    payment_terms_days: 30,
+                    credit_limit: Some(Decimal::from(100_000)),
+                    tax_exempt: false,
+                    exemption_cert_no: None,
+                    saved_payment_ref: None,
+                    properties: vec![],
+                    credit_hold: false,
+                    delivery_block: None,
+                    billing_block: None,
+                    contacts: vec![],
+                    customer_tier: None,
+                    price_list_id: None,
+                },
+            )?;
+            for part_id in ["PART-MKE", "PART-STG-1", "PART-STG-2"] {
+                MasterStore::create(
+                    tx,
+                    &ItemRecord {
+                        id: PartId::new(part_id),
+                        company: CompanyCode::new("MX01"),
+                        sku: part_id.to_string(),
+                        name: part_id.to_string(),
+                        description: String::new(),
+                        kind: ItemKind::Manufactured,
+                        base_unit: Unit::Ea,
+                        uom_conversions: vec![],
+                        standard_unit_cost_6dp: Decimal::from(25),
+                        default_sell_price: Decimal::from(75),
+                        revenue_account: None,
+                        cogs_account: None,
+                        inventory_account: None,
+                        service_tax_category: None,
+                        cad_part_id: None,
+                        cad_file: None,
+                        cad_digest: None,
+                        min_remaining_shelf_life_days: None,
+                        total_shelf_life_days: None,
+                        valuation_method: None,
+                        plant_mrp: BTreeMap::new(),
+                        revision: None,
+                        material_status: None,
+                        purchasing_group: None,
+                        procurement_type: None,
+                    },
+                )?;
+            }
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-MIX-SLOC".to_string(),
+                    company: CompanyCode::new("MX01"),
+                    plant_id: PlantId::new("P100"),
+                    customer_id: CustomerId::new("CUST-MX"),
+                    customer_po: None,
+                    order_date,
+                    requested_date: Some(order_date),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: Some(addr.clone()),
+                    ship_to: Some(addr.clone()),
+                    status: MasterSalesOrderStatus::Confirmed,
+                    lines: vec![
+                        SalesOrderLineRecord {
+                            line_no: 10,
+                            item_id: PartId::new("PART-MKE"),
+                            description: "MKE Part".to_string(),
+                            qty_ordered: Decimal::from(4),
+                            qty_shipped: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(75),
+                            requested_date: Some(order_date),
+                            wbs_id: None,
+                            configuration_json: None,
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        },
+                        SalesOrderLineRecord {
+                            line_no: 20,
+                            item_id: PartId::new("PART-STG-1"),
+                            description: "STG Auto Sloc Part".to_string(),
+                            qty_ordered: Decimal::from(3),
+                            qty_shipped: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(75),
+                            requested_date: Some(order_date),
+                            wbs_id: None,
+                            configuration_json: Some(json!({ "fulfillment_plant_id": "P200" })),
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        },
+                        SalesOrderLineRecord {
+                            line_no: 30,
+                            item_id: PartId::new("PART-STG-2"),
+                            description: "STG Explicit Sloc Part".to_string(),
+                            qty_ordered: Decimal::from(2),
+                            qty_shipped: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::from(75),
+                            requested_date: Some(order_date),
+                            wbs_id: None,
+                            configuration_json: Some(json!({ "fulfillment_plant_id": "P200" })),
+                            configured_sku: None,
+                            configured_file_id: None,
+                            is_configured_mto: false,
+                            configured_bom_json: None,
+                            configured_routing_json: None,
+                        },
+                    ],
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: None,
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed mixed sloc SO");
+
+        for (plant, sloc, part, qty, reference) in [
+            ("P100", "WH-MKE", "PART-MKE", "10", "GR-MKE"),
+            ("P200", "WH-STG", "PART-STG-1", "10", "GR-STG-1"),
+            ("P200", "WH-STG-ALT", "PART-STG-2", "10", "GR-STG-2"),
+        ] {
+            let (st_mv, r_mv) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/mix-sloc-co/ledger/movements",
+                &owner_tok,
+                Some(&json!({
+                    "movement_type": "101",
+                    "company": "MX01",
+                    "plant": plant,
+                    "storage_location": sloc,
+                    "part_id": part,
+                    "qty": qty,
+                    "unit": "ea",
+                    "unit_cost": "25.00",
+                    "posting_date": "2026-06-01",
+                    "reference": reference
+                })),
+            )
+            .await;
+            assert_eq!(st_mv, StatusCode::CREATED, "{r_mv}");
+        }
+
+        let (st_shp, r_shp) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mix-sloc-co/sales/orders/SO-MIX-SLOC/ship",
+            &owner_tok,
+            Some(&json!({
+                "company": "MX01",
+                "posting_date": "2026-06-05",
+                "storage_location": "WH-MKE",
+                "lines": [
+                    { "line_no": 10, "quantity_shipped": "4" },
+                    { "line_no": 20, "quantity_shipped": "3" },
+                    { "line_no": 30, "quantity_shipped": "2", "storage_location": "WH-STG-ALT" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_shp, StatusCode::CREATED, "{r_shp}");
+        let shipments = r_shp["data"]["shipments"].as_array().expect("shipments array");
+        assert_eq!(shipments.len(), 2);
+        assert_eq!(shipments[0]["plant"], "P100");
+        assert_eq!(shipments[0]["lines"][0]["storage_location"], "WH-MKE");
+        assert_eq!(shipments[1]["plant"], "P200");
+        assert_eq!(shipments[1]["lines"][0]["storage_location"], "WH-STG");
+        assert_eq!(shipments[1]["lines"][1]["storage_location"], "WH-STG-ALT");
+
+        let ledger = StockLedger::project(db.as_ref(), &CompanyCode::new("MX01")).unwrap();
+        assert_eq!(
+            ledger
+                .summary_filtered(&PartId::new("PART-MKE"), Some(&PlantId::new("P100")), None)
+                .total_on_hand,
+            Decimal::from(6)
+        );
+        assert_eq!(
+            ledger
+                .summary_filtered(&PartId::new("PART-STG-1"), Some(&PlantId::new("P200")), None)
+                .total_on_hand,
+            Decimal::from(7)
+        );
+        assert_eq!(
+            ledger
+                .summary_filtered(&PartId::new("PART-STG-2"), Some(&PlantId::new("P200")), None)
+                .total_on_hand,
+            Decimal::from(8)
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_split_scales_components_per_assembly_and_blocks_split_below_issued_wip() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "wo-split-wip-co",
+                "company_code": "WS01",
+                "legal_name": "WO Split WIP Co",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{r_t}");
+
+        for (id, kind) in [("ASSY-SP", "manufactured"), ("COMP-SP", "purchased")] {
+            let (st_i, r_i) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/wo-split-wip-co/master/items",
+                &owner_tok,
+                Some(&json!({
+                    "id": id,
+                    "company": "WS01",
+                    "sku": id,
+                    "name": id,
+                    "kind": kind,
+                    "base_unit": "ea",
+                    "standard_unit_cost_6dp": "10.000000",
+                    "default_sell_price": "50.00"
+                })),
+            )
+            .await;
+            assert_eq!(st_i, StatusCode::CREATED, "{r_i}");
+        }
+
+        let (st_bom, r_bom) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-split-wip-co/master/boms",
+            &owner_tok,
+            Some(&json!({
+                "id": "BOM-ASSY-SP",
+                "company": "WS01",
+                "plant_id": "WS01-01",
+                "parent_item_id": "ASSY-SP",
+                "revision": "A",
+                "base_qty": "1",
+                "lines": [{
+                    "component_item_id": "COMP-SP",
+                    "qty_per": "2",
+                    "unit": "ea",
+                    "component_scrap_pct": "0"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_bom, StatusCode::CREATED, "{r_bom}");
+
+        let (st_gr, r_gr) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-split-wip-co/ledger/movements",
+            &owner_tok,
+            Some(&json!({
+                "movement_type": "101",
+                "company": "WS01",
+                "plant": "WS01-01",
+                "storage_location": "MAIN",
+                "part_id": "COMP-SP",
+                "qty": "50",
+                "unit": "ea",
+                "unit_cost": "10.00",
+                "posting_date": "2026-06-01",
+                "reference": "GR-COMP-SP"
+            })),
+        )
+        .await;
+        assert_eq!(st_gr, StatusCode::CREATED, "{r_gr}");
+
+        let (st_wo, r_wo) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-split-wip-co/master/work-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "WO-SP-100",
+                "company": "WS01",
+                "plant_id": "WS01-01",
+                "item_id": "ASSY-SP",
+                "revision": "A",
+                "bom_id": "BOM-ASSY-SP",
+                "qty_ordered": "10",
+                "start_date": "2026-06-01",
+                "due_date": "2026-06-15",
+                "status": "planned"
+            })),
+        )
+        .await;
+        assert_eq!(st_wo, StatusCode::CREATED, "{r_wo}");
+
+        let (st_rel, r_rel) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-split-wip-co/ops/work-orders/WO-SP-100/release",
+            &owner_tok,
+            Some(&json!({ "company": "WS01", "release_date": "2026-06-01" })),
+        )
+        .await;
+        assert_eq!(st_rel, StatusCode::OK, "{r_rel}");
+
+        // Issue 10 units of COMP-SP to WIP (half of the 20 required for qty 10).
+        let (st_kit, r_kit) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-split-wip-co/ops/work-orders/WO-SP-100/kit",
+            &owner_tok,
+            Some(&json!({
+                "company": "WS01",
+                "posting_date": "2026-06-02",
+                "storage_location": "MAIN",
+                "lines": [{ "item_id": "COMP-SP", "qty": "10" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_kit, StatusCode::CREATED, "{r_kit}");
+
+        // Verify sync_wo_to_master persisted component tracking and qty_issued on MasterStore WO.
+        let db = state
+            .open_tenant_for_master("wo-split-wip-co")
+            .expect("open db");
+        let master_wo = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-SP-100"))
+            .unwrap()
+            .expect("master WO");
+        assert_eq!(master_wo.data.components.len(), 1);
+        assert_eq!(master_wo.data.components[0].qty_required, Decimal::from(20));
+        assert_eq!(master_wo.data.components[0].qty_issued, Decimal::from(10));
+
+        // Splitting 6 leaves parent qty 4 (requires 8 < 10 already issued) -> 422.
+        let (st_bad, r_bad) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-split-wip-co/ops/work-orders/WO-SP-100/split",
+            &owner_tok,
+            Some(&json!({ "company": "WS01", "split_qty": "6" })),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::UNPROCESSABLE_ENTITY, "{r_bad}");
+
+        // Splitting 4 leaves parent qty 6 (requires 12 >= 10 issued) and child qty 4 (requires 8).
+        let (st_ok, r_ok) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-split-wip-co/ops/work-orders/WO-SP-100/split",
+            &owner_tok,
+            Some(&json!({ "company": "WS01", "split_qty": "4" })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::CREATED, "{r_ok}");
+        assert_eq!(
+            r_ok["data"]["parent_work_order"]["components"][0]["qty_required"],
+            "12"
+        );
+        assert_eq!(
+            r_ok["data"]["parent_work_order"]["components"][0]["qty_issued"],
+            "10"
+        );
+        assert_eq!(
+            r_ok["data"]["child_work_order"]["components"][0]["qty_required"],
+            "8"
+        );
+        assert_eq!(
+            r_ok["data"]["child_work_order"]["components"][0]["qty_issued"],
+            "0"
+        );
     }
 }

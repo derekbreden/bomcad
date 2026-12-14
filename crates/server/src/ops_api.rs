@@ -566,24 +566,72 @@ pub struct ConfiguratorFamilyInfo {
     pub super_routing_ops: usize,
 }
 
+fn model_to_family_info(m: ProductModel) -> ConfiguratorFamilyInfo {
+    ConfiguratorFamilyInfo {
+        family_id: m.family_code,
+        name: m.name,
+        description: m.description,
+        revision: m.revision.to_string(),
+        plant: m.plant.to_string(),
+        currency: m.pricing.currency,
+        base_price: m.pricing.base_price,
+        characteristics: m.characteristics,
+        rules: m.rules,
+        super_bom_items: m.super_bom.len(),
+        super_routing_ops: m.super_routing.len(),
+    }
+}
+
 /// Lists the live product families backed by `bomcad-configurator` (`VT-MCR`, `HSM-CFG`).
 pub fn list_configurator_families() -> Vec<ConfiguratorFamilyInfo> {
     [volttrack_model(), soda_dispenser_model()]
         .into_iter()
-        .map(|m| ConfiguratorFamilyInfo {
-            family_id: m.family_code,
-            name: m.name,
-            description: m.description,
-            revision: m.revision.to_string(),
-            plant: m.plant.to_string(),
-            currency: m.pricing.currency,
-            base_price: m.pricing.base_price,
-            characteristics: m.characteristics,
-            rules: m.rules,
-            super_bom_items: m.super_bom.len(),
-            super_routing_ops: m.super_routing.len(),
-        })
+        .map(model_to_family_info)
         .collect()
+}
+
+/// Lists built-in configurable product families scoped to a tenant's slug, company name, and
+/// item catalog so unrelated tenants receive only matching sample families unless
+/// `include_samples` is true.
+pub fn list_scoped_configurator_families(
+    tenant_slug: &str,
+    company_name: Option<&str>,
+    item_codes: &[String],
+    include_samples: bool,
+) -> Vec<ConfiguratorFamilyInfo> {
+    if include_samples {
+        return list_configurator_families();
+    }
+    let slug_low = tenant_slug.trim().to_ascii_lowercase();
+    let company_low = company_name
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let matches_volttrack = slug_low.contains("volttrack")
+        || slug_low.starts_with("vt-")
+        || slug_low.contains("-vt-")
+        || slug_low.contains("cable-reel")
+        || slug_low.contains("cablereel")
+        || company_low.contains("volttrack")
+        || item_codes
+            .iter()
+            .any(|c| c.trim().to_ascii_uppercase().starts_with("VT-"));
+    let matches_soda = slug_low.contains("soda")
+        || slug_low.contains("hsm")
+        || slug_low.contains("beverage")
+        || company_low.contains("soda")
+        || company_low.contains("beverage")
+        || item_codes
+            .iter()
+            .any(|c| c.trim().to_ascii_uppercase().starts_with("HSM-"));
+
+    let mut out = Vec::new();
+    if matches_volttrack {
+        out.push(model_to_family_info(volttrack_model()));
+    }
+    if matches_soda {
+        out.push(model_to_family_info(soda_dispenser_model()));
+    }
+    out
 }
 
 pub fn resolve_family(

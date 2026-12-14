@@ -401,6 +401,15 @@ fn has_procurement_po_issue_control(principal: &AuthenticatedPrincipal) -> bool 
             || principal.actor.has_permission(Permission::ManageMasterData))
 }
 
+fn is_planner_only_item_editor(principal: &AuthenticatedPrincipal) -> bool {
+    !principal.is_agent
+        && principal.actor.has_permission(Permission::EditPlanningParams)
+        && !principal.actor.has_permission(Permission::EditEngineeringMaster)
+        && !principal.actor.has_permission(Permission::ManageFinanceMaster)
+        && !principal.actor.has_permission(Permission::ManageMasterData)
+        && !principal.actor.has_permission(Permission::Admin)
+}
+
 fn norm_opt_control(v: &Option<String>) -> Option<&str> {
     v.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -559,6 +568,62 @@ fn validate_master_update_governance(
     payload: &Value,
 ) -> Result<(), ApiV2Err> {
     match kind {
+        EntityKind::Item if is_planner_only_item_editor(principal) => {
+            if let Ok(incoming) = serde_json::from_value::<ItemRecord>(payload.clone())
+                && let Some(existing) = db
+                    .with_reader(|conn| MasterStore::get::<ItemRecord>(conn, path_id))
+                    .map_err(map_erp_err_v2)?
+            {
+                let cur = &existing.data;
+                let mut forbidden_fields: Vec<&'static str> = Vec::new();
+                if incoming.revision.as_ref().map(|r| r.as_str().trim())
+                    != cur.revision.as_ref().map(|r| r.as_str().trim())
+                {
+                    forbidden_fields.push("revision");
+                }
+                if incoming.standard_unit_cost_6dp != cur.standard_unit_cost_6dp {
+                    forbidden_fields.push("standard_unit_cost_6dp");
+                }
+                if incoming.default_sell_price != cur.default_sell_price {
+                    forbidden_fields.push("default_sell_price");
+                }
+                if incoming.revenue_account != cur.revenue_account {
+                    forbidden_fields.push("revenue_account");
+                }
+                if incoming.cogs_account != cur.cogs_account {
+                    forbidden_fields.push("cogs_account");
+                }
+                if incoming.inventory_account != cur.inventory_account {
+                    forbidden_fields.push("inventory_account");
+                }
+                if norm_opt_control(&incoming.valuation_method)
+                    != norm_opt_control(&cur.valuation_method)
+                {
+                    forbidden_fields.push("valuation_method");
+                }
+                if incoming.kind != cur.kind {
+                    forbidden_fields.push("kind");
+                }
+                if incoming.base_unit != cur.base_unit {
+                    forbidden_fields.push("base_unit");
+                }
+                if norm_opt_control(&incoming.cad_file) != norm_opt_control(&cur.cad_file) {
+                    forbidden_fields.push("cad_file");
+                }
+                if norm_opt_control(&incoming.cad_digest) != norm_opt_control(&cur.cad_digest) {
+                    forbidden_fields.push("cad_digest");
+                }
+                if norm_opt_control(&incoming.cad_part_id) != norm_opt_control(&cur.cad_part_id) {
+                    forbidden_fields.push("cad_part_id");
+                }
+                if !forbidden_fields.is_empty() {
+                    return Err(ApiV2Err::forbidden(format!(
+                        "Engineering or Finance permission is required to modify item field(s): {}. Planners may edit planning parameters only.",
+                        forbidden_fields.join(", ")
+                    )));
+                }
+            }
+        }
         EntityKind::Bom => {
             if let Some(existing) = db
                 .with_reader(|conn| MasterStore::get::<BomRecord>(conn, path_id))
@@ -3090,5 +3155,163 @@ mod tests {
         .await;
         assert_eq!(st_rtg_dr, StatusCode::OK, "{r_rtg_dr}");
         assert_eq!(r_rtg_dr["data"]["version"], 2);
+    }
+
+    #[tokio::test]
+    async fn planner_item_update_allows_planning_fields_and_blocks_engineering_or_valuation_fields() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "planner-mm02-co",
+                "company_code": "PM01",
+                "legal_name": "Planner MM02 Guard Co"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        let (st_tok, r_tok) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &owner_tok,
+            Some(&json!({
+                "name": "planner-mm02",
+                "tenant_slug": "planner-mm02-co",
+                "is_agent": false,
+                "roles": ["planner"]
+            })),
+        )
+        .await;
+        assert_eq!(st_tok, StatusCode::CREATED, "{r_tok}");
+        let planner_tok = r_tok["data"]["token"].as_str().unwrap().to_string();
+
+        let base_item = json!({
+            "id": "PART-MM02-1",
+            "company": "PM01",
+            "sku": "PART-MM02-1",
+            "name": "Precision Housing",
+            "kind": "manufactured",
+            "base_unit": "ea",
+            "standard_unit_cost_6dp": "125.500000",
+            "default_sell_price": "290.00",
+            "revenue_account": "4000",
+            "cogs_account": "5000",
+            "inventory_account": "1320",
+            "valuation_method": "standard",
+            "revision": "B",
+            "cad_part_id": "CAD-HSG-01",
+            "cad_file": "housing.step",
+            "cad_digest": "sha256:abc123",
+            "procurement_type": "E",
+            "purchasing_group": "PG1",
+            "material_status": "00",
+            "min_remaining_shelf_life_days": 30,
+            "total_shelf_life_days": 180,
+            "plant_mrp": {
+                "P100": {
+                    "mrp_type": "PD",
+                    "safety_stock": "10",
+                    "lead_time_days": 5
+                }
+            }
+        });
+
+        let (st_create, r_create) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/planner-mm02-co/master/items",
+            &owner_tok,
+            Some(&base_item),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::CREATED, "{r_create}");
+
+        // Planner updates planning fields while keeping engineering and valuation fields unchanged.
+        let mut planning_update = base_item.clone();
+        planning_update["procurement_type"] = json!("X");
+        planning_update["purchasing_group"] = json!("PG2");
+        planning_update["material_status"] = json!("01");
+        planning_update["min_remaining_shelf_life_days"] = json!(45);
+        planning_update["total_shelf_life_days"] = json!(365);
+        planning_update["plant_mrp"]["P100"]["safety_stock"] = json!("25");
+
+        let (st_ok, r_ok) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/planner-mm02-co/master/items/PART-MM02-1",
+            &planner_tok,
+            Some(&json!({
+                "expected_version": 1,
+                "data": planning_update
+            })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{r_ok}");
+        assert_eq!(r_ok["data"]["version"], 2);
+        assert_eq!(r_ok["data"]["data"]["procurement_type"], "X");
+        assert_eq!(r_ok["data"]["data"]["plant_mrp"]["P100"]["safety_stock"], "25");
+
+        // Planner edits to engineering or financial/valuation fields return 403 Forbidden.
+        let forbidden_mutations = [
+            ("revision", json!("C")),
+            ("standard_unit_cost_6dp", json!("150.000000")),
+            ("default_sell_price", json!("350.00")),
+            ("revenue_account", json!("4100")),
+            ("cogs_account", json!("5100")),
+            ("inventory_account", json!("1310")),
+            ("valuation_method", json!("fifo")),
+            ("kind", json!("purchased")),
+            ("base_unit", json!("kg")),
+            ("cad_file", json!("housing_rev_c.step")),
+            ("cad_digest", json!("sha256:def456")),
+            ("cad_part_id", json!("CAD-HSG-02")),
+        ];
+        for (field, new_val) in forbidden_mutations {
+            let mut mutated = planning_update.clone();
+            mutated[field] = new_val;
+            let (st_forb, r_forb) = call_json(
+                &app,
+                Method::PUT,
+                "/api/v2/tenants/planner-mm02-co/master/items/PART-MM02-1",
+                &planner_tok,
+                Some(&json!({
+                    "expected_version": 2,
+                    "data": mutated
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_forb,
+                StatusCode::FORBIDDEN,
+                "expected 403 when planner mutates '{field}': {r_forb}"
+            );
+        }
+
+        // Admin/Engineer may still update engineering and valuation fields.
+        let mut admin_update = planning_update.clone();
+        admin_update["revision"] = json!("C");
+        admin_update["standard_unit_cost_6dp"] = json!("140.000000");
+        let (st_adm, r_adm) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/planner-mm02-co/master/items/PART-MM02-1",
+            &owner_tok,
+            Some(&json!({
+                "expected_version": 2,
+                "data": admin_update
+            })),
+        )
+        .await;
+        assert_eq!(st_adm, StatusCode::OK, "{r_adm}");
+        assert_eq!(r_adm["data"]["data"]["revision"], "C");
+        assert_eq!(r_adm["data"]["data"]["standard_unit_cost_6dp"], "140.000000");
     }
 }

@@ -133,9 +133,27 @@ pub struct EcoReleasePacketDoc {
     pub page_size_a4: bool,
 }
 
+/// Resolved approver and document-control release signers for the ECO packet signature block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoPacketSigners {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ccb_chair: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_control: Option<String>,
+}
+
 /// Renders a formal ECO / ECN Release Package PDF covering revision cutover, redline BOM &
 /// routing deltas, blast-radius impact analysis, CCB stage approvals, and checklist verification.
 pub fn render_eco_release_packet_pdf(data: &EcoReleasePacketDoc) -> PdfResult<Vec<u8>> {
+    render_eco_release_packet_pdf_with_signers(data, None)
+}
+
+/// Renders a formal ECO / ECN Release Package PDF with explicit CCB Chair and Document Control
+/// release signers populated in the signature block when approvals or implementation exist.
+pub fn render_eco_release_packet_pdf_with_signers(
+    data: &EcoReleasePacketDoc,
+    signers: Option<&EcoPacketSigners>,
+) -> PdfResult<Vec<u8>> {
     if data.eco_id.trim().is_empty() {
         return Err(PdfError::InvalidInput("eco_id cannot be empty".into()));
     }
@@ -177,6 +195,7 @@ pub fn render_eco_release_packet_pdf(data: &EcoReleasePacketDoc) -> PdfResult<Ve
         "PENDING APPROVAL" | "IN REVIEW" | "CHANGES REQUESTED" => BadgeStyle::Warn,
         _ => BadgeStyle::Teal,
     };
+    let is_released_or_implemented = matches!(status_upper.as_str(), "IMPLEMENTED" | "RELEASED");
 
     let prio_upper = if data.priority.trim().is_empty() {
         "STANDARD".to_string()
@@ -514,10 +533,55 @@ pub fn render_eco_release_packet_pdf(data: &EcoReleasePacketDoc) -> PdfResult<Ve
         .drafted_by
         .as_deref()
         .map(|s| clean_actor_label(s, &data.branding.legal_name));
+    let fallback_ccb = data
+        .approvals
+        .iter()
+        .rev()
+        .find(|a| {
+            let dec = a.decision.trim().replace('_', " ").to_ascii_uppercase();
+            let rev = a.reviewer.trim();
+            matches!(dec.as_str(), "APPROVED" | "APPROVE" | "SIGNED")
+                && !rev.is_empty()
+                && rev != "-"
+        })
+        .map(|a| {
+            let name = clean_actor_label(&a.reviewer, &data.branding.legal_name);
+            let date_prefix: String = a.timestamp.trim().chars().take(10).collect();
+            if date_prefix.len() == 10 && date_prefix.chars().nth(4) == Some('-') {
+                format!("{name} ({date_prefix})")
+            } else {
+                name
+            }
+        });
+    let ccb_chair = signers
+        .and_then(|s| s.ccb_chair.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| fallback_ccb.clone());
+    let doc_control = signers
+        .and_then(|s| s.document_control.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if is_released_or_implemented {
+                let base = fallback_ccb.or_else(|| originator.clone())?;
+                if base.contains('(') {
+                    Some(base)
+                } else if let Some(eff) = data.effective_date {
+                    Some(format!("{base} ({eff})"))
+                } else {
+                    Some(base)
+                }
+            } else {
+                None
+            }
+        });
     doc.draw_signature_block(&[
         ("Originating Engineer", originator),
-        ("Change Control Board Chair", None),
-        ("Document Control Release", None),
+        ("Change Control Board Chair", ccb_chair),
+        ("Document Control Release", doc_control),
     ]);
 
     doc.finish()
@@ -529,5 +593,168 @@ fn clean_actor_label(raw: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         t.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use flate2::read::ZlibDecoder;
+
+    use super::*;
+    use crate::pdf_writer::decode_winansi_byte;
+
+    fn extract_pdf_text(pdf: &[u8]) -> String {
+        let mut raw = String::new();
+        let mut pos = 0usize;
+        while let Some(rel) = pdf[pos..].windows(6).position(|w| w == b"stream") {
+            let st = pos + rel + 6;
+            let data_start = if pdf.get(st) == Some(&b'\r') && pdf.get(st + 1) == Some(&b'\n') {
+                st + 2
+            } else if matches!(pdf.get(st), Some(b'\n' | b'\r')) {
+                st + 1
+            } else {
+                pos = st;
+                continue;
+            };
+            let Some(end_rel) = pdf[data_start..].windows(9).position(|w| w == b"endstream") else {
+                break;
+            };
+            let mut chunk = &pdf[data_start..data_start + end_rel];
+            if chunk.ends_with(b"\r\n") {
+                chunk = &chunk[..chunk.len() - 2];
+            } else if chunk.ends_with(b"\n") || chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+            }
+            let mut dec = ZlibDecoder::new(chunk);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_ok() {
+                raw.push_str(&String::from_utf8_lossy(&buf));
+            } else {
+                raw.push_str(&String::from_utf8_lossy(chunk));
+            }
+            raw.push('\n');
+            pos = data_start + end_rel + 9;
+        }
+        unescape_pdf_literals(&raw)
+    }
+
+    fn unescape_pdf_literals(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'(' => {
+                        out.push('(');
+                        i += 2;
+                    }
+                    b')' => {
+                        out.push(')');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    b'0'..=b'3'
+                        if i + 3 < bytes.len()
+                            && matches!(bytes[i + 2], b'0'..=b'7')
+                            && matches!(bytes[i + 3], b'0'..=b'7') =>
+                    {
+                        if let Ok(val) = u8::from_str_radix(&input[i + 1..i + 4], 8) {
+                            out.push(decode_winansi_byte(val));
+                        }
+                        i += 4;
+                    }
+                    _ => {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn sample_eco_doc(status: &str) -> EcoReleasePacketDoc {
+        EcoReleasePacketDoc {
+            eco_id: "ECO-2026-040".to_string(),
+            branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            title: "Upgrade Seal Groove Chamfer".to_string(),
+            reason: "Eliminate seal weeping under 3000 PSI cycle test.".to_string(),
+            priority: "high".to_string(),
+            status: status.to_string(),
+            part_id: "MHC-VALVE-BODY".to_string(),
+            from_rev: "A".to_string(),
+            to_rev: "B".to_string(),
+            effective_date: NaiveDate::from_ymd_opt(2026, 5, 20),
+            affected_parts: vec!["MHC-VALVE-BODY".to_string()],
+            bom_deltas: Vec::new(),
+            routing_deltas: Vec::new(),
+            impact: EcoImpactSummary::default(),
+            approvals: vec![EcoApprovalSignoff {
+                stage_name: "Engineering Review".to_string(),
+                role: "Engineering".to_string(),
+                reviewer: "-".to_string(),
+                decision: "pending".to_string(),
+                timestamp: "-".to_string(),
+                comment: Some("Required upon submission".to_string()),
+            }],
+            checklist: vec![EcoChecklistEntry {
+                label: "3D CAD model and drawing revision updated".to_string(),
+                required: true,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            }],
+            drafted_by: Some("Dr. Alan Brooks".to_string()),
+            source_ncr_id: None,
+            source_capa_id: None,
+            notes: Vec::new(),
+            page_size_a4: false,
+        }
+    }
+
+    #[test]
+    fn eco_packet_keeps_release_signers_blank_in_draft_and_populates_when_implemented() {
+        let draft = sample_eco_doc("draft");
+        let draft_pdf = render_eco_release_packet_pdf_with_signers(
+            &draft,
+            Some(&EcoPacketSigners::default()),
+        )
+        .expect("render draft ECO packet");
+        let draft_text = extract_pdf_text(&draft_pdf);
+        assert!(draft_text.contains("Engineering Review"));
+        assert!(draft_text.contains("3D CAD model and drawing revision updated"));
+        assert!(!draft_text.contains("Pending CCB Review"));
+        assert!(!draft_text.contains("No custom workflow checklist items attached."));
+        assert!(draft_text.contains("Dr. Alan Brooks"));
+
+        let mut released = sample_eco_doc("implemented");
+        released.approvals = vec![EcoApprovalSignoff {
+            stage_name: "Engineering Review".to_string(),
+            role: "Engineering".to_string(),
+            reviewer: "Elena Rostova".to_string(),
+            decision: "approved".to_string(),
+            timestamp: "2026-05-18T14:00:00Z".to_string(),
+            comment: Some("Approved after pressure cycle check.".to_string()),
+        }];
+        let released_pdf = render_eco_release_packet_pdf_with_signers(
+            &released,
+            Some(&EcoPacketSigners {
+                ccb_chair: Some("Elena Rostova (2026-05-18)".to_string()),
+                document_control: Some("Dana Admin (2026-05-19)".to_string()),
+            }),
+        )
+        .expect("render implemented ECO packet");
+        let released_text = extract_pdf_text(&released_pdf);
+        assert!(released_text.contains("Elena Rostova (2026-05-18)"));
+        assert!(released_text.contains("Dana Admin (2026-05-19)"));
     }
 }

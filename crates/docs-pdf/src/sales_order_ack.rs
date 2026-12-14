@@ -270,11 +270,16 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         .requested_ship_date
         .map(|d| d.to_string())
         .unwrap_or_else(|| "Per Schedule".to_string());
-    let prom_date_str = data
-        .promised_ship_date
-        .or(data.requested_ship_date)
-        .map(|d| d.to_string())
-        .unwrap_or_else(|| "TBD".to_string());
+    let prom_date_str = if is_cancelled {
+        "Cancelled".to_string()
+    } else if !cleared_for_shipment {
+        "Pending Clearance".to_string()
+    } else {
+        data.promised_ship_date
+            .or(data.requested_ship_date)
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "TBD".to_string())
+    };
     let po_str = data
         .customer_po
         .as_deref()
@@ -347,12 +352,17 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
                 }
             })
             .unwrap_or_else(|| "-".to_string());
-        let promised = line
-            .promised_date
-            .or(data.promised_ship_date)
-            .or(data.requested_ship_date)
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| "-".to_string());
+        let promised = if is_cancelled {
+            "-".to_string()
+        } else if !cleared_for_shipment {
+            "TBD".to_string()
+        } else {
+            line.promised_date
+                .or(data.promised_ship_date)
+                .or(data.requested_ship_date)
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "TBD".to_string())
+        };
         let qty_str = if line.unit.trim().is_empty() {
             format_qty(line.qty)
         } else {
@@ -402,20 +412,25 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
     // Credit & Delivery Status Notice + customer-safe remarks.
     let mut notice_lines = Vec::new();
     let credit_label = if has_credit_hold {
-        "Pending Credit Clearance".to_string()
+        data.credit_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(format_credit_status)
+            .unwrap_or_else(|| "On Credit Hold".to_string())
     } else if !cleared_for_shipment && !is_cancelled {
         data.credit_status
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+            .map(format_credit_status)
             .unwrap_or_else(|| "Pending Review".to_string())
     } else {
         data.credit_status
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+            .map(format_credit_status)
             .unwrap_or_else(|| "Approved".to_string())
     };
     let deliv_label = if is_cancelled {
@@ -492,6 +507,46 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
     }
 
     doc.finish()
+}
+
+fn format_credit_status(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Pending Review".to_string();
+    }
+    match trimmed
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "ok" | "approved" | "cleared" | "pass" | "passed" | "good" => "Approved".to_string(),
+        "released" | "credit_released" => "Released".to_string(),
+        "hold" | "credit_hold" | "on_hold" | "on_credit_hold" | "blocked" | "credit_blocked"
+        | "credit_exceeded" | "exceeded" => "On Credit Hold".to_string(),
+        "pending" | "pending_review" | "review" | "credit_review" | "under_review" => {
+            "Pending Review".to_string()
+        }
+        _ => {
+            if trimmed.contains('_') || trimmed == trimmed.to_ascii_lowercase() {
+                trimmed
+                    .split(['_', ' '])
+                    .filter(|w| !w.is_empty())
+                    .map(|w| {
+                        let mut chars = w.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                            }
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
 }
 
 fn has_address_lines(party: &PartyAddress) -> bool {
@@ -727,10 +782,48 @@ mod tests {
 
         assert!(text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
         assert!(text.contains("Pending Order Confirmation"));
+        assert!(text.contains("Pending Clearance"));
+        assert!(text.contains("TBD"));
+        assert!(text.contains("Credit Status: On Credit Hold"));
         assert!(!text.contains("CONFIRMED"));
         assert!(!text.contains("Cleared for Scheduled Shipment"));
         assert!(text.contains("900 Harbor Industrial Blvd"));
         assert!(text.contains("orders@mhc.example"));
+    }
+
+    #[test]
+    fn sales_order_ack_suppresses_promised_dates_when_blocked_and_formats_credit_status() {
+        let mut blocked = base_ack_doc();
+        blocked.requested_ship_date = NaiveDate::from_ymd_opt(2026, 5, 24);
+        blocked.promised_ship_date = NaiveDate::from_ymd_opt(2026, 6, 15);
+        blocked.lines[0].promised_date = NaiveDate::from_ymd_opt(2026, 6, 20);
+        blocked.credit_status = Some("credit_hold".to_string());
+
+        let blocked_bytes = render_sales_order_ack_pdf(&blocked).expect("render blocked SO ack");
+        let blocked_text = extract_pdf_text(&blocked_bytes);
+        assert!(blocked_text.contains("Pending Clearance"));
+        assert!(blocked_text.contains("TBD"));
+        assert!(blocked_text.contains("2026-05-24"));
+        assert!(!blocked_text.contains("2026-06-15"));
+        assert!(!blocked_text.contains("2026-06-20"));
+        assert!(blocked_text.contains("Credit Status: On Credit Hold"));
+        assert!(!blocked_text.contains("Credit Status: credit_hold"));
+
+        for (raw, expected) in [
+            ("ok", "Credit Status: Approved"),
+            ("released", "Credit Status: Released"),
+            ("pending", "Credit Status: Pending Review"),
+        ] {
+            let mut doc = base_ack_doc();
+            doc.credit_status = Some(raw.to_string());
+            let bytes = render_sales_order_ack_pdf(&doc).expect("render formatted credit SO ack");
+            let text = extract_pdf_text(&bytes);
+            assert!(
+                text.contains(expected),
+                "expected '{expected}' for raw credit_status '{raw}', got: {text}"
+            );
+            assert!(!text.contains(&format!("Credit Status: {raw} ")));
+        }
     }
 
     #[test]

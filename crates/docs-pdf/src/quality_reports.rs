@@ -3,9 +3,11 @@
 //! - [`render_capa_8d_pdf`]: Structured 8D Corrective & Preventive Action (CAPA) Report PDF.
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 
-use bomcad_erp_core::CompanyBranding;
+use bomcad_erp_core::{CompanyBranding, Currency, Money};
 use bomcad_quality::{Capa, CapaStatus, Disposition, Ncr, NcrSeverity, NcrStatus};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_writer::{
@@ -34,6 +36,26 @@ fn default_quarantine_gl() -> String {
     "1340 Quarantine Inventory".to_string()
 }
 
+/// Stock-ledger quarantine state replayed from `qm.ncr_meta` events for an NCR report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NcrQuarantineInfo {
+    pub quarantined_in_stock_ledger: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_qty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gl_journal_entry_id: Option<String>,
+    #[serde(default)]
+    pub quarantine_released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition_journal_entry_id: Option<String>,
+}
+
 /// Complete payload for rendering an 8D CAPA Report PDF.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capa8dReportPdfDoc {
@@ -49,6 +71,15 @@ pub struct Capa8dReportPdfDoc {
 /// quarantined financial value & GL `1340` reference, defect codes, problem description, linked
 /// work order/inspection evidence, and MRB disposition decision & rationale.
 pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
+    render_ncr_report_pdf_with_quarantine(data, None)
+}
+
+/// Renders a formal NCR / MRB Report PDF hydrated with stock-ledger quarantine state so the
+/// header badge, quarantined value, and GL treatment reflect actual inventory transfers.
+pub fn render_ncr_report_pdf_with_quarantine(
+    data: &NcrReportPdfDoc,
+    quarantine: Option<&NcrQuarantineInfo>,
+) -> PdfResult<Vec<u8>> {
     let ncr = &data.ncr;
     if ncr.id.as_str().trim().is_empty() {
         return Err(PdfError::InvalidInput("NCR id cannot be empty".into()));
@@ -77,6 +108,16 @@ pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
 
     let mut doc = PdfDocument::new(page_size, meta);
 
+    let is_not_in_stock = quarantine.is_some_and(|q| {
+        !q.quarantined_in_stock_ledger
+            || q.quarantine_status
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("not_in_stock"))
+    });
+    let quarantine_status_norm = quarantine
+        .and_then(|q| q.quarantine_status.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase());
+
     let (sev_lbl, sev_style) = match ncr.severity {
         NcrSeverity::Critical => ("SEVERITY: CRITICAL", BadgeStyle::Fail),
         NcrSeverity::Major => ("SEVERITY: MAJOR", BadgeStyle::Warn),
@@ -84,7 +125,16 @@ pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
     };
     let (status_lbl, status_style) = match ncr.status {
         NcrStatus::Closed => ("CLOSED", BadgeStyle::Pass),
-        NcrStatus::Dispositioned => ("DISPOSITIONED", BadgeStyle::Teal),
+        NcrStatus::Dispositioned => match quarantine_status_norm.as_deref() {
+            Some("released") => ("DISPOSITIONED \u{2014} RELEASED", BadgeStyle::Pass),
+            Some("scrapped") => ("DISPOSITIONED \u{2014} SCRAPPED", BadgeStyle::Fail),
+            Some("returned_to_vendor") => ("DISPOSITIONED \u{2014} RTV", BadgeStyle::Warn),
+            Some("rework") => ("DISPOSITIONED \u{2014} REWORK", BadgeStyle::Teal),
+            _ => ("DISPOSITIONED", BadgeStyle::Teal),
+        },
+        NcrStatus::Open if is_not_in_stock => {
+            ("OPEN \u{2014} NOT IN SHELF STOCK", BadgeStyle::Warn)
+        }
         NcrStatus::Open => ("QUARANTINED / OPEN", BadgeStyle::Fail),
     };
 
@@ -103,21 +153,75 @@ pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
         Some(ncr.id.as_str()),
     )?;
 
-    let quarantined_val = ncr.total_quarantined_value();
+    let quarantined_val = if is_not_in_stock {
+        Money::new(Decimal::ZERO, ncr.currency)
+    } else if let Some(val) = quarantine
+        .and_then(|q| q.quarantined_value.as_deref())
+        .and_then(|raw| Decimal::from_str(raw.trim()).ok())
+    {
+        Money::new(val, ncr.currency)
+    } else {
+        ncr.total_quarantined_value()
+    };
+
+    let quarantined_val_display = if is_not_in_stock {
+        if ncr.currency == Currency::USD {
+            "$0.00 (Not in shelf stock)".to_string()
+        } else {
+            format!("{} (Not in shelf stock)", format_money(quarantined_val))
+        }
+    } else if let Some(q) = quarantine
+        && q.quarantine_released
+    {
+        let rel_lbl = match quarantine_status_norm.as_deref() {
+            Some("scrapped") => "Scrapped",
+            Some("returned_to_vendor") => "Returned to Vendor",
+            Some("rework") => "Issued to Rework",
+            _ => "Released",
+        };
+        format!("{} ({rel_lbl})", format_money(quarantined_val))
+    } else {
+        format_money(quarantined_val)
+    };
+
     let lot_serial = match (&ncr.lot_id, &ncr.serial_no) {
         (Some(l), Some(s)) => format!("Lot {} / S/N {}", l, s),
         (Some(l), None) => format!("Lot {}", l),
         (None, Some(s)) => format!("S/N {}", s),
         (None, None) => "Not Lot/Serial Tracked".to_string(),
     };
-    let gl_ref = if data.quarantine_gl_account.trim().is_empty() {
-        format!("1340 Quarantine (from {})", ncr.source_inventory_account)
+    let gl_ref = if is_not_in_stock {
+        "None \u{2014} No GL 1340 transfer (lot not in unrestricted shelf stock)".to_string()
     } else {
-        format!(
-            "{} (from GL {})",
-            data.quarantine_gl_account.trim(),
-            ncr.source_inventory_account
-        )
+        let mut base = if data.quarantine_gl_account.trim().is_empty() {
+            format!("1340 Quarantine (from {})", ncr.source_inventory_account)
+        } else {
+            format!(
+                "{} (from GL {})",
+                data.quarantine_gl_account.trim(),
+                ncr.source_inventory_account
+            )
+        };
+        if let Some(q) = quarantine {
+            if let Some(je) = q
+                .gl_journal_entry_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                base.push_str(&format!(" · JE {je}"));
+            }
+            if q.quarantine_released
+                && let Some(dje) = q
+                    .disposition_journal_entry_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                base.push_str(&format!(" · Disp JE {dje}"));
+            }
+        }
+        base
     };
 
     doc.draw_kv_strip(&[
@@ -131,7 +235,7 @@ pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
             "Affected Qty",
             format!("{} {}", format_qty(ncr.affected_qty.value), ncr.affected_qty.unit),
         ),
-        ("Quarantined Value", format_money(quarantined_val)),
+        ("Quarantined Value", quarantined_val_display),
         ("GL Inventory Ref", gl_ref),
     ]);
 
@@ -185,6 +289,13 @@ pub fn render_ncr_report_pdf(data: &NcrReportPdfDoc) -> PdfResult<Vec<u8>> {
 
     // Problem Description.
     let mut prob_lines = vec![ncr.description.clone()];
+    if let Some(warning) = quarantine
+        .and_then(|q| q.quarantine_warning.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prob_lines.push(format!("Stock Quarantine Notice: {warning}"));
+    }
     for n in &data.notes {
         let t = n.trim();
         if !t.is_empty() {
@@ -668,8 +779,8 @@ fn clean_person(raw: &str, fallback: &str) -> String {
 mod tests {
     use std::io::Read;
 
-    use bomcad_erp_core::{CompanyCode, PlantId};
-    use bomcad_quality::{CapaId, CorrectiveAction, NcrId};
+    use bomcad_erp_core::{CompanyCode, Currency, LotId, Money, PartId, PlantId, Qty, Revision, Unit};
+    use bomcad_quality::{CapaId, CorrectiveAction, DispositionDecision, NcrId};
     use chrono::NaiveDate;
     use flate2::read::ZlibDecoder;
 
@@ -793,5 +904,114 @@ mod tests {
         assert!(text.contains("Linked ECO: ECO-2026-001"));
         assert!(text.contains("CA-1"));
         assert!(text.contains("ECO-2026-001"));
+    }
+
+    fn sample_ncr() -> Ncr {
+        Ncr {
+            id: NcrId::new("NCR-2026-0088"),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("P100"),
+            inspection_record_id: Some("INSP-099".to_string()),
+            part_id: PartId::new("MHC-SPOOL-01"),
+            revision: Revision::new("B"),
+            lot_id: Some(LotId::new("LOT-INCOMING-04")),
+            serial_no: None,
+            affected_qty: Qty::new(Decimal::from(5), Unit::Ea),
+            unit_cost: Decimal::from(49),
+            currency: Currency::USD,
+            source_inventory_account: "1320".to_string(),
+            severity: NcrSeverity::Major,
+            description: "Spool diameter out of tolerance by +0.04 mm.".to_string(),
+            defect_codes: vec!["DIM-OD".to_string()],
+            status: NcrStatus::Open,
+            opened_by: "Kelly Morales".to_string(),
+            opened_at: NaiveDate::from_ymd_opt(2026, 5, 14).unwrap(),
+            disposition: None,
+            capa_id: None,
+            wbs_id: None,
+            work_order_id: Some("WO-2026-101".to_string()),
+        }
+    }
+
+    #[test]
+    fn ncr_pdf_reports_not_in_shelf_stock_without_gl_1340_transfer() {
+        let ncr = sample_ncr();
+        let doc = NcrReportPdfDoc {
+            branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            ncr,
+            part_name: Some("Hardened Valve Spool".to_string()),
+            quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
+            notes: Vec::new(),
+            page_size_a4: false,
+        };
+        let quarantine = NcrQuarantineInfo {
+            quarantined_in_stock_ledger: false,
+            quarantine_status: Some("not_in_stock".to_string()),
+            quarantine_warning: Some(
+                "No unrestricted shelf stock of 'MHC-SPOOL-01' (lot 'LOT-INCOMING-04') was available for 5 ea."
+                    .to_string(),
+            ),
+            quarantined_qty: Some("0".to_string()),
+            quarantined_value: Some("0".to_string()),
+            gl_journal_entry_id: None,
+            quarantine_released: false,
+            disposition_journal_entry_id: None,
+        };
+
+        let bytes =
+            render_ncr_report_pdf_with_quarantine(&doc, Some(&quarantine)).expect("render NCR PDF");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("OPEN \u{2014} NOT IN SHELF STOCK"));
+        assert!(!text.contains("QUARANTINED / OPEN"));
+        assert!(text.contains("$0.00 (Not in shelf stock)"));
+        assert!(!text.contains("245.00"));
+        assert!(text.contains("None \u{2014} No GL 1340 transfer"));
+        assert!(text.contains("unrestricted shelf stock"));
+        assert!(!text.contains("1340 Quarantine Inventory (from GL 1320)"));
+        assert!(text.contains("No unrestricted shelf stock of 'MHC-SPOOL-01'"));
+    }
+
+    #[test]
+    fn ncr_pdf_reports_real_quarantine_value_journal_entry_and_mrb_release() {
+        let mut ncr = sample_ncr();
+        ncr.status = NcrStatus::Dispositioned;
+        ncr.disposition = Some(DispositionDecision {
+            disposition: Disposition::UseAsIs,
+            decided_by: "Marcus Patel".to_string(),
+            decided_at: NaiveDate::from_ymd_opt(2026, 5, 16).unwrap(),
+            rationale: "Accepted under engineering concession.".to_string(),
+            concession_approver: Some("Dr. Alan Brooks".to_string()),
+            rework_routing_id: None,
+            vendor_rma_ref: None,
+            financial_impact: Some(Money::new(Decimal::from(245), Currency::USD)),
+        });
+        let doc = NcrReportPdfDoc {
+            branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            ncr,
+            part_name: Some("Hardened Valve Spool".to_string()),
+            quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
+            notes: Vec::new(),
+            page_size_a4: false,
+        };
+        let quarantine = NcrQuarantineInfo {
+            quarantined_in_stock_ledger: true,
+            quarantine_status: Some("released".to_string()),
+            quarantine_warning: None,
+            quarantined_qty: Some("5".to_string()),
+            quarantined_value: Some("245.00".to_string()),
+            gl_journal_entry_id: Some("JE-Q-1001".to_string()),
+            quarantine_released: true,
+            disposition_journal_entry_id: Some("JE-REL-1002".to_string()),
+        };
+
+        let bytes =
+            render_ncr_report_pdf_with_quarantine(&doc, Some(&quarantine)).expect("render NCR PDF");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("DISPOSITIONED \u{2014} RELEASED"));
+        assert!(text.contains("245.00 USD (Released)"));
+        assert!(text.contains("JE JE-Q-1001"));
+        assert!(text.contains("Disp JE JE-REL-1002"));
     }
 }

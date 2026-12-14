@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 
+pub use enterprise_mfg::{build_valve_assy_drawing_pdf_bytes, seed_valve_drawing_balloons};
 pub use helpers::{
     SeededTenantFile, accounting_basis_label, default_accounting_basis_for_profile,
     default_area_for_profile, list_seeded_files_meta, parse_business_profile_flex,

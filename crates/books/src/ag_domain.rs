@@ -2,8 +2,8 @@
 //!
 //! Provides event-sourced, double-entry-backed workflows for row-crop & livestock operations:
 //! - On-farm grain bin harvest inventory & bushel tracking (zero premature revenue recognition)
-//! - Grain elevator scale tickets with moisture/shrink/drying/storage/checkoff gross-up AND
-//!   IRC § 451(d) deferred-payment AR routing
+//! - Grain elevator scale tickets with moisture/shrink/drying/storage/checkoff gross-up and
+//!   IRC § 453 deferred-payment installment sale AR routing
 //! - Grain marketing contracts (Cash Forward, Basis, Hedge-to-Arrive, Deferred Payment)
 //! - Co-op Patronage Dividends (IRS Form 1099-PATR: cash + qualified retained equity `1820` +
 //!   nonqualified memo + IRC § 199A(g) DPAD pass-through) and equity redemption
@@ -35,6 +35,10 @@ use crate::vault::BooksWorkspace;
 
 /// Agricultural Program Payments (USDA MLG / LDP / ARC / PLC — Schedule F Line 4a/4b).
 pub const AG_PROGRAM_PAYMENTS_ACCOUNT: &str = "4140";
+/// CCC Commodity Loans Forfeited (Schedule F Line 5b / 5c).
+pub const CCC_LOANS_FORFEITED_ACCOUNT: &str = "4151";
+/// Grain & Crop Inventory account carrying IRC § 77 redeemed commodity tax basis (IRS Pub. 225).
+pub const GRAIN_COMMODITY_BASIS_ACCOUNT: &str = "1350";
 
 fn default_checking() -> String {
     small_biz_accounts::CHECKING.to_string()
@@ -157,7 +161,7 @@ fn resolve_grain_deduction_account(
 }
 
 // ============================================================================
-// 1. Grain Bins, Scale Tickets & Marketing / §451(d) Deferred Contracts
+// 1. Grain Bins, Scale Tickets & Marketing / IRC § 453 Deferred Contracts
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,7 +318,8 @@ pub enum GrainContractKind {
     CashForward,
     Basis,
     HedgeToArrive,
-    DeferredPaymentSec451d,
+    #[serde(alias = "deferred_payment_sec451d", alias = "deferred_payment")]
+    DeferredPaymentSec453,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,7 +390,7 @@ pub struct GrainContractRecord {
     pub status: String,
 }
 
-/// Persists or updates a grain marketing / basis / IRC § 451(d) deferred-payment contract.
+/// Persists or updates a grain marketing / basis / IRC § 453 deferred-payment contract.
 pub fn upsert_grain_contract(
     ws: &BooksWorkspace,
     req: UpsertGrainContractRequest,
@@ -485,8 +490,8 @@ pub struct RecordGrainScaleTicketRequest {
     pub hauling_deduction: Decimal,
     #[serde(default, deserialize_with = "de_decimal_flex")]
     pub other_deductions: Decimal,
-    /// When set, books an IRC § 451(d) deferred-payment AR settlement due on this date
-    /// (zero cash-basis revenue until check clears in the deferred year!).
+    /// When set, books an IRC § 453 deferred-payment installment AR settlement due on this date
+    /// so cash-basis revenue waits until payment clears in the deferred year.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred_payment_date: Option<NaiveDate>,
     #[serde(default = "default_checking")]
@@ -568,8 +573,8 @@ pub struct GrainScaleTicketRecord {
 
 /// Records an elevator grain scale-ticket settlement with full IRS Schedule F gross-up:
 /// grosses up revenue (`net_bushels * price_per_bushel`) and deducts drying/storage/checkoff/hauling
-/// separately; routes IRC § 451(d) deferred payments through AR (`1200`) so Cash-Basis P&L defers
-/// tax recognition until actual receipt!
+/// separately; routes IRC § 453 deferred payments through AR (`1200`) so Cash-Basis P&L defers
+/// tax recognition until actual receipt.
 pub fn record_grain_scale_ticket(
     ws: &BooksWorkspace,
     req: RecordGrainScaleTicketRequest,
@@ -773,7 +778,7 @@ pub fn record_grain_scale_ticket(
                 dimensions: Some(base_dims),
                 tax_amount: Some(Decimal::ZERO),
                 tax_note: format!(
-                    "IRC § 451(d) Deferred Payment Grain Settlement — payment due {defer_date}"
+                    "IRC § 453 Deferred Payment Grain Settlement — payment due {defer_date}"
                 ),
                 sign_off: req.sign_off.clone(),
             },
@@ -1815,55 +1820,116 @@ pub fn settle_ccc_loan(
                     "principal_retired must be positive for CashRepayment".into(),
                 ));
             }
-            if loan.tax_election == CccLoanTaxElection::LoanLiability && princ_ret > loan.remaining_principal {
-                return Err(ErpError::Validation(format!(
-                    "principal_retired ({princ_ret}) exceeds remaining CCC loan principal ({})",
-                    loan.remaining_principal
-                )));
-            }
-            mlg = (princ_ret - cash).max(Decimal::ZERO);
-            let total_cash_out = round_ccy(cash + interest, ccy);
-            lines.push(
-                JournalLine::debit(
-                    loan.credit_account.clone(),
-                    princ_ret,
-                    ccy,
-                    format!("Retire CCC loan {} principal", loan.loan_id),
-                )
-                .with_dimensions(dims.clone()),
-            );
-            if interest > Decimal::ZERO {
+            if loan.tax_election == CccLoanTaxElection::Section77Income {
+                if princ_ret > loan.principal_amount {
+                    return Err(ErpError::Validation(format!(
+                        "principal_retired ({princ_ret}) exceeds original CCC loan principal ({})",
+                        loan.principal_amount
+                    )));
+                }
+                if cash <= Decimal::ZERO {
+                    return Err(ErpError::Validation(
+                        "cash_paid_or_received must be positive when repaying an IRC § 77 CCC loan"
+                            .into(),
+                    ));
+                }
+                // Under IRC § 77 and IRS Pub. 225, loan proceeds were already reported on Schedule F
+                // Line 5a when received. Cash repayment establishes commodity tax basis in `1350`
+                // equal to the cash paid to redeem the grain without debiting revenue `4150`.
+                ensure_system_books_account(
+                    ws,
+                    &req.sign_off,
+                    GRAIN_COMMODITY_BASIS_ACCOUNT,
+                    "Grain & Crop Inventory",
+                    AccountType::Asset,
+                    AccountRole::Inventory,
+                    Some("IRC § 77 Redeemed Commodity Tax Basis (IRS Pub. 225)"),
+                )?;
+                let total_cash_out = round_ccy(cash + interest, ccy);
                 lines.push(
                     JournalLine::debit(
-                        int_acct,
-                        interest,
+                        GRAIN_COMMODITY_BASIS_ACCOUNT,
+                        cash,
                         ccy,
-                        format!("CCC loan {} interest paid", loan.loan_id),
+                        format!(
+                            "IRC § 77 redeemed commodity tax basis — CCC loan {}",
+                            loan.loan_id
+                        ),
                     )
-                    .with_dimensions(dims.clone().with_tax_line_hint("Schedule F Line 21b Interest")),
+                    .with_dimensions(dims.clone()),
                 );
-            }
-            if total_cash_out > Decimal::ZERO {
+                if interest > Decimal::ZERO {
+                    lines.push(
+                        JournalLine::debit(
+                            int_acct,
+                            interest,
+                            ccy,
+                            format!("CCC loan {} interest paid", loan.loan_id),
+                        )
+                        .with_dimensions(
+                            dims.clone().with_tax_line_hint("Schedule F Line 21b Interest"),
+                        ),
+                    );
+                }
                 lines.push(JournalLine::credit(
                     bank_acct.code,
                     total_cash_out,
                     ccy,
                     format!("CCC loan {} repayment outflow", loan.loan_id),
                 ));
-            }
-            if mlg > Decimal::ZERO {
+            } else {
+                if princ_ret > loan.remaining_principal {
+                    return Err(ErpError::Validation(format!(
+                        "principal_retired ({princ_ret}) exceeds remaining CCC loan principal ({})",
+                        loan.remaining_principal
+                    )));
+                }
+                mlg = (princ_ret - cash).max(Decimal::ZERO);
+                let total_cash_out = round_ccy(cash + interest, ccy);
                 lines.push(
-                    JournalLine::credit(
-                        AG_PROGRAM_PAYMENTS_ACCOUNT,
-                        mlg,
+                    JournalLine::debit(
+                        loan.credit_account.clone(),
+                        princ_ret,
                         ccy,
-                        format!("CCC Marketing Loan Gain (1099-G) — {}", loan.loan_id),
+                        format!("Retire CCC loan {} principal", loan.loan_id),
                     )
-                    .with_dimensions(
-                        dims.clone()
-                            .with_tax_line_hint("Schedule F Line 4b (Marketing Loan Gain — 1099-G)"),
-                    ),
+                    .with_dimensions(dims.clone()),
                 );
+                if interest > Decimal::ZERO {
+                    lines.push(
+                        JournalLine::debit(
+                            int_acct,
+                            interest,
+                            ccy,
+                            format!("CCC loan {} interest paid", loan.loan_id),
+                        )
+                        .with_dimensions(
+                            dims.clone().with_tax_line_hint("Schedule F Line 21b Interest"),
+                        ),
+                    );
+                }
+                if total_cash_out > Decimal::ZERO {
+                    lines.push(JournalLine::credit(
+                        bank_acct.code,
+                        total_cash_out,
+                        ccy,
+                        format!("CCC loan {} repayment outflow", loan.loan_id),
+                    ));
+                }
+                if mlg > Decimal::ZERO {
+                    lines.push(
+                        JournalLine::credit(
+                            AG_PROGRAM_PAYMENTS_ACCOUNT,
+                            mlg,
+                            ccy,
+                            format!("CCC Marketing Loan Gain (1099-G) — {}", loan.loan_id),
+                        )
+                        .with_dimensions(
+                            dims.clone()
+                                .with_tax_line_hint("Schedule F Line 4b (Marketing Loan Gain — 1099-G)"),
+                        ),
+                    );
+                }
             }
         }
         CccSettlementKind::LdpPayment => {
@@ -1898,53 +1964,65 @@ pub fn settle_ccc_loan(
                     "principal_retired must be positive for CommodityForfeiture".into(),
                 ));
             }
-            ensure_system_books_account(
-                ws,
-                &req.sign_off,
-                small_biz_accounts::CCC_COMMODITY_LOANS,
-                "CCC Commodity Loans (IRC Sec. 77)",
-                AccountType::Revenue,
-                AccountRole::Revenue,
-                Some("Schedule F Line 5b (CCC Loans Forfeited)"),
-            )?;
-            lines.push(
-                JournalLine::debit(
-                    loan.credit_account.clone(),
-                    princ_ret,
-                    ccy,
-                    format!("Clear forfeited CCC loan {}", loan.loan_id),
-                )
-                .with_dimensions(dims.clone()),
-            );
-            lines.push(
-                JournalLine::credit(
-                    small_biz_accounts::CCC_COMMODITY_LOANS,
-                    princ_ret,
-                    ccy,
-                    format!("CCC loan forfeited (Schedule F Line 5b) — {}", loan.loan_id),
-                )
-                .with_dimensions(
-                    dims.clone()
-                        .with_tax_line_hint("Schedule F Line 5b (CCC Loans Forfeited)"),
-                ),
-            );
+            if loan.tax_election == CccLoanTaxElection::LoanLiability {
+                if princ_ret > loan.remaining_principal {
+                    return Err(ErpError::Validation(format!(
+                        "principal_retired ({princ_ret}) exceeds remaining CCC loan principal ({})",
+                        loan.remaining_principal
+                    )));
+                }
+                ensure_system_books_account(
+                    ws,
+                    &req.sign_off,
+                    CCC_LOANS_FORFEITED_ACCOUNT,
+                    "CCC Loans Forfeited",
+                    AccountType::Revenue,
+                    AccountRole::Revenue,
+                    Some("Schedule F Line 5b (CCC Loans Forfeited)"),
+                )?;
+                lines.push(
+                    JournalLine::debit(
+                        loan.credit_account.clone(),
+                        princ_ret,
+                        ccy,
+                        format!("Clear forfeited CCC loan {}", loan.loan_id),
+                    )
+                    .with_dimensions(dims.clone()),
+                );
+                lines.push(
+                    JournalLine::credit(
+                        CCC_LOANS_FORFEITED_ACCOUNT,
+                        princ_ret,
+                        ccy,
+                        format!("CCC loan forfeited (Schedule F Line 5b) — {}", loan.loan_id),
+                    )
+                    .with_dimensions(
+                        dims.clone()
+                            .with_tax_line_hint("Schedule F Line 5b (CCC Loans Forfeited)"),
+                    ),
+                );
+            }
         }
     }
 
-    let entry = JournalEntry {
-        id: format!("CCC-SET-{sid}"),
-        company: ws.company().clone(),
-        posting_date: req.date,
-        document_date: req.date,
-        period: FiscalPeriod::from_date(req.date),
-        reference: format!("CCC-SET:{}:{}", loan.loan_id, sid),
-        source_event_id: None,
-        reverses_entry_id: None,
-        lines,
-        posted_by: actor.id.clone(),
+    let journal_entry_id = if lines.is_empty() {
+        String::new()
+    } else {
+        let entry = JournalEntry {
+            id: format!("CCC-SET-{sid}"),
+            company: ws.company().clone(),
+            posting_date: req.date,
+            document_date: req.date,
+            period: FiscalPeriod::from_date(req.date),
+            reference: format!("CCC-SET:{}:{}", loan.loan_id, sid),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines,
+            posted_by: actor.id.clone(),
+        };
+        let engine = build_finance_engine(ws)?;
+        engine.post_journal(ws.store(), &actor, entry)?.entry.id
     };
-    let engine = build_finance_engine(ws)?;
-    let posted = engine.post_journal(ws.store(), &actor, entry)?;
 
     let rec = CccLoanSettlementRecord {
         settlement_id: sid.to_string(),
@@ -1955,7 +2033,7 @@ pub fn settle_ccc_loan(
         cash_amount: cash,
         interest_paid: interest,
         marketing_loan_gain: mlg,
-        journal_entry_id: posted.entry.id,
+        journal_entry_id,
         notes: req.notes.trim().to_string(),
     };
     let ev = EventEnvelope::new(
@@ -2678,7 +2756,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Grain Bin deposit (10,000 net bu corn) + Basis contract + Scale Ticket w/ dockage gross-up & §451(d) deferred payment!
+        // 1. Grain Bin deposit (10,000 net bu corn), basis contract, and scale ticket with dockage gross-up and IRC § 453 deferred payment.
         record_grain_bin_deposit(
             &ws,
             GrainBinDepositRequest {
@@ -2702,11 +2780,11 @@ mod tests {
         upsert_grain_contract(
             &ws,
             UpsertGrainContractRequest {
-                contract_id: "CTR-CORN-451D".into(),
+                contract_id: "CTR-CORN-453".into(),
                 buyer_name: "Central Valley Ag Elevator".into(),
                 commodity: "corn".into(),
                 crop_year: 2026,
-                contract_kind: GrainContractKind::DeferredPaymentSec451d,
+                contract_kind: GrainContractKind::DeferredPaymentSec453,
                 contracted_bushels: dec("5000"),
                 futures_price: Some(dec("4.80")),
                 basis: Some(dec("-0.30")),
@@ -2715,13 +2793,13 @@ mod tests {
                 delivery_end: d(2026, 12, 31),
                 deferred_payment_date: Some(d(2027, 1, 5)),
                 enterprise_tag: Some("CORN-2026".into()),
-                notes: "IRC §451(d) deferred payment to Jan 2027".into(),
+                notes: "IRC § 453 deferred payment to Jan 2027".into(),
                 sign_off: owner(),
             },
         )
         .unwrap();
 
-        // Deliver 4,000 net bu @ $4.50 = $18,000 gross, less $600 drying + $120 checkoff = $17,280 net (deferred to 2027-01-05!).
+        // Deliver 4,000 net bu @ $4.50 = $18,000 gross, less $600 drying + $120 checkoff = $17,280 net (deferred to 2027-01-05).
         let ticket = record_grain_scale_ticket(
             &ws,
             RecordGrainScaleTicketRequest {
@@ -2732,7 +2810,7 @@ mod tests {
                 commodity: "corn".into(),
                 crop_year: 2026,
                 bin_id: Some("BIN-N1".into()),
-                contract_id: Some("CTR-CORN-451D".into()),
+                contract_id: Some("CTR-CORN-453".into()),
                 gross_bushels: dec("4100"),
                 moisture_pct: Some(dec("17.2")),
                 shrink_bushels: dec("100"),
@@ -2761,13 +2839,13 @@ mod tests {
         assert!(ticket.is_deferred_payment);
         assert!(ticket.invoice_id.is_some());
 
-        // Bin inventory decreased from 10,000 -> 6,000 bu; contract remaining 5,000 -> 1,000 bu!
+        // Bin inventory decreased from 10,000 -> 6,000 bu; contract remaining 5,000 -> 1,000 bu.
         let bins = list_grain_bins(&ws).unwrap();
         assert_eq!(bins[0].on_hand_bushels, dec("6000.000"));
         let contracts = list_grain_contracts(&ws).unwrap();
         assert_eq!(contracts[0].remaining_bushels, dec("1000.000"));
 
-        // CRITICAL IRC §451(d): 2026 Cash-Basis P&L MUST show $0.00 revenue for the deferred scale ticket!
+        // Under IRC § 453 installment sale rules, 2026 Cash-Basis P&L shows $0.00 revenue for the deferred scale ticket.
         let cash_2026_before_patr =
             compute_cash_basis_income_statement(&ws, d(2026, 1, 1), d(2026, 12, 31)).unwrap();
         assert_eq!(cash_2026_before_patr.total_revenue, Decimal::ZERO);
@@ -3006,5 +3084,160 @@ mod tests {
         assert_eq!(corn_col.revenue_per_acre.as_deref(), Some("90.00"));
         assert_eq!(corn_col.expense_per_acre.as_deref(), Some("7.00"));
         assert_eq!(corn_col.net_per_acre.as_deref(), Some("83.00"));
+    }
+
+    #[test]
+    fn ccc_section_77_repayment_preserves_line_5a_revenue_and_deferred_grain_uses_irc_453() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = std::sync::Arc::new(
+            bomcad_platform_db::TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap(),
+        );
+        let company = bomcad_erp_core::CompanyCode::new("SEC77");
+        tenant_db
+            .with_writer_tx(|tx| {
+                bomcad_master::MasterStore::init_schema(tx)?;
+                bomcad_master::MasterStore::seed_coa_for_profile(
+                    tx,
+                    company.as_str(),
+                    bomcad_master::BusinessProfile::AgFarm,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            std::sync::Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(bomcad_master::BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-SEC77".into(),
+                date: d(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let loan = record_ccc_loan(
+            &ws,
+            RecordCccLoanRequest {
+                loan_id: "CCC-SEC77-2025".into(),
+                date: d(2025, 11, 10),
+                maturity_date: d(2026, 8, 10),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                pledged_bushels: dec("5000"),
+                loan_rate_per_bushel: dec("2.20"),
+                principal_amount: None,
+                apr_percent: dec("5.00"),
+                tax_election: CccLoanTaxElection::Section77Income,
+                deposit_account: "1100".into(),
+                liability_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                notes: "IRC § 77 election".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(loan.principal_amount, dec("11000.00"));
+        assert_eq!(loan.credit_account.as_str(), "4150");
+
+        let repaid = settle_ccc_loan(
+            &ws,
+            SettleCccLoanRequest {
+                settlement_id: "CCC-SEC77-REPAY-2026".into(),
+                loan_id: "CCC-SEC77-2025".into(),
+                date: d(2026, 3, 15),
+                settlement_kind: CccSettlementKind::CashRepayment,
+                principal_retired: dec("11000.00"),
+                cash_paid_or_received: dec("10200.00"),
+                interest_paid: dec("75.00"),
+                bank_account: "1100".into(),
+                notes: "Redeem grain at posted county price".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(repaid.marketing_loan_gain, Decimal::ZERO);
+        assert_eq!(list_ccc_loans(&ws).unwrap()[0].status, "settled");
+
+        let sf_2025 = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2025, 1, 1),
+            d(2025, 12, 31),
+            crate::types::AccountingBasis::Cash,
+        )
+        .unwrap();
+        let line_2025_5a = sf_2025
+            .part_i_income
+            .iter()
+            .find(|l| l.line == "5a")
+            .unwrap()
+            .amount;
+        assert_eq!(line_2025_5a, dec("11000.00"));
+
+        let sf_2026 = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            crate::types::AccountingBasis::Cash,
+        )
+        .unwrap();
+        let line_2026_5a = sf_2026
+            .part_i_income
+            .iter()
+            .find(|l| l.line == "5a")
+            .unwrap()
+            .amount;
+        let line_2026_4b = sf_2026
+            .part_i_income
+            .iter()
+            .find(|l| l.line == "4b")
+            .unwrap()
+            .amount;
+        let line_2026_21b = sf_2026
+            .part_ii_expenses
+            .iter()
+            .find(|l| l.line == "21b")
+            .unwrap()
+            .amount;
+        assert_eq!(line_2026_5a, Decimal::ZERO);
+        assert_eq!(line_2026_4b, Decimal::ZERO);
+        assert_eq!(line_2026_21b, dec("75.00"));
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
+            .unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit("1350"), dec("10200.00"));
+        assert_eq!(tb.account_debit_minus_credit("4150"), dec("-11000.00"));
+
+        // Verify GrainContractKind accepts both canonical IRC § 453 and prior alias spellings.
+        assert_eq!(
+            serde_json::from_str::<GrainContractKind>("\"deferred_payment_sec453\"").unwrap(),
+            GrainContractKind::DeferredPaymentSec453
+        );
+        assert_eq!(
+            serde_json::from_str::<GrainContractKind>("\"deferred_payment_sec451d\"").unwrap(),
+            GrainContractKind::DeferredPaymentSec453
+        );
     }
 }

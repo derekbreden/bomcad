@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -6,8 +8,8 @@ use bomcad_books::{
     ActionSignOff, OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances,
 };
 use bomcad_erp_core::{
-    AccountCode, Actor, BusinessCalendar, CompanyCode, Currency, CustomerId, LotId, PartId,
-    PlantId, Qty, Revision, StorageLocation, Unit, VendorId,
+    AccountCode, Actor, BusinessCalendar, CompanyCode, Currency, CustomerId, ErpError, LotId,
+    PartId, PlantId, Qty, Revision, StorageLocation, Unit, VendorId,
 };
 use bomcad_ledger::{LedgerService, MovementRequest};
 use bomcad_master::{
@@ -22,18 +24,370 @@ use bomcad_ops::{
     ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
     WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId,
 };
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{DrawingBalloonRow, FilePdmFieldsUpdate, TenantDb};
 use bomcad_procure::{PoLine, PurchaseOrder};
 use bomcad_sales::{SalesOrder, SalesOrderLine};
-use chrono::{Duration as ChronoDuration, NaiveDate};
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use rusqlite::params;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::helpers::{
     SeededTenantFile, build_ledger_policy_for_items, build_procedural_mesh_bytes, dec,
     open_books_workspace, persist_sample_mesh_file, recent_ytd_date,
 };
 use crate::{SAMPLE_SEEDER_WRITER, SampleResult};
+
+fn pdf_escape_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+fn append_pdf_text(stream: &mut String, font: &str, size: f64, x: f64, y: f64, text: &str) {
+    let escaped = pdf_escape_text(text);
+    let _ = writeln!(
+        stream,
+        "BT /{font} {size:.1} Tf {x:.1} {y:.1} Td ({escaped}) Tj ET"
+    );
+}
+
+fn append_pdf_circle(stream: &mut String, cx: f64, cy: f64, r: f64) {
+    let k = r * 0.552_284_75;
+    let _ = writeln!(stream, "{:.2} {:.2} m", cx + r, cy);
+    let _ = writeln!(
+        stream,
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c",
+        cx + r,
+        cy + k,
+        cx + k,
+        cy + r,
+        cx,
+        cy + r
+    );
+    let _ = writeln!(
+        stream,
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c",
+        cx - k,
+        cy + r,
+        cx - r,
+        cy + k,
+        cx - r,
+        cy
+    );
+    let _ = writeln!(
+        stream,
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c",
+        cx - r,
+        cy - k,
+        cx - k,
+        cy - r,
+        cx,
+        cy - r
+    );
+    let _ = writeln!(
+        stream,
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c S",
+        cx + k,
+        cy - r,
+        cx + r,
+        cy - k,
+        cx + r,
+        cy
+    );
+}
+
+pub fn build_valve_assy_drawing_pdf_bytes() -> Vec<u8> {
+    let mut stream = String::with_capacity(4096);
+
+    // Sheet frame (US Letter landscape: 792 x 612 pt).
+    stream.push_str("q\n0.10 0.14 0.20 RG\n0.10 0.14 0.20 rg\n1.4 w\n");
+    stream.push_str("24 24 744 564 re S\n0.8 w\n32 32 728 548 re S\n");
+
+    // Zone ticks along borders.
+    for x in [214.0, 396.0, 578.0] {
+        let _ = writeln!(stream, "{x:.1} 24 m {x:.1} 32 l S");
+        let _ = writeln!(stream, "{x:.1} 580 m {x:.1} 588 l S");
+    }
+    for y in [169.0, 306.0, 443.0] {
+        let _ = writeln!(stream, "24 {y:.1} m 32 {y:.1} l S");
+        let _ = writeln!(stream, "760 {y:.1} m 768 {y:.1} l S");
+    }
+    append_pdf_text(&mut stream, "F1", 8.0, 120.0, 581.5, "1");
+    append_pdf_text(&mut stream, "F1", 8.0, 302.0, 581.5, "2");
+    append_pdf_text(&mut stream, "F1", 8.0, 484.0, 581.5, "3");
+    append_pdf_text(&mut stream, "F1", 8.0, 666.0, 581.5, "4");
+
+    // Front orthographic schematic of MHC-VALVE-ASSY.
+    append_pdf_text(&mut stream, "F2", 10.0, 140.0, 535.0, "FRONT VIEW - SCALE 1:1");
+    stream.push_str("1.5 w\n");
+    // Subplate base flange.
+    stream.push_str("145 240 270 28 re S\n");
+    // Main ductile iron valve body housing (130.00 mm scaled).
+    stream.push_str("180 268 200 132 re S\n");
+    // Left and right 24VDC proportional solenoid coils.
+    stream.push_str("100 296 80 76 re S\n");
+    stream.push_str("380 296 80 76 re S\n");
+    // Top spool cap.
+    stream.push_str("248 400 64 34 re S\n");
+
+    // Internal spool bore hidden lines and centerline.
+    stream.push_str("0.7 w\n[5 3] 0 d\n");
+    stream.push_str("180 314 m 380 314 l S\n");
+    stream.push_str("180 354 m 380 354 l S\n");
+    stream.push_str("0.20 0.42 0.72 RG\n[10 3 2 3] 0 d\n");
+    stream.push_str("85 334 m 475 334 l S\n");
+    stream.push_str("280 225 m 280 452 l S\n");
+    stream.push_str("[] 0 d\n0.10 0.14 0.20 RG\n");
+
+    // Dimension #1: 130.00 +/-0.05 mm overall body length.
+    stream.push_str("0.8 w\n");
+    stream.push_str("180 404 m 180 474 l S\n");
+    stream.push_str("380 404 m 380 474 l S\n");
+    stream.push_str("180 464 m 380 464 l S\n");
+    append_pdf_text(&mut stream, "F2", 9.5, 224.0, 470.0, "130.00 +/-0.05 mm");
+
+    // Side cross-section view.
+    append_pdf_text(&mut stream, "F2", 10.0, 540.0, 535.0, "SECTION A-A - SPOOL BORE");
+    stream.push_str("1.4 w\n");
+    stream.push_str("540 268 150 132 re S\n");
+    stream.push_str("524 240 182 28 re S\n");
+    append_pdf_circle(&mut stream, 615.0, 334.0, 36.0);
+    stream.push_str("0.8 w\n");
+    append_pdf_circle(&mut stream, 560.0, 290.0, 7.0);
+    append_pdf_circle(&mut stream, 670.0, 290.0, 7.0);
+    append_pdf_circle(&mut stream, 560.0, 378.0, 7.0);
+    append_pdf_circle(&mut stream, 670.0, 378.0, 7.0);
+
+    // Dimension #2: Spool bore diameter callout leader.
+    stream.push_str("640 359 m 668 418 l 744 418 l S\n");
+    append_pdf_text(&mut stream, "F2", 9.0, 558.0, 424.0, "DIA 36.00 +/-0.02 mm CTQ");
+
+    // Dimension #3: Surface finish callout on spool land.
+    stream.push_str("330 354 m 448 410 l 510 410 l S\n");
+    append_pdf_text(&mut stream, "F2", 9.0, 444.0, 416.0, "Ra 0.8 um FINISH");
+
+    // Inspection balloon markers (1, 2, 3) aligned with seeded DrawingBalloonRow coordinates.
+    stream.push_str("0.78 0.14 0.16 RG\n0.78 0.14 0.16 rg\n1.1 w\n");
+    append_pdf_circle(&mut stream, 344.0, 480.0, 10.0);
+    append_pdf_text(&mut stream, "F2", 9.0, 341.5, 477.0, "1");
+    append_pdf_circle(&mut stream, 704.0, 434.0, 10.0);
+    append_pdf_text(&mut stream, "F2", 9.0, 701.5, 431.0, "2");
+    append_pdf_circle(&mut stream, 526.0, 419.0, 10.0);
+    append_pdf_text(&mut stream, "F2", 9.0, 523.5, 416.0, "3");
+
+    // Engineering notes block (lower-left).
+    stream.push_str("0.10 0.14 0.20 RG\n0.10 0.14 0.20 rg\n0.8 w\n");
+    stream.push_str("44 44 392 128 re S\n");
+    append_pdf_text(&mut stream, "F2", 8.5, 54.0, 156.0, "NOTES (UNLESS OTHERWISE SPECIFIED):");
+    append_pdf_text(&mut stream, "F1", 8.0, 54.0, 139.0, "1. INTERPRET DIMENSIONS AND TOLERANCES PER ASME Y14.5-2018.");
+    append_pdf_text(&mut stream, "F1", 8.0, 54.0, 124.0, "2. MATERIAL: ASTM A536 65-45-12 DUCTILE IRON HOUSING; 52100 SPOOL.");
+    append_pdf_text(&mut stream, "F1", 8.0, 54.0, 109.0, "3. HYDROSTATIC PROOF TEST: 350 BAR FOR 60 SEC, ZERO EXTERNAL LEAKAGE.");
+    append_pdf_text(&mut stream, "F1", 8.0, 54.0, 94.0, "4. BREAK ALL SHARP EDGES 0.30 MM MAX. CLEAN TO ISO 4406 16/14/11.");
+    append_pdf_text(&mut stream, "F1", 8.0, 54.0, 79.0, "5. BALLOONS 1-3 ARE MANDATORY FINAL INSPECTION CHARACTERISTICS.");
+    append_pdf_text(&mut stream, "F1", 8.0, 54.0, 58.0, "LINKED 3D MODEL: mhc-valve-assy.mesh (REV A, RELEASED)");
+
+    // Standard engineering title block (lower-right).
+    stream.push_str("1.2 w\n452 32 308 140 re S\n0.8 w\n");
+    stream.push_str("452 144 m 760 144 l S\n");
+    stream.push_str("452 106 m 760 106 l S\n");
+    stream.push_str("452 68 m 760 68 l S\n");
+    stream.push_str("612 32 m 612 106 l S\n");
+    stream.push_str("690 32 m 690 106 l S\n");
+
+    append_pdf_text(&mut stream, "F2", 9.5, 460.0, 154.0, "MIDWEST HYDRAULIC CONTROLS CORP.");
+    append_pdf_text(&mut stream, "F1", 7.0, 460.0, 134.0, "DESCRIPTION");
+    append_pdf_text(&mut stream, "F2", 9.5, 460.0, 118.0, "PROPORTIONAL 4-WAY HYDRAULIC CONTROL VALVE");
+    append_pdf_text(&mut stream, "F1", 7.0, 460.0, 96.0, "PART NUMBER");
+    append_pdf_text(&mut stream, "F2", 10.5, 460.0, 80.0, "MHC-VALVE-ASSY");
+    append_pdf_text(&mut stream, "F1", 7.0, 620.0, 96.0, "REVISION");
+    append_pdf_text(&mut stream, "F2", 11.0, 620.0, 80.0, "A");
+    append_pdf_text(&mut stream, "F1", 7.0, 698.0, 96.0, "STATUS");
+    append_pdf_text(&mut stream, "F2", 9.0, 698.0, 80.0, "RELEASED");
+    append_pdf_text(&mut stream, "F1", 7.0, 460.0, 58.0, "DRAWING NUMBER");
+    append_pdf_text(&mut stream, "F2", 9.5, 460.0, 42.0, "DWG-MHC-VALVE-ASSY");
+    append_pdf_text(&mut stream, "F1", 7.0, 620.0, 58.0, "UNITS");
+    append_pdf_text(&mut stream, "F2", 9.0, 620.0, 42.0, "MM");
+    append_pdf_text(&mut stream, "F1", 7.0, 698.0, 58.0, "SHEET");
+    append_pdf_text(&mut stream, "F2", 9.0, 698.0, 42.0, "1 OF 1");
+    stream.push_str("Q\n");
+
+    let stream_bytes = stream.as_bytes();
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 792 612] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+        {
+            let mut obj = format!("<< /Length {} >>\nstream\n", stream_bytes.len()).into_bytes();
+            obj.extend_from_slice(stream_bytes);
+            obj.extend_from_slice(b"\nendstream");
+            obj
+        },
+    ];
+
+    let mut pdf: Vec<u8> = Vec::with_capacity(stream_bytes.len() + 1024);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets: Vec<usize> = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            xref_offset
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_sample_drawing_pdf(
+    tenant_dir: &Path,
+    tenant_slug: &str,
+    db: &TenantDb,
+    company: &CompanyCode,
+    actor_id: &str,
+    filename: &str,
+    bytes: &[u8],
+    linked_kind: &str,
+    linked_id: &str,
+    doc_number: &str,
+    revision: &str,
+    pdm_state: &str,
+) -> SampleResult<SeededTenantFile> {
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    let files_dir = tenant_dir.join("files");
+    fs::create_dir_all(&files_dir)
+        .map_err(|e| ErpError::Storage(format!("creating tenant files directory: {e}")))?;
+    let blob_path = files_dir.join(&sha256);
+    if !blob_path.exists() {
+        fs::write(&blob_path, bytes)
+            .map_err(|e| ErpError::Storage(format!("writing sample drawing PDF blob: {e}")))?;
+    }
+    let storage_rel_path = format!("files/{sha256}");
+    let seq = db.next_sequence(&format!("FILE-{}", company.as_str()))?;
+    let file_id = format!("FILE-{seq:06}");
+    let size_bytes = bytes.len() as i64;
+    let now = Utc::now().to_rfc3339();
+
+    db.with_writer_tx(|tx| {
+        tx.execute(
+            "INSERT INTO tenant_files (file_id, company, filename, mime_type, sha256, size_bytes,
+                storage_rel_path, linked_entity_kind, linked_entity_id, uploaded_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                file_id,
+                company.as_str(),
+                filename,
+                "application/pdf",
+                sha256,
+                size_bytes,
+                storage_rel_path,
+                linked_kind,
+                linked_id,
+                actor_id,
+                now,
+            ],
+        )?;
+        Ok(())
+    })?;
+
+    db.update_file_pdm_fields(
+        &file_id,
+        &FilePdmFieldsUpdate {
+            doc_number: Some(Some(doc_number.to_string())),
+            revision: Some(Some(revision.to_string())),
+            pdm_state: Some(pdm_state.to_string()),
+            ..FilePdmFieldsUpdate::default()
+        },
+    )?;
+
+    Ok(SeededTenantFile {
+        url: format!("/api/tenants/{tenant_slug}/files/{file_id}"),
+        model_url: format!("/api/tenants/{tenant_slug}/files/{file_id}"),
+        file_id,
+        filename: filename.to_string(),
+        sha256,
+        size_bytes,
+        linked_entity_kind: Some(linked_kind.to_string()),
+        linked_entity_id: Some(linked_id.to_string()),
+    })
+}
+
+pub fn seed_valve_drawing_balloons(
+    db: &TenantDb,
+    company: &CompanyCode,
+    drawing_file_id: &str,
+) -> SampleResult<()> {
+    let now = Utc::now().to_rfc3339();
+    let balloons = [
+        DrawingBalloonRow {
+            id: format!("BLN-{drawing_file_id}-01"),
+            file_id: drawing_file_id.to_string(),
+            company: company.clone(),
+            plan_id: None,
+            characteristic_id: Some("CH-VALVE-LEN".to_string()),
+            balloon_no: 1,
+            page: 1,
+            x_pct: 43.4,
+            y_pct: 21.6,
+            label: "130.00 ±0.05 mm Valve Body Length".to_string(),
+            created_at: now.clone(),
+        },
+        DrawingBalloonRow {
+            id: format!("BLN-{drawing_file_id}-02"),
+            file_id: drawing_file_id.to_string(),
+            company: company.clone(),
+            plan_id: None,
+            characteristic_id: Some("CH-SPOOL-BORE".to_string()),
+            balloon_no: 2,
+            page: 1,
+            x_pct: 88.9,
+            y_pct: 29.1,
+            label: "Ø36.00 ±0.02 mm Spool Bore CTQ".to_string(),
+            created_at: now.clone(),
+        },
+        DrawingBalloonRow {
+            id: format!("BLN-{drawing_file_id}-03"),
+            file_id: drawing_file_id.to_string(),
+            company: company.clone(),
+            plan_id: None,
+            characteristic_id: Some("CH-SPOOL-RA".to_string()),
+            balloon_no: 3,
+            page: 1,
+            x_pct: 66.4,
+            y_pct: 31.5,
+            label: "Ra 0.8 µm Spool Land Surface Finish".to_string(),
+            created_at: now,
+        },
+    ];
+    for balloon in &balloons {
+        db.upsert_drawing_balloon(balloon)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn seed_enterprise_mfg_workspace(
     tenant_dir: &Path,
@@ -60,6 +414,32 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         Some("item"),
         Some("MHC-VALVE-ASSY"),
     )?;
+    db.update_file_pdm_fields(
+        &cad_file.file_id,
+        &FilePdmFieldsUpdate {
+            doc_number: Some(Some("CAD-MHC-VALVE-ASSY".to_string())),
+            revision: Some(Some("A".to_string())),
+            pdm_state: Some("released".to_string()),
+            ..FilePdmFieldsUpdate::default()
+        },
+    )?;
+
+    let drawing_pdf_bytes = build_valve_assy_drawing_pdf_bytes();
+    let drawing_file = persist_sample_drawing_pdf(
+        tenant_dir,
+        slug,
+        db,
+        company,
+        &actor.id,
+        "MHC-VALVE-ASSY-RevA-Drawing.pdf",
+        &drawing_pdf_bytes,
+        "item",
+        "MHC-VALVE-ASSY",
+        "DWG-MHC-VALVE-ASSY",
+        "A",
+        "released",
+    )?;
+    seed_valve_drawing_balloons(db, company, &drawing_file.file_id)?;
 
     let plants = vec![
         PlantRecord {
@@ -849,7 +1229,123 @@ pub(crate) fn seed_enterprise_mfg_workspace(
             "sales_order": "SO-MH-8001",
             "work_order": "WO-MH-3001",
             "cad_file_id": cad_file.file_id,
+            "drawing_file_id": drawing_file.file_id,
         }),
-        vec![cad_file],
+        vec![cad_file, drawing_file],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{resolve_sample_spec, seed_sample_workspace_db};
+
+    #[test]
+    fn valve_drawing_pdf_has_valid_header_xref_offsets_and_title_block() {
+        let bytes = build_valve_assy_drawing_pdf_bytes();
+        assert!(bytes.starts_with(b"%PDF-1.4\n"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("MHC-VALVE-ASSY"));
+        assert!(text.contains("DWG-MHC-VALVE-ASSY"));
+        assert!(text.contains("PROPORTIONAL 4-WAY HYDRAULIC CONTROL VALVE"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+
+        let marker = b"startxref\n";
+        let startxref_pos = bytes
+            .windows(marker.len())
+            .rposition(|w| w == marker)
+            .expect("startxref marker");
+        let after_marker =
+            std::str::from_utf8(&bytes[startxref_pos + marker.len()..]).expect("ascii trailer");
+        let xref_offset: usize = after_marker
+            .lines()
+            .next()
+            .expect("xref offset line")
+            .trim()
+            .parse()
+            .expect("numeric xref offset");
+        assert!(bytes[xref_offset..].starts_with(b"xref\n"));
+
+        let xref_section =
+            std::str::from_utf8(&bytes[xref_offset..startxref_pos]).expect("ascii xref table");
+        let mut obj_num = 0usize;
+        for line in xref_section.lines().skip(2) {
+            let trimmed = line.trim();
+            if trimmed.starts_with("trailer") {
+                break;
+            }
+            if trimmed.ends_with(" n") {
+                obj_num += 1;
+                let off: usize = trimmed[..10].parse().expect("object byte offset");
+                let expected = format!("{obj_num} 0 obj\n");
+                assert!(
+                    bytes[off..].starts_with(expected.as_bytes()),
+                    "xref entry {obj_num} offset {off} does not point to '{expected}'"
+                );
+            }
+        }
+        assert_eq!(obj_num, 6);
+    }
+
+    #[test]
+    fn enterprise_mfg_seed_creates_released_rev_a_cad_drawing_pdf_and_balloons() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tenant_dir = tmp.path().join("midwest-hydraulics");
+        fs::create_dir_all(&tenant_dir).expect("tenant dir");
+        let db = Arc::new(TenantDb::open(tenant_dir.join("workspace.sqlite")).expect("tenant db"));
+        let spec = resolve_sample_spec("enterprise_mfg").expect("spec");
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("date");
+
+        let seeded = seed_sample_workspace_db(
+            spec,
+            "midwest-hydraulics",
+            &tenant_dir,
+            None,
+            &db,
+            spec.default_legal_name,
+            "owner-1",
+            "Kelly Engineer",
+            Some(today),
+        )
+        .expect("seed enterprise_mfg");
+
+        let company = CompanyCode::new("MH01");
+        let files = db
+            .list_tenant_files(&company, Some("MHC-VALVE-ASSY"))
+            .expect("list files");
+        assert_eq!(files.len(), 2, "expected 3D CAD mesh and 2D drawing PDF");
+
+        let cad = files
+            .iter()
+            .find(|f| f.filename == "mhc-valve-assy.mesh")
+            .expect("seeded 3D CAD file");
+        assert_eq!(cad.revision.as_deref(), Some("A"));
+        assert_eq!(cad.pdm_state, "released");
+        assert_eq!(cad.linked_entity_kind.as_deref(), Some("item"));
+        assert_eq!(cad.linked_entity_id.as_deref(), Some("MHC-VALVE-ASSY"));
+
+        let drawing = files
+            .iter()
+            .find(|f| f.filename == "MHC-VALVE-ASSY-RevA-Drawing.pdf")
+            .expect("seeded 2D drawing PDF");
+        assert_eq!(drawing.mime_type, "application/pdf");
+        assert_eq!(drawing.revision.as_deref(), Some("A"));
+        assert_eq!(drawing.pdm_state, "released");
+        assert_eq!(drawing.doc_number.as_deref(), Some("DWG-MHC-VALVE-ASSY"));
+        assert_eq!(
+            seeded["seeded"]["drawing_file_id"].as_str(),
+            Some(drawing.file_id.as_str())
+        );
+
+        let pdf_blob = fs::read(tenant_dir.join(&drawing.storage_rel_path)).expect("pdf blob");
+        assert!(pdf_blob.starts_with(b"%PDF-1.4\n"));
+
+        let balloons = db
+            .list_drawing_balloons(&company, &drawing.file_id)
+            .expect("list balloons");
+        assert_eq!(balloons.len(), 3);
+        assert_eq!(balloons[0].balloon_no, 1);
+        assert_eq!(balloons[1].balloon_no, 2);
+        assert_eq!(balloons[2].balloon_no, 3);
+    }
 }

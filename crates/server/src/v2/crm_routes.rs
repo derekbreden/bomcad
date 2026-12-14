@@ -10,6 +10,7 @@
 //! 6. RMA / Customer Returns with Real `StockLedger` Receipts & Balanced AR Credit Memo GL Journals
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Router;
@@ -19,13 +20,13 @@ use axum::http::HeaderMap;
 use axum::routing::{get, patch, post, put};
 use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_books::{
-    AccountRole, ManualJournalLineInput, PostManualJournalRequest, de_decimal_flex,
-    de_opt_decimal_flex, load_accounts_catalog, post_manual_journal,
+    AccountRole, BooksWorkspace, ManualJournalLineInput, PostManualJournalRequest, de_decimal_flex,
+    de_opt_decimal_flex, list_customer_invoices, load_accounts_catalog, post_manual_journal,
 };
 use bomcad_erp_core::{
     AccountCode, AccountType, Actor, CompanyCode, Currency, CustomerId, DimensionTags,
-    EventEnvelope, EventFilter, EventStore, LotId, PartId, Permission, PlantId, Qty, Role,
-    StorageLocation, Unit, accounts,
+    EventEnvelope, EventFilter, EventStore, InvoiceKind, LotId, PartId, Permission, PlantId, Qty,
+    Role, StorageLocation, Unit, accounts,
 };
 use bomcad_ledger::{
     InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig, StockBucket,
@@ -36,7 +37,7 @@ use bomcad_master::{
     PostalAddress, QuoteEstimateRecord, QuoteLineRecord, QuoteMode, QuoteStatus,
     SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity,
 };
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{DocumentRow, TenantDb};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::de::DeserializeOwned;
@@ -5419,6 +5420,20 @@ async fn issue_rma_credit_memo(
     let posted_je = post_manual_journal(&ws, je_req).map_err(map_erp_err_v2)?;
     sync_books_events_to_tenant_db(&ws, &db)?;
 
+    let (applied_invoices, unapplied_credit) = sync_rma_credit_memo_ar_subledger(
+        &db,
+        &ws,
+        &company,
+        &rma,
+        &principal.actor.id,
+        CRM_WRITER_ID,
+        &credit_memo_id,
+        &posted_je.entry.id,
+        &ar_account,
+        credit_total,
+        posting_date,
+    )?;
+
     let cm_payload = RmaCreditMemoPayload {
         rma_id: rma.id.clone(),
         credit_memo_id: credit_memo_id.clone(),
@@ -5467,7 +5482,364 @@ async fn issue_rma_credit_memo(
         "credit_memo": hydrate_credit_memo_json(&cm_payload),
         "journal_entry": posted_je.entry,
         "rma": hydrate_rma_json(&updated, &customers, &members),
+        "applied_invoices": applied_invoices,
+        "unapplied_credit": fmt_2dp(unapplied_credit),
     }))
+}
+
+struct OpenArCandidate {
+    invoice_id: String,
+    open_amount: Decimal,
+    issue_date: NaiveDate,
+    due_date: NaiveDate,
+    in_finance_subledger: bool,
+    priority_rank: u8,
+}
+
+fn rma_doc_is_credit_note(doc: &DocumentRow) -> bool {
+    serde_json::from_str::<Value>(&doc.payload_json)
+        .ok()
+        .and_then(|v| {
+            v.get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        })
+        .is_some_and(|k| matches!(k.as_str(), "credit_note" | "creditnote" | "credit_memo"))
+}
+
+fn rma_doc_matches_customer(
+    doc: &DocumentRow,
+    cust_id: &str,
+    cust_code: Option<&str>,
+    cust_name: &str,
+) -> bool {
+    if let Some(ref pid) = doc.party_id
+        && (pid.eq_ignore_ascii_case(cust_id)
+            || cust_code.is_some_and(|c| pid.eq_ignore_ascii_case(c))
+            || pid.eq_ignore_ascii_case(cust_name))
+    {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&doc.payload_json) {
+        for key in ["customer_id", "counterparty_id", "party_id", "counterparty_tax_id"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && (s.eq_ignore_ascii_case(cust_id)
+                    || cust_code.is_some_and(|c| s.eq_ignore_ascii_case(c)))
+            {
+                return true;
+            }
+        }
+        for key in ["customer_name", "counterparty_name"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && s.eq_ignore_ascii_case(cust_name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rma_doc_matches_sales_order(
+    doc: &DocumentRow,
+    rma_so_id: Option<&str>,
+    so_customer_po: Option<&str>,
+) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(&doc.payload_json) else {
+        return false;
+    };
+    if let Some(so_id) = rma_so_id {
+        for key in ["sales_order_id", "reference_so", "so_id"] {
+            if val
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(so_id))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(po) = so_customer_po
+        && val
+            .get("customer_po")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(po))
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_rma_credit_memo_ar_subledger(
+    db: &TenantDb,
+    ws: &BooksWorkspace,
+    company: &CompanyCode,
+    rma: &RmaState,
+    actor_id: &str,
+    writer_id: &str,
+    credit_memo_id: &str,
+    journal_entry_id: &str,
+    ar_account: &str,
+    credit_total: Decimal,
+    posting_date: NaiveDate,
+) -> Result<(Vec<Value>, Decimal), ApiV2Err> {
+    let customer_opt = db
+        .with_reader(|conn| {
+            Ok(
+                MasterStore::get::<CustomerRecord>(conn, rma.customer_id.as_str())?
+                    .filter(|s| s.data.company == *company)
+                    .map(|s| s.data),
+            )
+        })
+        .ok()
+        .flatten();
+    let cust_id = rma.customer_id.as_str();
+    let cust_code = customer_opt
+        .as_ref()
+        .map(|c| c.code.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cust_name = customer_opt
+        .as_ref()
+        .map(|c| c.name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cust_id.to_string());
+
+    let so_customer_po = rma
+        .sales_order_id
+        .as_deref()
+        .and_then(|so_id| {
+            db.with_reader(|conn| {
+                Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?
+                    .filter(|s| s.data.company == *company)
+                    .and_then(|s| s.data.customer_po))
+            })
+            .ok()
+            .flatten()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let proj_docs = db
+        .query_documents(company, Some("invoice"), None)
+        .unwrap_or_default();
+    let docs_by_id: BTreeMap<String, DocumentRow> = proj_docs
+        .into_iter()
+        .map(|d| (d.doc_id.clone(), d))
+        .collect();
+
+    let mut candidates: BTreeMap<String, OpenArCandidate> = BTreeMap::new();
+    if ws.currency() == rma.currency
+        && let Ok(report) = list_customer_invoices(ws, NaiveDate::MAX)
+    {
+        for inv in report.invoices {
+            if inv.open_amount <= Decimal::ZERO {
+                continue;
+            }
+            let matches_cust = inv.customer_id.eq_ignore_ascii_case(cust_id)
+                || cust_code
+                    .as_deref()
+                    .is_some_and(|c| inv.customer_id.eq_ignore_ascii_case(c))
+                || inv.customer_name.eq_ignore_ascii_case(&cust_name);
+            if !matches_cust {
+                continue;
+            }
+            let matches_so = so_customer_po
+                .as_deref()
+                .zip(inv.customer_po.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b.trim()))
+                || docs_by_id.get(&inv.invoice_id).is_some_and(|doc| {
+                    rma_doc_matches_sales_order(
+                        doc,
+                        rma.sales_order_id.as_deref(),
+                        so_customer_po.as_deref(),
+                    )
+                });
+            candidates.insert(
+                inv.invoice_id.clone(),
+                OpenArCandidate {
+                    invoice_id: inv.invoice_id,
+                    open_amount: inv.open_amount.round_dp(2),
+                    issue_date: inv.date,
+                    due_date: inv.due_date,
+                    in_finance_subledger: true,
+                    priority_rank: if matches_so { 0 } else { 1 },
+                },
+            );
+        }
+    }
+
+    for doc in docs_by_id.values() {
+        if candidates.contains_key(&doc.doc_id) {
+            continue;
+        }
+        let st = doc.status.trim().to_ascii_lowercase();
+        if matches!(st.as_str(), "paid" | "voided" | "cancelled" | "credited") {
+            continue;
+        }
+        if rma_doc_is_credit_note(doc) {
+            continue;
+        }
+        if !doc.currency.trim().is_empty()
+            && !doc.currency.trim().eq_ignore_ascii_case(rma.currency.as_str())
+        {
+            continue;
+        }
+        if !rma_doc_matches_customer(doc, cust_id, cust_code.as_deref(), &cust_name) {
+            continue;
+        }
+        let bal = Decimal::from_str(doc.balance_str.trim()).unwrap_or(Decimal::ZERO);
+        if bal <= Decimal::ZERO {
+            continue;
+        }
+        let issue_date = doc
+            .doc_date
+            .as_deref()
+            .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+            .unwrap_or(posting_date);
+        let due_date = doc
+            .due_date
+            .as_deref()
+            .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+            .unwrap_or(issue_date);
+        let matches_so = rma_doc_matches_sales_order(
+            doc,
+            rma.sales_order_id.as_deref(),
+            so_customer_po.as_deref(),
+        );
+        candidates.insert(
+            doc.doc_id.clone(),
+            OpenArCandidate {
+                invoice_id: doc.doc_id.clone(),
+                open_amount: bal.round_dp(2),
+                issue_date,
+                due_date,
+                in_finance_subledger: false,
+                priority_rank: if matches_so { 0 } else { 1 },
+            },
+        );
+    }
+
+    let mut sorted_candidates: Vec<OpenArCandidate> = candidates.into_values().collect();
+    sorted_candidates.sort_by(|a, b| {
+        a.priority_rank
+            .cmp(&b.priority_rank)
+            .then(a.due_date.cmp(&b.due_date))
+            .then(a.issue_date.cmp(&b.issue_date))
+            .then(a.invoice_id.cmp(&b.invoice_id))
+    });
+
+    let mut applied_entries: Vec<(OpenArCandidate, Decimal)> = Vec::new();
+    let mut applied_to_finance = Decimal::ZERO;
+    let mut applied_total = Decimal::ZERO;
+    let mut remaining = credit_total;
+    for cand in sorted_candidates {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        let apply_amt = remaining.min(cand.open_amount).round_dp(2);
+        if apply_amt <= Decimal::ZERO {
+            continue;
+        }
+        if cand.in_finance_subledger {
+            applied_to_finance = (applied_to_finance + apply_amt).round_dp(2);
+        }
+        applied_total = (applied_total + apply_amt).round_dp(2);
+        remaining = (remaining - apply_amt).round_dp(2);
+        applied_entries.push((cand, apply_amt));
+    }
+
+    let unapplied_credit = remaining.max(Decimal::ZERO).round_dp(2);
+    let finance_cn_amount = (applied_to_finance + unapplied_credit).round_dp(2);
+    let mut sync_events: Vec<EventEnvelope> = Vec::new();
+
+    if finance_cn_amount > Decimal::ZERO {
+        let cn_status = if unapplied_credit <= Decimal::ZERO {
+            "credited"
+        } else {
+            "credit_open"
+        };
+        let cn_payload = json!({
+            "invoice_id": credit_memo_id,
+            "journal_entry_id": journal_entry_id,
+            "kind": InvoiceKind::CreditNote,
+            "posting_date": posting_date,
+            "due_date": posting_date,
+            "counterparty_name": cust_name,
+            "counterparty_tax_id": cust_id,
+            "partner_company": Value::Null,
+            "control_account": ar_account,
+            "currency": rma.currency,
+            "functional_currency": ws.currency(),
+            "booking_fx_rate": "1",
+            "grand_total": fmt_2dp(finance_cn_amount),
+            "functional_grand_total": fmt_2dp(finance_cn_amount),
+            "customer_id": cust_id,
+            "customer_name": cust_name,
+            "rma_id": rma.id,
+            "sales_order_id": rma.sales_order_id,
+            "status": cn_status,
+            "applied_amount": fmt_2dp(applied_total),
+            "unapplied_credit": fmt_2dp(unapplied_credit),
+        });
+        sync_events.push(EventEnvelope::new(
+            company.clone(),
+            Some(rma.plant_id.clone()),
+            actor_id,
+            writer_id,
+            "ar",
+            credit_memo_id,
+            "ar.invoice_posted",
+            cn_payload,
+        ));
+    }
+
+    let mut applied_json: Vec<Value> = Vec::with_capacity(applied_entries.len());
+    for (idx, (cand, apply_amt)) in applied_entries.into_iter().enumerate() {
+        let apply_date = posting_date.max(cand.issue_date);
+        let amt_str = fmt_2dp(apply_amt);
+        let app_payload = json!({
+            "application_id": format!("CN-APP-{credit_memo_id}-{}-{}", cand.invoice_id, idx + 1),
+            "credit_note_id": credit_memo_id,
+            "target_invoice_id": cand.invoice_id,
+            "invoice_id": cand.invoice_id,
+            "journal_entry_id": Value::Null,
+            "apply_date": apply_date,
+            "currency": rma.currency,
+            "functional_currency": ws.currency(),
+            "amount": amt_str,
+            "functional_amount": amt_str,
+            "target_functional_amount": amt_str,
+            "credit_note_functional_amount": amt_str,
+            "revaluation_delta_cleared": "0",
+            "credit_note_revaluation_delta_cleared": "0",
+            "customer_id": cust_id,
+            "rma_id": rma.id,
+            "sales_order_id": rma.sales_order_id,
+        });
+        sync_events.push(EventEnvelope::new(
+            company.clone(),
+            Some(rma.plant_id.clone()),
+            actor_id,
+            writer_id,
+            "ar",
+            &cand.invoice_id,
+            "ar.credit_note_applied",
+            app_payload,
+        ));
+        let remaining_bal = (cand.open_amount - apply_amt).max(Decimal::ZERO).round_dp(2);
+        applied_json.push(json!({
+            "invoice_id": cand.invoice_id,
+            "applied_amount": amt_str,
+            "remaining_balance": fmt_2dp(remaining_bal),
+        }));
+    }
+
+    if !sync_events.is_empty() {
+        db.append(&sync_events).map_err(map_erp_err_v2)?;
+    }
+
+    Ok((applied_json, unapplied_credit))
 }
 
 // ============================================================================
@@ -6527,5 +6899,310 @@ mod tests {
         assert_eq!(st_cm, StatusCode::CREATED, "{r_cm}");
         assert_eq!(r_cm["data"]["rma"]["status"], "credited");
         assert_eq!(r_cm["data"]["credit_memo"]["credit_total"], "250.00");
+    }
+
+    #[tokio::test]
+    async fn rma_credit_memo_syncs_ar_documents_and_drops_customer_360_open_ar_and_exposure() {
+        use bomcad_books::{ActionSignOff, CreateInvoiceRequest, InvoiceLineInput, create_customer_invoice};
+
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3481).expect("v2 state"),
+        );
+        let admin = state
+            .auth
+            .register_user("admin@c360.example", "Dana Admin", "AdminPass!2026")
+            .unwrap();
+        let sales = state
+            .auth
+            .register_user("sales@c360.example", "Shari Sales", "SalesPass!2026")
+            .unwrap();
+        let wh = state
+            .auth
+            .register_user("wh@c360.example", "Wes Warehouse", "WhPass!2026")
+            .unwrap();
+        let acct = state
+            .auth
+            .register_user("acct@c360.example", "Diane Accountant", "AcctPass!2026")
+            .unwrap();
+
+        let login = |email: &str, pw: &str| {
+            let sess = state.auth.authenticate_password(email, pw).unwrap();
+            format!("{SESSION_COOKIE_NAME}={}", sess.raw_token)
+        };
+        let admin_cookie = login("admin@c360.example", "AdminPass!2026");
+        let app = v2_router(state.clone());
+
+        let (st_t, r_t) = req_json_cookie(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &admin_cookie,
+            Some(json!({
+                "slug": "rma-c360-co",
+                "legal_name": "Midwest Hydraulic Components Inc.",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg",
+                "currency": "USD"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+        let _ = &admin;
+
+        for (uid, role) in [
+            (&sales.user_id, Role::SalesRep),
+            (&wh.user_id, Role::WarehouseOperator),
+            (&acct.user_id, Role::Accountant),
+        ] {
+            state
+                .auth
+                .grant_membership(uid, "rma-c360-co", vec![role], vec![], vec![])
+                .unwrap();
+        }
+        let sales_cookie = login("sales@c360.example", "SalesPass!2026");
+        let wh_cookie = login("wh@c360.example", "WhPass!2026");
+        let acct_cookie = login("acct@c360.example", "AcctPass!2026");
+
+        let db = state.open_tenant_for_master("rma-c360-co").unwrap();
+        let company = CompanyCode::new("US01");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("US-01"),
+                    company: company.clone(),
+                    name: "Milwaukee Plant".to_string(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".to_string(),
+                    timezone: "America/Chicago".to_string(),
+                    calendar_code: "STD".to_string(),
+                },
+            )?;
+            let cust: CustomerRecord = serde_json::from_value(json!({
+                "id": "CUST-C360",
+                "company": "US01",
+                "code": "NORTHSTAR",
+                "name": "Northstar Heavy Equipment",
+                "credit_limit": "5000.00",
+                "payment_terms_days": 30
+            }))
+            .unwrap();
+            MasterStore::create(tx, &cust)?;
+            let item: ItemRecord = serde_json::from_value(json!({
+                "id": "MHC-VALVE-360",
+                "company": "US01",
+                "sku": "MHC-VALVE-360",
+                "name": "Hydraulic Valve",
+                "kind": ItemKind::Manufactured,
+                "base_unit": Unit::Ea,
+                "standard_unit_cost_6dp": "120.00",
+                "default_sell_price": "250.00"
+            }))
+            .unwrap();
+            MasterStore::create(tx, &item)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let ws = open_synced_books_workspace(&state, "rma-c360-co", &db, &company).unwrap();
+        let inv_date = Utc::now().date_naive() - Duration::days(5);
+        create_customer_invoice(
+            &ws,
+            CreateInvoiceRequest {
+                invoice_id: "INV-C360-1".to_string(),
+                date: inv_date,
+                due_date: Some(inv_date + Duration::days(30)),
+                customer_id: "CUST-C360".to_string(),
+                customer_name: "Northstar Heavy Equipment".to_string(),
+                shipment_id: None,
+                estimate_id: None,
+                revenue_account: None,
+                lines: vec![InvoiceLineInput {
+                    part_id: "MHC-VALVE-360".to_string(),
+                    description: "Hydraulic Valve".to_string(),
+                    quantity: Decimal::from(4),
+                    unit_price: Decimal::from(250),
+                    is_service: false,
+                }],
+                tax_amount: None,
+                tax_note: String::new(),
+                sign_off: ActionSignOff::owner_confirmed(acct.user_id.clone()),
+            },
+        )
+        .expect("create open invoice");
+
+        let (st_before, before_360) = req_json_cookie(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/rma-c360-co/sales/customers/CUST-C360/360",
+            &sales_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_before, StatusCode::OK, "{before_360}");
+        assert_eq!(
+            Decimal::from_str(before_360["data"]["credit"]["open_ar"].as_str().unwrap())
+                .unwrap()
+                .round_dp(2),
+            Decimal::from(1000)
+        );
+        assert_eq!(
+            Decimal::from_str(
+                before_360["data"]["credit"]["total_exposure"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap()
+            .round_dp(2),
+            Decimal::from(1000)
+        );
+
+        // Create and receive RMA for 1 unit ($250), then issue credit memo.
+        let (st_rma, rma_res) = req_json_cookie(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/rma-c360-co/crm/rmas",
+            &sales_cookie,
+            Some(json!({
+                "customer_id": "CUST-C360",
+                "plant_id": "US-01",
+                "reason": "Leaking spool",
+                "lines": [{
+                    "item_id": "MHC-VALVE-360",
+                    "qty_authorized": 1,
+                    "unit_price": "250.00",
+                    "disposition": "quarantine"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_rma, StatusCode::CREATED, "{rma_res}");
+        let rma_id = rma_res["data"]["id"].as_str().unwrap().to_string();
+
+        let (st_rcv, rcv_res) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-c360-co/crm/rmas/{rma_id}/receive"),
+            &wh_cookie,
+            Some(json!({
+                "bucket": "quarantine",
+                "lines": [{ "item_id": "MHC-VALVE-360", "qty_received": 1 }]
+            })),
+        )
+        .await;
+        assert_eq!(st_rcv, StatusCode::OK, "{rcv_res}");
+
+        let (st_cm, cm_res) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-c360-co/crm/rmas/{rma_id}/credit-memo"),
+            &acct_cookie,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_cm, StatusCode::CREATED, "{cm_res}");
+        assert_eq!(cm_res["data"]["applied_invoices"][0]["invoice_id"], "INV-C360-1");
+        assert_eq!(cm_res["data"]["applied_invoices"][0]["remaining_balance"], "750.00");
+        assert_eq!(cm_res["data"]["unapplied_credit"], "0.00");
+
+        let docs = db
+            .query_documents(&company, Some("invoice"), None)
+            .unwrap();
+        let inv_doc = docs.iter().find(|d| d.doc_id == "INV-C360-1").unwrap();
+        assert_eq!(
+            Decimal::from_str(inv_doc.balance_str.trim()).unwrap().round_dp(2),
+            Decimal::from(750)
+        );
+        assert_eq!(inv_doc.status, "partially_paid");
+
+        let (st_after, after_360) = req_json_cookie(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/rma-c360-co/sales/customers/CUST-C360/360",
+            &sales_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_after, StatusCode::OK, "{after_360}");
+        assert_eq!(
+            Decimal::from_str(after_360["data"]["credit"]["open_ar"].as_str().unwrap())
+                .unwrap()
+                .round_dp(2),
+            Decimal::from(750)
+        );
+        assert_eq!(
+            Decimal::from_str(
+                after_360["data"]["credit"]["total_exposure"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap()
+            .round_dp(2),
+            Decimal::from(750)
+        );
+        assert_eq!(
+            Decimal::from_str(
+                after_360["data"]["credit"]["available_credit"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap()
+            .round_dp(2),
+            Decimal::from(4250)
+        );
+
+        // Second credit memo exceeding remaining $750 leaves $50 unapplied credit and drops open_ar to -$50.
+        let (st_rma2, rma2_res) = req_json_cookie(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/rma-c360-co/crm/rmas",
+            &sales_cookie,
+            Some(json!({
+                "customer_id": "CUST-C360",
+                "plant_id": "US-01",
+                "reason": "Commercial concession",
+                "lines": [{
+                    "item_id": "MHC-VALVE-360",
+                    "qty_authorized": 1,
+                    "unit_price": "250.00"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_rma2, StatusCode::CREATED, "{rma2_res}");
+        let rma2_id = rma2_res["data"]["id"].as_str().unwrap().to_string();
+
+        let (st_cm2, cm2_res) = req_json_cookie(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/rma-c360-co/crm/rmas/{rma2_id}/credit-memo"),
+            &acct_cookie,
+            Some(json!({
+                "allow_without_receipt": true,
+                "adjustment_reason": "Agreed field failure settlement",
+                "amount": "800.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_cm2, StatusCode::CREATED, "{cm2_res}");
+        assert_eq!(cm2_res["data"]["applied_invoices"][0]["invoice_id"], "INV-C360-1");
+        assert_eq!(cm2_res["data"]["applied_invoices"][0]["remaining_balance"], "0.00");
+        assert_eq!(cm2_res["data"]["unapplied_credit"], "50.00");
+
+        let (st_final, final_360) = req_json_cookie(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/rma-c360-co/sales/customers/CUST-C360/360",
+            &sales_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_final, StatusCode::OK, "{final_360}");
+        assert_eq!(
+            Decimal::from_str(final_360["data"]["credit"]["open_ar"].as_str().unwrap())
+                .unwrap()
+                .round_dp(2),
+            Decimal::from(-50)
+        );
     }
 }

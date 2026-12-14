@@ -3551,8 +3551,9 @@ pub(crate) fn active_paper_reconciliations_for_account(
         .collect())
 }
 
-/// Shared helper returning a live map of `journal_entry_id -> statement_line_id` for all currently
-/// matched (not unmatched) statement lines across the company (used by `checks.rs` for `Cleared` status).
+/// Shared helper returning a live map of `journal_entry_id -> cleared reference` for all currently
+/// matched bank statement lines and all journal entries cleared inside active completed paper
+/// reconciliations (used by `checks.rs` for `Cleared` status and void locking).
 pub(crate) fn active_matched_journals_map(
     ws: &BooksWorkspace,
 ) -> ErpResult<BTreeMap<String, String>> {
@@ -3578,10 +3579,48 @@ pub(crate) fn active_matched_journals_map(
             _ => {}
         }
     }
-    Ok(by_line
+
+    let mut active_paper_recons: BTreeMap<String, PaperReconciliationCompletedPayload> =
+        BTreeMap::new();
+    let mut paper_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_paper_reconciliation".to_string()),
+        ..Default::default()
+    })?;
+    paper_events.sort_by_key(|ev| ev.seq);
+    for ev in paper_events {
+        match ev.event_type.as_str() {
+            "books.paper_reconciliation_completed" => {
+                if let Ok(c) =
+                    serde_json::from_value::<PaperReconciliationCompletedPayload>(ev.payload)
+                {
+                    active_paper_recons.insert(c.reconciliation_id.clone(), c);
+                }
+            }
+            "books.paper_reconciliation_reopened" => {
+                if let Ok(r) =
+                    serde_json::from_value::<PaperReconciliationReopenedPayload>(ev.payload)
+                {
+                    active_paper_recons.remove(&r.reconciliation_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut matched: BTreeMap<String, String> = by_line
         .into_iter()
         .map(|(line_id, je_id)| (je_id, line_id))
-        .collect())
+        .collect();
+    for rec in active_paper_recons.values() {
+        let marker = format!("paper_reconciliation:{}", rec.reconciliation_id);
+        for je_id in &rec.cleared_entry_ids {
+            matched
+                .entry(je_id.clone())
+                .or_insert_with(|| marker.clone());
+        }
+    }
+    Ok(matched)
 }
 
 fn expected_gl_impact(
@@ -5546,5 +5585,135 @@ DATA:OFXSGML
         }))
         .unwrap();
         assert_eq!(parsed.source_label, "chase-2026-07.csv");
+    }
+
+    #[test]
+    fn paper_reconciled_check_turns_cleared_and_blocks_void_until_reopened() {
+        use crate::checks::{
+            CheckSplitLine, CheckStatus, VoidCheckRequest, WriteCheckRequest, list_checks,
+            void_check, write_check,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let ws = make_vault(&tmp, "paper-check-lock");
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-PAPER-CHK".into(),
+                date: d(2026, 6, 1),
+                memo: "Opening checking balance".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("5000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("5000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let chk = write_check(
+            &ws,
+            WriteCheckRequest {
+                check_id: Some("CHK-PAPER-1".into()),
+                check_number: Some("1051".into()),
+                bank_account_code: "1100".into(),
+                date: d(2026, 6, 12),
+                payee_vendor_id: None,
+                payee_name: "Heartland Seed Co.".into(),
+                memo: "Seed corn delivery".into(),
+                lines: vec![CheckSplitLine {
+                    account_code: accounts::OFFICE_SHOP_SUPPLIES.into(),
+                    amount: dec("1250.00"),
+                    memo: "Seed corn".into(),
+                    dimensions: None,
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(chk.status, CheckStatus::Issued);
+
+        paper_reconcile_toggle(
+            &ws,
+            PaperReconcileToggleRequest {
+                account_code: "1100".into(),
+                statement_date: d(2026, 6, 30),
+                journal_entry_id: chk.journal_entry_id.clone(),
+                cleared: Some(true),
+                ending_balance: Some(dec("3750.00")),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let completed = paper_reconcile_complete(
+            &ws,
+            PaperReconcileCompleteRequest {
+                reconciliation_id: Some("PAPER-JUN-2026".into()),
+                account_code: "1100".into(),
+                statement_date: d(2026, 6, 30),
+                ending_balance: dec("3750.00"),
+                opening_balance: None,
+                cleared_entry_ids: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(completed.is_completed);
+
+        let cleared_list = list_checks(&ws).unwrap();
+        assert_eq!(cleared_list.len(), 1);
+        assert_eq!(cleared_list[0].status, CheckStatus::Cleared);
+        assert_eq!(
+            cleared_list[0].cleared_statement_line_id.as_deref(),
+            Some("paper_reconciliation:PAPER-JUN-2026")
+        );
+
+        let void_err = void_check(
+            &ws,
+            VoidCheckRequest {
+                check_id: chk.check_id.clone(),
+                void_date: d(2026, 6, 30),
+                reason: "Attempt void while paper reconciled".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            void_err.to_string().contains("paper reconciliation"),
+            "unexpected void error: {void_err}"
+        );
+
+        paper_reconcile_reopen(
+            &ws,
+            PaperReconcileReopenRequest {
+                reconciliation_id: "PAPER-JUN-2026".into(),
+                reason: "Correcting June check".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let reopened_list = list_checks(&ws).unwrap();
+        assert_eq!(reopened_list[0].status, CheckStatus::Issued);
+        let voided = void_check(
+            &ws,
+            VoidCheckRequest {
+                check_id: chk.check_id,
+                void_date: d(2026, 6, 30),
+                reason: "Void after reopening paper reconciliation".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(voided.status, CheckStatus::Voided);
     }
 }

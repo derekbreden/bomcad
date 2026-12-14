@@ -66,6 +66,7 @@ bomcad-auth.workspace = true
 bomcad-master.workspace = true
 bomcad-cad-bridge.workspace = true
 bomcad-integrations.workspace = true
+bomcad-samples.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

@@ -1,7 +1,7 @@
 //! Multi-tenant vault lifecycle, O(1) health inspection, portable `.tar.gz` backup streaming,
 //! and per-tenant live SSE stream routes under `/api/v2/tenants`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,7 @@ use bomcad_ops::{
     ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
     WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId,
 };
-use bomcad_platform_db::{TenantDb, TenantHealthStats, validate_tenant_slug};
+use bomcad_platform_db::{FilePdmFieldsUpdate, TenantDb, TenantHealthStats, validate_tenant_slug};
 use bomcad_procure::{PoLine, PurchaseOrder};
 use bomcad_quality::{
     Characteristic, CharacteristicKind, GaugeRecord, InspectionPlan, InspectionPlanId,
@@ -568,13 +568,15 @@ struct SeededTenantFile {
     linked_entity_id: Option<String>,
 }
 
-fn persist_sample_mesh_file(
+#[allow(clippy::too_many_arguments)]
+fn persist_sample_file_with_mime(
     state: &V2State,
     tenant_slug: &str,
     db: &TenantDb,
     company: &CompanyCode,
     actor_id: &str,
     filename: &str,
+    mime_type: &str,
     bytes: &[u8],
     linked_kind: Option<&str>,
     linked_id: Option<&str>,
@@ -590,7 +592,7 @@ fn persist_sample_mesh_file(
     let blob_path = files_dir.join(&sha256);
     if !blob_path.exists() {
         fs::write(&blob_path, bytes)
-            .map_err(|e| ApiV2Err::internal(format!("writing sample CAD file blob: {e}")))?;
+            .map_err(|e| ApiV2Err::internal(format!("writing sample file blob: {e}")))?;
     }
     let storage_rel_path = format!("files/{sha256}");
     let seq = db
@@ -611,7 +613,7 @@ fn persist_sample_mesh_file(
                 file_id,
                 company.as_str(),
                 filename,
-                "application/octet-stream",
+                mime_type,
                 sha256,
                 size_bytes,
                 storage_rel_path,
@@ -625,9 +627,16 @@ fn persist_sample_mesh_file(
     })
     .map_err(map_erp_err_v2)?;
 
+    let url = format!("/api/v2/tenants/{tenant_slug}/files/{file_id}");
+    let model_url = if mime_type == "application/pdf" {
+        url.clone()
+    } else {
+        format!("/api/v2/tenants/{tenant_slug}/cad/models/{file_id}")
+    };
+
     Ok(SeededTenantFile {
-        url: format!("/api/v2/tenants/{tenant_slug}/files/{file_id}"),
-        model_url: format!("/api/v2/tenants/{tenant_slug}/cad/models/{file_id}"),
+        url,
+        model_url,
         file_id,
         filename: filename.to_string(),
         sha256,
@@ -637,10 +646,35 @@ fn persist_sample_mesh_file(
     })
 }
 
+fn persist_sample_mesh_file(
+    state: &V2State,
+    tenant_slug: &str,
+    db: &TenantDb,
+    company: &CompanyCode,
+    actor_id: &str,
+    filename: &str,
+    bytes: &[u8],
+    linked_kind: Option<&str>,
+    linked_id: Option<&str>,
+) -> Result<SeededTenantFile, ApiV2Err> {
+    persist_sample_file_with_mime(
+        state,
+        tenant_slug,
+        db,
+        company,
+        actor_id,
+        filename,
+        "application/octet-stream",
+        bytes,
+        linked_kind,
+        linked_id,
+    )
+}
+
 fn list_seeded_files_meta(db: &TenantDb, tenant_slug: &str, company: &CompanyCode) -> Vec<Value> {
     db.with_reader(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT file_id, filename, sha256, size_bytes, linked_entity_kind, linked_entity_id
+            "SELECT file_id, filename, mime_type, sha256, size_bytes, linked_entity_kind, linked_entity_id
              FROM tenant_files
              WHERE company = ?1
              ORDER BY created_at ASC",
@@ -649,17 +683,24 @@ fn list_seeded_files_meta(db: &TenantDb, tenant_slug: &str, company: &CompanyCod
             .query_map(params![company.as_str()], |r| {
                 let file_id: String = r.get(0)?;
                 let filename: String = r.get(1)?;
-                let sha256: String = r.get(2)?;
-                let size_bytes: i64 = r.get(3)?;
-                let linked_entity_kind: Option<String> = r.get(4)?;
-                let linked_entity_id: Option<String> = r.get(5)?;
+                let mime_type: String = r.get(2)?;
+                let sha256: String = r.get(3)?;
+                let size_bytes: i64 = r.get(4)?;
+                let linked_entity_kind: Option<String> = r.get(5)?;
+                let linked_entity_id: Option<String> = r.get(6)?;
+                let url = format!("/api/v2/tenants/{tenant_slug}/files/{file_id}");
+                let model_url = if mime_type == "application/pdf" {
+                    url.clone()
+                } else {
+                    format!("/api/v2/tenants/{tenant_slug}/cad/models/{file_id}")
+                };
                 Ok(json!({
                     "file_id": file_id,
                     "filename": filename,
                     "sha256": sha256,
                     "size_bytes": size_bytes,
-                    "url": format!("/api/v2/tenants/{tenant_slug}/files/{file_id}"),
-                    "model_url": format!("/api/v2/tenants/{tenant_slug}/cad/models/{file_id}"),
+                    "url": url,
+                    "model_url": model_url,
                     "linked_entity_kind": linked_entity_kind,
                     "linked_entity_id": linked_entity_id,
                 }))
@@ -3103,6 +3144,42 @@ fn seed_enterprise_mfg_workspace(
         Some("item"),
         Some("MHC-VALVE-ASSY"),
     )?;
+    db.update_file_pdm_fields(
+        &cad_file.file_id,
+        &FilePdmFieldsUpdate {
+            doc_number: Some(Some("CAD-MHC-VALVE-ASSY".to_string())),
+            revision: Some(Some("A".to_string())),
+            pdm_state: Some("released".to_string()),
+            ..FilePdmFieldsUpdate::default()
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+
+    let drawing_bytes = bomcad_samples::build_valve_assy_drawing_pdf_bytes();
+    let drawing_file = persist_sample_file_with_mime(
+        state,
+        slug,
+        db,
+        company,
+        &actor.id,
+        "MHC-VALVE-ASSY-RevA-Drawing.pdf",
+        "application/pdf",
+        &drawing_bytes,
+        Some("item"),
+        Some("MHC-VALVE-ASSY"),
+    )?;
+    db.update_file_pdm_fields(
+        &drawing_file.file_id,
+        &FilePdmFieldsUpdate {
+            doc_number: Some(Some("DWG-MHC-VALVE-ASSY".to_string())),
+            revision: Some(Some("A".to_string())),
+            pdm_state: Some("released".to_string()),
+            ..FilePdmFieldsUpdate::default()
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+    bomcad_samples::seed_valve_drawing_balloons(db.as_ref(), company, &drawing_file.file_id)
+        .map_err(|e| ApiV2Err::internal(format!("seeding valve drawing balloons: {e}")))?;
 
     let plants = vec![
         PlantRecord {
@@ -3902,8 +3979,9 @@ fn seed_enterprise_mfg_workspace(
             "sales_order": "SO-MH-8001",
             "work_order": "WO-MH-3001",
             "cad_file_id": cad_file.file_id,
+            "drawing_file_id": drawing_file.file_id,
         }),
-        vec![cad_file],
+        vec![cad_file, drawing_file],
     ))
 }
 
@@ -4238,15 +4316,8 @@ pub async fn get_tenant_overview(
         limit: Some(1_000),
         ..Default::default()
     };
-    let (work_orders, purchase_orders, sales_orders, planned_orders, items) = db
-        .with_reader(|conn| {
-            let wos = MasterStore::list::<WorkOrderRecord>(conn, &co_query)?.items;
-            let pos = MasterStore::list::<PurchaseOrderRecord>(conn, &co_query)?.items;
-            let sos = MasterStore::list::<SalesOrderRecord>(conn, &co_query)?.items;
-            let plos = MasterStore::list::<PlannedOrderRecord>(conn, &co_query)?.items;
-            let its = MasterStore::list::<ItemRecord>(conn, &co_query)?.items;
-            Ok((wos, pos, sos, plos, its))
-        })
+    let work_orders = db
+        .with_reader(|conn| Ok(MasterStore::list::<WorkOrderRecord>(conn, &co_query)?.items))
         .map_err(map_erp_err_v2)?;
 
     let coc_blocked_count = work_orders
@@ -4265,106 +4336,174 @@ pub async fn get_tenant_overview(
         .filter(|wo| qm_engine.validate_coc_readiness(&wo.data.id).is_err())
         .count();
 
-    // Live MD07 MRP exception count (past-due open orders + stock below safety/reorder point,
-    // excluding explicitly resolved triage entries).
-    let mut raw_md07_exceptions: usize = 0;
-    for wo in &work_orders {
-        if matches!(
-            wo.data.status,
-            WorkOrderStatus::Planned
-                | WorkOrderStatus::Released
-                | WorkOrderStatus::InProgress
-                | WorkOrderStatus::OnHold
-        ) && wo.data.due_date < as_of
-            && principal
-                .actor
-                .can_access_scope(&company, Some(&wo.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
-    for po in &purchase_orders {
-        if matches!(
-            po.data.status,
-            PurchaseOrderStatus::Draft
-                | PurchaseOrderStatus::Issued
-                | PurchaseOrderStatus::PartiallyReceived
-        ) && po.data.expected_date.is_some_and(|d| d < as_of)
-            && principal
-                .actor
-                .can_access_scope(&company, Some(&po.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
-    for so in &sales_orders {
-        if matches!(
-            so.data.status,
-            SalesOrderStatus::Confirmed
-                | SalesOrderStatus::InProduction
-                | SalesOrderStatus::PartiallyShipped
-        ) && so.data.requested_date.is_some_and(|d| d < as_of)
-            && principal
-                .actor
-                .can_access_scope(&company, Some(&so.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
-    for plo in &planned_orders {
-        if matches!(
-            plo.data.status,
-            PlannedOrderStatus::Planned | PlannedOrderStatus::Firmed
-        ) && (plo.data.start_date < as_of || plo.data.due_date < as_of)
-            && principal
-                .actor
-                .can_access_scope(&company, Some(&plo.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
+    // Live MD07 MRP exception count hydrated from live MRP output and reconciled against
+    // resolved or closed triage rows.
+    let triage_rows = db
+        .list_mrp_exception_triage(&company)
+        .unwrap_or_default();
+    let resolved_triage_keys: BTreeSet<String> = triage_rows
+        .into_iter()
+        .filter(|t| {
+            t.status.eq_ignore_ascii_case("resolved") || t.status.eq_ignore_ascii_case("closed")
+        })
+        .map(|t| t.exception_key.trim().to_ascii_lowercase())
+        .collect();
 
-    let stock_rows = db
-        .query_stock_positions(&company, None, None)
-        .map_err(map_erp_err_v2)?;
-    let mut unrestricted_by_plant_part: BTreeMap<(String, String), Decimal> = BTreeMap::new();
-    for row in &stock_rows {
-        let bucket_low = row.bucket.trim().to_ascii_lowercase();
-        if bucket_low == "unrestricted" || bucket_low.contains("unrestricted") {
-            let qty = Decimal::from_str(row.qty_str.trim()).unwrap_or(Decimal::ZERO);
-            *unrestricted_by_plant_part
-                .entry((row.plant.clone(), row.part_id.clone()))
-                .or_insert(Decimal::ZERO) += qty;
+    let live_mrp_exceptions = crate::v2::mrp_routes::hydrate_live_tenant_mrp(
+        &db, &company, None, as_of, None,
+    )
+    .ok()
+    .and_then(|hydrated| {
+        if hydrated.mrp_v2.parts.is_empty() {
+            return None;
         }
-    }
-    for item in &items {
-        for (plant_id, mrp) in &item.data.plant_mrp {
-            let pid = PlantId::new(plant_id);
-            if !principal.actor.can_access_scope(&company, Some(&pid)) {
-                continue;
+        bomcad_mrp::run_mrp_v2(&hydrated.mrp_v2).ok().map(|output| {
+            output
+                .exceptions
+                .iter()
+                .filter(|exc| {
+                    exc.plant
+                        .as_ref()
+                        .is_none_or(|pl| principal.actor.can_access_scope(&company, Some(pl)))
+                })
+                .filter(|exc| {
+                    let kind_key = match exc.kind {
+                        bomcad_mrp::MrpExceptionKind::Shortage => "shortage",
+                        bomcad_mrp::MrpExceptionKind::PastDue => "past_due",
+                        bomcad_mrp::MrpExceptionKind::Expedite => "expedite",
+                        bomcad_mrp::MrpExceptionKind::Defer => "defer",
+                        bomcad_mrp::MrpExceptionKind::Cancel => "cancel",
+                        bomcad_mrp::MrpExceptionKind::SafetyStockBreach => "safety_stock_breach",
+                    };
+                    let plant_str = exc.plant.as_ref().map(|p| p.as_str()).unwrap_or("");
+                    let pipe_key = format!(
+                        "{}|{}|{}|{}|{}",
+                        exc.part_id.as_str(),
+                        plant_str,
+                        kind_key,
+                        exc.reference_id,
+                        exc.date
+                    )
+                    .to_ascii_lowercase();
+                    let ref_kind_key =
+                        format!("{kind_key}:{}", exc.reference_id).to_ascii_lowercase();
+                    let part_kind_key =
+                        format!("{kind_key}:{}", exc.part_id.as_str()).to_ascii_lowercase();
+                    let raw_ref_key = exc.reference_id.trim().to_ascii_lowercase();
+                    !resolved_triage_keys.contains(&pipe_key)
+                        && !resolved_triage_keys.contains(&ref_kind_key)
+                        && !resolved_triage_keys.contains(&part_kind_key)
+                        && !resolved_triage_keys.contains(&raw_ref_key)
+                })
+                .count()
+        })
+    });
+
+    let md07_exceptions = if let Some(count) = live_mrp_exceptions {
+        count
+    } else {
+        let (purchase_orders, sales_orders, planned_orders, items) = db
+            .with_reader(|conn| {
+                let pos = MasterStore::list::<PurchaseOrderRecord>(conn, &co_query)?.items;
+                let sos = MasterStore::list::<SalesOrderRecord>(conn, &co_query)?.items;
+                let plos = MasterStore::list::<PlannedOrderRecord>(conn, &co_query)?.items;
+                let its = MasterStore::list::<ItemRecord>(conn, &co_query)?.items;
+                Ok((pos, sos, plos, its))
+            })
+            .map_err(map_erp_err_v2)?;
+        let mut raw_md07_exceptions: usize = 0;
+        for wo in &work_orders {
+            if matches!(
+                wo.data.status,
+                WorkOrderStatus::Planned
+                    | WorkOrderStatus::Released
+                    | WorkOrderStatus::InProgress
+                    | WorkOrderStatus::OnHold
+            ) && wo.data.due_date < as_of
+                && principal
+                    .actor
+                    .can_access_scope(&company, Some(&wo.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
             }
-            let threshold = mrp
-                .reorder_point
-                .unwrap_or(Decimal::ZERO)
-                .max(mrp.safety_stock);
-            if threshold > Decimal::ZERO {
-                let on_hand = unrestricted_by_plant_part
-                    .get(&(plant_id.clone(), item.data.id.as_str().to_string()))
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                if on_hand < threshold {
-                    raw_md07_exceptions += 1;
+        }
+        for po in &purchase_orders {
+            if matches!(
+                po.data.status,
+                PurchaseOrderStatus::Draft
+                    | PurchaseOrderStatus::Issued
+                    | PurchaseOrderStatus::PartiallyReceived
+            ) && po.data.expected_date.is_some_and(|d| d < as_of)
+                && principal
+                    .actor
+                    .can_access_scope(&company, Some(&po.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
+            }
+        }
+        for so in &sales_orders {
+            if matches!(
+                so.data.status,
+                SalesOrderStatus::Confirmed
+                    | SalesOrderStatus::InProduction
+                    | SalesOrderStatus::PartiallyShipped
+            ) && so.data.requested_date.is_some_and(|d| d < as_of)
+                && principal
+                    .actor
+                    .can_access_scope(&company, Some(&so.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
+            }
+        }
+        for plo in &planned_orders {
+            if matches!(
+                plo.data.status,
+                PlannedOrderStatus::Planned | PlannedOrderStatus::Firmed
+            ) && (plo.data.start_date < as_of || plo.data.due_date < as_of)
+                && principal
+                    .actor
+                    .can_access_scope(&company, Some(&plo.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
+            }
+        }
+
+        let stock_rows = db
+            .query_stock_positions(&company, None, None)
+            .map_err(map_erp_err_v2)?;
+        let mut unrestricted_by_plant_part: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+        for row in &stock_rows {
+            let bucket_low = row.bucket.trim().to_ascii_lowercase();
+            if bucket_low == "unrestricted" || bucket_low.contains("unrestricted") {
+                let qty = Decimal::from_str(row.qty_str.trim()).unwrap_or(Decimal::ZERO);
+                *unrestricted_by_plant_part
+                    .entry((row.plant.clone(), row.part_id.clone()))
+                    .or_insert(Decimal::ZERO) += qty;
+            }
+        }
+        for item in &items {
+            for (plant_id, mrp) in &item.data.plant_mrp {
+                let pid = PlantId::new(plant_id);
+                if !principal.actor.can_access_scope(&company, Some(&pid)) {
+                    continue;
+                }
+                let threshold = mrp
+                    .reorder_point
+                    .unwrap_or(Decimal::ZERO)
+                    .max(mrp.safety_stock);
+                if threshold > Decimal::ZERO {
+                    let on_hand = unrestricted_by_plant_part
+                        .get(&(plant_id.clone(), item.data.id.as_str().to_string()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    if on_hand < threshold {
+                        raw_md07_exceptions += 1;
+                    }
                 }
             }
         }
-    }
-    let resolved_triage_count = db
-        .list_mrp_exception_triage(&company)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| t.status.eq_ignore_ascii_case("resolved"))
-        .count();
-    let md07_exceptions = raw_md07_exceptions.saturating_sub(resolved_triage_count);
+        raw_md07_exceptions.saturating_sub(resolved_triage_keys.len())
+    };
 
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
     let books_accounts = list_accounts(&ws, as_of).map_err(map_erp_err_v2)?;
@@ -4453,6 +4592,10 @@ pub async fn get_tenant_overview(
     overview.insert("verified_proposals".to_string(), json!(verified_proposals_count));
     overview.insert("coc_blocked_count".to_string(), json!(coc_blocked_count));
     overview.insert("md07_exceptions".to_string(), json!(md07_exceptions));
+    overview.insert(
+        "open_planning_exceptions".to_string(),
+        json!(md07_exceptions),
+    );
     overview.insert("remnant_count".to_string(), json!(remnant_count));
     overview.insert("pm_outages".to_string(), json!(visible_active_outages));
     overview.insert(
@@ -4493,7 +4636,10 @@ pub async fn get_tenant_overview(
     );
     overview.insert(
         "mrp".to_string(),
-        json!({ "md07_exceptions": md07_exceptions }),
+        json!({
+            "md07_exceptions": md07_exceptions,
+            "open_planning_exceptions": md07_exceptions,
+        }),
     );
     overview.insert(
         "inventory".to_string(),
@@ -5178,5 +5324,159 @@ mod tests {
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    #[tokio::test]
+    async fn overview_planning_exception_count_aligns_with_live_mrp_and_triage() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "ov-mrp-align-co",
+                "company_code": "OM01",
+                "legal_name": "Overview MRP Alignment Co",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        let (st_it, r_it) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ov-mrp-align-co/master/items",
+            &owner_tok,
+            Some(&json!({
+                "id": "PUMP-OV-1",
+                "company": "OM01",
+                "sku": "PUMP-OV-1",
+                "name": "Hydraulic Pump",
+                "kind": "manufactured",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "120.000000",
+                "default_sell_price": "240.00",
+                "plant_mrp": {
+                    "OM01-01": {
+                        "mrp_type": "PD",
+                        "safety_stock": "5",
+                        "lead_time_days": 10
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_it, StatusCode::CREATED, "{r_it}");
+
+        let (st_so, r_so) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ov-mrp-align-co/master/sales-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "SO-OV-1",
+                "company": "OM01",
+                "plant_id": "OM01-01",
+                "customer_id": "CUST-OV-1",
+                "order_date": "2026-06-01",
+                "requested_date": "2026-06-05",
+                "currency": "USD",
+                "status": "confirmed",
+                "lines": [{
+                    "line_no": 10,
+                    "item_id": "PUMP-OV-1",
+                    "description": "Hydraulic Pump",
+                    "qty_ordered": "12",
+                    "unit": "ea",
+                    "unit_price": "240.00",
+                    "requested_date": "2026-06-05"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_so, StatusCode::CREATED, "{r_so}");
+
+        let (st_md04, md04) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ov-mrp-align-co/mrp/md04?company=OM01&planning_date=2026-06-01",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_md04, StatusCode::OK, "{md04}");
+        let live_exceptions = md04["data"]["mrp"]["exceptions"]
+            .as_array()
+            .expect("live mrp exceptions array");
+        assert!(
+            !live_exceptions.is_empty(),
+            "expected live MRP exceptions for unstocked inside-lead-time demand: {md04}"
+        );
+
+        let (st_ov1, ov1) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ov-mrp-align-co/overview?company=OM01&as_of=2026-06-01",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_ov1, StatusCode::OK, "{ov1}");
+        assert_eq!(
+            ov1["data"]["mrp"]["md07_exceptions"],
+            json!(live_exceptions.len())
+        );
+        assert_eq!(
+            ov1["data"]["open_planning_exceptions"],
+            json!(live_exceptions.len())
+        );
+
+        // Resolving one exception via triage reduces the Overview count by exactly 1.
+        let first_exc = &live_exceptions[0];
+        let exc_key = format!(
+            "{}|{}|{}|{}|{}",
+            first_exc["part_id"].as_str().unwrap(),
+            first_exc["plant"].as_str().unwrap_or(""),
+            first_exc["kind"].as_str().unwrap(),
+            first_exc["reference_id"].as_str().unwrap(),
+            first_exc["date"].as_str().unwrap(),
+        );
+        let (st_tr, r_tr) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ov-mrp-align-co/mrp/exceptions/triage",
+            &owner_tok,
+            Some(&json!({
+                "company": "OM01",
+                "exception_key": exc_key,
+                "status": "resolved",
+                "note": "Handled by planner"
+            })),
+        )
+        .await;
+        assert_eq!(st_tr, StatusCode::OK, "{r_tr}");
+
+        let (st_ov2, ov2) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ov-mrp-align-co/overview?company=OM01&as_of=2026-06-01",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_ov2, StatusCode::OK, "{ov2}");
+        assert_eq!(
+            ov2["data"]["mrp"]["md07_exceptions"],
+            json!(live_exceptions.len() - 1)
+        );
+        assert_eq!(
+            ov2["data"]["open_planning_exceptions"],
+            json!(live_exceptions.len() - 1)
+        );
     }
 }

@@ -1,22 +1,24 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use bomcad_books::{
     AccountRole, ActionSignOff, BooksWorkspace, ManualJournalLineInput, PostManualJournalRequest,
-    de_decimal_flex, de_opt_decimal_flex, load_accounts_catalog, post_manual_journal,
+    de_decimal_flex, de_opt_decimal_flex, list_customer_invoices, load_accounts_catalog,
+    post_manual_journal,
 };
 use bomcad_erp_core::{
     AccountCode, AccountType, Actor, CompanyCode, Currency, CustomerId, DimensionTags, ErpError,
-    ErpResult, EventEnvelope, EventFilter, EventStore, LotId, PartId, Permission, PlantId, Qty,
-    Role, StorageLocation, Unit, accounts,
+    ErpResult, EventEnvelope, EventFilter, EventStore, InvoiceKind, LotId, PartId, Permission,
+    PlantId, Qty, Role, StorageLocation, Unit, accounts,
 };
 use bomcad_ledger::{
     InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig, StockBucket,
     StockLedger, ValuationMethod,
 };
 use bomcad_master::{CustomerRecord, ItemKind, ItemRecord, MasterStore, SalesOrderRecord};
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{DocumentRow, TenantDb};
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -833,6 +835,20 @@ impl CrmEngine {
 
         let posted_je = post_manual_journal(&ws, je_req)?;
 
+        let (applied_invoices, unapplied_credit) = sync_rma_credit_memo_ar_subledger(
+            db,
+            &ws,
+            &company,
+            &rma,
+            &ctx.actor.id,
+            CRM_WRITER_ID,
+            &credit_memo_id,
+            &posted_je.entry.id,
+            &ar_account,
+            credit_total,
+            posting_date,
+        )?;
+
         let cm_payload = RmaCreditMemoPayload {
             rma_id: rma.id.clone(),
             credit_memo_id,
@@ -867,8 +883,365 @@ impl CrmEngine {
             "credit_memo": hydrate_credit_memo_json(&cm_payload),
             "journal_entry": posted_je.entry,
             "rma": hydrate_rma_json(&updated, &customers, ctx.members),
+            "applied_invoices": applied_invoices,
+            "unapplied_credit": fmt_2dp(unapplied_credit),
         }))
     }
+}
+
+struct OpenArCandidate {
+    invoice_id: String,
+    open_amount: Decimal,
+    issue_date: NaiveDate,
+    due_date: NaiveDate,
+    in_finance_subledger: bool,
+    priority_rank: u8,
+}
+
+fn doc_is_credit_note(doc: &DocumentRow) -> bool {
+    serde_json::from_str::<Value>(&doc.payload_json)
+        .ok()
+        .and_then(|v| {
+            v.get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        })
+        .is_some_and(|k| matches!(k.as_str(), "credit_note" | "creditnote" | "credit_memo"))
+}
+
+fn doc_matches_customer(
+    doc: &DocumentRow,
+    cust_id: &str,
+    cust_code: Option<&str>,
+    cust_name: &str,
+) -> bool {
+    if let Some(ref pid) = doc.party_id
+        && (pid.eq_ignore_ascii_case(cust_id)
+            || cust_code.is_some_and(|c| pid.eq_ignore_ascii_case(c))
+            || pid.eq_ignore_ascii_case(cust_name))
+    {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&doc.payload_json) {
+        for key in ["customer_id", "counterparty_id", "party_id", "counterparty_tax_id"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && (s.eq_ignore_ascii_case(cust_id)
+                    || cust_code.is_some_and(|c| s.eq_ignore_ascii_case(c)))
+            {
+                return true;
+            }
+        }
+        for key in ["customer_name", "counterparty_name"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && s.eq_ignore_ascii_case(cust_name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn doc_matches_sales_order(
+    doc: &DocumentRow,
+    rma_so_id: Option<&str>,
+    so_customer_po: Option<&str>,
+) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(&doc.payload_json) else {
+        return false;
+    };
+    if let Some(so_id) = rma_so_id {
+        for key in ["sales_order_id", "reference_so", "so_id"] {
+            if val
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(so_id))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(po) = so_customer_po
+        && val
+            .get("customer_po")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(po))
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_rma_credit_memo_ar_subledger(
+    db: &TenantDb,
+    ws: &BooksWorkspace,
+    company: &CompanyCode,
+    rma: &RmaState,
+    actor_id: &str,
+    writer_id: &str,
+    credit_memo_id: &str,
+    journal_entry_id: &str,
+    ar_account: &str,
+    credit_total: Decimal,
+    posting_date: NaiveDate,
+) -> ErpResult<(Vec<Value>, Decimal)> {
+    let customer_opt = db
+        .with_reader(|conn| {
+            Ok(
+                MasterStore::get::<CustomerRecord>(conn, rma.customer_id.as_str())?
+                    .filter(|s| s.data.company == *company)
+                    .map(|s| s.data),
+            )
+        })
+        .ok()
+        .flatten();
+    let cust_id = rma.customer_id.as_str();
+    let cust_code = customer_opt
+        .as_ref()
+        .map(|c| c.code.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cust_name = customer_opt
+        .as_ref()
+        .map(|c| c.name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cust_id.to_string());
+
+    let so_customer_po = rma
+        .sales_order_id
+        .as_deref()
+        .and_then(|so_id| {
+            db.with_reader(|conn| {
+                Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?
+                    .filter(|s| s.data.company == *company)
+                    .and_then(|s| s.data.customer_po))
+            })
+            .ok()
+            .flatten()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let proj_docs = db
+        .query_documents(company, Some("invoice"), None)
+        .unwrap_or_default();
+    let docs_by_id: BTreeMap<String, DocumentRow> = proj_docs
+        .into_iter()
+        .map(|d| (d.doc_id.clone(), d))
+        .collect();
+
+    let mut candidates: BTreeMap<String, OpenArCandidate> = BTreeMap::new();
+    if ws.currency() == rma.currency
+        && let Ok(report) = list_customer_invoices(ws, NaiveDate::MAX)
+    {
+        for inv in report.invoices {
+            if inv.open_amount <= Decimal::ZERO {
+                continue;
+            }
+            let matches_cust = inv.customer_id.eq_ignore_ascii_case(cust_id)
+                || cust_code
+                    .as_deref()
+                    .is_some_and(|c| inv.customer_id.eq_ignore_ascii_case(c))
+                || inv.customer_name.eq_ignore_ascii_case(&cust_name);
+            if !matches_cust {
+                continue;
+            }
+            let matches_so = so_customer_po
+                .as_deref()
+                .zip(inv.customer_po.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b.trim()))
+                || docs_by_id.get(&inv.invoice_id).is_some_and(|doc| {
+                    doc_matches_sales_order(
+                        doc,
+                        rma.sales_order_id.as_deref(),
+                        so_customer_po.as_deref(),
+                    )
+                });
+            candidates.insert(
+                inv.invoice_id.clone(),
+                OpenArCandidate {
+                    invoice_id: inv.invoice_id,
+                    open_amount: inv.open_amount.round_dp(2),
+                    issue_date: inv.date,
+                    due_date: inv.due_date,
+                    in_finance_subledger: true,
+                    priority_rank: if matches_so { 0 } else { 1 },
+                },
+            );
+        }
+    }
+
+    for doc in docs_by_id.values() {
+        if candidates.contains_key(&doc.doc_id) {
+            continue;
+        }
+        let st = doc.status.trim().to_ascii_lowercase();
+        if matches!(st.as_str(), "paid" | "voided" | "cancelled" | "credited") {
+            continue;
+        }
+        if doc_is_credit_note(doc) {
+            continue;
+        }
+        if !doc.currency.trim().is_empty()
+            && !doc.currency.trim().eq_ignore_ascii_case(rma.currency.as_str())
+        {
+            continue;
+        }
+        if !doc_matches_customer(doc, cust_id, cust_code.as_deref(), &cust_name) {
+            continue;
+        }
+        let bal = Decimal::from_str(doc.balance_str.trim()).unwrap_or(Decimal::ZERO);
+        if bal <= Decimal::ZERO {
+            continue;
+        }
+        let issue_date = doc
+            .doc_date
+            .as_deref()
+            .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+            .unwrap_or(posting_date);
+        let due_date = doc
+            .due_date
+            .as_deref()
+            .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+            .unwrap_or(issue_date);
+        let matches_so = doc_matches_sales_order(
+            doc,
+            rma.sales_order_id.as_deref(),
+            so_customer_po.as_deref(),
+        );
+        candidates.insert(
+            doc.doc_id.clone(),
+            OpenArCandidate {
+                invoice_id: doc.doc_id.clone(),
+                open_amount: bal.round_dp(2),
+                issue_date,
+                due_date,
+                in_finance_subledger: false,
+                priority_rank: if matches_so { 0 } else { 1 },
+            },
+        );
+    }
+
+    let mut sorted_candidates: Vec<OpenArCandidate> = candidates.into_values().collect();
+    sorted_candidates.sort_by(|a, b| {
+        a.priority_rank
+            .cmp(&b.priority_rank)
+            .then(a.due_date.cmp(&b.due_date))
+            .then(a.issue_date.cmp(&b.issue_date))
+            .then(a.invoice_id.cmp(&b.invoice_id))
+    });
+
+    let mut applied_entries: Vec<(OpenArCandidate, Decimal)> = Vec::new();
+    let mut applied_to_finance = Decimal::ZERO;
+    let mut applied_total = Decimal::ZERO;
+    let mut remaining = credit_total;
+    for cand in sorted_candidates {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        let apply_amt = remaining.min(cand.open_amount).round_dp(2);
+        if apply_amt <= Decimal::ZERO {
+            continue;
+        }
+        if cand.in_finance_subledger {
+            applied_to_finance = (applied_to_finance + apply_amt).round_dp(2);
+        }
+        applied_total = (applied_total + apply_amt).round_dp(2);
+        remaining = (remaining - apply_amt).round_dp(2);
+        applied_entries.push((cand, apply_amt));
+    }
+
+    let unapplied_credit = remaining.max(Decimal::ZERO).round_dp(2);
+    let finance_cn_amount = (applied_to_finance + unapplied_credit).round_dp(2);
+    let mut sync_events: Vec<EventEnvelope> = Vec::new();
+
+    if finance_cn_amount > Decimal::ZERO {
+        let cn_status = if unapplied_credit <= Decimal::ZERO {
+            "credited"
+        } else {
+            "credit_open"
+        };
+        let cn_payload = json!({
+            "invoice_id": credit_memo_id,
+            "journal_entry_id": journal_entry_id,
+            "kind": InvoiceKind::CreditNote,
+            "posting_date": posting_date,
+            "due_date": posting_date,
+            "counterparty_name": cust_name,
+            "counterparty_tax_id": cust_id,
+            "partner_company": Value::Null,
+            "control_account": ar_account,
+            "currency": rma.currency,
+            "functional_currency": ws.currency(),
+            "booking_fx_rate": "1",
+            "grand_total": fmt_2dp(finance_cn_amount),
+            "functional_grand_total": fmt_2dp(finance_cn_amount),
+            "customer_id": cust_id,
+            "customer_name": cust_name,
+            "rma_id": rma.id,
+            "sales_order_id": rma.sales_order_id,
+            "status": cn_status,
+            "applied_amount": fmt_2dp(applied_total),
+            "unapplied_credit": fmt_2dp(unapplied_credit),
+        });
+        sync_events.push(EventEnvelope::new(
+            company.clone(),
+            Some(rma.plant_id.clone()),
+            actor_id,
+            writer_id,
+            "ar",
+            credit_memo_id,
+            "ar.invoice_posted",
+            cn_payload,
+        ));
+    }
+
+    let mut applied_json: Vec<Value> = Vec::with_capacity(applied_entries.len());
+    for (idx, (cand, apply_amt)) in applied_entries.into_iter().enumerate() {
+        let apply_date = posting_date.max(cand.issue_date);
+        let amt_str = fmt_2dp(apply_amt);
+        let app_payload = json!({
+            "application_id": format!("CN-APP-{credit_memo_id}-{}-{}", cand.invoice_id, idx + 1),
+            "credit_note_id": credit_memo_id,
+            "target_invoice_id": cand.invoice_id,
+            "invoice_id": cand.invoice_id,
+            "journal_entry_id": Value::Null,
+            "apply_date": apply_date,
+            "currency": rma.currency,
+            "functional_currency": ws.currency(),
+            "amount": amt_str,
+            "functional_amount": amt_str,
+            "target_functional_amount": amt_str,
+            "credit_note_functional_amount": amt_str,
+            "revaluation_delta_cleared": "0",
+            "credit_note_revaluation_delta_cleared": "0",
+            "customer_id": cust_id,
+            "rma_id": rma.id,
+            "sales_order_id": rma.sales_order_id,
+        });
+        sync_events.push(EventEnvelope::new(
+            company.clone(),
+            Some(rma.plant_id.clone()),
+            actor_id,
+            writer_id,
+            "ar",
+            &cand.invoice_id,
+            "ar.credit_note_applied",
+            app_payload,
+        ));
+        let remaining_bal = (cand.open_amount - apply_amt).max(Decimal::ZERO).round_dp(2);
+        applied_json.push(json!({
+            "invoice_id": cand.invoice_id,
+            "applied_amount": amt_str,
+            "remaining_balance": fmt_2dp(remaining_bal),
+        }));
+    }
+
+    if !sync_events.is_empty() {
+        db.append(&sync_events)?;
+    }
+
+    Ok((applied_json, unapplied_credit))
 }
 
 fn actor_sign_off(actor: &Actor) -> ActionSignOff {
@@ -1147,4 +1520,192 @@ fn hydrate_rma_json(
         "created_at": rma.created_at,
         "updated_at": rma.updated_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_books::{CreateInvoiceRequest, InvoiceLineInput, create_customer_invoice};
+    use bomcad_master::{CompanyRecord, PlantRecord};
+
+    use super::*;
+
+    #[test]
+    fn rma_credit_memo_reduces_open_ar_invoice_document_balance_and_subledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(TenantDb::open(dir.path().join("erp.sqlite")).expect("tenant db"));
+        let company = CompanyCode::new("US01");
+        let attachments_dir = dir.path().join("attachments");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            let co: CompanyRecord = serde_json::from_value(json!({
+                "company_code": "US01",
+                "legal_name": "Midwest Hydraulic Components Inc.",
+                "business_profile": "enterprise_mfg",
+                "base_currency": "USD"
+            }))
+            .expect("company");
+            MasterStore::create(tx, &co)?;
+            let plant: PlantRecord = serde_json::from_value(json!({
+                "plant_id": "US-01",
+                "company": "US01",
+                "name": "Milwaukee Plant",
+                "country_iso2": "US",
+                "timezone": "America/Chicago",
+                "calendar_code": "STD"
+            }))
+            .expect("plant");
+            MasterStore::create(tx, &plant)?;
+            let cust: CustomerRecord = serde_json::from_value(json!({
+                "id": "CUST-AR-1",
+                "company": "US01",
+                "code": "NORTHSTAR",
+                "name": "Northstar Heavy Equipment",
+                "payment_terms_days": 30
+            }))
+            .expect("customer");
+            MasterStore::create(tx, &cust)?;
+            let item: ItemRecord = serde_json::from_value(json!({
+                "id": "MHC-VALVE-01",
+                "company": "US01",
+                "sku": "MHC-VALVE-01",
+                "name": "Hydraulic Valve",
+                "kind": "manufactured",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "120.000000",
+                "default_sell_price": "250.00"
+            }))
+            .expect("item");
+            MasterStore::create(tx, &item)?;
+            Ok(())
+        })
+        .expect("seed records");
+
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            company.clone(),
+            attachments_dir.clone(),
+            None,
+        )
+        .expect("open books workspace");
+        let actor = Actor {
+            id: "acct-1".to_string(),
+            display_name: "Diane Accountant".to_string(),
+            roles: vec![Role::Accountant, Role::SalesRep, Role::WarehouseOperator],
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+        create_customer_invoice(
+            &ws,
+            CreateInvoiceRequest {
+                invoice_id: "INV-AR-1001".to_string(),
+                date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                due_date: NaiveDate::from_ymd_opt(2026, 7, 1),
+                customer_id: "CUST-AR-1".to_string(),
+                customer_name: "Northstar Heavy Equipment".to_string(),
+                shipment_id: None,
+                estimate_id: None,
+                revenue_account: None,
+                lines: vec![InvoiceLineInput {
+                    part_id: "MHC-VALVE-01".to_string(),
+                    description: "Hydraulic Valve".to_string(),
+                    quantity: Decimal::from(4),
+                    unit_price: Decimal::from(250),
+                    is_service: false,
+                }],
+                tax_amount: None,
+                tax_note: String::new(),
+                sign_off: actor_sign_off(&actor),
+            },
+        )
+        .expect("create open invoice");
+
+        let ctx = CrmContext {
+            actor: &actor,
+            members: &[],
+        };
+        let rma = CrmEngine::create_rma(
+            &db,
+            &ctx,
+            CreateRmaRequest {
+                company: Some("US01".into()),
+                sales_order_id: None,
+                customer_id: Some("CUST-AR-1".into()),
+                plant_id: Some("US-01".into()),
+                reason: "Returned defective unit".into(),
+                notes: None,
+                lines: vec![CreateRmaLineInput {
+                    line_no: None,
+                    item_id: "MHC-VALVE-01".into(),
+                    description: None,
+                    qty_authorized: Decimal::from(1),
+                    unit_price: Some(Decimal::from(250)),
+                    unit: None,
+                    disposition: Some("quarantine".into()),
+                }],
+            },
+        )
+        .expect("create rma");
+        let rma_id = rma["id"].as_str().unwrap().to_string();
+
+        CrmEngine::receive_rma(
+            &db,
+            &ctx,
+            &rma_id,
+            ReceiveRmaRequest {
+                company: Some("US01".into()),
+                plant_id: Some("US-01".into()),
+                storage_location: None,
+                bucket: Some("quarantine".into()),
+                posting_date: Some("2026-06-10".into()),
+                inspection_notes: None,
+                lines: vec![ReceiveRmaLineInput {
+                    item_id: "MHC-VALVE-01".into(),
+                    qty_received: Decimal::from(1),
+                    lot_id: None,
+                    unit_cost: None,
+                }],
+            },
+        )
+        .expect("receive rma");
+
+        let res = CrmEngine::issue_rma_credit_memo(
+            &db,
+            &ctx,
+            &attachments_dir,
+            &rma_id,
+            IssueCreditMemoRequest {
+                posting_date: Some("2026-06-11".into()),
+                ..Default::default()
+            },
+        )
+        .expect("issue credit memo");
+        assert_eq!(res["credit_memo"]["credit_total"], "250.00");
+        assert_eq!(res["unapplied_credit"], "0.00");
+        assert_eq!(res["applied_invoices"][0]["invoice_id"], "INV-AR-1001");
+        assert_eq!(res["applied_invoices"][0]["remaining_balance"], "750.00");
+
+        let docs = db
+            .query_documents(&company, Some("invoice"), None)
+            .expect("query invoice docs");
+        let inv_doc = docs
+            .iter()
+            .find(|d| d.doc_id == "INV-AR-1001")
+            .expect("invoice document row");
+        assert_eq!(
+            Decimal::from_str(inv_doc.balance_str.trim()).unwrap().round_dp(2),
+            Decimal::from(750)
+        );
+        assert_eq!(inv_doc.status, "partially_paid");
+
+        let inv_report = list_customer_invoices(&ws, NaiveDate::from_ymd_opt(2026, 6, 30).unwrap())
+            .expect("list customer invoices");
+        let inv = inv_report
+            .invoices
+            .iter()
+            .find(|i| i.invoice_id == "INV-AR-1001")
+            .expect("invoice in report");
+        assert_eq!(inv.open_amount.round_dp(2), Decimal::from(750));
+        assert!(inv_report.reconciles_to_gl);
+    }
 }

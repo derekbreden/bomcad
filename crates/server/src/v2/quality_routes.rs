@@ -349,6 +349,121 @@ fn load_ncr_meta(
     Ok(out)
 }
 
+fn is_uuid_like_str(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-'
+        && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn build_member_display_name_map(state: &V2State, tenant: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(members) = crate::v2::auth_routes::load_tenant_members_view(state, tenant) {
+        for m in members {
+            let dn = m.display_name.trim();
+            if !dn.is_empty() && !is_uuid_like_str(dn) {
+                map.insert(m.user_id, dn.to_string());
+            } else if !m.email.trim().is_empty() {
+                map.insert(m.user_id, m.email.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn resolve_quality_actor_name(
+    state: &V2State,
+    member_names: Option<&BTreeMap<String, String>>,
+    actor_id: &str,
+) -> Option<String> {
+    let trimmed = actor_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(name) = member_names.and_then(|m| m.get(trimmed)) {
+        let dn = name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if let Ok(Some(user)) = state.auth.store().get_user_by_id(trimmed) {
+        let dn = user.display_name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+        let email = user.email.trim();
+        if !email.is_empty() {
+            return Some(email.to_string());
+        }
+    }
+    if let bomcad_auth::AuthMode::LocalSingleOwner {
+        owner_user_id,
+        owner_display_name,
+        ..
+    } = state.auth.mode()
+        && trimmed == owner_user_id
+    {
+        let dn = owner_display_name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if !is_uuid_like_str(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+pub(crate) struct QualityEcoArtifactEvidence {
+    pub has_linked_ncr: bool,
+    pub has_linked_capa: bool,
+    pub has_inspection_plan: bool,
+}
+
+pub(crate) fn load_quality_artifact_evidence_for_eco(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco_id: &str,
+    part_id: &PartId,
+    source_ncr_id: Option<&str>,
+    source_capa_id: Option<&str>,
+) -> Result<QualityEcoArtifactEvidence, ApiV2Err> {
+    let qe = hydrate_quality_engine(db, company, QUALITY_WRITER_ID)?;
+    let ncr_meta = load_ncr_meta(db, company)?;
+    let capa_meta = load_capa_meta(db, company)?;
+
+    let has_linked_ncr = source_ncr_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|nid| qe.ncr(&NcrId::new(nid)).is_some())
+        || ncr_meta.iter().any(|(nid, meta)| {
+            meta.linked_eco_id.as_deref() == Some(eco_id) && qe.ncr(&NcrId::new(nid)).is_some()
+        });
+
+    let has_linked_capa = source_capa_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|cid| qe.capa(&CapaId::new(cid)).is_some())
+        || qe.capas().values().any(|capa| {
+            capa.corrective_actions
+                .iter()
+                .any(|a| a.linked_eco_id.as_deref() == Some(eco_id))
+        })
+        || capa_meta.iter().any(|(cid, meta)| {
+            meta.linked_eco_id.as_deref() == Some(eco_id) && qe.capa(&CapaId::new(cid)).is_some()
+        });
+
+    let has_inspection_plan = qe.plans().values().any(|p| p.part_id == *part_id);
+
+    Ok(QualityEcoArtifactEvidence {
+        has_linked_ncr,
+        has_linked_capa,
+        has_inspection_plan,
+    })
+}
+
 fn load_capa_meta(
     db: &TenantDb,
     company: &CompanyCode,
@@ -741,7 +856,11 @@ fn serialize_inspection(rec: &InspectionRecord) -> Value {
     })
 }
 
-fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
+fn serialize_ncr(
+    ncr: &Ncr,
+    meta: Option<&NcrMetaRecord>,
+    opened_by_name: Option<String>,
+) -> Value {
     let work_order_id = meta
         .and_then(|m| m.work_order_id.as_deref())
         .or(ncr.work_order_id.as_deref());
@@ -791,6 +910,7 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
         "defect_codes": ncr.defect_codes,
         "status": ncr.status,
         "opened_by": ncr.opened_by,
+        "opened_by_name": opened_by_name,
         "created_at": ncr.opened_at.to_string(),
         "opened_at": ncr.opened_at.to_string(),
         "disposition": ncr.disposition,
@@ -810,7 +930,11 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
     })
 }
 
-fn serialize_capa(capa: &Capa, meta: Option<&CapaMetaRecord>) -> Value {
+fn serialize_capa(
+    capa: &Capa,
+    meta: Option<&CapaMetaRecord>,
+    opened_by_name: Option<String>,
+) -> Value {
     let first_action = capa.corrective_actions.first();
     let linked_eco_id = meta
         .and_then(|m| m.linked_eco_id.as_deref())
@@ -860,6 +984,7 @@ fn serialize_capa(capa: &Capa, meta: Option<&CapaMetaRecord>) -> Value {
         "preventive_action_items": preventive_action_items,
         "status": capa.status,
         "opened_by": capa.opened_by,
+        "opened_by_name": opened_by_name,
         "opened_at": capa.opened_at.to_string(),
         "verification": capa.verification,
         "disciplines_8d": capa.disciplines_8d,
@@ -2141,9 +2266,14 @@ async fn get_quality_ncrs(
         .collect();
     list.sort_by(|a, b| b.opened_at.cmp(&a.opened_at).then(a.id.cmp(&b.id)));
 
+    let member_names = build_member_display_name_map(&state, &tenant);
     let ncrs: Vec<Value> = list
         .into_iter()
-        .map(|n| serialize_ncr(n, meta.get(n.id.as_str())))
+        .map(|n| {
+            let opened_by_name =
+                resolve_quality_actor_name(&state, Some(&member_names), &n.opened_by);
+            serialize_ncr(n, meta.get(n.id.as_str()), opened_by_name)
+        })
         .collect();
     ok_v2(json!({
         "company": company.as_str(),
@@ -2563,8 +2693,9 @@ async fn post_quality_ncr(
         }),
     );
 
+    let opened_by_name = resolve_quality_actor_name(&state, None, &out.ncr.opened_by);
     created_v2(json!({
-        "ncr": serialize_ncr(&out.ncr, Some(&meta)),
+        "ncr": serialize_ncr(&out.ncr, Some(&meta), opened_by_name),
         "journal_entry": posted_journal_entry,
         "quarantined_in_stock_ledger": quarantined_in_stock_ledger,
         "quarantine_status": quarantine_status,
@@ -2683,9 +2814,14 @@ async fn get_quality_capas(
         .collect();
     list.sort_by(|a, b| b.opened_at.cmp(&a.opened_at).then(a.id.cmp(&b.id)));
 
+    let member_names = build_member_display_name_map(&state, &tenant);
     let capas: Vec<Value> = list
         .into_iter()
-        .map(|c| serialize_capa(c, capa_meta.get(c.id.as_str())))
+        .map(|c| {
+            let opened_by_name =
+                resolve_quality_actor_name(&state, Some(&member_names), &c.opened_by);
+            serialize_capa(c, capa_meta.get(c.id.as_str()), opened_by_name)
+        })
         .collect();
     ok_v2(json!({
         "company": company.as_str(),
@@ -2700,6 +2836,7 @@ async fn post_quality_capa(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_quality_write_role(&principal)?;
     let req: CreateCapaBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -3007,8 +3144,9 @@ async fn post_quality_capa(
         }),
     );
 
+    let opened_by_name = resolve_quality_actor_name(&state, None, &capa_record.opened_by);
     created_v2(json!({
-        "capa": serialize_capa(&capa_record, Some(&capa_meta)),
+        "capa": serialize_capa(&capa_record, Some(&capa_meta), opened_by_name),
     }))
 }
 
@@ -3515,8 +3653,9 @@ async fn post_quality_ncr_disposition(
         }),
     );
 
+    let opened_by_name = resolve_quality_actor_name(&state, None, &out.ncr.opened_by);
     ok_v2(json!({
-        "ncr": serialize_ncr(&out.ncr, ncr_meta.get(out.ncr.id.as_str())),
+        "ncr": serialize_ncr(&out.ncr, ncr_meta.get(out.ncr.id.as_str()), opened_by_name),
         "journal_entry": posted_disposition_je,
         "quarantine_released": quarantine_released,
         "stock_movement_event_id": disposition_movement_event_id,
@@ -3542,6 +3681,7 @@ async fn post_quality_capa_complete_action(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_quality_write_role(&principal)?;
     let req: CompleteCapaActionBody = if body.is_empty() {
         CompleteCapaActionBody::default()
     } else {
@@ -3617,8 +3757,9 @@ async fn post_quality_capa_complete_action(
         }),
     );
 
+    let opened_by_name = resolve_quality_actor_name(&state, None, &updated.opened_by);
     ok_v2(json!({
-        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str())),
+        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str()), opened_by_name),
     }))
 }
 
@@ -3711,6 +3852,7 @@ async fn patch_quality_capa_8d(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    enforce_quality_write_role(&principal)?;
     let req: UpdateCapa8dBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
@@ -3792,8 +3934,9 @@ async fn patch_quality_capa_8d(
         }),
     );
 
+    let opened_by_name = resolve_quality_actor_name(&state, None, &updated.opened_by);
     ok_v2(json!({
-        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str())),
+        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str()), opened_by_name),
     }))
 }
 
@@ -3976,8 +4119,9 @@ async fn post_quality_capa_verify_close(
         }),
     );
 
+    let opened_by_name = resolve_quality_actor_name(&state, None, &out.capa.opened_by);
     ok_v2(json!({
-        "capa": serialize_capa(&out.capa, capa_meta.get(out.capa.id.as_str())),
+        "capa": serialize_capa(&out.capa, capa_meta.get(out.capa.id.as_str()), opened_by_name),
         "closed_ncrs": out.closed_ncrs,
     }))
 }
@@ -4289,12 +4433,13 @@ async fn post_quality_ncr_spawn_eco(
     )?;
 
     let ncr_meta = load_ncr_meta(&db, &company)?;
+    let opened_by_name = resolve_quality_actor_name(&state, None, &ncr.opened_by);
     created_v2(json!({
         "eco_id": eco.eco_id,
         "eco": eco,
         "workflow_version": workflow_version,
         "linked_eco_id": eco.eco_id,
-        "ncr": serialize_ncr(&ncr, ncr_meta.get(ncr.id.as_str())),
+        "ncr": serialize_ncr(&ncr, ncr_meta.get(ncr.id.as_str()), opened_by_name),
     }))
 }
 
@@ -4354,12 +4499,13 @@ async fn post_quality_capa_spawn_eco(
     )?;
 
     let capa_meta = load_capa_meta(&db, &company)?;
+    let opened_by_name = resolve_quality_actor_name(&state, None, &capa.opened_by);
     created_v2(json!({
         "eco_id": eco.eco_id,
         "eco": eco,
         "workflow_version": workflow_version,
         "linked_eco_id": eco.eco_id,
-        "capa": serialize_capa(&capa, capa_meta.get(capa.id.as_str())),
+        "capa": serialize_capa(&capa, capa_meta.get(capa.id.as_str()), opened_by_name),
     }))
 }
 
@@ -5499,6 +5645,147 @@ mod tests {
             .unwrap()
             .data;
         assert_eq!(wo_final.status, WorkOrderStatus::InProgress);
+        let _ = admin;
+    }
+
+    #[tokio::test]
+    async fn ncr_and_capa_responses_resolve_opened_by_name_instead_of_raw_uuid() {
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3480).expect("state"),
+        );
+        let admin = state
+            .auth
+            .register_user("admin@ncrname.example", "Alex Admin", "AdminPass!2026")
+            .unwrap();
+        let qa = state
+            .auth
+            .register_user("quinn@ncrname.example", "Quinn Quality", "QaPass!2026")
+            .unwrap();
+        let admin_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("admin@ncrname.example", "AdminPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let app = v2_router(state.clone());
+
+        let (st_t, t_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &admin_cookie,
+            Some(json!({
+                "slug": "ncr-name-org",
+                "legal_name": "NCR Name Corp",
+                "company_code": "NN01",
+                "business_profile": "enterprise_mfg",
+                "currency": "USD"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{t_res}");
+
+        state
+            .auth
+            .grant_membership(
+                &qa.user_id,
+                "ncr-name-org",
+                vec![Role::QualityInspector],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let qa_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("quinn@ncrname.example", "QaPass!2026")
+                .unwrap()
+                .raw_token
+        );
+
+        let (st_open, open_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ncr-name-org/quality/ncrs",
+            &qa_cookie,
+            Some(json!({
+                "company": "NN01",
+                "part_id": "VALVE-99",
+                "severity": "major",
+                "description": "Surface nick on flange face"
+            })),
+        )
+        .await;
+        assert_eq!(st_open, StatusCode::CREATED, "{open_res}");
+        assert_eq!(open_res["data"]["ncr"]["opened_by"], qa.user_id);
+        assert_eq!(open_res["data"]["ncr"]["opened_by_name"], "Quinn Quality");
+        let ncr_id = open_res["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
+
+        let (st_list, list_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ncr-name-org/quality/ncrs?company=NN01",
+            &qa_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_res}");
+        assert_eq!(list_res["data"]["ncrs"][0]["opened_by_name"], "Quinn Quality");
+
+        let (st_disp, disp_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ncr-name-org/quality/ncrs/{ncr_id}/disposition"),
+            &qa_cookie,
+            Some(json!({
+                "company": "NN01",
+                "disposition": "use_as_is",
+                "rationale": "Within engineering concession limit"
+            })),
+        )
+        .await;
+        assert_eq!(st_disp, StatusCode::OK, "{disp_res}");
+        assert_eq!(disp_res["data"]["ncr"]["opened_by_name"], "Quinn Quality");
+
+        let (st_spawn, spawn_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ncr-name-org/quality/ncrs/{ncr_id}/spawn-eco"),
+            &qa_cookie,
+            Some(json!({ "company": "NN01" })),
+        )
+        .await;
+        assert_eq!(st_spawn, StatusCode::CREATED, "{spawn_res}");
+        assert_eq!(spawn_res["data"]["ncr"]["opened_by_name"], "Quinn Quality");
+
+        let (st_capa, capa_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ncr-name-org/quality/capas",
+            &qa_cookie,
+            Some(json!({
+                "company": "NN01",
+                "ncr_id": ncr_id,
+                "root_cause": "Fixture clamp misalignment",
+                "corrective_action": "Add dowel pin stop to fixture"
+            })),
+        )
+        .await;
+        assert_eq!(st_capa, StatusCode::CREATED, "{capa_res}");
+        assert_eq!(capa_res["data"]["capa"]["opened_by_name"], "Quinn Quality");
+
+        // Unknown raw UUID stays null instead of leaking an internal ID; human names pass through.
+        assert_eq!(
+            resolve_quality_actor_name(&state, None, "01944b5e-1111-7000-8000-000000000001"),
+            None
+        );
+        assert_eq!(
+            resolve_quality_actor_name(&state, None, "Kelly Chen"),
+            Some("Kelly Chen".to_string())
+        );
         let _ = admin;
     }
 }
