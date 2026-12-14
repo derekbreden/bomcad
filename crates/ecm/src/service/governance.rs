@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_cad_bridge::service::is_cad_model_filename;
+use bomcad_cad_bridge::service::{is_cad_model_filename, load_tenant_file_row};
 use bomcad_erp_core::{CompanyCode, EventEnvelope, EventFilter, EventStore, Role};
 use bomcad_master::EcoRecord;
 use bomcad_platform_db::{
@@ -1115,8 +1115,81 @@ pub(crate) fn is_non_obsolete_file(row: &TenantFileRow) -> bool {
     !row.pdm_state.trim().eq_ignore_ascii_case("obsolete")
 }
 
+pub(crate) fn is_released_from_rev_file(row: &TenantFileRow, from_rev: &str, to_rev: &str) -> bool {
+    let from = from_rev.trim();
+    let to = to_rev.trim();
+    if from.is_empty() || from.eq_ignore_ascii_case(to) {
+        return false;
+    }
+    row.pdm_state.trim().eq_ignore_ascii_case("released")
+        && row
+            .revision
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|r| !r.is_empty() && r.eq_ignore_ascii_case(from))
+}
+
+pub(crate) fn is_valid_eco_target_cad_file(row: &TenantFileRow, eco: &EcoRecord) -> bool {
+    let before_id = eco
+        .before_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    is_non_obsolete_file(row)
+        && before_id != Some(row.file_id.as_str())
+        && !is_released_from_rev_file(row, eco.from_rev.as_str(), eco.to_rev.as_str())
+        && classify_vault_file_kind(row) == VaultFileKind::CadModel
+}
+
+pub(crate) fn validate_eco_after_file_id(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco_from_rev: &str,
+    eco_to_rev: &str,
+    before_file_id: Option<&str>,
+    after_file_id: Option<&str>,
+) -> EcmServiceResult<()> {
+    let Some(af) = after_file_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let bf = before_file_id.map(str::trim).filter(|s| !s.is_empty());
+    if bf == Some(af) {
+        return Err(EcmServiceError::Validation(
+            "after_file_id cannot match before_file_id; attach a new proposed 3D CAD file for the target revision"
+                .into(),
+        ));
+    }
+    if let Ok(row) = load_tenant_file_row(db, company, af) {
+        if classify_vault_file_kind(&row) == VaultFileKind::DrawingPdf {
+            return Err(EcmServiceError::Validation(format!(
+                "after_file_id ('{}') is for the proposed 3D CAD file, not a 2D drawing PDF; attach revised 2D drawing PDFs to the ECO via eco_id or revision '{}'",
+                row.filename,
+                eco_to_rev.trim()
+            )));
+        }
+        if !is_non_obsolete_file(&row) {
+            return Err(EcmServiceError::Validation(format!(
+                "after_file_id '{}' ('{}') is obsolete and cannot be used as the proposed target revision CAD file",
+                row.file_id, row.filename
+            )));
+        }
+        if is_released_from_rev_file(&row, eco_from_rev, eco_to_rev) {
+            return Err(EcmServiceError::Validation(format!(
+                "after_file_id '{}' ('{}') is already released at Rev {}; upload a new proposed Rev {} 3D CAD file instead of reusing the released baseline file",
+                row.file_id,
+                row.filename,
+                eco_from_rev.trim(),
+                eco_to_rev.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn file_belongs_to_eco_target_revision(f: &TenantFileRow, eco: &EcoRecord) -> bool {
-    if !is_non_obsolete_file(f) {
+    if !is_non_obsolete_file(f)
+        || is_released_from_rev_file(f, eco.from_rev.as_str(), eco.to_rev.as_str())
+    {
         return false;
     }
     let after_file_id = eco
@@ -1130,11 +1203,11 @@ fn file_belongs_to_eco_target_revision(f: &TenantFileRow, eco: &EcoRecord) -> bo
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if after_file_id == Some(f.file_id.as_str()) {
-        return true;
-    }
     if before_file_id == Some(f.file_id.as_str()) {
         return false;
+    }
+    if after_file_id == Some(f.file_id.as_str()) {
+        return true;
     }
     let directly_linked_to_eco = f
         .linked_entity_kind

@@ -8,7 +8,7 @@ use bomcad_configurator::{
     ConfiguratorError, DynamicFamilyCatalog, deserialize_decimal_flex,
     deserialize_opt_decimal_flex,
 };
-use bomcad_erp_core::{ErpError, EventEnvelope, EventStore};
+use bomcad_erp_core::{Actor, CompanyCode, ErpError, EventEnvelope, EventStore};
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
     ItemRecord, MasterStore, PlantRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus,
@@ -30,10 +30,71 @@ use crate::workbench::diagnostics::{
 use crate::workbench::{
     PERMS_ORDER_RESCUE_WRITE, PERMS_RECONFIGURE_WRITE, SALES_WORKBENCH_WRITER_ID, WorkbenchCaller,
     WorkbenchError, WorkbenchMember, WorkbenchResult, append_so_audit_note, check_any_permission,
-    ensure_human_actor, ensure_line_config_object, load_customer_for_order,
+    effective_line_plant, ensure_human_actor, ensure_line_config_object, load_customer_for_order,
     load_sales_order_for_company, normalize_opt_text, parse_optional_date, resolve_company_code,
     sales_order_total_value,
 };
+use crate::{SalesOrder, SalesOrderLine};
+
+/// Propagates updated master order lines and terminal/shipped status to the event-sourced
+/// `SalesOrder` aggregate whenever the order already exists in `EventStore`.
+fn sync_sales_order_lines_to_event_store(
+    db: &TenantDb,
+    company: &CompanyCode,
+    updated: &SalesOrderRecord,
+    actor_id: &str,
+) -> WorkbenchResult<()> {
+    let Ok(mut so) = SalesOrder::replay_from_store_for_company(db, company, &updated.id) else {
+        return Ok(());
+    };
+    let synced_lines: Vec<SalesOrderLine> = updated
+        .lines
+        .iter()
+        .map(|l| SalesOrderLine {
+            line_no: l.line_no,
+            part_id: l.item_id.clone(),
+            description: if l.description.trim().is_empty() {
+                l.item_id.as_str().to_string()
+            } else {
+                l.description.clone()
+            },
+            ordered_qty: l.qty_ordered,
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: l.qty_shipped,
+            invoiced_qty: Decimal::ZERO,
+            unit: l.unit,
+            list_unit_price: l.unit_price,
+            discount_pct: Decimal::ZERO,
+            net_unit_price: l.unit_price,
+            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+            commodity_code: None,
+            wbs_id: l.wbs_id.clone(),
+            source_plant: Some(effective_line_plant(updated, l)),
+            fulfillment_path: None,
+            promised_date: l.requested_date.or(updated.requested_date),
+        })
+        .collect();
+    let new_status = match updated.status {
+        SalesOrderStatus::Shipped
+            if so.status != crate::SalesOrderStatus::PartiallyShipped =>
+        {
+            Some(crate::SalesOrderStatus::Shipped)
+        }
+        SalesOrderStatus::Invoiced => Some(crate::SalesOrderStatus::Invoiced),
+        SalesOrderStatus::Closed => Some(crate::SalesOrderStatus::Closed),
+        SalesOrderStatus::Cancelled => Some(crate::SalesOrderStatus::Cancelled),
+        _ => None,
+    };
+    let sync_actor = Actor::system_admin(actor_id);
+    so.sync_lines(
+        synced_lines,
+        new_status,
+        &sync_actor,
+        db,
+        SALES_WORKBENCH_WRITER_ID,
+    )?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SplitSalesOrderLineRequest {
@@ -202,6 +263,7 @@ pub fn split_sales_order_line(
 
     let mut child_backorder_order: Option<SalesOrderRecord> = None;
     let mut new_schedule_line_no: Option<u32> = None;
+    let mut parent_transitioned_to_shipped = false;
 
     if req.split_to_new_order {
         let child_id = db.with_reader(|conn| {
@@ -263,10 +325,30 @@ pub fn split_sales_order_line(
             notes: Vec::new(),
         };
 
+        let parent_fully_shipped = matches!(
+            updated.status,
+            SalesOrderStatus::PartiallyShipped
+                | SalesOrderStatus::Confirmed
+                | SalesOrderStatus::InProduction
+        ) && !updated.lines.is_empty()
+            && updated
+                .lines
+                .iter()
+                .all(|l| l.qty_shipped > Decimal::ZERO && l.qty_shipped >= l.qty_ordered);
+        if parent_fully_shipped {
+            updated.status = SalesOrderStatus::Shipped;
+            parent_transitioned_to_shipped = true;
+        }
+
         let extra_note = notes_clean
             .as_deref()
             .map(|n| format!(" — {n}"))
             .unwrap_or_default();
+        let shipped_note = if parent_fully_shipped {
+            "; parent order transitioned to shipped"
+        } else {
+            ""
+        };
         append_so_audit_note(
             db,
             &company,
@@ -290,7 +372,7 @@ pub fn split_sales_order_line(
             caller,
             "Sales",
             format!(
-                "Split line {} ({}): ship {} {} now, moved {} {} to backorder {}{}",
+                "Split line {} ({}): ship {} {} now, moved {} {} to backorder {}{}{}",
                 req.line_no,
                 orig_line.item_id.as_str(),
                 ship_now_qty,
@@ -298,7 +380,8 @@ pub fn split_sales_order_line(
                 backorder_qty,
                 orig_line.unit,
                 child_so.id,
-                extra_note
+                extra_note,
+                shipped_note
             ),
         )?;
 
@@ -357,6 +440,8 @@ pub fn split_sales_order_line(
         db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
     }
 
+    sync_sales_order_lines_to_event_store(db, &company, &updated, &caller.actor.id)?;
+
     let order_subtotal = sales_order_total_value(&updated).round_dp(2);
     let child_subtotal = child_backorder_order
         .as_ref()
@@ -364,6 +449,8 @@ pub fn split_sales_order_line(
 
     let split_summary = json!({
         "parent_order_id": &updated.id,
+        "parent_status": updated.status.as_str(),
+        "parent_status_transitioned_to_shipped": parent_transitioned_to_shipped,
         "source_line_no": req.line_no,
         "backorder_line_no": new_schedule_line_no,
         "child_backorder_order_id": child_backorder_order.as_ref().map(|c| c.id.as_str()),
@@ -558,6 +645,7 @@ pub fn swap_sales_order_line_sku(
     )?;
 
     db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+    sync_sales_order_lines_to_event_store(db, &company, &updated, &caller.actor.id)?;
 
     let new_unit_price = updated.lines[line_idx].unit_price;
     let new_line_total = (updated.lines[line_idx].qty_ordered * new_unit_price).round_dp(2);
@@ -724,6 +812,7 @@ pub fn override_sales_order_line_plant(
     )?;
 
     db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+    sync_sales_order_lines_to_event_store(db, &company, &updated, &caller.actor.id)?;
 
     let ledger = StockLedger::project(db, &company)?;
     let sum = ledger.summary_filtered(&line_item_id, Some(&target_plant_id), None);
@@ -1112,6 +1201,7 @@ pub fn reconfigure_sales_order_line(
     )?;
 
     db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+    sync_sales_order_lines_to_event_store(db, &company, &updated, &caller.actor.id)?;
 
     let order_total = sales_order_total_value(&updated).round_dp(2);
     let ev = EventEnvelope::new(

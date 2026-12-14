@@ -35,7 +35,8 @@ use crate::{
 
 use super::governance::{
     VaultFileKind, classify_vault_file_kind, enforce_checklist_linked_fit_rule_gates,
-    enforce_eco_fit_rule_gates, is_non_obsolete_file, resolve_active_workflow_for_eco,
+    enforce_eco_fit_rule_gates, is_non_obsolete_file, is_released_from_rev_file,
+    is_valid_eco_target_cad_file, resolve_active_workflow_for_eco,
 };
 use super::{
     ECM_WRITER_ID, EcmCaller, EcmOutcome, EcmServiceError, EcmServiceResult,
@@ -1164,11 +1165,86 @@ pub fn implement_eco(
     let mut superseded_routing_ids: Vec<String> = Vec::new();
     let mut staged_prs: Vec<Value> = Vec::new();
 
-    let after_sha = if bump_item_rev {
-        eco.after_file_id
+    let company_files = db.list_tenant_files(&company, None)?;
+    let files_by_id: BTreeMap<&str, &TenantFileRow> = company_files
+        .iter()
+        .map(|f| (f.file_id.as_str(), f))
+        .collect();
+    let before_file_id_trimmed = eco
+        .before_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut after_file_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref fid) = eco.after_file_id {
+        let trimmed = fid.trim();
+        if !trimmed.is_empty()
+            && before_file_id_trimmed.as_deref() != Some(trimmed)
+            && files_by_id.get(trimmed).is_none_or(|row| {
+                is_non_obsolete_file(row)
+                    && !is_released_from_rev_file(row, eco.from_rev.as_str(), eco.to_rev.as_str())
+            })
+        {
+            after_file_ids.insert(trimmed.to_string());
+        }
+    }
+    for f in &company_files {
+        let attached_to_eco = f.eco_id.as_deref() == Some(eco.eco_id.as_str())
+            || (f
+                .linked_entity_kind
+                .as_deref()
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("eco"))
+                && f.linked_entity_id.as_deref() == Some(eco.eco_id.as_str()));
+        let tagged_for_to_rev = f.linked_entity_id.as_deref() == Some(eco.part_id.as_str())
+            && f.revision.as_deref().map(str::trim).is_some_and(|r| {
+                !r.is_empty()
+                    && r.eq_ignore_ascii_case(eco.to_rev.as_str())
+                    && !r.eq_ignore_ascii_case(eco.from_rev.as_str())
+            });
+        if (attached_to_eco || tagged_for_to_rev)
+            && before_file_id_trimmed.as_deref() != Some(f.file_id.as_str())
+            && !f.pdm_state.eq_ignore_ascii_case("obsolete")
+            && !f.pdm_state.eq_ignore_ascii_case("released")
+        {
+            after_file_ids.insert(f.file_id.clone());
+        }
+    }
+
+    let resolved_after_cad: Option<(String, String)> = if bump_item_rev {
+        let explicit = eco
+            .after_file_id
             .as_deref()
-            .and_then(|fid| load_tenant_file_row(db, &company, fid).ok())
-            .map(|r| r.sha256)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|fid| files_by_id.get(fid).copied())
+            .filter(|row| is_valid_eco_target_cad_file(row, &eco));
+        let chosen = explicit
+            .or_else(|| {
+                after_file_ids
+                    .iter()
+                    .filter_map(|fid| files_by_id.get(fid.as_str()).copied())
+                    .filter(|row| is_valid_eco_target_cad_file(row, &eco))
+                    .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.file_id.cmp(&b.file_id)))
+            })
+            .or_else(|| {
+                company_files
+                    .iter()
+                    .filter(|row| {
+                        is_valid_eco_target_cad_file(row, &eco)
+                            && row.pdm_state.trim().eq_ignore_ascii_case("released")
+                            && (row.eco_id.as_deref() == Some(eco.eco_id.as_str())
+                                || (row.linked_entity_id.as_deref() == Some(eco.part_id.as_str())
+                                    && row.revision.as_deref().map(str::trim).is_some_and(|r| {
+                                        !r.is_empty()
+                                            && r.eq_ignore_ascii_case(eco.to_rev.as_str())
+                                            && !r.eq_ignore_ascii_case(eco.from_rev.as_str())
+                                    })))
+                    })
+                    .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.file_id.cmp(&b.file_id)))
+            });
+        chosen.map(|r| (r.file_id.clone(), r.sha256.clone()))
     } else {
         None
     };
@@ -1179,7 +1255,8 @@ pub fn implement_eco(
             && let Some(mut item_stored) =
                 MasterStore::get::<ItemRecord>(tx, eco.part_id.as_str())?
         {
-            if let Some(ref sha) = after_sha {
+            if let Some((ref cad_fid, ref sha)) = resolved_after_cad {
+                item_stored.data.cad_file = Some(cad_fid.clone());
                 item_stored.data.cad_digest = Some(sha.clone());
             }
             item_stored.data.revision = Some(eco.to_rev.clone());
@@ -1409,44 +1486,6 @@ pub fn implement_eco(
         Ok(())
     })?;
 
-    let company_files = db.list_tenant_files(&company, None)?;
-    let files_by_id: BTreeMap<&str, &TenantFileRow> = company_files
-        .iter()
-        .map(|f| (f.file_id.as_str(), f))
-        .collect();
-    let mut after_file_ids: BTreeSet<String> = BTreeSet::new();
-    if let Some(ref fid) = eco.after_file_id {
-        let trimmed = fid.trim();
-        if !trimmed.is_empty()
-            && files_by_id
-                .get(trimmed)
-                .is_none_or(|row| is_non_obsolete_file(row))
-        {
-            after_file_ids.insert(trimmed.to_string());
-        }
-    }
-    for f in &company_files {
-        let attached_to_eco = f.eco_id.as_deref() == Some(eco.eco_id.as_str())
-            || (f
-                .linked_entity_kind
-                .as_deref()
-                .is_some_and(|k| k.trim().eq_ignore_ascii_case("eco"))
-                && f.linked_entity_id.as_deref() == Some(eco.eco_id.as_str()));
-        let tagged_for_to_rev = f.linked_entity_id.as_deref() == Some(eco.part_id.as_str())
-            && f.revision.as_deref().map(str::trim).is_some_and(|r| {
-                !r.is_empty()
-                    && r.eq_ignore_ascii_case(eco.to_rev.as_str())
-                    && !r.eq_ignore_ascii_case(eco.from_rev.as_str())
-            });
-        if (attached_to_eco || tagged_for_to_rev)
-            && eco.before_file_id.as_deref() != Some(f.file_id.as_str())
-            && !f.pdm_state.eq_ignore_ascii_case("obsolete")
-            && !f.pdm_state.eq_ignore_ascii_case("released")
-        {
-            after_file_ids.insert(f.file_id.clone());
-        }
-    }
-
     let mut replacement_kinds: BTreeSet<VaultFileKind> = BTreeSet::new();
     for fid in &after_file_ids {
         if let Some(row) = files_by_id.get(fid.as_str())
@@ -1506,6 +1545,12 @@ pub fn implement_eco(
 
     for fid in &after_file_ids {
         if let Ok(row) = load_tenant_file_row(db, &company, fid) {
+            if !is_non_obsolete_file(&row)
+                || before_file_id_trimmed.as_deref() == Some(row.file_id.as_str())
+                || is_released_from_rev_file(&row, eco.from_rev.as_str(), eco.to_rev.as_str())
+            {
+                continue;
+            }
             let prev_state = row.pdm_state.clone();
             if db
                 .update_file_pdm_fields(

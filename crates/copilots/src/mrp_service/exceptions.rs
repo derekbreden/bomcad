@@ -276,15 +276,9 @@ fn compute_planned_order_reschedule_dates(
     } else {
         fallback_lead_days.max(0)
     };
-    if advance_past_due {
-        let new_start = planning_date.max(target - Duration::days(lead_days));
-        let new_due = target.max(new_start + Duration::days(lead_days));
-        Ok((new_start, new_due))
-    } else {
-        let new_due = target;
-        let new_start = new_due - Duration::days(lead_days);
-        Ok((new_start, new_due))
-    }
+    let new_start = (target - Duration::days(lead_days)).max(planning_date);
+    let new_due = target.max(new_start + Duration::days(lead_days));
+    Ok((new_start, new_due))
 }
 
 fn lookup_item_lead_time_days(db: &TenantDb, part_id: &PartId, plant_id: &PlantId) -> i64 {
@@ -1128,7 +1122,11 @@ pub fn execute_exception(
                             }
                         }
                     },
-                    qty: req_qty_opt.unwrap_or(plo.qty),
+                    qty: if action_norm == "create_order" {
+                        req_qty_opt.map_or(plo.qty, |q| q.max(plo.qty))
+                    } else {
+                        plo.qty
+                    },
                     start_date: plo.start_date,
                     due_date: plo.due_date,
                     firmed: true,

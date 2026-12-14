@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    Actor, EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, StorageLocation,
+    EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, StorageLocation,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, apply_sto_receipt_to_row, apply_sto_ship_to_row, build_tenant_ledger_policy,
@@ -130,10 +130,12 @@ pub fn get_multi_plant_stock(
 
     let items = list_all_master::<ItemRecord>(db, &company)?;
     let mut item_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut items_by_id: BTreeMap<String, &ItemRecord> = BTreeMap::new();
     let mut part_ids: BTreeSet<String> = BTreeSet::new();
     for item in &items {
         let pid = item.id.as_str().to_string();
         item_names.insert(pid.clone(), item.name.clone());
+        items_by_id.insert(pid.clone(), item);
         if part_filter.as_deref().is_none_or(|f| f == pid)
             && !matches!(item.kind, ItemKind::Service | ItemKind::NonInventory)
         {
@@ -439,9 +441,14 @@ pub fn get_multi_plant_stock(
                 .get(&(pid.clone(), pl_id.clone()))
                 .cloned()
                 .unwrap_or_default();
+            let safety_stock = items_by_id
+                .get(pid)
+                .and_then(|item| item.plant_mrp.get(pl_id))
+                .map(|cfg| cfg.safety_stock.max(Decimal::ZERO))
+                .unwrap_or(Decimal::ZERO);
             let in_transit_in = m.ledger_in_transit_in.max(m.sto_in_transit_in);
             let available = (m.unrestricted - m.reserved).max(Decimal::ZERO);
-            let net_atp = available + in_transit_in + m.open_po_qty - m.open_demand_qty;
+            let net_atp = available + in_transit_in + m.open_po_qty - m.open_demand_qty - safety_stock;
 
             total_unrestricted += m.unrestricted;
             total_quarantined += m.quarantined;
@@ -463,6 +470,7 @@ pub fn get_multi_plant_stock(
                 "unrestricted": m.unrestricted.normalize().to_string(),
                 "quarantined": m.quarantined.normalize().to_string(),
                 "reserved": m.reserved.normalize().to_string(),
+                "safety_stock": safety_stock.normalize().to_string(),
                 "in_transit_in": in_transit_in.normalize().to_string(),
                 "in_transit_out": m.sto_in_transit_out.normalize().to_string(),
                 "open_po_qty": m.open_po_qty.normalize().to_string(),
@@ -615,8 +623,15 @@ pub fn expedite_transfer(
     });
     let available_at_from: Decimal = source_positions.iter().map(|p| p.available()).sum();
 
+    let can_post_stock = !caller.is_agent && caller.actor.has_permission(Permission::PostStock);
     let should_dispatch = match req.dispatch_now {
         Some(true) => {
+            if !can_post_stock {
+                return Err(OpsServiceError::Forbidden(
+                    "Dispatching physical 641 transfer goods issue requires human PostStock permission; omit dispatch_now or set dispatch_now=false to queue an open expedited STO for Warehouse."
+                        .into(),
+                ));
+            }
             if available_at_from < qty {
                 return Err(OpsServiceError::Validation(format!(
                     "Source plant '{from_plant_str}' has only {} unrestricted available units of '{part_id_str}'; cannot dispatch {}.",
@@ -627,7 +642,7 @@ pub fn expedite_transfer(
             true
         }
         Some(false) => false,
-        None => available_at_from >= qty,
+        None => can_post_stock && available_at_from >= qty,
     };
 
     let seq = db.next_sequence(&format!("STO-EXP-{}", company.as_str()))?;
@@ -642,11 +657,6 @@ pub fn expedite_transfer(
     let mut movement_ids: Vec<String> = Vec::new();
     if should_dispatch {
         let policy = build_tenant_ledger_policy(db, &company, "ops-transfer")?;
-        let ledger_actor = if caller.actor.has_permission(Permission::PostStock) {
-            caller.actor.clone()
-        } else {
-            Actor::system_admin(&caller.actor.id)
-        };
         let mut remaining = qty;
         for pos in &source_positions {
             if remaining <= Decimal::ZERO {
@@ -694,7 +704,7 @@ pub fn expedite_transfer(
                 dest_inventory_class: None,
                 target_layer_id: None,
             };
-            let res = LedgerService::post_movement(db, &ledger_actor, &policy, mvt)?;
+            let res = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
             movement_ids.push(res.stock_event_id.to_string());
             remaining -= take;
         }

@@ -198,48 +198,100 @@ pub fn ensure_so_in_event_store(
     })?;
 
     if let Ok(mut so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
-        if let Some(ref rec) = master_opt {
-            for ml in &rec.lines {
-                let effective_plant = so_line_fulfillment_plant(ml, &rec.plant_id);
-                let effective_desc = if ml.description.trim().is_empty() {
+        if let Some(ref rec) = master_opt
+            && !rec.lines.is_empty()
+            && !matches!(
+                so.status,
+                crate::SalesOrderStatus::Cancelled | crate::SalesOrderStatus::Closed
+            )
+        {
+            let master_desc = |ml: &SalesOrderLineRecord| -> String {
+                if ml.description.trim().is_empty() {
                     ml.item_id.as_str().to_string()
                 } else {
                     ml.description.clone()
-                };
-                if let Some(existing_line) =
-                    so.lines.iter_mut().find(|sl| sl.line_no == ml.line_no)
-                {
-                    existing_line.part_id = ml.item_id.clone();
-                    existing_line.description = effective_desc;
-                    existing_line.unit = ml.unit;
-                    existing_line.ordered_qty = ml.qty_ordered;
-                    existing_line.list_unit_price = ml.unit_price;
-                    existing_line.net_unit_price = ml.unit_price;
-                    existing_line.line_total = (ml.qty_ordered * ml.unit_price).round_dp(2);
-                    existing_line.wbs_id = ml.wbs_id.clone();
-                    existing_line.source_plant = Some(effective_plant);
-                    existing_line.promised_date = ml.requested_date.or(rec.requested_date);
-                } else {
-                    so.lines.push(SalesOrderLine {
-                        line_no: ml.line_no,
-                        part_id: ml.item_id.clone(),
-                        description: effective_desc,
-                        ordered_qty: ml.qty_ordered,
-                        allocated_qty: Decimal::ZERO,
-                        shipped_qty: ml.qty_shipped,
-                        invoiced_qty: Decimal::ZERO,
-                        unit: ml.unit,
-                        list_unit_price: ml.unit_price,
-                        discount_pct: Decimal::ZERO,
-                        net_unit_price: ml.unit_price,
-                        line_total: (ml.qty_ordered * ml.unit_price).round_dp(2),
-                        commodity_code: None,
-                        wbs_id: ml.wbs_id.clone(),
-                        source_plant: Some(effective_plant),
-                        fulfillment_path: None,
-                        promised_date: ml.requested_date.or(rec.requested_date),
-                    });
                 }
+            };
+            let lines_differ = so.lines.len() != rec.lines.len()
+                || rec.lines.iter().any(|ml| {
+                    let Some(sl) = so.lines.iter().find(|sl| sl.line_no == ml.line_no) else {
+                        return true;
+                    };
+                    let expected_desc = master_desc(ml);
+                    let expected_plant = Some(so_line_fulfillment_plant(ml, &rec.plant_id));
+                    let expected_promised = ml.requested_date.or(rec.requested_date);
+                    sl.part_id != ml.item_id
+                        || sl.ordered_qty != ml.qty_ordered
+                        || sl.description != expected_desc
+                        || sl.net_unit_price != ml.unit_price
+                        || sl.unit != ml.unit
+                        || sl.source_plant != expected_plant
+                        || sl.promised_date != expected_promised
+                        || sl.wbs_id != ml.wbs_id
+                        || sl.shipped_qty < ml.qty_shipped
+                });
+            if lines_differ {
+                let synced_lines: Vec<SalesOrderLine> = rec
+                    .lines
+                    .iter()
+                    .map(|ml| {
+                        let existing = so.lines.iter().find(|sl| sl.line_no == ml.line_no);
+                        let same_part = existing.is_some_and(|e| e.part_id == ml.item_id);
+                        SalesOrderLine {
+                            line_no: ml.line_no,
+                            part_id: ml.item_id.clone(),
+                            description: master_desc(ml),
+                            ordered_qty: ml.qty_ordered,
+                            allocated_qty: if same_part {
+                                existing.map_or(Decimal::ZERO, |e| e.allocated_qty)
+                            } else {
+                                Decimal::ZERO
+                            },
+                            shipped_qty: existing
+                                .map_or(ml.qty_shipped, |e| e.shipped_qty.max(ml.qty_shipped)),
+                            invoiced_qty: existing.map_or(Decimal::ZERO, |e| e.invoiced_qty),
+                            unit: ml.unit,
+                            list_unit_price: ml.unit_price,
+                            discount_pct: Decimal::ZERO,
+                            net_unit_price: ml.unit_price,
+                            line_total: (ml.qty_ordered * ml.unit_price).round_dp(2),
+                            commodity_code: if same_part {
+                                existing.and_then(|e| e.commodity_code.clone())
+                            } else {
+                                None
+                            },
+                            wbs_id: ml.wbs_id.clone(),
+                            source_plant: Some(so_line_fulfillment_plant(ml, &rec.plant_id)),
+                            fulfillment_path: if same_part {
+                                existing.and_then(|e| e.fulfillment_path)
+                            } else {
+                                None
+                            },
+                            promised_date: ml.requested_date.or(rec.requested_date),
+                        }
+                    })
+                    .collect();
+                let synced_status = if so.status == crate::SalesOrderStatus::PartiallyShipped
+                    && synced_lines.iter().all(|l| l.open_to_ship().is_zero())
+                {
+                    if synced_lines
+                        .iter()
+                        .all(|l| l.invoiced_qty >= l.ordered_qty)
+                    {
+                        Some(crate::SalesOrderStatus::Invoiced)
+                    } else {
+                        Some(crate::SalesOrderStatus::Shipped)
+                    }
+                } else {
+                    None
+                };
+                so.sync_lines(
+                    synced_lines,
+                    synced_status,
+                    &Actor::system_admin(&actor.id),
+                    db,
+                    "sales",
+                )?;
             }
         }
         return Ok((so, master_opt));

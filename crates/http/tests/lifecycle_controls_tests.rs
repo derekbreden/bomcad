@@ -1038,7 +1038,7 @@ async fn lifecycle_controls_auth_wip_sto_jira_mrp_split_ship_and_pick_list() {
     assert_eq!(avail_lines[1]["available"], "0");
     assert_eq!(avail_lines[1]["shortfall"], "6");
 
-    // Partial shipment of line 1 (qty 4) succeeds even though backorder line 2 is short!
+    // Partial shipment of line 1 (qty 4) succeeds even while backorder line 2 is short.
     let (st, _, ship_res) = send_json(
         &router,
         json_req(

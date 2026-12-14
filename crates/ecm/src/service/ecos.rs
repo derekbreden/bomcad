@@ -28,6 +28,7 @@ use super::governance::{
     evaluate_eco_fit_rule_gates, evaluate_workflow_approval_progress,
     load_all_eco_workflow_snapshots, merge_fit_gate_failures, resolve_active_workflow_for_eco,
     resolve_live_workflow_for_eco, serialize_eco_workflow, supersede_approved_signoffs,
+    validate_eco_after_file_id,
 };
 use super::{
     ECM_WRITER_ID, EcmCaller, EcmOutcome, EcmServiceError, EcmServiceResult,
@@ -291,6 +292,14 @@ pub fn create_eco(
     let _ = parse_process_kind(req.process_kind.as_deref())?;
     validate_eco_bom_changes(&req.bom_changes)?;
     validate_eco_routing_changes(&req.routing_changes)?;
+    validate_eco_after_file_id(
+        db,
+        &company,
+        req.from_rev.trim(),
+        req.to_rev.trim(),
+        req.before_file_id.as_deref(),
+        req.after_file_id.as_deref(),
+    )?;
 
     let effective_date = parse_opt_naive_date(req.effective_date.as_deref(), "effective_date")?;
     let due_date = parse_opt_naive_date(req.due_date.as_deref(), "due_date")?;
@@ -810,6 +819,21 @@ pub fn patch_eco(
     }
     if let Some(ref af) = req.after_file_id {
         eco.after_file_id = (!af.trim().is_empty()).then(|| af.trim().to_string());
+    }
+    if (req.after_file_id.is_some()
+        || req.before_file_id.is_some()
+        || req.from_rev.is_some()
+        || req.to_rev.is_some())
+        && eco.after_file_id.is_some()
+    {
+        validate_eco_after_file_id(
+            db,
+            &company,
+            eco.from_rev.as_str(),
+            eco.to_rev.as_str(),
+            eco.before_file_id.as_deref(),
+            eco.after_file_id.as_deref(),
+        )?;
     }
     if let Some(op_seq) = req.affected_op_seq {
         eco.affected_op_seq = Some(op_seq);

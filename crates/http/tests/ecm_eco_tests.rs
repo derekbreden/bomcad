@@ -698,6 +698,8 @@ async fn end_to_end_ecm_workflows_eco_governance_and_compare_eco() {
     assert_eq!(st, StatusCode::CREATED);
     let rev_b_pdf_id = rev_b_pdf["data"]["file_id"].as_str().unwrap().to_string();
 
+    // Attempting to assign a 2D drawing PDF as after_file_id is rejected with 422;
+    // the PDF is already linked via eco_id and revision for release on implement.
     let (st, _, _) = send_json(
         &router,
         json_req(
@@ -706,6 +708,19 @@ async fn end_to_end_ecm_workflows_eco_governance_and_compare_eco() {
             None,
             Some(&eng_cookie),
             Some(json!({ "after_file_id": rev_b_pdf_id })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _, _) = send_json(
+        &router,
+        json_req(
+            Method::PATCH,
+            &format!("/api/tenants/ecm-gov-co/ecm/ecos/{eco_id}"),
+            None,
+            Some(&eng_cookie),
+            Some(json!({ "reason": "Attached Rev B drawing PDF for review" })),
         ),
     )
     .await;
@@ -724,7 +739,7 @@ async fn end_to_end_ecm_workflows_eco_governance_and_compare_eco() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Complete checklist item, then sign stage 1 (Dana) and stage 2 (Quinn) -> auto-approves!
+    // Complete checklist item, then sign stage 1 (Dana) and stage 2 (Quinn) for auto-approval.
     let (st, _, chk_resp) = send_json(
         &router,
         json_req(

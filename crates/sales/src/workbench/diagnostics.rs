@@ -226,6 +226,24 @@ impl DiagnosticsCompanySnapshot {
             .or_else(|| self.items_by_sku.get(&trimmed.to_ascii_uppercase()))
     }
 
+    fn is_synthetic_local_owner(m: &WorkbenchMember) -> bool {
+        if m.is_local_owner {
+            return true;
+        }
+        let uid = m.user_id.trim().to_ascii_lowercase();
+        let name = m.display_name.trim().to_ascii_lowercase();
+        let email = m.email.trim().to_ascii_lowercase();
+        uid == "local-owner"
+            || uid == "local_owner"
+            || name == "workspace owner"
+            || name == "local-owner"
+            || name == "local_owner"
+            || name == "local owner"
+            || email.ends_with("@local.test")
+            || email.ends_with("@local.bomcad")
+            || email.starts_with("local-owner@")
+    }
+
     fn member_is_eligible(&self, m: &WorkbenchMember) -> bool {
         m.is_active
             && !m.roles.is_empty()
@@ -233,8 +251,7 @@ impl DiagnosticsCompanySnapshot {
             && (m.allowed_companies.is_empty()
                 || m.allowed_companies.iter().any(|c| c == &self.company))
             && !m.display_name.trim().is_empty()
-            && !m.display_name.trim().eq_ignore_ascii_case("local-owner")
-            && !m.user_id.trim().eq_ignore_ascii_case("local-owner")
+            && !Self::is_synthetic_local_owner(m)
     }
 
     fn resolve_member_by_ref(&self, raw: &str) -> Option<&WorkbenchMember> {
@@ -272,8 +289,7 @@ impl DiagnosticsCompanySnapshot {
                 .iter()
                 .filter(|m| self.member_is_eligible(m))
                 .find(|m| {
-                    !m.is_local_owner
-                        && m.roles.contains(role)
+                    m.roles.contains(role)
                         && (!m.roles.contains(&Role::Admin) || *role == Role::Admin)
                 })
             {
@@ -285,26 +301,15 @@ impl DiagnosticsCompanySnapshot {
                 .members
                 .iter()
                 .filter(|m| self.member_is_eligible(m))
-                .find(|m| !m.is_local_owner && m.roles.contains(role))
+                .find(|m| m.roles.contains(role))
             {
                 return Some(found);
             }
         }
-        if let Some(admin) = self
-            .members
-            .iter()
-            .filter(|m| self.member_is_eligible(m))
-            .find(|m| !m.is_local_owner && m.roles.contains(&Role::Admin))
-        {
-            return Some(admin);
-        }
         self.members
             .iter()
             .filter(|m| self.member_is_eligible(m))
-            .find(|m| {
-                primary_roles.iter().any(|r| m.roles.contains(r))
-                    || m.roles.contains(&Role::Admin)
-            })
+            .find(|m| m.roles.contains(&Role::Admin))
     }
 
     fn default_owner(&self, department: &str) -> (String, Option<String>) {
