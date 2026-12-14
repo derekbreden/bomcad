@@ -41,6 +41,26 @@ function formatRevDisplay(rev?: string | null): string {
   return cleaned ? `Rev ${cleaned}` : "—";
 }
 
+const UUID_LIKE_PATTERN =
+  /^(?:usr[-_])?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatPdmActor(
+  displayName?: string | null,
+  rawId?: string | null,
+  memberLookup?: Map<string, string>,
+): string {
+  const cleanName = typeof displayName === "string" ? displayName.trim() : "";
+  if (cleanName && !UUID_LIKE_PATTERN.test(cleanName)) {
+    return cleanName;
+  }
+  const candidate = (typeof rawId === "string" ? rawId.trim() : "") || cleanName;
+  if (!candidate) return "";
+  const resolved = memberLookup?.get(candidate.toLowerCase());
+  if (resolved) return resolved;
+  if (UUID_LIKE_PATTERN.test(candidate)) return "Team member";
+  return candidate;
+}
+
 function resolvePdmStateMeta(state?: string | null): {
   label: string;
   signalClass: "ok" | "run" | "warn" | "neutral";
@@ -92,7 +112,7 @@ export function PdmVaultPanel({
   downloadingFileId,
 }: PdmVaultPanelProps) {
   const queryClient = useQueryClient();
-  const { activeTenant, activeTenantObj, liveAuthenticated, inspect, pushToast, reportApiError } =
+  const { activeTenant, activeTenantObj, authUser, liveAuthenticated, inspect, pushToast, reportApiError } =
     useAppState();
   const caps = useCapabilities();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -151,6 +171,43 @@ export function PdmVaultPanel({
     retry: false,
   });
 
+  const needsMemberLookup = useMemo(
+    () =>
+      liveAuthenticated &&
+      engineeringFiles.some(
+        (f) =>
+          Boolean(f.checked_out_by) &&
+          (!f.checked_out_by_name || UUID_LIKE_PATTERN.test(f.checked_out_by_name.trim())) &&
+          UUID_LIKE_PATTERN.test(String(f.checked_out_by ?? "").trim()),
+      ),
+    [engineeringFiles, liveAuthenticated],
+  );
+
+  const membersQuery = useQuery({
+    queryKey: ["tenant-members-pdm", activeTenant],
+    queryFn: async () => {
+      try {
+        return await bomcadApi.listTenantMembers(activeTenant);
+      } catch {
+        return { tenant: activeTenant, members: [] };
+      }
+    },
+    enabled: needsMemberLookup,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const memberDisplayById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of membersQuery.data?.members ?? []) {
+      const label = (m.display_name || m.email || "").trim();
+      if (!label) continue;
+      if (m.user_id) map.set(m.user_id.trim().toLowerCase(), label);
+      if (m.email) map.set(m.email.trim().toLowerCase(), label);
+    }
+    return map;
+  }, [membersQuery.data?.members]);
+
   const filteredFiles = useMemo(() => {
     return engineeringFiles.filter((f) => {
       if (partFilterOnly && selectedPartId && f.linked_entity_id !== selectedPartId) {
@@ -174,11 +231,20 @@ export function PdmVaultPanel({
     try {
       const res = await bomcadApi.checkoutFile(activeTenant, file.file_id, { company: activeCompany });
       await refreshFiles();
+      const resolvedLocker = formatPdmActor(
+        res.file.checked_out_by_name,
+        res.file.checked_out_by,
+        memberDisplayById,
+      );
+      const lockerLabel =
+        resolvedLocker === "Team member" && authUser?.display_name?.trim()
+          ? authUser.display_name.trim()
+          : resolvedLocker;
       pushToast({
         tone: "ok",
         title: `Checked out ${file.filename}`,
-        detail: res.file.checked_out_by
-          ? `Locked for editing by ${res.file.checked_out_by}.`
+        detail: lockerLabel
+          ? `Locked for editing by ${lockerLabel}.`
           : "File locked for revision editing.",
       });
     } catch (err) {
@@ -447,7 +513,10 @@ export function PdmVaultPanel({
                   const is3d = isCadModelFilename(f.filename);
                   const isPdf = isPdfFile(f);
                   const isBusy = busyFileId === f.file_id;
-                  const isCheckedOut = Boolean(f.checked_out_by);
+                  const isCheckedOut = Boolean(f.checked_out_by || f.checked_out_by_name);
+                  const checkedOutLabel = isCheckedOut
+                    ? formatPdmActor(f.checked_out_by_name, f.checked_out_by, memberDisplayById)
+                    : "";
                   const isActive3d = active3dFileId === f.file_id;
                   const revText = formatRevDisplay(f.revision);
 
@@ -608,7 +677,7 @@ export function PdmVaultPanel({
                                 { label: "Lifecycle", value: st.label },
                                 {
                                   label: "Check-Out Lock",
-                                  value: f.checked_out_by || "Available",
+                                  value: checkedOutLabel || "Available",
                                   tone: isCheckedOut ? "orange" : "green",
                                 },
                                 { label: "Linked Part", value: f.linked_entity_id || "—", mono: true },
@@ -655,7 +724,7 @@ export function PdmVaultPanel({
                         {isCheckedOut ? (
                           <span className="status-signal warn" data-testid={`pdm-checked-out-${f.file_id}`}>
                             <Lock size={12} />
-                            <span>{f.checked_out_by}</span>
+                            <span>{checkedOutLabel || "Checked out"}</span>
                           </span>
                         ) : (
                           <span className="cell-muted">Available</span>

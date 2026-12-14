@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import {
@@ -337,6 +338,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   } = useAppState();
   const caps = useCapabilities();
   const canPostAr = caps.can_post_invoice || caps.can_post_journal;
+  const canIssueCreditNote =
+    caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
   const canWriteEstimates = caps.can_write_sales || canPostAr;
   const queryClient = useQueryClient();
 
@@ -958,6 +961,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           const inv = row.original;
           const openForPayment = inv.status !== "Paid" && inv.status !== "Credit Memo";
           const openCreditAction = () => {
+            if (!canIssueCreditNote) return;
             setCreditInvoice({
               id: inv.id,
               customerId: inv.customerId,
@@ -992,7 +996,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                   },
                   {
                     label: "Issue Credit / RMA",
-                    disabled: !canPostAr,
+                    disabled: !canIssueCreditNote,
                     dividerBefore: true,
                     onClick: openCreditAction,
                   },
@@ -1013,7 +1017,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                   ? [
                       {
                         label: "Issue Credit / RMA",
-                        disabled: !canPostAr,
+                        disabled: !canIssueCreditNote,
                         onClick: openCreditAction,
                       },
                     ]
@@ -1024,7 +1028,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [activeTenant, isLiveServerConnected, canPostAr],
+    [activeTenant, isLiveServerConnected, canPostAr, canIssueCreditNote],
   );
 
   const routeColumns = useMemo<ColumnDef<DemoRecurringRoute, unknown>[]>(
@@ -1084,6 +1088,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           </h1>
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          <OpenEscalationsChip
+            departments={["finance", "accounting", "billing", "books"]}
+            defaultFilterDepartment="finance"
+          />
           {canPostAr && (
             <button
               type="button"
@@ -1110,29 +1118,29 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             </button>
           )}
           {canPostAr && (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setDepositDrawerOpen(true)}
-                data-testid="record-deposit-btn"
-              >
-                <Landmark size={13} />
-                <span>Deposit (2400)</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setCreditInvoice(null);
-                  setCreditDrawerOpen(true);
-                }}
-                data-testid="credit-memo-btn"
-              >
-                <RotateCcw size={13} />
-                <span>Credit / RMA</span>
-              </button>
-            </>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setDepositDrawerOpen(true)}
+              data-testid="record-deposit-btn"
+            >
+              <Landmark size={13} />
+              <span>Deposit (2400)</span>
+            </button>
+          )}
+          {canIssueCreditNote && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setCreditInvoice(null);
+                setCreditDrawerOpen(true);
+              }}
+              data-testid="credit-memo-btn"
+            >
+              <RotateCcw size={13} />
+              <span>Credit / RMA</span>
+            </button>
           )}
           {showServiceTabs && (
             <button

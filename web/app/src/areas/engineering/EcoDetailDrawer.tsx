@@ -160,11 +160,35 @@ function formatArtifactLabel(code: string): string {
       return "2D Drawing PDF";
     case "capa_record":
       return "Linked CAPA Record";
+    case "ncr_record":
+      return "Linked NCR Record";
+    case "inspection_plan":
+      return "Inspection Plan";
     case "fit_check":
       return "3D Clearance Fit Check";
     default:
       return code.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   }
+}
+
+const UUID_LIKE_PATTERN =
+  /^(?:usr[-_])?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatEcoActor(
+  displayName?: string | null,
+  rawId?: string | null,
+  memberLookup?: Map<string, string>,
+): string {
+  const cleanName = typeof displayName === "string" ? displayName.trim() : "";
+  if (cleanName && !UUID_LIKE_PATTERN.test(cleanName)) {
+    return cleanName;
+  }
+  const candidate = (typeof rawId === "string" ? rawId.trim() : "") || cleanName;
+  if (!candidate) return "";
+  const resolved = memberLookup?.get(candidate.toLowerCase());
+  if (resolved) return resolved;
+  if (UUID_LIKE_PATTERN.test(candidate)) return "Team member";
+  return candidate;
 }
 
 function formatAuditEventLabel(eventType: string): string {
@@ -1454,6 +1478,128 @@ export function EcoDetailDrawer({
     return typeof raw === "string" && raw.trim() ? raw.trim() : null;
   }, [detailRecord?.active_stage_name, eco?.active_stage_name]);
 
+  const needsFallbackMemberLookup = useMemo(() => {
+    if (!liveAuthenticated || members.length > 0) return false;
+    const isUnresolvedUuid = (name?: string | null, rawId?: string | null) => {
+      const cleanName = typeof name === "string" ? name.trim() : "";
+      if (cleanName && !UUID_LIKE_PATTERN.test(cleanName)) return false;
+      const candidate = (typeof rawId === "string" ? rawId.trim() : "") || cleanName;
+      return Boolean(candidate && UUID_LIKE_PATTERN.test(candidate));
+    };
+    return (
+      checklist.some((item) => isUnresolvedUuid(item.completed_by_name, item.completed_by)) ||
+      auditEvents.some((ev) => isUnresolvedUuid(ev.actor_name, ev.actor ?? ev.actor_id)) ||
+      signoffs.some((s) => isUnresolvedUuid(s.actor_name, s.actor_id)) ||
+      comments.some((c) => isUnresolvedUuid(c.author_name, c.author_id)) ||
+      isUnresolvedUuid(undefined, eco?.assignee)
+    );
+  }, [auditEvents, checklist, comments, eco?.assignee, liveAuthenticated, members.length, signoffs]);
+
+  const fallbackMembersQuery = useQuery({
+    queryKey: ["tenant-members-eco-drawer", activeTenant],
+    queryFn: async () => {
+      try {
+        return await bomcadApi.listTenantMembers(activeTenant);
+      } catch {
+        return { tenant: activeTenant, members: [] as TenantMemberDto[] };
+      }
+    },
+    enabled: needsFallbackMemberLookup,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const memberDisplayById = useMemo(() => {
+    const map = new Map<string, string>();
+    const source = members.length > 0 ? members : (fallbackMembersQuery.data?.members ?? []);
+    for (const m of source) {
+      const label = (m.display_name || m.email || "").trim();
+      if (!label) continue;
+      if (m.user_id) map.set(m.user_id.trim().toLowerCase(), label);
+      if (m.email) map.set(m.email.trim().toLowerCase(), label);
+    }
+    return map;
+  }, [fallbackMembersQuery.data?.members, members]);
+
+  const evaluatedStages = useMemo(() => {
+    const rawStages = Array.isArray(detail?.workflow?.stages) ? detail.workflow.stages : [];
+    const sorted = rawStages.slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    const base = sorted.map((stage, idx) => {
+      const extStage = stage as ExtendedStageDto;
+      const stageRoles = extractStageRoles(extStage);
+      const stageOrder = stage.order ?? idx + 1;
+      const stageSignoffs = signoffs.filter((s) => s.stage_id === stage.stage_id);
+      const latestByActor = new Map<string, string>();
+      for (const s of stageSignoffs) {
+        latestByActor.set(s.actor_id, String(s.decision ?? "").trim().toLowerCase());
+      }
+      const approvedCount = Array.from(latestByActor.values()).filter(
+        (dec) => dec === "approved",
+      ).length;
+      const minNeeded = Math.max(1, stage.min_approvals ?? 1);
+      const satisfied = approvedCount >= minNeeded;
+      const stageRoleMatch = userMatchesCcbStage(activeRoles, caps, stageRoles);
+      return {
+        stage,
+        stageRoles,
+        stageOrder,
+        stageSignoffs,
+        approvedCount,
+        minNeeded,
+        satisfied,
+        stageRoleMatch,
+      };
+    });
+
+    return base.map((entry, idx) => {
+      const targetIsSequential =
+        (entry.stage.mode || "parallel").trim().toLowerCase() === "sequential";
+      const blockingStages = base.slice(0, idx).filter((prev) => {
+        const mustPrecede = prev.stageOrder < entry.stageOrder || targetIsSequential;
+        return mustPrecede && !prev.satisfied;
+      });
+      const isBlockedByPriorStage = blockingStages.length > 0;
+      const distinctBlockingOrders = Array.from(new Set(blockingStages.map((b) => b.stageOrder)));
+      const waitingLabel = isBlockedByPriorStage
+        ? distinctBlockingOrders.length === 1 && blockingStages[0].stageOrder < entry.stageOrder
+          ? `Waiting on Step ${blockingStages[0].stageOrder}`
+          : `Waiting on ${blockingStages[0].stage.name}`
+        : null;
+      const canActOnStage =
+        entry.stageRoleMatch.allowed &&
+        statusLower === "in_review" &&
+        !isBlockedByPriorStage;
+      return {
+        ...entry,
+        blockingStages,
+        isBlockedByPriorStage,
+        waitingLabel,
+        canActOnStage,
+      };
+    });
+  }, [activeRoles, caps, detail?.workflow?.stages, signoffs, statusLower]);
+
+  const hasActiveStageControls = useMemo(
+    () => evaluatedStages.some((st) => st.canActOnStage),
+    [evaluatedStages],
+  );
+
+  const workflowChecklistTemplates = useMemo(
+    () =>
+      Array.isArray(detail?.workflow?.required_checklist)
+        ? detail.workflow.required_checklist
+        : [],
+    [detail?.workflow?.required_checklist],
+  );
+  const checklistCompletedCount = checklist.filter((c) => c.completed).length;
+  const checklistTotalCount =
+    checklist.length > 0
+      ? checklist.length
+      : Math.max(
+          workflowChecklistTemplates.length,
+          approvalProgress.incomplete_required_checklist_count ?? 0,
+        );
+
   const slaDueAt = useMemo(() => {
     const raw = eco?.sla_due_at ?? detailRecord?.sla_due_at;
     return typeof raw === "string" && raw.trim() ? raw.trim() : null;
@@ -1516,10 +1662,16 @@ export function EcoDetailDrawer({
                 Workflow v{workflowVersion}
               </span>
             )}
-            {activeStageName && (
-              <span className="badge badge-blue" data-testid="eco-detail-active-stage">
-                Stage: {activeStageName}
+            {statusLower === "draft" ? (
+              <span className="badge badge-neutral" data-testid="eco-detail-active-stage">
+                Draft — not yet submitted
               </span>
+            ) : (
+              activeStageName && (
+                <span className="badge badge-blue" data-testid="eco-detail-active-stage">
+                  Stage: {activeStageName}
+                </span>
+              )
             )}
             {eco.priority && (
               <span
@@ -1532,7 +1684,11 @@ export function EcoDetailDrawer({
                 Priority: {formatEnumLabel(eco.priority)}
               </span>
             )}
-            {eco.assignee && <span className="badge badge-neutral">Assignee: {eco.assignee}</span>}
+            {eco.assignee && (
+              <span className="badge badge-neutral">
+                Assignee: {formatEcoActor(undefined, eco.assignee, memberDisplayById)}
+              </span>
+            )}
             {(slaDueAt || eco.due_date) && (
               <span
                 className={`badge ${isOverdue ? "badge-red" : "badge-neutral"} mono`}
@@ -1697,7 +1853,7 @@ export function EcoDetailDrawer({
                 <span>{busyAction === "approve" ? "Approving…" : "Approve"}</span>
               </button>
             )}
-            {canReviewEco && statusLower === "in_review" && (
+            {canReviewEco && statusLower === "in_review" && !hasActiveStageControls && (
               <>
                 <button
                   type="button"
@@ -2443,177 +2599,194 @@ export function EcoDetailDrawer({
                   </span>
                 </div>
               )}
-              {(!detail.workflow || !Array.isArray(detail.workflow.stages) || detail.workflow.stages.length === 0) ? (
+              {evaluatedStages.length === 0 ? (
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                   No multi-stage workflow linked yet. Submit for review or assign a workflow to enable stage sign-offs.
                 </div>
               ) : (
-                detail.workflow.stages
-                  .slice()
-                  .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-                  .map((stage) => {
-                    const extStage = stage as ExtendedStageDto;
-                    const stageRoles = extractStageRoles(extStage);
-                    const stageSignoffs = signoffs.filter((s) => s.stage_id === stage.stage_id);
-                    // Mirror backend `stage_approved_actor_count`: deduplicate by actor_id (latest non-superseded decision)
-                    const latestByActor = new Map<string, string>();
-                    for (const s of stageSignoffs) {
-                      latestByActor.set(s.actor_id, String(s.decision ?? "").trim().toLowerCase());
-                    }
-                    const approvedCount = Array.from(latestByActor.values()).filter(
-                      (dec) => dec === "approved",
-                    ).length;
-                    const minNeeded = Math.max(1, stage.min_approvals ?? 1);
-                    const satisfied = approvedCount >= minNeeded;
-                    const stageRoleMatch = userMatchesCcbStage(activeRoles, caps, stageRoles);
-                    const canActOnStage =
-                      stageRoleMatch.allowed &&
-                      statusLower === "in_review";
-                    return (
-                      <div
-                        key={stage.stage_id}
-                        data-testid={`eco-stage-${stage.stage_id}`}
-                        style={{
-                          border: "1px solid var(--border-hairline)",
-                          borderRadius: "var(--radius-sm)",
-                          padding: 10,
-                          background: "var(--bg-panel)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                          <div>
-                            <strong style={{ fontSize: "var(--text-sm)" }}>
-                              Step {stage.order ?? 1}: {stage.name}
-                            </strong>
-                            <span className="badge badge-neutral" style={{ marginLeft: 6 }}>
-                              {(stage.mode || "parallel") === "parallel" ? "Parallel" : "Sequential"}
+                evaluatedStages.map((entry) => {
+                  const {
+                    stage,
+                    stageRoles,
+                    stageSignoffs,
+                    approvedCount,
+                    minNeeded,
+                    satisfied,
+                    stageRoleMatch,
+                    blockingStages,
+                    isBlockedByPriorStage,
+                    waitingLabel,
+                    canActOnStage,
+                  } = entry;
+                  const showWaitingState =
+                    !satisfied && statusLower === "in_review" && isBlockedByPriorStage && waitingLabel;
+                  return (
+                    <div
+                      key={stage.stage_id}
+                      data-testid={`eco-stage-${stage.stage_id}`}
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-sm)",
+                        padding: 10,
+                        background: "var(--bg-panel)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                        <div>
+                          <strong style={{ fontSize: "var(--text-sm)" }}>
+                            Step {stage.order ?? 1}: {stage.name}
+                          </strong>
+                          <span className="badge badge-neutral" style={{ marginLeft: 6 }}>
+                            {(stage.mode || "parallel") === "parallel" ? "Parallel" : "Sequential"}
+                          </span>
+                          {stage.sla_hours && stage.sla_hours > 0 && (
+                            <span className="badge badge-neutral mono" style={{ marginLeft: 4 }}>
+                              {stage.sla_hours}h
                             </span>
-                            {stage.sla_hours && stage.sla_hours > 0 && (
-                              <span className="badge badge-neutral mono" style={{ marginLeft: 4 }}>
-                                {stage.sla_hours}h
-                              </span>
-                            )}
-                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginLeft: 8 }}>
-                              Roles: {stageRoles.map(formatEnumLabel).join(", ")} · Need {minNeeded}
-                            </span>
-                          </div>
+                          )}
+                          <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginLeft: 8 }}>
+                            Roles: {stageRoles.map(formatEnumLabel).join(", ")} · Need {minNeeded}
+                          </span>
+                        </div>
+                        {showWaitingState ? (
+                          <span
+                            className="badge badge-neutral"
+                            data-testid={`eco-stage-waiting-${stage.stage_id}`}
+                            title={`Requires prior approval: ${blockingStages.map((b) => b.stage.name).join(", ")}`}
+                          >
+                            {waitingLabel}
+                          </span>
+                        ) : (
                           <span className={`badge ${satisfied ? "badge-green" : "badge-amber"}`}>
                             {satisfied ? `Approved (${approvedCount}/${minNeeded})` : `Pending (${approvedCount}/${minNeeded})`}
                           </span>
-                        </div>
-
-                        {stageSignoffs.length > 0 && (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                            {stageSignoffs.map((s) => {
-                              const decLower = String(s.decision ?? "").trim().toLowerCase();
-                              const isSuperseded = decLower === "superseded";
-                              return (
-                                <div
-                                  key={s.id}
-                                  style={{
-                                    display: "flex",
-                                    justifyContent: "space-between",
-                                    alignItems: "center",
-                                    fontSize: "var(--text-xs)",
-                                    padding: "4px 8px",
-                                    borderRadius: "var(--radius-sm)",
-                                    background: "var(--bg-card)",
-                                    opacity: isSuperseded ? 0.65 : 1,
-                                  }}
-                                >
-                                  <span style={{ textDecoration: isSuperseded ? "line-through" : undefined }}>
-                                    <strong>{s.actor_name}</strong> ({s.role})
-                                    {s.comment ? ` — ${s.comment}` : ""}
-                                  </span>
-                                  <span
-                                    className={`badge ${
-                                      decLower === "approved"
-                                        ? "badge-green"
-                                        : decLower === "rejected"
-                                          ? "badge-red"
-                                          : isSuperseded
-                                            ? "badge-neutral"
-                                            : "badge-orange"
-                                    }`}
-                                  >
-                                    {s.decision.replace(/_/g, " ")}
-                                  </span>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {canActOnStage && (
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                            <input
-                              className="input"
-                              style={{ flex: 1, minWidth: 160, fontSize: "var(--text-xs)" }}
-                              placeholder="Optional sign-off comment…"
-                              value={stageComments[stage.stage_id] ?? ""}
-                              onChange={(e) =>
-                                setStageComments((prev) => ({ ...prev, [stage.stage_id]: e.target.value }))
-                              }
-                            />
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                              disabled={busyAction !== null}
-                              data-testid={`eco-signoff-approve-${stage.stage_id}`}
-                              onClick={() =>
-                                void handleStageSignoff(
-                                  stage.stage_id,
-                                  stage.name,
-                                  "approved",
-                                  stageRoleMatch.matchedRole ?? stageRoles[0],
-                                )
-                              }
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                              disabled={busyAction !== null}
-                              data-testid={`eco-signoff-changes-${stage.stage_id}`}
-                              onClick={() =>
-                                void handleStageSignoff(
-                                  stage.stage_id,
-                                  stage.name,
-                                  "changes_requested",
-                                  stageRoleMatch.matchedRole ?? stageRoles[0],
-                                )
-                              }
-                            >
-                              Request Changes
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-danger"
-                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                              disabled={busyAction !== null}
-                              data-testid={`eco-signoff-reject-${stage.stage_id}`}
-                              onClick={() =>
-                                void handleStageSignoff(
-                                  stage.stage_id,
-                                  stage.name,
-                                  "rejected",
-                                  stageRoleMatch.matchedRole ?? stageRoles[0],
-                                )
-                              }
-                            >
-                              Reject
-                            </button>
-                          </div>
                         )}
                       </div>
-                    );
-                  })
+
+                      {stageSignoffs.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          {stageSignoffs.map((s) => {
+                            const decLower = String(s.decision ?? "").trim().toLowerCase();
+                            const isSuperseded = decLower === "superseded";
+                            const signoffActor =
+                              formatEcoActor(s.actor_name, s.actor_id, memberDisplayById) ||
+                              "Team member";
+                            return (
+                              <div
+                                key={s.id}
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  fontSize: "var(--text-xs)",
+                                  padding: "4px 8px",
+                                  borderRadius: "var(--radius-sm)",
+                                  background: "var(--bg-card)",
+                                  opacity: isSuperseded ? 0.65 : 1,
+                                }}
+                              >
+                                <span style={{ textDecoration: isSuperseded ? "line-through" : undefined }}>
+                                  <strong>{signoffActor}</strong> ({s.role})
+                                  {s.comment ? ` — ${s.comment}` : ""}
+                                </span>
+                                <span
+                                  className={`badge ${
+                                    decLower === "approved"
+                                      ? "badge-green"
+                                      : decLower === "rejected"
+                                        ? "badge-red"
+                                        : isSuperseded
+                                          ? "badge-neutral"
+                                          : "badge-orange"
+                                  }`}
+                                >
+                                  {s.decision.replace(/_/g, " ")}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {canActOnStage ? (
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <input
+                            className="input"
+                            style={{ flex: 1, minWidth: 160, fontSize: "var(--text-xs)" }}
+                            placeholder="Optional sign-off comment…"
+                            value={stageComments[stage.stage_id] ?? ""}
+                            onChange={(e) =>
+                              setStageComments((prev) => ({ ...prev, [stage.stage_id]: e.target.value }))
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                            disabled={busyAction !== null}
+                            data-testid={`eco-signoff-approve-${stage.stage_id}`}
+                            onClick={() =>
+                              void handleStageSignoff(
+                                stage.stage_id,
+                                stage.name,
+                                "approved",
+                                stageRoleMatch.matchedRole ?? stageRoles[0],
+                              )
+                            }
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                            disabled={busyAction !== null}
+                            data-testid={`eco-signoff-changes-${stage.stage_id}`}
+                            onClick={() =>
+                              void handleStageSignoff(
+                                stage.stage_id,
+                                stage.name,
+                                "changes_requested",
+                                stageRoleMatch.matchedRole ?? stageRoles[0],
+                              )
+                            }
+                          >
+                            Request Changes
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                            disabled={busyAction !== null}
+                            data-testid={`eco-signoff-reject-${stage.stage_id}`}
+                            onClick={() =>
+                              void handleStageSignoff(
+                                stage.stage_id,
+                                stage.name,
+                                "rejected",
+                                stageRoleMatch.matchedRole ?? stageRoles[0],
+                              )
+                            }
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      ) : showWaitingState && stageRoleMatch.allowed ? (
+                        <div
+                          data-testid={`eco-stage-blocked-note-${stage.stage_id}`}
+                          style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                        >
+                          {waitingLabel} — sign-off unlocks once{" "}
+                          {blockingStages.map((b) => b.stage.name).join(" and ")}{" "}
+                          {blockingStages.length === 1 ? "is" : "are"} approved.
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
@@ -2623,7 +2796,7 @@ export function EcoDetailDrawer({
             <div className="card-header">
               <h3 className="card-title">
                 <CheckSquare size={14} />
-                <span>Release Checklist ({checklist.filter((c) => c.completed).length}/{checklist.length})</span>
+                <span>Release Checklist ({checklistCompletedCount}/{checklistTotalCount})</span>
               </h3>
               {approvalProgress.incomplete_required_checklist_count > 0 && (
                 <span className="badge badge-amber">
@@ -2633,45 +2806,79 @@ export function EcoDetailDrawer({
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {checklist.length === 0 ? (
-                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  Checklist items are seeded automatically when an ECO is submitted for review.
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                    Checklist items are seeded automatically when an ECO is submitted for review.
+                  </div>
+                  {workflowChecklistTemplates.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      {workflowChecklistTemplates.map((tmpl, idx) => (
+                        <div
+                          key={`${tmpl.label}-${idx}`}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "5px 8px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px dashed var(--border-hairline)",
+                            fontSize: "var(--text-xs)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <span>{tmpl.label}</span>
+                          {tmpl.required !== false && (
+                            <span className="badge badge-neutral">Required on submit</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : (
-                checklist.map((item) => (
-                  <label
-                    key={item.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "6px 8px",
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px solid var(--border-hairline)",
-                      cursor: statusLower === "implemented" ? "default" : "pointer",
-                      background: item.completed ? "var(--bg-panel)" : undefined,
-                    }}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)" }}>
-                      <input
-                        type="checkbox"
-                        checked={item.completed}
-                        disabled={!canToggleChecklist || busyAction === `chk-${item.id}`}
-                        data-testid={`eco-checklist-item-${item.id}`}
-                        onChange={(e) => void handleToggleChecklist(item.id, e.target.checked)}
-                      />
-                      <span style={{ textDecoration: item.completed ? "line-through" : undefined }}>
-                        {item.label}
+                checklist.map((item) => {
+                  const completedByLabel = formatEcoActor(
+                    item.completed_by_name,
+                    item.completed_by,
+                    memberDisplayById,
+                  );
+                  return (
+                    <label
+                      key={item.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        cursor: statusLower === "implemented" ? "default" : "pointer",
+                        background: item.completed ? "var(--bg-panel)" : undefined,
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)" }}>
+                        <input
+                          type="checkbox"
+                          checked={item.completed}
+                          disabled={!canToggleChecklist || busyAction === `chk-${item.id}`}
+                          data-testid={`eco-checklist-item-${item.id}`}
+                          onChange={(e) => void handleToggleChecklist(item.id, e.target.checked)}
+                        />
+                        <span style={{ textDecoration: item.completed ? "line-through" : undefined }}>
+                          {item.label}
+                        </span>
+                        {item.required && <span className="badge badge-amber">Required</span>}
                       </span>
-                      {item.required && <span className="badge badge-amber">Required</span>}
-                    </span>
-                    {item.completed && item.completed_by && (
-                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                        {item.completed_by}
-                      </span>
-                    )}
-                  </label>
-                ))
+                      {item.completed && completedByLabel && (
+                        <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          {completedByLabel}
+                        </span>
+                      )}
+                    </label>
+                  );
+                })
               )}
             </div>
           </div>
@@ -3871,7 +4078,9 @@ export function EcoDetailDrawer({
                   {timelineItems.map((item) => {
                     if (item.kind === "audit") {
                       const ev = item.event;
-                      const actor = ev.actor ?? ev.actor_id ?? "System";
+                      const actor =
+                        formatEcoActor(ev.actor_name, ev.actor ?? ev.actor_id, memberDisplayById) ||
+                        "System";
                       const summary = summarizeAuditEvent(ev);
                       const ts = (ev.occurred_at || ev.recorded_at || "").slice(0, 16).replace("T", " ");
                       return (
@@ -3902,6 +4111,8 @@ export function EcoDetailDrawer({
                       );
                     }
                     const c = item.comment;
+                    const commentAuthor =
+                      formatEcoActor(c.author_name, c.author_id, memberDisplayById) || "Team member";
                     return (
                       <div
                         key={item.id}
@@ -3914,7 +4125,7 @@ export function EcoDetailDrawer({
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--text-xs)", marginBottom: 4 }}>
-                          <strong>{c.author_name}</strong>
+                          <strong>{commentAuthor}</strong>
                           <span className="mono" style={{ color: "var(--text-muted)" }}>
                             {c.created_at.slice(0, 16).replace("T", " ")}
                           </span>

@@ -2394,9 +2394,33 @@ export function ReportsCpaView() {
         .map((l) => {
           const dr = parseDecimal(l.debit);
           const cr = parseDecimal(l.credit);
-          const customDims: Record<string, string> = {};
-          if (l.dimKey.trim() && l.dimVal.trim()) {
-            customDims[l.dimKey.trim()] = l.dimVal.trim();
+          const rawDim = l.dimVal.trim();
+          let dimensions: Record<string, unknown> | undefined;
+          if (rawDim) {
+            const eqIdx = rawDim.indexOf("=");
+            if (eqIdx > 0 && rawDim.slice(eqIdx + 1).trim()) {
+              const k = rawDim.slice(0, eqIdx).trim();
+              const kLower = k.toLowerCase();
+              const v = rawDim.slice(eqIdx + 1).trim();
+              if (kLower === "enterprise") {
+                dimensions = { enterprise: v };
+              } else if (kLower === "field" || kLower === "field_tract") {
+                dimensions = { field_tract: v };
+              } else if (kLower === "class") {
+                dimensions = { class: v };
+              } else if (kLower === "job" || kLower === "job_id") {
+                dimensions = { job_id: v };
+              } else {
+                dimensions = { custom: { [k]: v } };
+              }
+            } else {
+              const fallbackKey = l.dimKey.trim().toLowerCase();
+              if (!fallbackKey || fallbackKey === "enterprise") {
+                dimensions = { enterprise: rawDim };
+              } else {
+                dimensions = { custom: { [l.dimKey.trim()]: rawDim } };
+              }
+            }
           }
           return {
             account: l.account.trim(),
@@ -2404,7 +2428,7 @@ export function ReportsCpaView() {
             ...(cr > 0 ? { credit: cr.toFixed(2) } : {}),
             memo: l.memo.trim() || jeMemo.trim(),
             ...(l.costCenter.trim() ? { cost_center: l.costCenter.trim() } : {}),
-            ...(Object.keys(customDims).length > 0 ? { dimensions: { custom: customDims } } : {}),
+            ...(dimensions ? { dimensions } : {}),
           };
         });
 
@@ -2414,6 +2438,7 @@ export function ReportsCpaView() {
         reference: jeReference.trim(),
         memo: jeMemo.trim(),
         period_13_adjustment: jePeriod13,
+        ...(jePeriod13 ? { is_adjusting_entry: true } : {}),
         lines,
       };
 
@@ -3065,7 +3090,7 @@ export function ReportsCpaView() {
                   {caps.can_download_backup && (
                     <button
                       type="button"
-                      className="btn btn-primary"
+                      className="btn"
                       onClick={() => void handleDownloadBackup()}
                       disabled={downloadingBackup}
                       data-testid="cpa-download-backup-btn"
@@ -5962,7 +5987,7 @@ export function ReportsCpaView() {
                   <th style={{ width: 105 }}>Credit</th>
                   <th>Line Memo</th>
                   <th style={{ width: 105 }}>Cost Center</th>
-                  <th style={{ width: 135 }}>Dimension (Key=Val)</th>
+                  <th style={{ width: 135 }}>Enterprise / Field</th>
                   <th style={{ width: 34 }} />
                 </tr>
               </thead>
@@ -6053,7 +6078,8 @@ export function ReportsCpaView() {
                       <input
                         type="text"
                         className="input mono"
-                        placeholder="enterprise value"
+                        aria-label={`Line ${idx + 1} Enterprise / Field`}
+                        placeholder="e.g. corn-2026"
                         value={line.dimVal}
                         onChange={(e) =>
                           setJeLines((prev) =>

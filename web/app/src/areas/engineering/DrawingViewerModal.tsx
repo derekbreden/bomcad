@@ -762,7 +762,7 @@ export function DrawingViewerModal({
                 data-testid="drawing-compare-layout-overlay"
               >
                 <Layers size={12} />
-                <span>Overlay / Diff</span>
+                <span>Sheet + Diff</span>
               </button>
               <button
                 type="button"
@@ -1737,7 +1737,7 @@ export function DrawingViewerModal({
                         data-testid="drawing-compare-toggle-side-by-side"
                       >
                         <Columns2 size={11} />
-                        <span>{compareLayout === "side_by_side" ? "Overlay" : "Side-by-side"}</span>
+                        <span>{compareLayout === "side_by_side" ? "Sheet + Diff" : "Side-by-side"}</span>
                       </button>
                       <button
                         type="button"

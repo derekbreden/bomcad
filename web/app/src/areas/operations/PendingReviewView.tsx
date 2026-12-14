@@ -736,6 +736,21 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     !caps.is_admin &&
     ((normalizedUserRoles.length > 0 && normalizedUserRoles.every((r) => r === "auditor")) ||
       (!caps.is_agent && !caps.can_write_draft));
+  const explicitSimulationCap = (caps as { can_run_simulation?: boolean }).can_run_simulation;
+  const hasSimulationCapability =
+    typeof explicitSimulationCap === "boolean"
+      ? explicitSimulationCap
+      : caps.is_admin ||
+        caps.can_edit_planning_params ||
+        caps.can_manage_procurement ||
+        caps.can_edit_engineering_master ||
+        caps.can_create_requisition ||
+        normalizedUserRoles.some(
+          (r) => r === "admin" || r === "planner" || r === "buyer" || r === "engineer",
+        );
+  const canRunSimulationAnalyzers =
+    hasSimulationCapability && caps.can_write_draft && !isAuditor;
+  const canRunInvoiceMatchStaging = caps.can_write_draft && !isAuditor;
 
   const proposalDecisionAccess = useCallback(
     (p: NormalizedProposal): { allowed: boolean; reason?: string } => {
@@ -1217,6 +1232,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
 
   // Deterministic Rust Analyzers (strictly zero chatbot!)
   const handleRunShortageAnalyzer = async () => {
+    if (!canRunSimulationAnalyzers) return;
     setRunningAnalyzer("shortage");
     try {
       if (!isLiveServerConnected) {
@@ -1293,7 +1309,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         company: activeCompany,
         format: invFormat,
         payload: invPayloadText,
-        stage_proposals: invStageProposals,
+        stage_proposals: canRunInvoiceMatchStaging && invStageProposals,
         ...(invPoHint.trim() ? { po_id_hint: invPoHint.trim(), po_id: invPoHint.trim() } : {}),
         ...(invFileMeta
           ? {
@@ -1327,6 +1343,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   };
 
   const handleRunSapAuditAnalyzer = async () => {
+    if (!canRunSimulationAnalyzers) return;
     setRunningAnalyzer("sap-audit");
     try {
       if (!isLiveServerConnected) {
@@ -1439,36 +1456,42 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className="btn"
-            data-testid="run-shortage-analyzer-btn"
-            disabled={runningAnalyzer !== null}
-            onClick={() => void handleRunShortageAnalyzer()}
-          >
-            {runningAnalyzer === "shortage" ? <RefreshCw size={13} /> : <Zap size={13} />}
-            <span>Shortage Check</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            data-testid="run-invoice-match-btn"
-            disabled={runningAnalyzer !== null}
-            onClick={() => setInvoiceMatchOpen(true)}
-          >
-            <FileSearch size={13} />
-            <span>3-Way Invoice Match</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            data-testid="run-sap-audit-btn"
-            disabled={runningAnalyzer !== null}
-            onClick={() => void handleRunSapAuditAnalyzer()}
-          >
-            {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
-            <span>SAP Audit</span>
-          </button>
+          {canRunSimulationAnalyzers && (
+            <button
+              type="button"
+              className="btn"
+              data-testid="run-shortage-analyzer-btn"
+              disabled={runningAnalyzer !== null}
+              onClick={() => void handleRunShortageAnalyzer()}
+            >
+              {runningAnalyzer === "shortage" ? <RefreshCw size={13} /> : <Zap size={13} />}
+              <span>Shortage Check</span>
+            </button>
+          )}
+          {canRunInvoiceMatchStaging && (
+            <button
+              type="button"
+              className="btn"
+              data-testid="run-invoice-match-btn"
+              disabled={runningAnalyzer !== null}
+              onClick={() => setInvoiceMatchOpen(true)}
+            >
+              <FileSearch size={13} />
+              <span>3-Way Invoice Match</span>
+            </button>
+          )}
+          {canRunSimulationAnalyzers && (
+            <button
+              type="button"
+              className="btn"
+              data-testid="run-sap-audit-btn"
+              disabled={runningAnalyzer !== null}
+              onClick={() => void handleRunSapAuditAnalyzer()}
+            >
+              {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
+              <span>SAP Audit</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1830,14 +1853,16 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
             />
           </div>
 
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
-            <input
-              type="checkbox"
-              checked={invStageProposals}
-              onChange={(e) => setInvStageProposals(e.target.checked)}
-            />
-            <span>Stage verified AP bill / block drafts directly into Approvals</span>
-          </label>
+          {canRunInvoiceMatchStaging && (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
+              <input
+                type="checkbox"
+                checked={invStageProposals}
+                onChange={(e) => setInvStageProposals(e.target.checked)}
+              />
+              <span>Stage verified AP bill / block drafts directly into Approvals</span>
+            </label>
+          )}
         </div>
       </DrawerModal>
     </>

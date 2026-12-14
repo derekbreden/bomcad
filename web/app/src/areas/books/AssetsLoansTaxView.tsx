@@ -69,14 +69,25 @@ export function formatAssetMacrsLabel(
   if (!rawClass) return "—";
   const key = rawClass.trim().toLowerCase();
   if (key === "straight_line" || key === "straightline") return "Straight-line";
-  if (key === "macrs27_5midmonth" || key === "macrs_27_5_mid_month") {
+  if (
+    key === "macrs27_5midmonth" ||
+    key === "macrs27_5_mid_month" ||
+    key === "macrs_27_5_mid_month"
+  ) {
     return "27.5-yr Residential (Mid-Month)";
   }
-  if (key === "macrs39midmonth" || key === "macrs_39_mid_month") {
+  if (
+    key === "macrs39midmonth" ||
+    key === "macrs39_mid_month" ||
+    key === "macrs_39_mid_month"
+  ) {
     return "39-yr Nonresidential (Mid-Month)";
   }
 
-  const dbMatch = /^macrs_?(\d+(?:[._]\d+)?)(?:yr)?_?(150|200)(?:db)?$/i.exec(key);
+  const dbMatch =
+    /^macrs[\s_-]*(\d+(?:[._]\d+)?)(?:[\s_-]*yr)?[\s_-]*(150|200)[\s_-]*(?:%[\s_-]*)?(?:db)?$/i.exec(
+      key,
+    );
   if (dbMatch) {
     const yrs = dbMatch[1].replace("_", ".");
     return `MACRS ${yrs}-Yr (${dbMatch[2]}% DB)`;
@@ -999,7 +1010,7 @@ export function AssetsLoansTaxView() {
           >
             <thead>
               <tr>
-                <th style={{ width: 94, padding: "5px 5px", fontSize: "11px" }}>Loan ID</th>
+                <th style={{ width: 152, padding: "5px 5px", fontSize: "11px" }}>Loan ID</th>
                 <th style={{ padding: "5px 5px", fontSize: "11px" }}>Lender</th>
                 <th style={{ width: 46, padding: "5px 5px", fontSize: "11px" }}>GL</th>
                 <th style={{ width: 82, padding: "5px 5px", fontSize: "11px" }}>Type</th>

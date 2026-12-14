@@ -430,6 +430,17 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+  const receiptsQuery = useQuery({
+    queryKey: ["books-receipts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts.list", {}),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+  const receiptCount = useMemo(() => {
+    if (!isLiveServerConnected) return stagedReceipts.length;
+    const raw = receiptsQuery.data as { receipts?: unknown[] } | unknown[] | undefined;
+    return Array.isArray(raw) ? raw.length : Array.isArray(raw?.receipts) ? raw.receipts.length : 0;
+  }, [isLiveServerConnected, receiptsQuery.data, stagedReceipts.length]);
 
   useEffect(() => {
     if (!isLiveServerConnected) return;
@@ -1155,9 +1166,10 @@ export function MoneyOutView() {
           type="button"
           className={`subtab${subtab === "bills" ? " active" : ""}`}
           onClick={() => setSubtab("bills")}
+          title={`${bills.length} bill${bills.length === 1 ? "" : "s"} · ${receiptCount} receipt${receiptCount === 1 ? "" : "s"}`}
         >
           <Receipt size={13} />
-          <span>Bills & Receipts ({bills.length})</span>
+          <span>Bills & Receipts ({bills.length + receiptCount})</span>
         </button>
         <button
           type="button"

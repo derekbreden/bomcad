@@ -53,6 +53,68 @@ import {
 import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
 
+type RegisterEntryWithPayee = JournalEntryWithHumanDesc & {
+  payee_name?: string | null;
+};
+
+function stripRedundantPayeePrefix(text: string, payee: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase() === payee.toLowerCase()) return "";
+  const escaped = payee.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const prefixRe = new RegExp(
+    `^(?:Check\\s*#?\\S+\\s+to\\s+)?${escaped}\\s*[—–:-]\\s*(.*)$`,
+    "i",
+  );
+  const match = prefixRe.exec(trimmed);
+  if (match) {
+    const rest = match[1].trim();
+    return rest.toLowerCase() === payee.toLowerCase() ? "" : rest;
+  }
+  return trimmed;
+}
+
+function resolveRegisterPayeeAndMemo(
+  entry: RegisterEntryWithPayee,
+  offsetLines: JournalEntryView["lines"],
+  liveCheckPayee?: string,
+): { payee: string; memo?: string; humanDesc: string } {
+  const humanDesc = getHumanEntryDescription(entry);
+  const displayDesc = cleanCheckbookText(humanDesc);
+  const distinctMemoRaw = offsetLines
+    .map((l) => l.memo?.trim() ?? "")
+    .find((m) => m && m.toLowerCase() !== humanDesc.toLowerCase());
+  const baseMemo = cleanCheckbookMemo(distinctMemoRaw, displayDesc);
+  const explicitPayee =
+    (typeof entry.payee_name === "string" ? entry.payee_name.trim() : "") ||
+    (liveCheckPayee?.trim() ?? "");
+
+  if (explicitPayee) {
+    const cleanedDescMemo = stripRedundantPayeePrefix(displayDesc, explicitPayee);
+    const cleanedLineMemo = baseMemo ? stripRedundantPayeePrefix(baseMemo, explicitPayee) : "";
+    let combinedMemo: string | undefined;
+    if (cleanedDescMemo && cleanedLineMemo) {
+      if (cleanedLineMemo.toLowerCase().includes(cleanedDescMemo.toLowerCase())) {
+        combinedMemo = cleanedLineMemo;
+      } else if (cleanedDescMemo.toLowerCase().includes(cleanedLineMemo.toLowerCase())) {
+        combinedMemo = cleanedDescMemo;
+      } else {
+        combinedMemo = `${cleanedDescMemo} · ${cleanedLineMemo}`;
+      }
+    } else {
+      combinedMemo = cleanedDescMemo || cleanedLineMemo || undefined;
+    }
+    return { payee: explicitPayee, memo: combinedMemo, humanDesc };
+  }
+
+  const split = splitCheckbookPayeeAndMemo(
+    displayDesc,
+    baseMemo,
+    offsetLines.map((l) => l.account_name || ""),
+  );
+  return { payee: split.payee, memo: split.memo, humanDesc };
+}
+
 interface MatchCandidateView {
   journal_entry_id: string;
   posting_date: string;
@@ -611,6 +673,18 @@ export function BankingReconView() {
     return map;
   }, [allChecks]);
 
+  const liveCheckPayeeByJournalId = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!liveAuthenticated) return map;
+    for (const item of allChecks) {
+      const payee = item.payee_name?.trim();
+      if (item.journal_entry_id && payee) {
+        map.set(item.journal_entry_id, payee);
+      }
+    }
+    return map;
+  }, [allChecks, liveAuthenticated]);
+
   useQueryErrorToast(
     "Checkbook register query",
     registerQuery.error,
@@ -849,7 +923,7 @@ export function BankingReconView() {
     });
   };
 
-  const inspectRegisterEntry = (entry: JournalEntryWithHumanDesc) => {
+  const inspectRegisterEntry = (entry: RegisterEntryWithPayee) => {
     setSelectedRegisterId(entry.id);
     const delta = parseDecimal(entry.account_delta ?? "0");
     const status = entry.is_reversed
@@ -857,12 +931,20 @@ export function BankingReconView() {
       : entry.reverses_entry_id
         ? { label: "Reversal Entry", tone: "amber" as const }
         : { label: "Posted", tone: "green" as const };
+    const offsetLines = entry.lines.filter(
+      (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
+    );
+    const { payee: rowPayee, memo: rowMemo } = resolveRegisterPayeeAndMemo(
+      entry,
+      offsetLines,
+      liveCheckPayeeByJournalId.get(entry.id),
+    );
     inspect({
       id: entry.id,
       kind: "Checkbook Register Entry",
       area: "books",
-      title: getHumanEntryDescription(entry) || entry.reference || entry.id,
-      subtitle: entry.reference || undefined,
+      title: rowPayee || entry.reference || entry.id,
+      subtitle: rowMemo || entry.reference || undefined,
       status,
       deepLink: `bomcad://${activeTenant}/books/banking/register/${entry.id}`,
       sections: [
@@ -1193,10 +1275,15 @@ export function BankingReconView() {
         : delta > 0
           ? delta.toFixed(2)
           : "";
+      const { payee: rowPayee, memo: rowMemo } = resolveRegisterPayeeAndMemo(
+        entry as RegisterEntryWithPayee,
+        offsetLines,
+        liveCheckPayeeByJournalId.get(entry.id),
+      );
       return [
         entry.date,
         entry.reference || entry.id,
-        getHumanEntryDescription(entry),
+        rowMemo ? `${rowPayee} — ${rowMemo}` : rowPayee,
         offsetLabel,
         col5Val,
         col6Val,
@@ -1249,10 +1336,15 @@ export function BankingReconView() {
         : delta > 0
           ? formatMoney(delta)
           : "—";
+      const { payee: rowPayee, memo: rowMemo } = resolveRegisterPayeeAndMemo(
+        entry as RegisterEntryWithPayee,
+        offsetLines,
+        liveCheckPayeeByJournalId.get(entry.id),
+      );
       return [
         entry.date,
         entry.reference || entry.id,
-        getHumanEntryDescription(entry),
+        rowMemo ? `${rowPayee} — ${rowMemo}` : rowPayee,
         offsetLabel,
         col5Str,
         col6Str,
@@ -1307,15 +1399,7 @@ export function BankingReconView() {
       return;
     }
     const cat = qeCategory.trim() || (isDeposit ? defaultRevenueCode : defaultExpenseCode);
-    if (!isLiabilityRegister && isDeposit && isExpenseAccountCode(cat)) {
-      setQeCategory("");
-      pushToast({
-        tone: "warn",
-        title: "Choose a revenue or deposit account",
-        detail: "Bank deposits cannot be coded directly to an expense account.",
-      });
-      return;
-    }
+    const isExpenseRefundDeposit = !isLiabilityRegister && isDeposit && isExpenseAccountCode(cat);
     const amt = isDeposit ? depAmt : payAmt;
     const trimmedRef = qeRef.trim();
     const isElectronicPaymentRef = /^(ACH|WIRE|EFT|CARD|DEBIT)\b/i.test(trimmedRef);
@@ -1441,7 +1525,9 @@ export function BankingReconView() {
               ? "Payment"
               : "Charge"
             : isDeposit
-              ? "Deposit"
+              ? isExpenseRefundDeposit
+                ? "Expense refund"
+                : "Deposit"
               : isNumberedCheckPayment
                 ? "Check"
                 : "Payment"
@@ -2026,6 +2112,8 @@ export function BankingReconView() {
   }, [registerModel.entries, regFilterChip, registerAccountCode, isLiabilityRegister, matchedJournalIds, liveAuthenticated]);
 
   const qeDepositEntered = !isLiabilityRegister && parseDecimal(qeDeposit) > 0;
+  const qeDepositToExpense =
+    qeDepositEntered && Boolean(qeCategory.trim()) && isExpenseAccountCode(qeCategory);
 
   const quickEntryCategoryOptions = useMemo(() => {
     const base =
@@ -2040,10 +2128,12 @@ export function BankingReconView() {
             { code: "4120", name: "Grain & Crop Sales" },
             { code: "4000", name: "Sales Revenue" },
           ];
-    const filtered = qeDepositEntered
-      ? base.filter((o) => !isExpenseAccountCode(o.code))
+    const list = qeDepositEntered
+      ? [
+          ...base.filter((o) => !isExpenseAccountCode(o.code)),
+          ...base.filter((o) => isExpenseAccountCode(o.code)),
+        ]
       : base;
-    const list = filtered.length > 0 ? filtered : base;
     if (qeCategory && !list.some((o) => o.code === qeCategory)) {
       return [{ code: qeCategory, name: `Account ${qeCategory}` }, ...list];
     }
@@ -2656,6 +2746,19 @@ export function BankingReconView() {
                             </option>
                           ))}
                         </select>
+                        {qeDepositToExpense && (
+                          <span
+                            data-testid="quick-entry-expense-refund-hint"
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--ink-muted)",
+                              lineHeight: 1.25,
+                              paddingLeft: 2,
+                            }}
+                          >
+                            Expense refund · credits expense account
+                          </span>
+                        )}
                         <input
                           className="input"
                           style={{ width: "100%", height: 24, padding: "1px 7px", fontSize: 11.5 }}
@@ -2701,10 +2804,16 @@ export function BankingReconView() {
                           value={qeDeposit}
                           onChange={(e) => {
                             const nextVal = e.target.value;
+                            const wasDeposit = parseDecimal(qeDeposit) > 0;
                             setQeDeposit(nextVal);
                             if (nextVal) {
                               setQePayment("");
-                              if (!isLiabilityRegister && parseDecimal(nextVal) > 0 && isExpenseAccountCode(qeCategory)) {
+                              if (
+                                !isLiabilityRegister &&
+                                !wasDeposit &&
+                                parseDecimal(nextVal) > 0 &&
+                                isExpenseAccountCode(qeCategory)
+                              ) {
                                 setQeCategory("");
                               }
                             }
@@ -2796,16 +2905,13 @@ export function BankingReconView() {
                     const isSelected = selectedRegisterId === entry.id;
                     const matchedCheckId = checkIdByJournalId.get(entry.id);
                     const isCheckEntry = Boolean(matchedCheckId);
-                    const humanDesc = getHumanEntryDescription(entry);
-                    const displayDesc = cleanCheckbookText(humanDesc);
-                    const distinctMemoRaw = offsetLines
-                      .map((l) => l.memo?.trim() ?? "")
-                      .find((m) => m && m.toLowerCase() !== humanDesc.toLowerCase());
-                    const baseMemo = cleanCheckbookMemo(distinctMemoRaw, displayDesc);
-                    const { payee: rowPayee, memo: displayMemo } = splitCheckbookPayeeAndMemo(
-                      displayDesc,
-                      baseMemo,
-                      offsetLines.map((l) => l.account_name || ""),
+                    const {
+                      payee: rowPayee,
+                      memo: displayMemo,
+                    } = resolveRegisterPayeeAndMemo(
+                      entry as RegisterEntryWithPayee,
+                      offsetLines,
+                      liveCheckPayeeByJournalId.get(entry.id),
                     );
                     const displayRef = formatCheckbookRef(entry.reference);
                     const cleared = isEntryCleared(entry, idx);
@@ -2858,7 +2964,7 @@ export function BankingReconView() {
                         </td>
                         <td
                           style={{ minWidth: 0 }}
-                          title={displayMemo ? `${humanDesc} — ${displayMemo}` : humanDesc}
+                          title={displayMemo ? `${rowPayee} — ${displayMemo}` : rowPayee}
                         >
                           <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
                             <span

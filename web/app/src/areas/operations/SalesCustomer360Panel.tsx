@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight, Calendar, CheckCircle2, Copy, CreditCard, Edit3, FileText, History,
   Mail, MapPin, Package, Phone, Plus, RotateCcw, Save, Search, Send, ShoppingCart,
-  Tag, Trash2, TrendingUp, UserPlus, Users,
+  Trash2, TrendingUp, UserPlus, Users,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -19,13 +19,13 @@ export interface SalesCustomer360PanelProps {
   tenant: string;
   company: string;
   isLiveServerConnected: boolean;
+  showHanaTabs?: boolean;
   customers: Array<{ id: string; version: number; data: ExtendedCustomerRecord }>;
   focusCustomerId?: string | null;
   onFocusConsumed?: () => void;
   onOpenOrder: (orderId: string) => void;
   onOpenQuote: (quoteId: string) => void;
   onCreateOrderForCustomer: (customerId: string) => void;
-  onOpenPriceLists: () => void;
   onOpenBooksReceivables: () => void;
   onRequestFinanceRelease?: (customerId: string, customerName: string) => void;
   onInspect: (rec: InspectedRecord) => void;
@@ -110,6 +110,15 @@ const formatShortDate = (iso: string) => {
 };
 const asStr = (val: unknown, fallback = "—") =>
   val === null || val === undefined ? fallback : typeof val === "string" ? val.trim() || fallback : typeof val === "number" || typeof val === "boolean" ? String(val) : fallback;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const looksLikeUuid = (s: string) => UUID_RE.test(s.trim());
+const resolveAuditActor = (ev: Record<string, unknown>) => {
+  const actorName = asStr(ev.actor_name, "");
+  if (actorName && !looksLikeUuid(actorName)) return actorName;
+  const actorId = asStr(ev.actor_id, "");
+  if (!actorId) return "—";
+  return looksLikeUuid(actorId) ? "Team member" : actorId;
+};
 const addDays = (baseIso: string, days: number) => {
   const d = new Date(`${baseIso}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
@@ -117,8 +126,8 @@ const addDays = (baseIso: string, days: number) => {
 };
 
 export function SalesCustomer360Panel({
-  tenant, company, isLiveServerConnected, customers, focusCustomerId, onFocusConsumed,
-  onOpenOrder, onOpenQuote, onCreateOrderForCustomer, onOpenPriceLists, onOpenBooksReceivables,
+  tenant, company, isLiveServerConnected, showHanaTabs = false, customers, focusCustomerId, onFocusConsumed,
+  onOpenOrder, onOpenQuote, onCreateOrderForCustomer, onOpenBooksReceivables,
   onRequestFinanceRelease, onInspect, onToast, onError,
 }: SalesCustomer360PanelProps) {
   const caps = useCapabilities();
@@ -708,7 +717,6 @@ export function SalesCustomer360Panel({
             <input className="input" style={{ paddingLeft: 28 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search customer name, code, tier, or price list…" aria-label="Search customers" />
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button type="button" className="btn" data-testid="customers-open-price-lists-btn" onClick={onOpenPriceLists}><Tag size={13} /><span>Price Lists (VK11)</span></button>
             <button type="button" className="btn btn-primary" data-testid="customers-add-btn" disabled={!isLiveServerConnected || !canEditCustomers} title={!canEditCustomers ? "Read-only role cannot add customers" : undefined} onClick={openAddCustomer}>
               <UserPlus size={13} /><span>Add Customer</span>
             </button>
@@ -759,7 +767,7 @@ export function SalesCustomer360Panel({
                           primary={canEditCustomers ? { label: "Edit", onClick: () => openEditCustomer(entry), testId: `customer-edit-btn-${entry.id}` } : { label: "View", onClick: () => setSelectedCustomerId(entry.id) }}
                           overflow={[
                             ...(caps.can_write_sales ? [{ label: "New Sales Order", onClick: () => onCreateOrderForCustomer(entry.id) }] : []),
-                            { label: "Open AR (FBL5N)", onClick: onOpenBooksReceivables },
+                            { label: showHanaTabs ? "Open AR (FBL5N)" : "Open AR", onClick: onOpenBooksReceivables },
                             ...(!caps.can_manage_credit_and_blocks && canRequestRelease && (c.credit_hold || c.delivery_block || c.billing_block)
                               ? [{ label: "Request Finance Release", dividerBefore: true, onClick: () => onRequestFinanceRelease ? onRequestFinanceRelease(entry.id, c.name) : onToast({ tone: "info", title: `Finance release requested for ${c.name}` }) }]
                               : []),
@@ -810,7 +818,7 @@ export function SalesCustomer360Panel({
                   <Send size={13} /><span>Request Finance Release</span>
                 </button>
               )}
-              <button type="button" className="btn" onClick={onOpenBooksReceivables}><CreditCard size={13} /><span>Open AR (FBL5N)</span></button>
+              <button type="button" className="btn" onClick={onOpenBooksReceivables}><CreditCard size={13} /><span>{showHanaTabs ? "Open AR (FBL5N)" : "Open AR"}</span></button>
               {caps.can_write_sales && (
                 <button type="button" className="btn btn-primary" onClick={() => onCreateOrderForCustomer(selectedCustomerId)}><ShoppingCart size={13} /><span>New Order</span></button>
               )}
@@ -932,7 +940,7 @@ export function SalesCustomer360Panel({
                                 : "Order has active blockers";
                               return (
                                 <tr key={o.id} onClick={() => onOpenOrder(o.id)}>
-                                  <td className="mono" style={{ fontWeight: 650 }}>{o.id}</td>
+                                  <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{o.id}</td>
                                   <td className="mono date-cell">{o.order_date}</td>
                                   <td className="align-right money">{formatMoney(tot, o.currency)}</td>
                                   <td>
@@ -974,7 +982,7 @@ export function SalesCustomer360Panel({
                           <tbody>
                             {c360.quotes.slice(0, 10).map((q) => (
                               <tr key={q.id} onClick={() => onOpenQuote(q.id)}>
-                                <td className="mono" style={{ fontWeight: 650 }}>{q.id}</td>
+                                <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{q.id}</td>
                                 <td>{q.title}</td>
                                 <td className="mono date-cell">{q.quote_date}</td>
                                 <td><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(q.status ?? "draft")}</span></span></td>
@@ -990,7 +998,7 @@ export function SalesCustomer360Panel({
                 <div className="grid-2">
                   <div className="card" data-testid="customer-360-open-invoices">
                     <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><CreditCard size={13} /><span>Open Invoices (FBL5N)</span></h3>
+                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><CreditCard size={13} /><span>{showHanaTabs ? "Open Invoices (FBL5N)" : "Open Invoices"}</span></h3>
                       <span className="badge badge-orange mono">{c360.open_invoices.length} open</span>
                     </div>
                     {c360.open_invoices.length === 0 ? (
@@ -1004,7 +1012,7 @@ export function SalesCustomer360Panel({
                               const pastDue = Number(inv.days_past_due ?? 0);
                               return (
                                 <tr key={asStr(inv.invoice_id, String(idx))} style={{ cursor: "default" }}>
-                                  <td className="mono" style={{ fontWeight: 650 }}>{asStr(inv.invoice_id)}</td>
+                                  <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{asStr(inv.invoice_id)}</td>
                                   <td className="mono date-cell">{asStr(inv.due_date ?? inv.date)}</td>
                                   <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(asStr(inv.open_amount, "0"), asStr(inv.currency, "USD"))}</td>
                                   <td><span className={`badge ${pastDue > 0 ? "badge-red" : "badge-green"}`}>{pastDue > 0 ? `${pastDue}d overdue` : "Current"}</span></td>
@@ -1019,7 +1027,7 @@ export function SalesCustomer360Panel({
 
                   <div className="card" data-testid="customer-360-audit-trail">
                     <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><History size={13} /><span>Credit &amp; Block Audit Trail (CDPOS)</span></h3>
+                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><History size={13} /><span>{showHanaTabs ? "Credit & Block Audit Trail (CDPOS)" : "Credit & Block Audit Trail"}</span></h3>
                       <span className="badge badge-neutral mono">{c360.credit_history.length} events</span>
                     </div>
                     {c360.credit_history.length === 0 ? (
@@ -1033,7 +1041,7 @@ export function SalesCustomer360Panel({
                               <span className="date-cell" style={{ color: "var(--text-muted)" }}>{formatShortDate(asStr(ev.occurred_at, ""))}</span>
                             </div>
                             <div style={{ marginTop: 2 }}>{asStr(ev.summary)}</div>
-                            <div style={{ color: "var(--text-muted)", marginTop: 2 }}>{asStr(ev.actor_id)} · {formatEnumLabel(asStr(ev.event_type, ""))}</div>
+                            <div style={{ color: "var(--text-muted)", marginTop: 2 }}>{resolveAuditActor(ev)} · {formatEnumLabel(asStr(ev.event_type, ""))}</div>
                           </div>
                         ))}
                       </div>

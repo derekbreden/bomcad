@@ -20,7 +20,25 @@ import { PREVIEW_CHECKBOOK_ENTRIES } from "./CheckbookActionModals";
 
 type PaperReconcileEntryWithHuman = PaperReconcileEntryDto & {
   display_description?: string | null;
+  payee_name?: string | null;
 };
+
+function stripRedundantReconcilePayee(text: string, payee: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase() === payee.toLowerCase()) return "";
+  const escaped = payee.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const prefixRe = new RegExp(
+    `^(?:Check\\s*#?\\S+\\s+to\\s+)?${escaped}\\s*[—–:-]\\s*(.*)$`,
+    "i",
+  );
+  const match = prefixRe.exec(trimmed);
+  if (match) {
+    const rest = match[1].trim();
+    return rest.toLowerCase() === payee.toLowerCase() ? "" : rest;
+  }
+  return trimmed;
+}
 
 function extractTrailingNumber(token: string): string | null {
   const m = /(\d{1,6})$/.exec(token.trim());
@@ -654,13 +672,19 @@ export function PaperReconcilePanel({
                   const busy = togglingId === entry.journal_entry_id;
                   const humanDesc =
                     entry.display_description?.trim() || entry.description || "Register Entry";
+                  const explicitPayee =
+                    typeof entry.payee_name === "string" ? entry.payee_name.trim() : "";
+                  const primaryText = explicitPayee || humanDesc;
+                  const subtitleText = explicitPayee
+                    ? stripRedundantReconcilePayee(humanDesc, explicitPayee) || undefined
+                    : undefined;
                   const rawRefText = entry.reference || entry.journal_entry_id;
                   const displayRef = formatReconcileRef(entry.reference, entry.journal_entry_id);
                   return (
                     <tr
                       key={entry.journal_entry_id}
                       style={{
-                        height: 30,
+                        minHeight: 30,
                         cursor: report?.is_completed ? "default" : "pointer",
                         background: entry.cleared ? "var(--accent-subtle)" : undefined,
                       }}
@@ -697,14 +721,38 @@ export function PaperReconcilePanel({
                       <td
                         style={{
                           padding: "4px 6px",
-                          fontWeight: entry.cleared ? 600 : 450,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
+                          minWidth: 0,
                         }}
-                        title={humanDesc}
+                        title={subtitleText ? `${primaryText} — ${subtitleText}` : primaryText}
                       >
-                        {humanDesc}
+                        <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
+                          <span
+                            style={{
+                              display: "block",
+                              fontWeight: explicitPayee || entry.cleared ? 600 : 450,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {primaryText}
+                          </span>
+                          {subtitleText && (
+                            <span
+                              style={{
+                                display: "block",
+                                fontSize: "11px",
+                                color: "var(--ink-muted)",
+                                fontWeight: 400,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {subtitleText}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="align-right money money-neg" style={{ padding: "4px 6px" }}>
                         {isLiability

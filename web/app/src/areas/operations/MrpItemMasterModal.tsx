@@ -263,8 +263,11 @@ export function MrpItemMasterModal({
   const canSaveMaterial = canEditEngineering || caps.can_edit_planning_params;
   const lockEngineeringFields = !canEditEngineering;
   const lockFinanceFields = !canEditFinance;
+  const isPlannerOnly = !canEditEngineering && caps.can_edit_planning_params;
 
-  const [activeTab, setActiveTab] = useState<Mm02Tab>("basic");
+  const [activeTab, setActiveTab] = useState<Mm02Tab>(() =>
+    mode === "edit" && isPlannerOnly ? "mrp1" : "basic",
+  );
   const [jsonMode, setJsonMode] = useState(false);
   const [jsonText, setJsonText] = useState("");
   const [saving, setSaving] = useState(false);
@@ -295,7 +298,7 @@ export function MrpItemMasterModal({
 
   useEffect(() => {
     if (!open) return;
-    setActiveTab("basic");
+    setActiveTab(mode === "edit" && isPlannerOnly ? "mrp1" : "basic");
     setJsonMode(false);
     setAddingPlantOpen(false);
     setNewPlantInput("");
@@ -374,7 +377,7 @@ export function MrpItemMasterModal({
       setActivePlantId(fallbackPlant);
       setJsonText("{}");
     }
-  }, [open, mode, existingRow, activeCompany, defaultPlant]);
+  }, [open, mode, existingRow, activeCompany, defaultPlant, isPlannerOnly]);
 
   const plantKeys = Object.keys(plantMrpById);
   const currentPlantKey = plantKeys.includes(activePlantId) ? activePlantId : (plantKeys[0] ?? defaultPlant);

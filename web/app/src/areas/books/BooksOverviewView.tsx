@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { DEMO_ACCOUNT_LINES, DEMO_BILLS, DEMO_INVOICES } from "../../data/demoWorkspace";
 import {
   formatMoney,
@@ -136,6 +137,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   const liveProposals = (liveOverview?.proposals ?? {}) as Record<string, unknown>;
   const balanceAsOfDate =
     (typeof liveOverview?.as_of === "string" && liveOverview.as_of.trim()) || todayIsoDate();
+  const statementYear =
+    /^\d{4}/.exec(balanceAsOfDate)?.[0] || String(new Date().getFullYear());
 
   const liveBs = (liveStatements?.balance_sheet ?? {}) as Record<string, unknown>;
   const liveIs = (liveStatements?.income_statement ?? {}) as Record<string, unknown>;
@@ -333,6 +336,10 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           <h1 className="page-title">Books overview</h1>
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          <OpenEscalationsChip
+            departments={["finance", "accounting", "billing", "books"]}
+            defaultFilterDepartment="finance"
+          />
           <div className="segmented" role="group" aria-label="Accounting basis">
             <button
               type="button"
@@ -809,7 +816,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               </div>
               <div className="kpi-card" onClick={() => navigate("books.reports")}>
                 <span className="kpi-label">
-                  Net income ({basis === "cash" ? "cash" : "accrual"})
+                  Net income ({basis === "cash" ? "cash" : "accrual"} · YTD {statementYear})
                 </span>
                 <span
                   className={`kpi-value money ${normalizeZero(netIncome) < 0 ? "money-neg" : "money-pos"}`}

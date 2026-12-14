@@ -153,6 +153,51 @@ function formatLaneLabel(lane?: string | null): string {
   return "Standard CCB";
 }
 
+function formatWorkflowFieldLabel(field: string): string {
+  switch (field.trim().toLowerCase()) {
+    case "name":
+      return "Name";
+    case "lane":
+      return "Lane";
+    case "stages":
+      return "Stages";
+    case "sla_hours":
+      return "SLA Hours";
+    case "required_checklist":
+      return "Checklist";
+    case "required_artifacts":
+      return "Required Artifacts";
+    case "block_self_approval":
+      return "Self-Approval Rule";
+    case "is_default":
+      return "Default Flag";
+    case "deleted":
+      return "Deleted";
+    default:
+      return formatEnumLabel(field);
+  }
+}
+
+const UUID_LIKE_PATTERN =
+  /^(?:usr[-_])?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatWorkflowActor(
+  displayName: unknown,
+  rawId: unknown,
+  memberLookup: Map<string, string>,
+): string {
+  const cleanName = typeof displayName === "string" ? displayName.trim() : "";
+  if (cleanName && !UUID_LIKE_PATTERN.test(cleanName)) {
+    return cleanName;
+  }
+  const candidate = (typeof rawId === "string" ? rawId.trim() : "") || cleanName;
+  if (!candidate) return "System";
+  const resolved = memberLookup.get(candidate.toLowerCase());
+  if (resolved) return resolved;
+  if (UUID_LIKE_PATTERN.test(candidate)) return "Team member";
+  return candidate;
+}
+
 function makeStageId(index: number): string {
   return `stage-${index + 1}-${Date.now().toString(36).slice(-4)}`;
 }
@@ -200,6 +245,17 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         : ROLE_OPTIONS;
     return normalizeRoleList(raw);
   }, [membersQuery.data?.available_roles]);
+
+  const memberDisplayById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of membersQuery.data?.members ?? []) {
+      const label = (m.display_name || m.email || "").trim();
+      if (!label) continue;
+      if (m.user_id) map.set(m.user_id.trim().toLowerCase(), label);
+      if (m.email) map.set(m.email.trim().toLowerCase(), label);
+    }
+    return map;
+  }, [membersQuery.data?.members]);
 
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(null);
   const [isCreatingNew, setIsCreatingNew] = useState(false);
@@ -530,10 +586,12 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
       const targetIdx = stageIdx + dir;
       if (targetIdx < 0 || targetIdx >= prev.length) return prev;
       const copy = prev.map((s) => ({ ...s }));
+      const sourceOrder = copy[stageIdx].order ?? stageIdx + 1;
+      const targetOrder = copy[targetIdx].order ?? targetIdx + 1;
       const tmp = copy[stageIdx];
-      copy[stageIdx] = copy[targetIdx];
-      copy[targetIdx] = tmp;
-      return copy.map((s, i) => ({ ...s, order: i + 1 }));
+      copy[stageIdx] = { ...copy[targetIdx], order: sourceOrder };
+      copy[targetIdx] = { ...tmp, order: targetOrder };
+      return copy;
     });
   };
 
@@ -687,10 +745,38 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     const actionRaw = String(ev.event_type ?? ev.action ?? "updated");
                     const wfName = String(ev.workflow_name ?? payload.name ?? ev.workflow_id ?? payload.workflow_id ?? ev.aggregate_id ?? "—");
                     const ver = ev.version ?? payload.version;
-                    const actor = String(ev.actor_name ?? ev.actor ?? ev.actor_id ?? "System");
+                    const prevVer = ev.previous_version ?? payload.previous_version;
+                    const hasVer = ver !== undefined && ver !== null && String(ver).trim() !== "";
+                    const hasPrevVer =
+                      prevVer !== undefined &&
+                      prevVer !== null &&
+                      String(prevVer).trim() !== "" &&
+                      String(prevVer) !== String(ver);
+                    const versionLabel = hasVer
+                      ? hasPrevVer
+                        ? `v${String(prevVer)} → v${String(ver)}`
+                        : `v${String(ver)}`
+                      : null;
+                    const actor = formatWorkflowActor(
+                      ev.actor_name,
+                      ev.actor ?? ev.actor_id,
+                      memberDisplayById,
+                    );
+                    const rawChangedFields = Array.isArray(ev.changed_fields)
+                      ? ev.changed_fields
+                      : Array.isArray(payload.changed_fields)
+                        ? payload.changed_fields
+                        : [];
+                    const changedFields = rawChangedFields
+                      .map((f) => String(f ?? "").trim())
+                      .filter(Boolean);
                     const summary = String(ev.summary ?? payload.summary ?? payload.lane ?? "").trim();
+                    const detailsText =
+                      changedFields.length > 0
+                        ? `Changed: ${changedFields.map(formatWorkflowFieldLabel).join(", ")}${summary ? ` · ${summary}` : ""}`
+                        : summary || "Configuration snapshot saved";
                     return (
-                      <tr key={String(ev.id ?? ev.seq ?? idx)}>
+                      <tr key={String(ev.id ?? ev.event_id ?? ev.seq ?? idx)}>
                         <td className="mono nowrap" style={{ fontSize: "var(--text-xs)" }}>
                           {ts || "—"}
                         </td>
@@ -699,15 +785,15 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                         </td>
                         <td>
                           <span style={{ fontWeight: 600 }}>{wfName}</span>
-                          {ver !== undefined && ver !== null && String(ver).trim() !== "" && (
+                          {versionLabel && (
                             <span className="badge badge-neutral mono" style={{ marginLeft: 6, fontSize: 10 }}>
-                              v{String(ver)}
+                              {versionLabel}
                             </span>
                           )}
                         </td>
                         <td style={{ fontSize: "var(--text-xs)" }}>{actor}</td>
                         <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {summary || "Configuration snapshot saved"}
+                          {detailsText}
                         </td>
                       </tr>
                     );

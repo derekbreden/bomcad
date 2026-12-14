@@ -868,6 +868,7 @@ export function InventoryRemnantsView() {
   const [submittingOtvReject, setSubmittingOtvReject] = useState(false);
   const [tracePrId, setTracePrId] = useState<string | null>(null);
   const [expeditingTransferKey, setExpeditingTransferKey] = useState<string | null>(null);
+  const [receivingTransferId, setReceivingTransferId] = useState<string | null>(null);
   const [manualTransferOpen, setManualTransferOpen] = useState(false);
   const [manualTransferPartId, setManualTransferPartId] = useState("");
   const [manualTransferFromPlant, setManualTransferFromPlant] = useState("");
@@ -1758,6 +1759,7 @@ export function InventoryRemnantsView() {
       queryClient.invalidateQueries({ queryKey: ["ledger-reconcile", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ops-transfers", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "requisitions"] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "vendors"] }),
@@ -1766,6 +1768,7 @@ export function InventoryRemnantsView() {
       queryClient.invalidateQueries({ queryKey: ["procure-non-stock-trace", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["mrp-cm25", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
     ]);
   };
@@ -1930,6 +1933,37 @@ export function InventoryRemnantsView() {
     }
   };
 
+  const resolveDestinationStorageLocation = (toPlantId: string, partId?: string): string | undefined => {
+    const targetPlant = toPlantId.trim().toLowerCase();
+    if (!targetPlant) return undefined;
+    const plantPositions = stockPositions.filter(
+      (pos) => pos.plant.trim().toLowerCase() === targetPlant && Boolean(pos.storageLocation.trim()),
+    );
+    const unrestricted = plantPositions.filter((pos) => pos.bucket === "Unrestricted");
+    if (partId) {
+      const partKey = partId.trim().toLowerCase();
+      const exactPositive = unrestricted.find(
+        (pos) => pos.partId.trim().toLowerCase() === partKey && parseDecimal(pos.onHand) > 0,
+      );
+      if (exactPositive) return exactPositive.storageLocation.trim();
+      const exactAny = unrestricted.find((pos) => pos.partId.trim().toLowerCase() === partKey);
+      if (exactAny) return exactAny.storageLocation.trim();
+    }
+    const counts = new Map<string, number>();
+    const preferredPool = unrestricted.some((pos) => parseDecimal(pos.onHand) > 0)
+      ? unrestricted.filter((pos) => parseDecimal(pos.onHand) > 0)
+      : unrestricted;
+    for (const pos of preferredPool) {
+      const sloc = pos.storageLocation.trim();
+      counts.set(sloc, (counts.get(sloc) ?? 0) + 1);
+    }
+    if (counts.size > 0) {
+      return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0];
+    }
+    const nonTransit = plantPositions.find((pos) => pos.bucket !== "InTransit");
+    return nonTransit ? nonTransit.storageLocation.trim() : undefined;
+  };
+
   const handleExpediteShelfTransfer = async (params: {
     partId: string;
     fromPlantId: string;
@@ -1944,6 +1978,7 @@ export function InventoryRemnantsView() {
       return;
     }
     const key = `${params.partId}|${params.fromPlantId}|${params.toPlantId}`;
+    const destSloc = resolveDestinationStorageLocation(params.toPlantId, params.partId);
     setExpeditingTransferKey(key);
     try {
       const res = await bomcadApi.expediteTransfer(activeTenant, {
@@ -1955,6 +1990,7 @@ export function InventoryRemnantsView() {
         required_date: todayIsoDate(),
         priority: "expedite",
         dispatch_now: true,
+        ...(destSloc ? { dest_storage_location: destSloc } : {}),
         notes: params.notes?.trim() || `Expedite transfer from ${params.fromPlantId} to ${params.toPlantId}`,
       });
       await invalidateInventoryQueries();
@@ -1962,12 +1998,49 @@ export function InventoryRemnantsView() {
       pushToast({
         tone: "ok",
         title: `Dispatched Transfer ${transferId}`,
-        detail: `${qtyNum} of ${params.partId} shipped (SAP 641) from ${params.fromPlantId} to ${params.toPlantId}.`,
+        detail: `${qtyNum} of ${params.partId} shipped (SAP 641) from ${params.fromPlantId} to ${params.toPlantId}${destSloc ? ` (${destSloc})` : ""}.`,
       });
     } catch (err) {
       reportApiError(`Expedite transfer ${params.partId}`, err);
     } finally {
       setExpeditingTransferKey(null);
+    }
+  };
+
+  const handleReceiveShelfTransfer = async (transfer: MultiPlantActiveTransferDto) => {
+    if (!caps.can_post_stock) return;
+    const transferId = transfer.transfer_id || transfer.sto_id;
+    if (!transferId) return;
+    const inTransitNum = parseDecimal(transfer.qty_in_transit);
+    const openNum = parseDecimal(transfer.open_qty);
+    const orderedNum = parseDecimal(transfer.qty_ordered);
+    const receivedNum = parseDecimal(transfer.qty_received);
+    const remainingNum =
+      inTransitNum > 0
+        ? inTransitNum
+        : openNum > 0
+          ? openNum
+          : Math.max(0, orderedNum - receivedNum);
+    const remainingQty = remainingNum > 0 ? String(remainingNum) : undefined;
+    const destSloc = resolveDestinationStorageLocation(transfer.to_plant_id, transfer.part_id);
+    setReceivingTransferId(transferId);
+    try {
+      const res = await bomcadApi.receiveTransfer(activeTenant, transferId, {
+        company: activeCompany,
+        ...(destSloc ? { dest_storage_location: destSloc, storage_location: destSloc } : {}),
+        ...(remainingQty ? { qty: remainingQty } : {}),
+      });
+      await invalidateInventoryQueries();
+      const mvtId = res.movement_id ? ` · Movement ${String(res.movement_id)}` : "";
+      pushToast({
+        tone: "ok",
+        title: `Received Transfer ${transferId}`,
+        detail: `${remainingQty ?? transfer.qty_ordered} of ${transfer.part_id} received into ${transfer.to_plant_id}${destSloc ? ` (${destSloc})` : ""}${mvtId}.`,
+      });
+    } catch (err) {
+      reportApiError(`Receive transfer ${transferId}`, err);
+    } finally {
+      setReceivingTransferId(null);
     }
   };
 
@@ -3500,11 +3573,11 @@ export function InventoryRemnantsView() {
                 <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
                     <col />
-                    <col style={{ width: 116 }} />
-                    <col style={{ width: 76 }} />
-                    <col style={{ width: 70 }} />
+                    <col style={{ width: 152 }} />
+                    <col style={{ width: 74 }} />
+                    <col style={{ width: 68 }} />
+                    <col style={{ width: 212 }} />
                     <col style={{ width: 228 }} />
-                    <col style={{ width: 236 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -3619,14 +3692,14 @@ export function InventoryRemnantsView() {
                               </span>
                             </div>
                           </td>
-                          <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
-                            <div style={{ fontWeight: 700 }}>
+                          <td className="align-right mono num">
+                            <div style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
                               {formatQty(row.onHand)} {row.unit}
                             </div>
                             {!shelfPlantFilter && row.plantBreakdown.length > 0 && (
                               <div
                                 data-testid={`shelf-plant-breakdown-${row.partId}`}
-                                style={{ fontSize: "10.5px", color: "var(--text-muted)", marginTop: 2 }}
+                                style={{ fontSize: "10.5px", color: "var(--text-muted)", marginTop: 2, lineHeight: 1.3 }}
                               >
                                 {row.plantBreakdown
                                   .map((pb) => `${pb.plant}: ${formatQty(pb.onHand)}`)
@@ -3861,28 +3934,67 @@ export function InventoryRemnantsView() {
                             <th className="align-right">In Transit / Ordered</th>
                             <th>Due</th>
                             <th>Status</th>
+                            {caps.can_post_stock && <th className="align-right">Action</th>}
                           </tr>
                         </thead>
                         <tbody>
-                          {multiPlantActiveTransfers.map((t) => (
-                            <tr key={t.transfer_id} data-testid={`shelf-active-sto-${t.transfer_id}`}>
-                              <td className="mono" style={{ fontWeight: 650 }}>{t.transfer_id}</td>
-                              <td className="mono">{t.part_id}</td>
-                              <td className="mono">{t.from_plant_id} → {t.to_plant_id}</td>
-                              <td className="align-right mono num">
-                                {t.qty_in_transit} / {t.qty_ordered}
-                              </td>
-                              <td className="mono date-cell">{t.due_date || "—"}</td>
-                              <td>
-                                <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
-                                  <span className="badge badge-blue">{formatStatusLabel(t.status)}</span>
-                                  {t.priority && t.priority !== "normal" && (
-                                    <span className="badge badge-orange">{formatEnumLabel(t.priority)}</span>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
+                          {multiPlantActiveTransfers.map((t) => {
+                            const statusNorm = String(t.status ?? "").trim().toLowerCase();
+                            const isFinished =
+                              statusNorm === "received" ||
+                              statusNorm === "completed" ||
+                              statusNorm === "closed" ||
+                              statusNorm === "cancelled";
+                            const inTransitNum = parseDecimal(t.qty_in_transit);
+                            const openNum = parseDecimal(t.open_qty);
+                            const orderedNum = parseDecimal(t.qty_ordered);
+                            const receivedNum = parseDecimal(t.qty_received);
+                            const remainingNum =
+                              inTransitNum > 0
+                                ? inTransitNum
+                                : openNum > 0
+                                  ? openNum
+                                  : Math.max(0, orderedNum - receivedNum);
+                            const canReceiveRow = !isFinished && remainingNum > 0;
+                            const isReceiving = receivingTransferId === t.transfer_id;
+                            return (
+                              <tr key={t.transfer_id} data-testid={`shelf-active-sto-${t.transfer_id}`}>
+                                <td className="mono" style={{ fontWeight: 650 }}>{t.transfer_id}</td>
+                                <td className="mono">{t.part_id}</td>
+                                <td className="mono">{t.from_plant_id} → {t.to_plant_id}</td>
+                                <td className="align-right mono num">
+                                  {t.qty_in_transit} / {t.qty_ordered}
+                                </td>
+                                <td className="mono date-cell">{t.due_date || "—"}</td>
+                                <td>
+                                  <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
+                                    <span className="badge badge-blue">{formatStatusLabel(t.status)}</span>
+                                    {t.priority && t.priority !== "normal" && (
+                                      <span className="badge badge-orange">{formatEnumLabel(t.priority)}</span>
+                                    )}
+                                  </div>
+                                </td>
+                                {caps.can_post_stock && (
+                                  <td className="align-right" style={{ whiteSpace: "nowrap" }}>
+                                    {canReceiveRow ? (
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary"
+                                        style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
+                                        data-testid={`shelf-receive-sto-${t.transfer_id}`}
+                                        disabled={isReceiving}
+                                        onClick={() => void handleReceiveShelfTransfer(t)}
+                                      >
+                                        {isReceiving ? "Receiving…" : "Receive Transfer"}
+                                      </button>
+                                    ) : (
+                                      <span className="cell-muted">—</span>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

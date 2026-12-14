@@ -106,6 +106,7 @@ interface Md07CockpitRow {
 
 interface LiveMrpExceptionRow {
   key: string;
+  triageKey: string;
   partId: string;
   plant: string;
   kind: string;
@@ -444,17 +445,21 @@ function resolveOmduTargetDate(
   const planDate = isIso(planningDate) ? planningDate : todayIsoDate();
   const needDate = isIso(exc.date) ? exc.date : undefined;
   const recDate = isIso(exc.recommendedDate) ? exc.recommendedDate : undefined;
+  const isPastDue =
+    exc.kind.toLowerCase().includes("past_due") || Boolean(needDate && needDate < planDate);
 
   if (action === "cancel") return undefined;
   if (action === "defer") return recDate || needDate || planDate;
-  if (action === "create_order") return needDate || planDate;
-
-  // Expediting moves the target date earlier or holds it at min(needDate, planDate).
-  if (recDate && (!needDate || recDate <= needDate)) {
-    return recDate;
+  if (action === "create_order") {
+    return needDate && needDate >= planDate ? needDate : planDate;
   }
-  if (needDate) {
-    return needDate <= planDate ? needDate : planDate;
+
+  if (isPastDue) {
+    return planDate;
+  }
+
+  if (recDate && (!needDate || recDate <= needDate)) {
+    return recDate < planDate ? planDate : recDate;
   }
   return planDate;
 }
@@ -692,8 +697,10 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
     const plant = String(exc.plant ?? "");
     const kind = String(exc.kind ?? "exception");
     const date = String(exc.date ?? exc.due_date ?? "");
+    const triageKey = kind.trim() ? `${kind.trim()}:${ref.trim()}` : ref.trim();
     return {
       key: `${partId}|${plant}|${kind}|${ref}|${date}`,
+      triageKey,
       partId,
       plant,
       kind,
@@ -1369,6 +1376,8 @@ export function PlanningApsView() {
     dueDate: string;
   } | null>(null);
   const [dispatchAltWc, setDispatchAltWc] = useState("");
+  const [dispatchStartDate, setDispatchStartDate] = useState("");
+  const [dispatchDueDate, setDispatchDueDate] = useState("");
   const [submittingDispatch, setSubmittingDispatch] = useState(false);
   const [togglingRushWoId, setTogglingRushWoId] = useState<string | null>(null);
   const [previewRushOverrides, setPreviewRushOverrides] = useState<Record<string, boolean>>({});
@@ -1845,12 +1854,36 @@ export function PlanningApsView() {
   }, [md07Query.data, isLiveServerConnected, negativeStockPartPlants, transferPartPlants, transferPloIdsByPartPlant]);
 
   const triageByKey = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, { status: string; updatedAt: string }>();
     for (const rec of triageQuery.data?.triage ?? []) {
-      map.set(rec.exception_key, rec.status);
+      const entry = { status: rec.status, updatedAt: rec.updated_at ?? "" };
+      map.set(rec.exception_key, entry);
+      const lower = rec.exception_key.toLowerCase();
+      if (!map.has(lower)) {
+        map.set(lower, entry);
+      }
     }
     return map;
   }, [triageQuery.data]);
+
+  const resolveTriageStatus = (exc: LiveMrpExceptionRow): string => {
+    const candidates = [
+      exc.triageKey,
+      exc.triageKey.toLowerCase(),
+      exc.key,
+      exc.key.toLowerCase(),
+      exc.referenceId,
+    ];
+    let best: { status: string; updatedAt: string } | undefined;
+    for (const candidate of candidates) {
+      const hit = triageByKey.get(candidate);
+      if (!hit) continue;
+      if (!best || (hit.updatedAt && (!best.updatedAt || hit.updatedAt > best.updatedAt))) {
+        best = hit;
+      }
+    }
+    return best?.status ?? "open";
+  };
 
   const offlineMd07Rows = useMemo<PlanningMd04Row[]>(
     () => mapDemoMd04(DEMO_MD04_ROWS.filter((r) => r.exception !== null)),
@@ -1885,14 +1918,18 @@ export function PlanningApsView() {
     [ganttRows],
   );
 
-  const dispatchAltWorkCenterOptions = useMemo(() => {
+  const dispatchWorkCenterOptions = useMemo(() => {
     if (!dispatchTarget) return [] as Cm25WorkCenterRow[];
     const targetPlant = dispatchTarget.plantId.trim().toLowerCase();
-    return ganttRows.filter((row) => {
-      if (row.workCenterId === dispatchTarget.currentWc) return false;
+    const samePlant = ganttRows.filter((row) => {
       if (!targetPlant || targetPlant === "plant") return true;
       return row.plant.trim().toLowerCase() === targetPlant;
     });
+    if (!samePlant.some((row) => row.workCenterId === dispatchTarget.currentWc)) {
+      const currentRow = ganttRows.find((row) => row.workCenterId === dispatchTarget.currentWc);
+      if (currentRow) return [currentRow, ...samePlant];
+    }
+    return samePlant;
   }, [dispatchTarget, ganttRows]);
 
   useEffect(() => {
@@ -2459,7 +2496,7 @@ export function PlanningApsView() {
     if (!isLiveServerConnected) return;
     try {
       await bomcadApi.saveMrpExceptionTriage(activeTenant, {
-        exception_key: exc.key,
+        exception_key: exc.triageKey,
         status,
         note: `Triaged ${exc.kind} on ${exc.referenceId} (${exc.partId})`,
       });
@@ -2500,7 +2537,7 @@ export function PlanningApsView() {
       const vendorAck = String(res.vendor_ack_status ?? docObj?.vendor_ack_status ?? "").toLowerCase();
       await invalidatePlanningQueries();
       if (action === "create_order") {
-        const createdId = String(res.created_id ?? res.order_id ?? docObj?.id ?? "");
+        const createdId = String(res.created_order_id ?? res.created_id ?? res.order_id ?? docObj?.id ?? "");
         setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: "order_created" }));
         pushToast({
           tone: "ok",
@@ -2592,10 +2629,19 @@ export function PlanningApsView() {
     e.preventDefault();
     const chosenWc = dispatchAltWc.trim();
     if (!dispatchTarget || !chosenWc) return;
-    if (!dispatchAltWorkCenterOptions.some((w) => w.workCenterId === chosenWc)) {
+    if (!dispatchWorkCenterOptions.some((w) => w.workCenterId === chosenWc)) {
       pushToast({
         tone: "error",
-        title: `Select an alternate work center in plant ${dispatchTarget.plantId || "for this order"}`,
+        title: `Select a work center in plant ${dispatchTarget.plantId || "for this order"}`,
+      });
+      return;
+    }
+    const startDateVal = dispatchStartDate.trim() || dispatchTarget.startDate || undefined;
+    const dueDateVal = dispatchDueDate.trim() || dispatchTarget.dueDate || undefined;
+    if (startDateVal && dueDateVal && startDateVal > dueDateVal) {
+      pushToast({
+        tone: "error",
+        title: "Due date must be on or after start date",
       });
       return;
     }
@@ -2607,22 +2653,25 @@ export function PlanningApsView() {
     setSubmittingDispatch(true);
     try {
       await bomcadApi.dispatchMrpCm25(activeTenant, {
+        company: activeCompany,
         work_order_id: dispatchTarget.workOrderId,
         planned_order_id: dispatchTarget.plannedOrderId,
         work_center_id: chosenWc,
         op_seq: dispatchTarget.opSeq,
-        start_date: dispatchTarget.startDate || undefined,
-        due_date: dispatchTarget.dueDate || undefined,
+        start_date: startDateVal,
+        due_date: dueDateVal,
       });
       await invalidatePlanningQueries();
+      const movedWc = chosenWc !== dispatchTarget.currentWc;
+      const dateSummary = startDateVal && dueDateVal ? ` (${startDateVal} → ${dueDateVal})` : "";
       pushToast({
         tone: "ok",
-        title: `Dispatched to alternate work center ${chosenWc}`,
-        detail: `${dispatchTarget.workOrderId ?? dispatchTarget.plannedOrderId ?? "Operation"} Op${dispatchTarget.opSeq} releveled.`,
+        title: movedWc ? `Dispatched to work center ${chosenWc}` : `Rescheduled on ${chosenWc}`,
+        detail: `${dispatchTarget.workOrderId ?? dispatchTarget.plannedOrderId ?? "Operation"} Op${dispatchTarget.opSeq}${dateSummary} updated.`,
       });
       setDispatchTarget(null);
     } catch (err) {
-      reportApiError("CM25 dispatch to alternate work center", err);
+      reportApiError("CM25 dispatch", err);
     } finally {
       setSubmittingDispatch(false);
     }
@@ -3772,28 +3821,25 @@ export function PlanningApsView() {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const targetPlant = (bar.plant || wc.plant || "").trim();
-                                const targetPlantLower = targetPlant.toLowerCase();
-                                const samePlantAlt =
-                                  ganttRows.find(
-                                    (row) =>
-                                      row.workCenterId !== wc.workCenterId &&
-                                      (!targetPlantLower ||
-                                        targetPlantLower === "plant" ||
-                                        row.plant.trim().toLowerCase() === targetPlantLower),
-                                  )?.workCenterId ?? "";
+                                const toIsoDay = (v?: string) =>
+                                  v && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : "";
+                                const initialStart = toIsoDay(bar.startDate) || planningDate || todayIsoDate();
+                                const initialDue = toIsoDay(bar.dueDate) || initialStart;
                                 setDispatchTarget({
                                   workOrderId: bar.workOrderId,
                                   plannedOrderId: bar.plannedOrderId,
                                   opSeq: bar.opSeq ?? 10,
                                   currentWc: wc.workCenterId,
                                   plantId: targetPlant,
-                                  startDate: bar.startDate ?? planningDate,
-                                  dueDate: bar.dueDate ?? planningDate,
+                                  startDate: initialStart,
+                                  dueDate: initialDue,
                                 });
-                                setDispatchAltWc(samePlantAlt);
+                                setDispatchAltWc(wc.workCenterId);
+                                setDispatchStartDate(initialStart);
+                                setDispatchDueDate(initialDue);
                               }}
                             >
-                              Dispatch Alt WC
+                              Dispatch / Reschedule
                             </button>
                           )}
                         </div>
@@ -4476,7 +4522,7 @@ export function PlanningApsView() {
                       </thead>
                       <tbody>
                         {liveExceptions.map((exc) => {
-                          const triageStatus = triageByKey.get(exc.key) ?? "open";
+                          const triageStatus = resolveTriageStatus(exc);
                           const omduState = omduStatusByRef[exc.referenceId];
                           const docDisplay = formatPlanningDocumentLabel(exc.referenceId, exc.date);
                           const triageMeta = resolveExceptionTriageMeta(exc);
@@ -5619,11 +5665,11 @@ export function PlanningApsView() {
         </form>
       </DrawerModal>
 
-      {/* CM25 Dispatch to Alternate Work Center Drawer (`POST /mrp/cm25/dispatch`) */}
+      {/* CM25 Dispatch & Reschedule Drawer (`POST /mrp/cm25/dispatch`) */}
       <DrawerModal
         open={Boolean(dispatchTarget)}
         onClose={() => setDispatchTarget(null)}
-        title="Dispatch Operation to Alternate Work Center"
+        title="Dispatch / Reschedule Operation"
         subtitle={
           dispatchTarget
             ? `${dispatchTarget.workOrderId ?? dispatchTarget.plannedOrderId ?? ""} · Op${dispatchTarget.opSeq} (currently ${dispatchTarget.currentWc}${dispatchTarget.plantId ? ` · Plant ${dispatchTarget.plantId}` : ""})`
@@ -5643,7 +5689,8 @@ export function PlanningApsView() {
               disabled={
                 submittingDispatch ||
                 !dispatchAltWc.trim() ||
-                dispatchAltWorkCenterOptions.length === 0
+                dispatchWorkCenterOptions.length === 0 ||
+                Boolean(dispatchStartDate && dispatchDueDate && dispatchStartDate > dispatchDueDate)
               }
             >
               <ArrowRightLeft size={13} />
@@ -5655,9 +5702,9 @@ export function PlanningApsView() {
         <form id="cm25-dispatch-form" onSubmit={(e) => void handleDispatchCm25(e)} className="form-grid">
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="dispatch-alt-wc">
-              Target Alternate Work Center{dispatchTarget?.plantId ? ` (Plant ${dispatchTarget.plantId})` : ""}
+              Target Work Center{dispatchTarget?.plantId ? ` (Plant ${dispatchTarget.plantId})` : ""}
             </label>
-            {dispatchAltWorkCenterOptions.length > 0 ? (
+            {dispatchWorkCenterOptions.length > 0 ? (
               <select
                 id="dispatch-alt-wc"
                 data-testid="dispatch-alt-wc-select"
@@ -5666,9 +5713,10 @@ export function PlanningApsView() {
                 value={dispatchAltWc}
                 onChange={(e) => setDispatchAltWc(e.target.value)}
               >
-                {dispatchAltWorkCenterOptions.map((altWc) => (
-                  <option key={altWc.workCenterId} value={altWc.workCenterId}>
-                    {altWc.workCenterId} — {altWc.name} ({altWc.plant})
+                {dispatchWorkCenterOptions.map((wcOpt) => (
+                  <option key={wcOpt.workCenterId} value={wcOpt.workCenterId}>
+                    {wcOpt.workCenterId} — {wcOpt.name} ({wcOpt.plant}
+                    {wcOpt.workCenterId === dispatchTarget?.currentWc ? " · current" : ""})
                   </option>
                 ))}
               </select>
@@ -5677,9 +5725,37 @@ export function PlanningApsView() {
                 data-testid="dispatch-alt-wc-empty"
                 style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", padding: "6px 0" }}
               >
-                No other work centers are available in plant {dispatchTarget?.plantId || "this plant"}.
+                No work centers are available in plant {dispatchTarget?.plantId || "this plant"}.
               </div>
             )}
+            {dispatchWorkCenterOptions.length === 1 && (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 4 }}>
+                Only one work center in this plant — adjust Start or Due Date to shift the capacity slot.
+              </div>
+            )}
+          </div>
+          <div className="field">
+            <label htmlFor="dispatch-start-date">Start Date</label>
+            <input
+              id="dispatch-start-date"
+              data-testid="dispatch-start-date-input"
+              type="date"
+              className="input mono"
+              value={dispatchStartDate}
+              onChange={(e) => setDispatchStartDate(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="dispatch-due-date">Due Date</label>
+            <input
+              id="dispatch-due-date"
+              data-testid="dispatch-due-date-input"
+              type="date"
+              className="input mono"
+              min={dispatchStartDate || undefined}
+              value={dispatchDueDate}
+              onChange={(e) => setDispatchDueDate(e.target.value)}
+            />
           </div>
         </form>
       </DrawerModal>

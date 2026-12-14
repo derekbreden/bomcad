@@ -91,6 +91,7 @@ export function RegisterFixedAssetModal({
   );
   const [sec179Election, setSec179Election] = useState("0.00");
   const [bonusElected, setBonusElected] = useState(false);
+  const [taxRegime, setTaxRegime] = useState<"obbba_2025" | "tcja_phase_down">("obbba_2025");
   const [livestockClass, setLivestockClass] = useState("none");
   const [headCount, setHeadCount] = useState("");
   const [assetAccount, setAssetAccount] = useState("1500");
@@ -146,6 +147,7 @@ export function RegisterFixedAssetModal({
     e.preventDefault();
     const basisNum = livestockClass === "raised_breeding" ? 0 : parseDecimal(costBasis);
     const sec179Num = parseDecimal(sec179Election);
+    const methodLabel = MACRS_OPTIONS.find((o) => o.value === method)?.label ?? method;
     const payload: Record<string, unknown> = {
       asset_id: assetId.trim(),
       name: name.trim(),
@@ -157,6 +159,7 @@ export function RegisterFixedAssetModal({
       ...(supportsDecliningBalanceRate ? { declining_balance_pct: decliningBalancePct } : {}),
       ...(sec179Num > 0 ? { section_179_election: sec179Num.toFixed(2) } : {}),
       bonus_depreciation_elected: bonusElected,
+      ...(bonusElected || sec179Num > 0 ? { tax_regime: taxRegime } : {}),
       livestock_class: livestockClass,
       ...(headCount.trim() ? { head_count: Math.max(1, Number(headCount) || 1) } : {}),
       asset_account: assetAccount.trim() || resolveDefaultAssetAccount(category),
@@ -171,7 +174,7 @@ export function RegisterFixedAssetModal({
       pushToast({
         tone: "ok",
         title: `Registered Fixed Asset ${assetId} (${formatMoney(basisNum)})`,
-        detail: `${method} · Local Studio Preview.`,
+        detail: `${methodLabel} · Local Studio Preview.`,
       });
       onClose();
       return;
@@ -188,7 +191,7 @@ export function RegisterFixedAssetModal({
       pushToast({
         tone: "ok",
         title: `Registered Fixed Asset ${assetId}`,
-        detail: `${name} · Basis ${formatMoney(basisNum)} (${method}).`,
+        detail: `${name} · Basis ${formatMoney(basisNum)} (${methodLabel}).`,
       });
       onClose();
     } catch (err) {
@@ -391,6 +394,24 @@ export function RegisterFixedAssetModal({
           </span>
         </label>
 
+        {(bonusElected || parseDecimal(sec179Election) > 0) && (
+          <div className="field">
+            <label htmlFor="fa-tax-regime">Depreciation Tax Regime</label>
+            <select
+              id="fa-tax-regime"
+              className="select"
+              value={taxRegime}
+              onChange={(e) =>
+                setTaxRegime(e.target.value === "tcja_phase_down" ? "tcja_phase_down" : "obbba_2025")
+              }
+              data-testid="asset-tax-regime-select"
+            >
+              <option value="obbba_2025">OBBBA 2025 (100% Bonus)</option>
+              <option value="tcja_phase_down">TCJA Phase-Down</option>
+            </select>
+          </div>
+        )}
+
         {(isAgFarm || category === "livestock") && (
           <div className="form-grid">
             <div className="field">
@@ -493,16 +514,21 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
   const [taxYear, setTaxYear] = useState(String(currentYear));
   const [postingDate, setPostingDate] = useState(() => `${currentYear}-12-31`);
   const [runId, setRunId] = useState(() => `DEPR-${currentYear}-ANNUAL`);
+  const [taxRegime, setTaxRegime] = useState<"obbba_2025" | "tcja_phase_down">("obbba_2025");
+  const [businessIncomeLimit, setBusinessIncomeLimit] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const yr = Number(taxYear) || currentYear;
+    const incomeLimitTrimmed = businessIncomeLimit.trim();
+    const parsedIncomeLimit =
+      incomeLimitTrimmed.length > 0 ? Math.max(0, parseDecimal(incomeLimitTrimmed)) : null;
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
         title: `Posted ${yr} MACRS Depreciation Run (${runId})`,
-        detail: "Local Studio Preview.",
+        detail: `${taxRegime === "obbba_2025" ? "OBBBA 2025 (100% Bonus)" : "TCJA Phase-Down"} · Local Studio Preview.`,
       });
       onClose();
       return;
@@ -517,6 +543,10 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
           run_id: runId.trim() || `DEPR-${yr}-ANNUAL`,
           tax_year: yr,
           posting_date: postingDate,
+          tax_regime: taxRegime,
+          ...(parsedIncomeLimit !== null
+            ? { business_income_limit: parsedIncomeLimit.toFixed(2) }
+            : {}),
         },
       );
       await Promise.all([
@@ -524,10 +554,11 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
+      const carryforward = parseDecimal(String(res.section_179_carryforward ?? "0"));
       pushToast({
         tone: "ok",
         title: `Posted ${yr} Depreciation: ${formatMoney(String(res.total_depreciation ?? "0"))}`,
-        detail: `Journal ${String(res.journal_entry_id ?? "idempotent replay")} · Cr 1590 Accum Depr.`,
+        detail: `Journal ${String(res.journal_entry_id ?? "idempotent replay")} · Cr 1590 Accum Depr.${carryforward > 0 ? ` · §179 carryforward ${formatMoney(carryforward)}` : ""}`,
       });
       onClose();
     } catch (err) {
@@ -601,6 +632,38 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
             onChange={(e) => setPostingDate(e.target.value)}
             required
           />
+        </div>
+        <div className="field">
+          <label htmlFor="depr-tax-regime">Tax Regime (§168(k) Bonus &amp; §179 Limits)</label>
+          <select
+            id="depr-tax-regime"
+            className="select"
+            value={taxRegime}
+            onChange={(e) =>
+              setTaxRegime(e.target.value === "tcja_phase_down" ? "tcja_phase_down" : "obbba_2025")
+            }
+            data-testid="depr-tax-regime-select"
+          >
+            <option value="obbba_2025">OBBBA 2025 (100% Bonus)</option>
+            <option value="tcja_phase_down">TCJA Phase-Down</option>
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="depr-sec179-limit">§ 179 Taxable Business Income Limit ($ — Optional)</label>
+          <input
+            id="depr-sec179-limit"
+            type="number"
+            step="0.01"
+            min="0"
+            className="input mono num"
+            placeholder="Leave blank for statutory cap only"
+            value={businessIncomeLimit}
+            onChange={(e) => setBusinessIncomeLimit(e.target.value)}
+            data-testid="depr-sec179-limit-input"
+          />
+          <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
+            Caps § 179 expensing under IRC § 179(b)(3); any disallowed excess carries forward.
+          </span>
         </div>
       </form>
     </DrawerModal>
@@ -1611,6 +1674,7 @@ export function RecordFuelPurchaseModal({
               className="select mono"
               value={paidFromAccount}
               onChange={(e) => setPaidFromAccount(e.target.value)}
+              disabled={!postToLedger}
             >
               <option value="1100">1100 — Operating Checking</option>
               <option value="2050">2050 — Business Credit Card</option>
@@ -1636,14 +1700,31 @@ export function RecordFuelPurchaseModal({
           />
           <span>IRS Type of Use 1 (Farming) — uncheck for Type of Use 2 (Off-Highway Business)</span>
         </label>
-        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <input
-            type="checkbox"
-            checked={postToLedger}
-            onChange={(e) => setPostToLedger(e.target.checked)}
-          />
-          <span>Post balanced fuel expense journal entry (Dr Fuel & Oil / Cr Paid Account)</span>
-        </label>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            padding: "8px 10px",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--border-hairline)",
+          }}
+        >
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
+            <input
+              type="checkbox"
+              checked={postToLedger}
+              onChange={(e) => setPostToLedger(e.target.checked)}
+              data-testid="fuel-post-to-ledger-checkbox"
+            />
+            <span>Also post expense to General Ledger (Dr Fuel &amp; Oil / Cr Paid From GL)</span>
+          </label>
+          <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)", paddingLeft: 20 }}>
+            {postToLedger
+              ? "Posts a new fuel expense journal entry and logs gallons for Form 4136. Uncheck if you already recorded this delivery via a check, bill, or receipt."
+              : "Gallons-only Form 4136 log — tracks the refundable fuel tax credit without posting a duplicate GL expense entry."}
+          </span>
+        </div>
 
         <div className="field">
           <label htmlFor="fuel-notes">Notes</label>

@@ -3143,6 +3143,12 @@ export const bomcadApi = {
       { method: "POST", body: payload },
     ),
 
+  receiveTransfer: (tenant: string, transferId: string, payload: Record<string, unknown> = {}) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/transfers/${encodeURIComponent(transferId)}/receive`,
+      { method: "POST", body: payload },
+    ),
+
   // Offline Queue Flush Sender (C7: preserves default `books.receipts.ingest` & routes `"visit_proof"` to `books.service.visits.attach_photo`)
   deliverOfflineMutation: async (item: OfflineQueuedMutation): Promise<void> => {
     await apiRequest(item.endpoint, {

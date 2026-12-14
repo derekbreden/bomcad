@@ -1304,16 +1304,16 @@ export function MaterialsBomView() {
               style={{ tableLayout: "fixed", width: "100%", minWidth: 960 }}
             >
               <colgroup>
-                <col style={{ width: 148 }} />
+                <col style={{ width: 140 }} />
                 <col />
-                <col style={{ width: 64 }} />
-                <col style={{ width: 78 }} />
+                <col style={{ width: 60 }} />
                 <col style={{ width: 74 }} />
-                <col style={{ width: 86 }} />
-                <col style={{ width: 86 }} />
-                <col style={{ width: 82 }} />
-                <col style={{ width: 90 }} />
-                <col style={{ width: 138 }} />
+                <col style={{ width: 68 }} />
+                <col style={{ width: 100 }} />
+                <col style={{ width: 78 }} />
+                <col style={{ width: 78 }} />
+                <col style={{ width: 84 }} />
+                <col style={{ width: 128 }} />
               </colgroup>
               <thead>
                 <tr>

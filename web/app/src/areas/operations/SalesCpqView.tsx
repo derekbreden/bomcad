@@ -113,6 +113,15 @@ interface OrderHubEscalation {
 interface ExtendedSalesOrderBlocker extends SalesOrderBlocker {
   owner_name?: string;
   owner_contact?: string | null;
+  owner_user_id?: string | null;
+  company_contact?:
+    | {
+        user_id?: string | null;
+        email?: string | null;
+        name?: string | null;
+      }
+    | string
+    | null;
   target_route?: string | null;
   target_id?: string | null;
 }
@@ -2435,16 +2444,10 @@ export function SalesCpqView() {
         }
       }
     }
-    const baseErrorCount = rowReadiness
+    const errorCount = rowReadiness
       ? rowReadiness.error_count
-      : !closed && orderHasHeaderBlock(ord, cust)
-        ? 1
-        : 0;
-    const topCodeUpper = (rowReadiness?.top_blocker_code ?? "").toUpperCase();
-    const extraStockBlockers =
-      netShortLines > 0 && topCodeUpper !== "STOCK_SHORTAGE" ? netShortLines : 0;
-    const errorCount = baseErrorCount + extraStockBlockers;
-    const warningCount = Math.max(0, (rowReadiness?.warning_count ?? 0) - extraStockBlockers);
+      : (!closed && orderHasHeaderBlock(ord, cust) ? 1 : 0) + netShortLines;
+    const warningCount = rowReadiness ? rowReadiness.warning_count : 0;
     const blocked = !closed && (rowReadiness ? !rowReadiness.can_ship || errorCount > 0 : errorCount > 0);
     const statusLower = (ord.status ?? "confirmed").toLowerCase();
     const hasOpenEscalation =
@@ -3406,6 +3409,35 @@ export function SalesCpqView() {
     setEscSummary(
       [blocker.detail, blocker.suggested_action].map((s) => (s ?? "").trim()).filter(Boolean).join(" "),
     );
+    const activeMembers = (tenantMembersQuery.data?.members ?? []).filter(
+      (m) => m.is_active !== false,
+    );
+    const contactObj =
+      blocker.company_contact && typeof blocker.company_contact === "object"
+        ? blocker.company_contact
+        : null;
+    const contactUserId = (blocker.owner_user_id ?? contactObj?.user_id ?? "").trim();
+    const contactEmail = (
+      blocker.owner_contact ??
+      (typeof blocker.company_contact === "string" ? blocker.company_contact : contactObj?.email) ??
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    const contactName = (blocker.owner_name ?? contactObj?.name ?? "").trim().toLowerCase();
+    const matchedMember =
+      (contactUserId
+        ? activeMembers.find((m) => m.user_id === contactUserId)
+        : undefined) ??
+      (contactEmail
+        ? activeMembers.find((m) => (m.email ?? "").trim().toLowerCase() === contactEmail)
+        : undefined) ??
+      (contactName
+        ? activeMembers.find(
+            (m) => (m.display_name ?? "").trim().toLowerCase() === contactName,
+          )
+        : undefined);
+    setEscAssigneeUserId(matchedMember?.user_id ?? "");
     window.setTimeout(() => {
       escFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 40);
@@ -5523,6 +5555,9 @@ export function SalesCpqView() {
                 <option value="Finance">Dept: Finance</option>
                 <option value="Operations">Dept: Operations</option>
                 <option value="Engineering">Dept: Engineering</option>
+                <option value="Pricing">Dept: Pricing</option>
+                <option value="Master Data">Dept: Master Data</option>
+                <option value="Quality">Dept: Quality</option>
               </select>
 
               {livePlants.length > 1 && (
@@ -7651,7 +7686,9 @@ export function SalesCpqView() {
                               .map((m) => (
                                 <option key={m.user_id} value={m.user_id}>
                                   {m.display_name || m.email}
-                                  {m.roles?.length ? ` (${m.roles.join(", ")})` : ""}
+                                  {m.roles?.length
+                                    ? ` (${m.roles.map(formatEnumLabel).join(", ")})`
+                                    : ""}
                                 </option>
                               ))}
                           </select>
@@ -7813,6 +7850,7 @@ export function SalesCpqView() {
           tenant={activeTenant}
           company={activeCompany}
           isLiveServerConnected={isLiveServerConnected}
+          showHanaTabs={profileConfig.showHanaTabs}
           customers={liveCustomers}
           focusCustomerId={focusCustomerId}
           onFocusConsumed={() => setFocusCustomerId(null)}
@@ -7830,7 +7868,6 @@ export function SalesCpqView() {
             setSoPrefill({ customerId: custId, lines: [] });
             setSoModalOpen(true);
           }}
-          onOpenPriceLists={() => setPriceListsOpen(true)}
           onOpenBooksReceivables={() => navigate("books.money-in")}
           onRequestFinanceRelease={(custId, custName) => {
             const heldOrder = salesOrderEntries.find(
@@ -7899,7 +7936,7 @@ export function SalesCpqView() {
           data-testid="sales-quotes-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
         >
-          {/* Quote Mode Toggle + VK11 Price Lists Drawer trigger */}
+          {/* Quote Mode Toggle */}
           <div
             style={{
               display: "flex",
@@ -7935,15 +7972,6 @@ export function SalesCpqView() {
                   ? "Build a multi-line customer quote and convert it into a Sales Order in one click."
                   : "Amortize setup, NRE, and outside processing across mutually exclusive quantity tiers."}
               </span>
-              <button
-                type="button"
-                className="btn"
-                data-testid="quotes-open-price-lists-btn"
-                onClick={() => setPriceListsOpen(true)}
-              >
-                <Tag size={13} />
-                <span>Price Lists (VK11)</span>
-              </button>
             </div>
           </div>
 
@@ -8283,16 +8311,19 @@ export function SalesCpqView() {
                                       style={{ fontSize: "10.5px", padding: "1px 6px" }}
                                       title={
                                         lookup.applied_rules.length > 0
-                                          ? `VK11 Applied: ${lookup.applied_rules.join(", ")}`
+                                          ? `${profileConfig.showHanaTabs ? "VK11 " : ""}Applied: ${lookup.applied_rules.join(", ")}`
                                           : lookup.price_list_id
                                             ? `Price List ${lookup.price_list_id}`
-                                            : "VK11 Pricing Lookup"
+                                            : profileConfig.showHanaTabs
+                                              ? "VK11 Pricing Lookup"
+                                              : "Price List Lookup"
                                       }
                                     >
                                       <Tag size={9} />
                                       <span>
                                         {[
-                                          lookup.price_list_id || "VK11",
+                                          lookup.price_list_id ||
+                                            (profileConfig.showHanaTabs ? "VK11" : "Price List"),
                                           selectedStdCustomer?.customer_tier || "",
                                           appliedDiscPct > 0
                                             ? `-${lookup.applied_discount_pct}%`
@@ -9094,7 +9125,9 @@ export function SalesCpqView() {
               {configuratorFamilies.length === 0 ? (
                 <div className="card">
                   <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                    No configurable product families are available yet. Click Custom Product Family above to define one.
+                    {caps.can_configure_quote
+                      ? "No configurable product families are available yet. Click Custom Product Family above to define one."
+                      : "No configurable product families are available yet."}
                   </div>
                 </div>
               ) : (
@@ -9622,7 +9655,11 @@ export function SalesCpqView() {
                                     className="badge badge-green mono"
                                     data-testid="configurator-vk11-badge"
                                   >
-                                    VK11{" "}
+                                    {profileConfig.showHanaTabs
+                                      ? "VK11 "
+                                      : typeof configResult.customer_tier === "string"
+                                        ? ""
+                                        : "Discount "}
                                     {typeof configResult.customer_tier === "string"
                                       ? `${configResult.customer_tier} `
                                       : ""}
@@ -9927,7 +9964,9 @@ export function SalesCpqView() {
                                           className="badge badge-green mono"
                                           data-testid="configurator-vk11-pricing-badge"
                                         >
-                                          VK11 {vk11PriceListId}
+                                          {profileConfig.showHanaTabs
+                                            ? `VK11 ${vk11PriceListId}`
+                                            : vk11PriceListId}
                                           {vk11CustomerTier ? ` · ${vk11CustomerTier}` : ""}
                                           {vk11DiscountPct > 0 ? ` (-${vk11DiscountPct}%)` : ""}
                                         </span>
@@ -9958,6 +9997,10 @@ export function SalesCpqView() {
                                         {rawPricingLines.map((pl, idx) => {
                                           const ruleCode = String(pl.rule_id ?? `OPT-${idx + 1}`);
                                           const isVk11Line = ruleCode.toUpperCase().startsWith("VK11:");
+                                          const displayRuleCode =
+                                            isVk11Line && !profileConfig.showHanaTabs
+                                              ? ruleCode.replace(/^VK11:/i, "").trim() || "PRICE-LIST"
+                                              : ruleCode;
                                           return (
                                             <tr
                                               key={`${ruleCode}-${idx}`}
@@ -9971,7 +10014,7 @@ export function SalesCpqView() {
                                               <td className="mono">
                                                 {isVk11Line ? (
                                                   <span className="badge badge-green mono">
-                                                    {ruleCode}
+                                                    {displayRuleCode}
                                                   </span>
                                                 ) : (
                                                   ruleCode
@@ -10002,11 +10045,17 @@ export function SalesCpqView() {
                                           >
                                             <td className="mono">
                                               <span className="badge badge-green mono">
-                                                VK11:{vk11PriceListId || "TIER"}
+                                                {profileConfig.showHanaTabs
+                                                  ? `VK11:${vk11PriceListId || "TIER"}`
+                                                  : vk11PriceListId || "PRICE-LIST"}
                                               </span>
                                             </td>
                                             <td>
-                                              Price list {vk11PriceListName || vk11PriceListId || "VK11"}{" "}
+                                              {vk11PriceListName || vk11PriceListId
+                                                ? `Price list ${vk11PriceListName || vk11PriceListId} `
+                                                : profileConfig.showHanaTabs
+                                                  ? "Price list VK11 "
+                                                  : "Price list "}
                                               discount ({vk11DiscountPct}% —{" "}
                                               {vk11Rules.length > 0
                                                 ? vk11Rules.join(", ")

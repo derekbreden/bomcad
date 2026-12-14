@@ -1636,6 +1636,7 @@ export interface TenantFileMeta {
   revision?: string | null;
   pdm_state?: PdmLifecycleState;
   checked_out_by?: string | null;
+  checked_out_by_name?: string | null;
   checked_out_at?: string | null;
   supersedes_file_id?: string | null;
   eco_id?: string | null;
@@ -1883,6 +1884,8 @@ export interface QualityNcrDto {
   description: string;
   defect_codes?: string[];
   status?: string;
+  quarantine_status?: string | null;
+  quarantined_in_stock_ledger?: boolean;
   opened_by?: string;
   opened_by_name?: string | null;
   opened_at?: string;
@@ -1907,6 +1910,7 @@ export interface QualityCorrectiveActionDto {
   action_id: string;
   description: string;
   owner: string;
+  owner_name?: string | null;
   due_date: string;
   completed_at?: string | null;
   linked_eco_id?: string | null;
@@ -1917,6 +1921,7 @@ export type QualityCapaActionDto = QualityCorrectiveActionDto;
 
 export interface QualityEffectivenessVerificationDto {
   verified_by: string;
+  verified_by_name?: string | null;
   verified_at: string;
   method: string;
   effective: boolean;
@@ -1937,8 +1942,11 @@ export interface QualityCapaDto {
   containment_action?: string | null;
   preventive_actions?: string[];
   owner?: string;
+  owner_name?: string | null;
   due_date?: string;
   status?: string;
+  quarantine_status?: string | null;
+  quarantined_in_stock_ledger?: boolean;
   opened_by?: string;
   opened_by_name?: string | null;
   opened_at?: string;
@@ -1959,6 +1967,7 @@ export interface CreateQualityCapaRequest {
   containment_action?: string;
   preventive_actions?: Array<string | QualityCorrectiveActionDto>;
   owner?: string;
+  owner_name?: string | null;
   due_date?: string;
   opened_at?: string;
 }
@@ -3654,6 +3663,7 @@ export interface EcoChecklistItemDto {
   required: boolean;
   completed: boolean;
   completed_by?: string | null;
+  completed_by_name?: string | null;
   completed_at?: string | null;
   linked_rule_id?: string | null;
 }
@@ -3677,6 +3687,7 @@ export interface EcoAuditEvent {
   aggregate_id?: string;
   actor?: string;
   actor_id?: string;
+  actor_name?: string | null;
   occurred_at: string;
   recorded_at?: string;
   summary?: string;

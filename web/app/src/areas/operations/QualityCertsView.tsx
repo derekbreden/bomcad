@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
+import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -52,6 +53,8 @@ import type {
 
 type QualitySubtab = "ncrs" | "capas" | "certs" | "plans_gauges";
 
+const QUALITY_ESCALATION_DEPARTMENTS = ["quality", "engineering"];
+
 interface Capa8dDraft {
   d1_team: string;
   d2_problem_statement: string;
@@ -82,36 +85,59 @@ function readCapa8d(capa: QualityCapaDto): Capa8dDraft {
       ? (capa.disciplines_8d as Record<string, unknown>)
       : {};
   const str = (k: string, fallback = "") =>
-    typeof raw[k] === "string" ? (raw[k] as string) : fallback;
+    typeof raw[k] === "string" && (raw[k] as string).trim().length > 0
+      ? (raw[k] as string)
+      : fallback;
+  const actions = capa.corrective_actions ?? [];
+  const correctiveFallback =
+    (typeof capa.corrective_action === "string" && capa.corrective_action.trim()) ||
+    actions
+      .filter((a) => (a.action_type ?? "corrective").toLowerCase() !== "preventive")
+      .map((a) => a.description?.trim() ?? "")
+      .filter(Boolean)
+      .join("; ");
+  const preventiveFromActions = actions
+    .filter((a) => (a.action_type ?? "").toLowerCase() === "preventive")
+    .map((a) => a.description?.trim() ?? "")
+    .filter(Boolean);
+  const preventiveText = (capa.preventive_actions ?? [])
+    .map((s) => (typeof s === "string" ? s.trim() : ""))
+    .filter(Boolean);
+  const preventiveFallback = Array.from(
+    new Set([...preventiveFromActions, ...preventiveText]),
+  ).join("; ");
+  const verificationFallback = capa.verification
+    ? [capa.verification.method, capa.verification.notes]
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter(Boolean)
+        .join(" — ")
+    : "";
   return {
     d1_team: str("d1_team"),
     d2_problem_statement: str("d2_problem_statement"),
     d3_containment: str("d3_containment", capa.containment_action ?? ""),
     d4_root_cause_method: str("d4_root_cause_method", capa.root_cause ?? ""),
-    d5_chosen_corrective_action: str("d5_chosen_corrective_action", capa.corrective_action ?? ""),
-    d6_implementation_notes: str("d6_implementation_notes"),
-    d7_preventive_measures: str("d7_preventive_measures"),
+    d5_chosen_corrective_action: str("d5_chosen_corrective_action", correctiveFallback),
+    d6_implementation_notes: str("d6_implementation_notes", verificationFallback),
+    d7_preventive_measures: str("d7_preventive_measures", preventiveFallback),
     d8_team_recognition: str("d8_team_recognition"),
     linked_eco_id: typeof capa.linked_eco_id === "string" ? capa.linked_eco_id : "",
   };
 }
 
 function countCompleted8d(capa: QualityCapaDto): number {
-  const raw =
-    capa.disciplines_8d && typeof capa.disciplines_8d === "object"
-      ? (capa.disciplines_8d as Record<string, unknown>)
-      : {};
-  const keys = [
-    "d1_team",
-    "d2_problem_statement",
-    "d3_containment",
-    "d4_root_cause_method",
-    "d5_chosen_corrective_action",
-    "d6_implementation_notes",
-    "d7_preventive_measures",
-    "d8_team_recognition",
+  const draft = readCapa8d(capa);
+  const disciplines = [
+    draft.d1_team,
+    draft.d2_problem_statement,
+    draft.d3_containment,
+    draft.d4_root_cause_method,
+    draft.d5_chosen_corrective_action,
+    draft.d6_implementation_notes,
+    draft.d7_preventive_measures,
+    draft.d8_team_recognition,
   ];
-  return keys.filter((k) => typeof raw[k] === "string" && (raw[k] as string).trim().length > 0).length;
+  return disciplines.filter((val) => val.trim().length > 0).length;
 }
 
 function formatAffectedQty(raw: unknown): string {
@@ -216,12 +242,12 @@ function formatQualityActor(
   if (cleanName && !UUID_LIKE_PATTERN.test(cleanName)) {
     return cleanName;
   }
-  const cleanId = typeof rawId === "string" ? rawId.trim() : "";
-  if (!cleanId) return "—";
-  const resolved = memberLookup?.get(cleanId.toLowerCase());
+  const candidate = (typeof rawId === "string" ? rawId.trim() : "") || cleanName;
+  if (!candidate) return "—";
+  const resolved = memberLookup?.get(candidate.toLowerCase());
   if (resolved) return resolved;
-  if (UUID_LIKE_PATTERN.test(cleanId)) return "Team member";
-  return cleanId;
+  if (UUID_LIKE_PATTERN.test(candidate)) return "Team member";
+  return candidate;
 }
 
 export function QualityCertsView() {
@@ -591,13 +617,26 @@ export function QualityCertsView() {
         : null,
     [detailNcrId, liveNcrs],
   );
-  const needsMemberLookupForNcr = Boolean(
-    liveAuthenticated &&
-      detailNcr &&
-      !detailNcr.opened_by_name &&
-      detailNcr.opened_by &&
-      UUID_LIKE_PATTERN.test(detailNcr.opened_by.trim()),
-  );
+  const needsMemberLookup = useMemo(() => {
+    if (!liveAuthenticated) return false;
+    const isUnresolvedUuid = (name?: string | null, rawId?: string | null) => {
+      const cleanName = typeof name === "string" ? name.trim() : "";
+      if (cleanName && !UUID_LIKE_PATTERN.test(cleanName)) return false;
+      const candidate = (typeof rawId === "string" ? rawId.trim() : "") || cleanName;
+      return Boolean(candidate && UUID_LIKE_PATTERN.test(candidate));
+    };
+    if (detailNcr && isUnresolvedUuid(detailNcr.opened_by_name, detailNcr.opened_by)) {
+      return true;
+    }
+    return liveCapas.some(
+      (capa) =>
+        isUnresolvedUuid(capa.owner_name, capa.owner) ||
+        isUnresolvedUuid(capa.opened_by_name, capa.opened_by) ||
+        (capa.verification &&
+          isUnresolvedUuid(capa.verification.verified_by_name, capa.verification.verified_by)) ||
+        (capa.corrective_actions ?? []).some((act) => isUnresolvedUuid(act.owner_name, act.owner)),
+    );
+  }, [detailNcr, liveAuthenticated, liveCapas]);
   const membersQuery = useQuery({
     queryKey: ["tenant-members-quality", activeTenant],
     queryFn: async () => {
@@ -607,7 +646,7 @@ export function QualityCertsView() {
         return { tenant: activeTenant, members: [] };
       }
     },
-    enabled: needsMemberLookupForNcr,
+    enabled: needsMemberLookup,
     staleTime: 60_000,
     retry: false,
   });
@@ -1877,6 +1916,10 @@ export function QualityCertsView() {
       <div className="page-header">
         <h1 className="page-title">Quality &amp; Certs</h1>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          <OpenEscalationsChip
+            departments={QUALITY_ESCALATION_DEPARTMENTS}
+            defaultFilterDepartment="quality"
+          />
           {canManageQuality && subtab === "ncrs" && (!isLiveServerConnected || liveNcrs.length > 0) && (
             <button
               type="button"
@@ -2279,6 +2322,10 @@ export function QualityCertsView() {
                     const isBusy = busyNcrId === ncrId;
                     const isPdfBusy = downloadingNcrPdfId === ncrId;
                     const quarantined = Boolean(ncr.quarantined_in_stock_ledger);
+                    const notInShelfStock =
+                      !quarantined &&
+                      (String(ncr.quarantine_status ?? "").toLowerCase() === "not_in_stock" ||
+                        ncr.quarantined_in_stock_ledger === false);
                     const quarantinedVal =
                       ncr.quarantined_value !== undefined && ncr.quarantined_value !== null
                         ? parseDecimal(String(ncr.quarantined_value))
@@ -2374,7 +2421,7 @@ export function QualityCertsView() {
                             {ncr.serial_no ? ` · SN ${ncr.serial_no}` : ""}
                           </div>
                           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                            {quarantined && (
+                            {quarantined ? (
                               <span
                                 className="badge badge-red mono"
                                 data-testid={`ncr-quarantine-badge-${ncrId}`}
@@ -2383,7 +2430,15 @@ export function QualityCertsView() {
                                 SAP 322 · GL 1340
                                 {quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, ncr.currency)})` : ""}
                               </span>
-                            )}
+                            ) : notInShelfStock ? (
+                              <span
+                                className="badge badge-amber"
+                                data-testid={`ncr-not-in-stock-badge-${ncrId}`}
+                                style={{ fontSize: 10 }}
+                              >
+                                Not in shelf stock · No GL 1340
+                              </span>
+                            ) : null}
                             {woOnHold && (
                               <span
                                 className="badge badge-amber"
@@ -2639,12 +2694,22 @@ export function QualityCertsView() {
                           </button>
                         )}
                       </div>
-                      <RowActionMenu
-                        primary={primary}
-                        secondary={secondary}
-                        overflow={overflow}
-                        menuLabel={`Actions for ${capaId}`}
-                      />
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        {!isClosed && canManageQuality && !canVerifyCloseCapa && (
+                          <span
+                            data-testid={`capa-qa-close-note-${capaId}`}
+                            style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                          >
+                            QA verification required to close
+                          </span>
+                        )}
+                        <RowActionMenu
+                          primary={primary}
+                          secondary={secondary}
+                          overflow={overflow}
+                          menuLabel={`Actions for ${capaId}`}
+                        />
+                      </div>
                     </div>
 
                     <div style={{ fontSize: "var(--text-sm)" }}>
@@ -2664,6 +2729,12 @@ export function QualityCertsView() {
                         </div>
                         {correctiveOnly.map((act) => {
                           const done = Boolean(act.completed_at);
+                          const actionOwnerLabel = formatQualityActor(
+                            act.owner_name ??
+                              (!act.owner || act.owner === capa.owner ? capa.owner_name : undefined),
+                            act.owner || capa.owner,
+                            memberDisplayById,
+                          );
                           return (
                             <div
                               key={act.action_id}
@@ -2685,7 +2756,7 @@ export function QualityCertsView() {
                                   {act.description}
                                 </span>
                                 <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
-                                  Owner: {act.owner} · Due {act.due_date}
+                                  Owner: {actionOwnerLabel} · Due {act.due_date}
                                 </span>
                               </div>
                               {done ? (
@@ -2722,6 +2793,12 @@ export function QualityCertsView() {
                         </div>
                         {preventiveStructured.map((act) => {
                           const done = Boolean(act.completed_at);
+                          const actionOwnerLabel = formatQualityActor(
+                            act.owner_name ??
+                              (!act.owner || act.owner === capa.owner ? capa.owner_name : undefined),
+                            act.owner || capa.owner,
+                            memberDisplayById,
+                          );
                           return (
                             <div
                               key={act.action_id}
@@ -2746,7 +2823,7 @@ export function QualityCertsView() {
                                   {act.description}
                                 </span>
                                 <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
-                                  Owner: {act.owner} · Due {act.due_date}
+                                  Owner: {actionOwnerLabel} · Due {act.due_date}
                                 </span>
                               </div>
                               {done ? (
@@ -2794,7 +2871,11 @@ export function QualityCertsView() {
                         <span>
                           <strong>
                             Verified by{" "}
-                            {formatQualityActor(undefined, capa.verification.verified_by, memberDisplayById)}
+                            {formatQualityActor(
+                              capa.verification.verified_by_name,
+                              capa.verification.verified_by,
+                              memberDisplayById,
+                            )}
                           </strong>{" "}
                           on{" "}
                           <span className="mono">{capa.verification.verified_at}</span> · {capa.verification.method}
@@ -4300,6 +4381,10 @@ export function QualityCertsView() {
           );
           const defectCodes = Array.isArray(detailNcr.defect_codes) ? detailNcr.defect_codes : [];
           const quarantined = Boolean(detailNcr.quarantined_in_stock_ledger);
+          const notInShelfStock =
+            !quarantined &&
+            (String(detailNcr.quarantine_status ?? "").toLowerCase() === "not_in_stock" ||
+              detailNcr.quarantined_in_stock_ledger === false);
           const quarantinedVal =
             detailNcr.quarantined_value !== undefined && detailNcr.quarantined_value !== null
               ? parseDecimal(String(detailNcr.quarantined_value))
@@ -4328,11 +4413,15 @@ export function QualityCertsView() {
                     ? `MRB: ${formatMrbDispositionLabel(detailNcr.disposition.disposition)}`
                     : formatStatusLabel(detailNcr.status || "open")}
                 </span>
-                {quarantined && (
+                {quarantined ? (
                   <span className="badge badge-red mono">
                     Quarantined · GL 1340{quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, detailNcr.currency)})` : ""}
                   </span>
-                )}
+                ) : notInShelfStock ? (
+                  <span className="badge badge-amber" data-testid="ncr-detail-not-in-stock-badge">
+                    Not in shelf stock · No GL 1340
+                  </span>
+                ) : null}
                 {woOnHold && <span className="badge badge-amber">WO On Hold</span>}
               </div>
 

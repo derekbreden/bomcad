@@ -1068,6 +1068,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
   it("EcoDetailDrawer lets QualityInspector and Planner approve matching CCB stages and toggle checklist when can_approve_eco is false, while keeping Auditor read-only", async () => {
     const requests: CapturedRequest[] = [];
+    let step1Approved = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
@@ -1119,7 +1120,34 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
                 },
               ],
             },
-            signoffs: [],
+            signoffs: step1Approved
+              ? [
+                  {
+                    id: "SGN-ENG-1",
+                    eco_id: "ECO-CCB-1",
+                    company: "US01",
+                    stage_id: "eng",
+                    stage_name: "Engineering Review",
+                    role: "engineer",
+                    actor_id: "U-ENG",
+                    actor_name: "Kelly (Engineering)",
+                    decision: "approved",
+                    created_at: "2026-12-14T10:00:00Z",
+                  },
+                  {
+                    id: "SGN-QA-1",
+                    eco_id: "ECO-CCB-1",
+                    company: "US01",
+                    stage_id: "qa",
+                    stage_name: "Quality Assurance",
+                    role: "quality_inspector",
+                    actor_id: "U-QA",
+                    actor_name: "Quinn (Quality)",
+                    decision: "approved",
+                    created_at: "2026-12-14T10:05:00Z",
+                  },
+                ]
+              : [],
             checklist: [
               {
                 id: "CHK-1",
@@ -1218,6 +1246,45 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     });
     qaRender.unmount();
 
+    const plannerWaitingRender = renderLiveEng(
+      "mhc-tenant",
+      "enterprise_mfg",
+      <EcoDetailDrawer
+        ecoId="ECO-CCB-1"
+        onClose={vi.fn()}
+        onOpenImplement={vi.fn()}
+        workflows={[]}
+        members={[]}
+        liveItems={[]}
+      />,
+      {
+        authSession: {
+          email: "austin@mhc.test",
+          display_name: "Austin (Planner)",
+          memberships: [
+            {
+              tenant_slug: "mhc-tenant",
+              roles: ["Planner"],
+              capabilities: {
+                ...READ_ONLY_CAPABILITIES,
+                can_edit_planning_params: true,
+                can_review_eco: true,
+                can_write_draft: true,
+                can_approve_eco: false,
+                can_edit_engineering_master: false,
+              },
+            },
+          ],
+        },
+      },
+    );
+
+    const waitingBadge = await screen.findByTestId("eco-stage-waiting-mfg");
+    expect(waitingBadge).toHaveTextContent(/Waiting on Step 1/i);
+    expect(screen.queryByTestId("eco-signoff-approve-mfg")).toBeNull();
+    plannerWaitingRender.unmount();
+
+    step1Approved = true;
     const plannerRender = renderLiveEng(
       "mhc-tenant",
       "enterprise_mfg",
