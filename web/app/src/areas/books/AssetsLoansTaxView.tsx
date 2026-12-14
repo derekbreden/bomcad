@@ -371,6 +371,9 @@ export function AssetsLoansTaxView() {
   const [payPeriodStart, setPayPeriodStart] = useState(() => defaultPayPeriodStart(today));
   const [payPeriodEnd, setPayPeriodEnd] = useState(() => today);
   const [postingDate, setPostingDate] = useState(() => today);
+  const [taxRemittanceDate, setTaxRemittanceDate] = useState("");
+  const [payrollEnterpriseTag, setPayrollEnterpriseTag] = useState("");
+  const [payrollBankAccount, setPayrollBankAccount] = useState("1100");
   const [costCenter, setCostCenter] = useState(() => (isAgFarm ? "FARM-OPS" : "OPS-MAIN"));
   const [payrollForm, setPayrollForm] = useState<"941" | "943">(() => (isAgFarm ? "943" : "941"));
   const [grossWages, setGrossWages] = useState("14800.00");
@@ -403,6 +406,42 @@ export function AssetsLoansTaxView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const accountsQuery = useQuery({
+    queryKey: ["books-accounts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const payrollBankAccounts = useMemo<Array<{ code: string; name: string }>>(() => {
+    const raw = accountsQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+        ? ((raw as Record<string, unknown>).accounts as unknown[])
+        : [];
+    const filtered = (list as Array<Record<string, unknown>>)
+      .filter((a) => {
+        if (typeof a?.code !== "string" || a.active === false) return false;
+        const role = String(a.role ?? "").toLowerCase();
+        const acctType = String(a.account_type ?? "").toLowerCase();
+        return role === "bank" || (acctType.includes("asset") && a.code.startsWith("11"));
+      })
+      .map((a) => ({ code: String(a.code), name: String(a.name ?? a.code) }));
+    return filtered.length > 0 ? filtered : [{ code: "1100", name: "Operating Checking" }];
+  }, [accountsQuery.data]);
+
+  useEffect(() => {
+    if (
+      payrollBankAccounts.length > 0 &&
+      !payrollBankAccounts.some((a) => a.code === payrollBankAccount)
+    ) {
+      setPayrollBankAccount(
+        payrollBankAccounts.find((a) => a.code === "1100")?.code ?? payrollBankAccounts[0].code,
+      );
+    }
+  }, [payrollBankAccounts, payrollBankAccount]);
 
   const fuelSummaryQuery = useQuery({
     queryKey: ["books-fuel-summary", activeTenant, fuelTaxYear],
@@ -577,13 +616,15 @@ export function AssetsLoansTaxView() {
     }
 
     const isForm943 = payrollForm === "943" || h2aCents > 0;
+    const resolvedBankAccount = payrollBankAccount.trim() || "1100";
     const payload: PayrollRegisterImportV2Request = {
       batch_id: batchId.trim() || `PR-${postingDate}`,
       provider_name: providerName.trim() || "Gusto",
       pay_period_start: payPeriodStart,
       pay_period_end: payPeriodEnd,
       posting_date: postingDate,
-      bank_account: "1100",
+      bank_account: resolvedBankAccount,
+      ...(taxRemittanceDate.trim() ? { tax_remittance_date: taxRemittanceDate.trim() } : {}),
       payroll_form: isForm943 ? "943" : "941",
       is_agricultural_form_943: isForm943,
       lines: [
@@ -598,6 +639,9 @@ export function AssetsLoansTaxView() {
                 is_h2a_exempt: h2aCents >= grossCents,
                 h2a_exempt_wages: (h2aCents / 100).toFixed(2),
               }
+            : {}),
+          ...(payrollEnterpriseTag.trim()
+            ? { enterprise_tag: payrollEnterpriseTag.trim() }
             : {}),
         },
       ],
@@ -1400,6 +1444,44 @@ export function AssetsLoansTaxView() {
                   onChange={(e) => setPostingDate(e.target.value)}
                 />
               </div>
+              <div className="field">
+                <label htmlFor="pr-tax-remit-date">Tax Remittance Date</label>
+                <input
+                  id="pr-tax-remit-date"
+                  type="date"
+                  className="input mono"
+                  value={taxRemittanceDate}
+                  onChange={(e) => setTaxRemittanceDate(e.target.value)}
+                  data-testid="payroll-tax-remittance-date-input"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="pr-bank-account">Bank Account</label>
+                <select
+                  id="pr-bank-account"
+                  className="select mono"
+                  value={payrollBankAccount}
+                  onChange={(e) => setPayrollBankAccount(e.target.value)}
+                  data-testid="payroll-bank-account-select"
+                >
+                  {payrollBankAccounts.map((acct) => (
+                    <option key={acct.code} value={acct.code}>
+                      {acct.code} — {acct.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="pr-enterprise-tag">Enterprise Tag</label>
+                <input
+                  id="pr-enterprise-tag"
+                  className="input"
+                  placeholder={isAgFarm ? "e.g. orchard-2026" : "Optional"}
+                  value={payrollEnterpriseTag}
+                  onChange={(e) => setPayrollEnterpriseTag(e.target.value)}
+                  data-testid="payroll-enterprise-tag-input"
+                />
+              </div>
             </div>
 
             <div className="form-grid">
@@ -1442,7 +1524,7 @@ export function AssetsLoansTaxView() {
                 />
               </div>
               <div className="field">
-                <label htmlFor="pr-net">Net Pay (Cr 1100 Checking)</label>
+                <label htmlFor="pr-net">Net Pay (Cr {payrollBankAccount})</label>
                 <input
                   id="pr-net"
                   className="input mono num"
@@ -1461,7 +1543,7 @@ export function AssetsLoansTaxView() {
                 {submittingPayroll ? "Posting Payroll…" : "Post Payroll Journal (Cr 2230)"}
               </button>
               <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                Cr 1100 {formatMoney(Math.max(0, netPayCents) / 100)} · Cr 2220 {formatMoney(withholdingsCents / 100)} · Cr 2230 {formatMoney(empTaxCents / 100)}
+                Cr {payrollBankAccount} {formatMoney(Math.max(0, netPayCents) / 100)} · Cr 2220 {formatMoney(withholdingsCents / 100)} · Cr 2230 {formatMoney(empTaxCents / 100)}
               </span>
             </div>
           </div>

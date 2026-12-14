@@ -49,6 +49,8 @@ import {
   CheckbookTransferModal,
   CheckbookWriteCheckModal,
   PREVIEW_CHECKBOOK_ENTRIES,
+  VoidCheckConfirmModal,
+  type VoidConfirmTarget,
 } from "./components/CheckbookActionModals";
 import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
@@ -437,6 +439,7 @@ export function BankingReconView() {
   const [extraRegisterEntries, setExtraRegisterEntries] = useState<JournalEntryWithHumanDesc[]>([]);
   const [loadingMoreReg, setLoadingMoreReg] = useState(false);
   const [voidingEntryId, setVoidingEntryId] = useState<string | null>(null);
+  const [voidConfirmTarget, setVoidConfirmTarget] = useState<VoidConfirmTarget | null>(null);
   const [writeCheckOpen, setWriteCheckOpen] = useState(false);
   const [recordDepositOpen, setRecordDepositOpen] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
@@ -1161,33 +1164,54 @@ export function BankingReconView() {
     }
   };
 
-  const handleVoidCheckById = async (check: CheckbookCheckRow) => {
+  const handleVoidCheckById = async (
+    check: CheckbookCheckRow,
+    voidDate: string,
+    reason: string,
+  ): Promise<boolean> => {
     if (!isLiveServerConnected) {
       pushToast({ tone: "warn", title: `Voided ${check.check_number} (preview)` });
-      return;
+      return true;
     }
     setVoidingEntryId(check.check_id);
     try {
       await bomcadApi.booksOp(activeTenant, "books.checks.void", {
         check_id: check.check_id,
-        void_date: todayIsoDate(),
-        reason: "Voided from Checks & Batch Print",
+        void_date: voidDate,
+        reason,
       });
       await invalidateBankingQueries();
       setSelectedCheckIds((prev) => prev.filter((id) => id !== check.check_id));
       pushToast({
         tone: "warn",
         title: `Voided Check #${check.check_number}`,
-        detail: "Marked void and posted reversing entry.",
+        detail: `Marked void on ${voidDate} and posted reversing entry.`,
       });
+      return true;
     } catch (err) {
       reportApiError(`Void check ${check.check_id}`, err);
+      return false;
     } finally {
       setVoidingEntryId(null);
     }
   };
 
-  const handleVoidOrReverseEntry = async (entry: JournalEntryWithHumanDesc) => {
+  const openVoidCheckConfirm = (check: CheckbookCheckRow) => {
+    setVoidConfirmTarget({
+      mode: "void_check",
+      label: `Check #${check.check_number} — ${check.payee_name}`,
+      entryDate: check.date,
+      amount: check.amount,
+      defaultReason: "Voided check",
+      onConfirm: (voidDate, reason) => handleVoidCheckById(check, voidDate, reason),
+    });
+  };
+
+  const handleVoidOrReverseEntry = async (
+    entry: JournalEntryWithHumanDesc,
+    reversalDate: string,
+    reason: string,
+  ): Promise<boolean> => {
     const matchedCheckId = checkIdByJournalId.get(entry.id);
     if (!isLiveServerConnected) {
       setPreviewRegisterByAcct((prev) => {
@@ -1204,7 +1228,7 @@ export function BankingReconView() {
         title: matchedCheckId ? `Voided ${entry.reference || entry.id}` : `Reversed ${entry.id}`,
         detail: "Preview mode — sign in to post reversing entries to your ledger.",
       });
-      return;
+      return true;
     }
 
     setVoidingEntryId(entry.id);
@@ -1212,32 +1236,47 @@ export function BankingReconView() {
       if (matchedCheckId) {
         await bomcadApi.booksOp(activeTenant, "books.checks.void", {
           check_id: matchedCheckId,
-          void_date: todayIsoDate(),
-          reason: "Voided from Checkbook Register",
+          void_date: reversalDate,
+          reason,
         });
         await invalidateBankingQueries();
         pushToast({
           tone: "warn",
           title: `Voided Check (${entry.reference || matchedCheckId})`,
-          detail: "Check marked void and reversing journal posted cleanly.",
+          detail: `Check marked void on ${reversalDate} and reversing journal posted.`,
         });
       } else {
         await bomcadApi.reverseJournal(activeTenant, entry.id, {
-          date: todayIsoDate(),
-          reason: "Reversed from Checkbook Register",
+          date: reversalDate,
+          reason,
         });
         await invalidateBankingQueries();
         pushToast({
           tone: "warn",
           title: `Reversed Entry ${entry.id}`,
-          detail: "Posted balanced reversing entry while preserving audit history.",
+          detail: `Posted balanced reversing entry on ${reversalDate} while preserving audit history.`,
         });
       }
+      return true;
     } catch (err) {
       reportApiError(matchedCheckId ? `Void check ${matchedCheckId}` : `Reverse entry ${entry.id}`, err);
+      return false;
     } finally {
       setVoidingEntryId(null);
     }
+  };
+
+  const openVoidOrReverseConfirm = (entry: JournalEntryWithHumanDesc) => {
+    const matchedCheckId = checkIdByJournalId.get(entry.id);
+    setVoidConfirmTarget({
+      mode: matchedCheckId ? "void_check" : "reverse_entry",
+      label: entry.display_description || entry.reference || matchedCheckId || entry.id,
+      entryDate: entry.date,
+      amount: entry.total_debit,
+      defaultReason: matchedCheckId ? "Voided check" : "Reversed entry",
+      onConfirm: (reversalDate, reason) =>
+        handleVoidOrReverseEntry(entry, reversalDate, reason),
+    });
   };
 
   const handleExportRegisterCsv = () => {
@@ -3085,7 +3124,7 @@ export function BankingReconView() {
                                           tone: "danger",
                                           dividerBefore: true,
                                           disabled: voidingEntryId === entry.id || !caps.can_post_journal,
-                                          onClick: () => void handleVoidOrReverseEntry(entry),
+                                          onClick: () => openVoidOrReverseConfirm(entry),
                                           testId: `checkbook-void-btn-${entry.id}`,
                                         },
                                       ]
@@ -3099,7 +3138,7 @@ export function BankingReconView() {
                                           tone: "danger",
                                           dividerBefore: true,
                                           disabled: voidingEntryId === entry.id || !caps.can_post_journal,
-                                          onClick: () => void handleVoidOrReverseEntry(entry),
+                                          onClick: () => openVoidOrReverseConfirm(entry),
                                           testId: `checkbook-void-btn-${entry.id}`,
                                         },
                                       ]
@@ -3420,7 +3459,7 @@ export function BankingReconView() {
                                         dividerBefore: true,
                                         disabled:
                                           !caps.can_post_journal || voidingEntryId === chk.check_id,
-                                        onClick: () => void handleVoidCheckById(chk),
+                                        onClick: () => openVoidCheckConfirm(chk),
                                       },
                                     ]
                                   : []),
@@ -3602,6 +3641,10 @@ export function BankingReconView() {
         open={openingBalOpen}
         onClose={() => setOpeningBalOpen(false)}
         accounts={allCoaAccounts}
+      />
+      <VoidCheckConfirmModal
+        target={voidConfirmTarget}
+        onClose={() => setVoidConfirmTarget(null)}
       />
 
       {/* Live Match Modal -> books.statements.match { line_id, journal_entry_id } */}

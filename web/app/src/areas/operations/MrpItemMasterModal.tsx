@@ -161,32 +161,50 @@ function hydratePlantMrp(
   const rawStrat = String(raw.planning_strategy ?? raw.strategy_group ?? def.planning_strategy);
   const planningStrategy: PlanningStrategy =
     rawStrat === "20" || rawStrat === "40" ? rawStrat : "10";
-  const rawSpec = String(raw.special_procurement ?? def.special_procurement).toLowerCase();
+  const rawSpec = String(raw.special_procurement ?? raw.sobsl ?? def.special_procurement)
+    .trim()
+    .toLowerCase();
   const specialProc: SpecialProcurement =
-    rawSpec === "subcontract30" || rawSpec === "sto_transfer40" || rawSpec === "phantom50"
-      ? rawSpec
-      : "none";
+    rawSpec === "subcontract30" || rawSpec === "30"
+      ? "subcontract30"
+      : rawSpec === "sto_transfer40" || rawSpec === "40"
+        ? "sto_transfer40"
+        : rawSpec === "phantom50" || rawSpec === "50"
+          ? "phantom50"
+          : "none";
 
-  const procType = String(
-    raw.procurement_type ?? itemFallback?.procurement_type ?? def.procurement_type,
-  ).toUpperCase();
+  const isStoTransfer = specialProc === "sto_transfer40";
+  const isSubcontract = specialProc === "subcontract30";
+  const rawProc =
+    typeof raw.procurement_type === "string" && raw.procurement_type.trim().length > 0
+      ? raw.procurement_type.trim().toUpperCase()
+      : "";
+  const fallbackProc =
+    typeof itemFallback?.procurement_type === "string" && itemFallback.procurement_type.trim().length > 0
+      ? itemFallback.procurement_type.trim().toUpperCase()
+      : "";
+  const procType = rawProc || (isStoTransfer || isSubcontract ? "F" : fallbackProc || def.procurement_type);
   const leadStr = raw.lead_time_days !== undefined && raw.lead_time_days !== null ? String(raw.lead_time_days) : "";
   const inHouseDays =
     raw.in_house_production_days !== undefined && raw.in_house_production_days !== null
       ? String(raw.in_house_production_days)
-      : procType === "E" && leadStr
-        ? leadStr
-        : procType === "F"
-          ? "0"
-          : leadStr || def.in_house_production_days;
+      : isStoTransfer
+        ? "0"
+        : procType === "E" && leadStr
+          ? leadStr
+          : procType === "F"
+            ? "0"
+            : leadStr || def.in_house_production_days;
   const plannedDelivDays =
     raw.planned_delivery_days !== undefined && raw.planned_delivery_days !== null
       ? String(raw.planned_delivery_days)
-      : procType === "F" && leadStr
-        ? leadStr
-        : procType === "E"
-          ? "0"
-          : leadStr || def.planned_delivery_days;
+      : isStoTransfer
+        ? leadStr || def.planned_delivery_days
+        : procType === "F" && leadStr
+          ? leadStr
+          : procType === "E"
+            ? "0"
+            : leadStr || def.planned_delivery_days;
 
   return {
     mrp_type: mrpType,
@@ -415,8 +433,10 @@ export function MrpItemMasterModal({
       const prevRaw = existingPlantMap[pk] ?? {};
       const inHouse = cleanIntDefault(draft.in_house_production_days, 0);
       const plannedDeliv = cleanIntDefault(draft.planned_delivery_days, 0);
-      const leadTimeDays =
-        draft.procurement_type === "E"
+      const isStoTransfer = draft.special_procurement === "sto_transfer40";
+      const leadTimeDays = isStoTransfer
+        ? plannedDeliv
+        : draft.procurement_type === "E"
           ? inHouse
           : draft.procurement_type === "F"
             ? plannedDeliv

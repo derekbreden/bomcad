@@ -105,6 +105,7 @@ export function MaterialsBomView() {
   const [buildQty, setBuildQty] = useState(15);
   const [datuv, setDatuv] = useState<string>(() => todayIsoDate());
   const [selectedBomId, setSelectedBomId] = useState<string>("");
+  const [bomSelectionTouched, setBomSelectionTouched] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [poVendorId, setPoVendorId] = useState("");
@@ -212,33 +213,12 @@ export function MaterialsBomView() {
 
   useEffect(() => {
     setAnalyzerResult(null);
+    setBomSelectionTouched(false);
   }, [activeTenant]);
 
   useNavHintListener(() => {
-    const tabHint = consumeNavHint("bomcad.materials.tab");
-    if (tabHint === "where-used") {
-      setWhereUsedOpen(true);
-    }
+    if (consumeNavHint("bomcad.materials.tab") === "where-used") setWhereUsedOpen(true);
   });
-
-  useEffect(() => {
-    if (liveBoms.length === 0) {
-      if (selectedBomId !== "") setSelectedBomId("");
-      return;
-    }
-    if (!liveBoms.some((b) => b.id === selectedBomId)) {
-      const matchingPartBom = ctxSelectedPartId
-        ? liveBoms.find((b) => b.parent_item_id === ctxSelectedPartId)
-        : undefined;
-      setSelectedBomId((matchingPartBom ?? liveBoms[0]).id);
-    }
-  }, [ctxSelectedPartId, liveBoms, selectedBomId]);
-
-  useEffect(() => {
-    if (liveVendors.length > 0 && !poVendorId) {
-      setPoVendorId(liveVendors[0].id);
-    }
-  }, [liveVendors, poVendorId]);
 
   const itemById = useMemo(() => {
     const map = new Map<string, ItemRecord>();
@@ -251,17 +231,37 @@ export function MaterialsBomView() {
 
   const bomByParent = useMemo(() => {
     const effDate = datuv || todayIsoDate();
-    const isBomEffective = (b: BomRecord) =>
-      (!b.valid_from || b.valid_from <= effDate) && (!b.valid_to || b.valid_to >= effDate);
+    const rank = (b: BomRecord) => {
+      const partRev = String((itemById.get(b.parent_item_id) as { revision?: string | null } | undefined)?.revision ?? "").trim().toLowerCase();
+      const revHit = Boolean(partRev) && (b.revision ?? "").trim().toLowerCase() === partRev;
+      const to = (b.valid_to ?? "").trim();
+      return revHit ? (!to ? 4 : 3) : !to ? 2.5 : to >= effDate ? 2 : 1;
+    };
     const map = new Map<string, BomRecord>();
     for (const b of liveBoms) {
-      const existing = map.get(b.parent_item_id);
-      if (!existing || (!isBomEffective(existing) && isBomEffective(b))) {
+      const cur = map.get(b.parent_item_id);
+      if (!cur || rank(b) > rank(cur) || (rank(b) === rank(cur) && (b.revision ?? "").trim().localeCompare((cur.revision ?? "").trim(), undefined, { numeric: true, sensitivity: "base" }) >= 0)) {
         map.set(b.parent_item_id, b);
       }
     }
     return map;
-  }, [liveBoms, datuv]);
+  }, [liveBoms, itemById, datuv]);
+
+  const preferredBom = useMemo(
+    () => (ctxSelectedPartId ? bomByParent.get(ctxSelectedPartId) : undefined) ?? (liveBoms[0] ? bomByParent.get(liveBoms[0].parent_item_id) : undefined) ?? liveBoms[0] ?? null,
+    [bomByParent, ctxSelectedPartId, liveBoms],
+  );
+
+  useEffect(() => {
+    if (!preferredBom) { if (selectedBomId !== "") setSelectedBomId(""); return; }
+    if (!liveBoms.some((b) => b.id === selectedBomId) || (!bomSelectionTouched && selectedBomId !== preferredBom.id)) {
+      setSelectedBomId(preferredBom.id);
+    }
+  }, [bomSelectionTouched, liveBoms, preferredBom, selectedBomId]);
+
+  useEffect(() => {
+    if (liveVendors.length > 0 && !poVendorId) setPoVendorId(liveVendors[0].id);
+  }, [liveVendors, poVendorId]);
 
   // Combine GET /ledger/stock and GET /cad/materials-stock-overlay stock counts
   const freeStockByPart = useMemo(() => {
@@ -321,8 +321,8 @@ export function MaterialsBomView() {
   }, [posQuery.data]);
 
   const activeBomEntry = useMemo(
-    () => liveBomEntries.find((b) => b.data.id === selectedBomId) ?? liveBomEntries[0] ?? null,
-    [liveBomEntries, selectedBomId],
+    () => liveBomEntries.find((b) => b.data.id === (selectedBomId || preferredBom?.id)) ?? liveBomEntries[0] ?? null,
+    [liveBomEntries, preferredBom?.id, selectedBomId],
   );
   const activeBom = activeBomEntry?.data ?? null;
 
@@ -1041,14 +1041,14 @@ export function MaterialsBomView() {
               className="select mono"
               style={{ minWidth: 280, maxWidth: 380, width: "auto" }}
               value={selectedBomId}
-              onChange={(e) => setSelectedBomId(e.target.value)}
+              onChange={(e) => { setBomSelectionTouched(true); setSelectedBomId(e.target.value); }}
               aria-label="Select assembly BOM"
             >
-              {liveBoms.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.parent_item_id} · Rev {b.revision || "A"} ({b.lines.length} {b.lines.length === 1 ? "line" : "lines"})
-                </option>
-              ))}
+              {liveBoms.map((b) => {
+                const eff = datuv || todayIsoDate();
+                const n = b.lines.filter((ln) => { const to = String((ln as BomLineRecord & { effective_to?: string | null }).effective_to ?? ln.valid_to ?? "").trim(); return !to || to >= eff; }).length;
+                return <option key={b.id} value={b.id}>{b.parent_item_id} · Rev {b.revision || "A"} ({n} {n === 1 ? "line" : "lines"})</option>;
+              })}
             </select>
           )}
 
@@ -1304,16 +1304,16 @@ export function MaterialsBomView() {
               style={{ tableLayout: "fixed", width: "100%", minWidth: 960 }}
             >
               <colgroup>
-                <col style={{ width: 118 }} />
+                <col style={{ width: 142 }} />
                 <col />
-                <col style={{ width: 56 }} />
-                <col style={{ width: 70 }} />
-                <col style={{ width: 66 }} />
-                <col style={{ width: 84 }} />
+                <col style={{ width: 54 }} />
+                <col style={{ width: 68 }} />
+                <col style={{ width: 64 }} />
+                <col style={{ width: 104 }} />
+                <col style={{ width: 74 }} />
+                <col style={{ width: 68 }} />
                 <col style={{ width: 76 }} />
-                <col style={{ width: 70 }} />
-                <col style={{ width: 78 }} />
-                <col style={{ width: 132 }} />
+                <col style={{ width: 126 }} />
               </colgroup>
               <thead>
                 <tr>

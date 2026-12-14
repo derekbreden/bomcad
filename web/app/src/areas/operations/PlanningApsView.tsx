@@ -292,7 +292,32 @@ function formatPlannerGroup(code: string | null | undefined): string {
   return PLANNER_GROUP_NAMES[trimmed.toUpperCase()] ?? trimmed;
 }
 
-function formatPlanningDocumentLabel(refId: string, fallbackDate?: string): {
+function extractPlannedOrderPlantCode(
+  refId: string,
+  dateIndex: number,
+  plantHint?: string,
+): string {
+  const afterPrefix = dateIndex > 4 ? refId.slice(4, dateIndex).replace(/-+$/, "") : "";
+  const trimmedHint = (plantHint ?? "").trim();
+  if (trimmedHint && afterPrefix) {
+    const upperAfter = afterPrefix.toUpperCase();
+    const upperHint = trimmedHint.toUpperCase();
+    if (upperAfter === upperHint || upperAfter.startsWith(`${upperHint}-`)) {
+      return trimmedHint;
+    }
+  }
+  const segments = afterPrefix.split("-").filter(Boolean);
+  if (segments.length >= 2 && segments[0].toUpperCase() !== "EXC") {
+    return segments[0];
+  }
+  return trimmedHint;
+}
+
+function formatPlanningDocumentLabel(
+  refId: string,
+  fallbackDate?: string,
+  plant?: string,
+): {
   label: string;
   isCode: boolean;
 } {
@@ -307,8 +332,14 @@ function formatPlanningDocumentLabel(refId: string, fallbackDate?: string): {
     const d = dateSeqMatch?.[1] || anyDateMatch?.[1] || fallbackDate;
     let shortId = trimmed;
     if (dateSeqMatch) {
+      const plantCode = extractPlannedOrderPlantCode(trimmed, dateSeqMatch.index, plant);
       if (dateSeqMatch[2]) {
-        shortId = `PLO-${dateSeqMatch[2]}`;
+        const seq = dateSeqMatch[2];
+        const hasPlantInSeq =
+          plantCode.length > 0 && seq.toUpperCase().startsWith(`${plantCode.toUpperCase()}-`);
+        shortId = plantCode && !hasPlantInSeq ? `PLO-${plantCode}-${seq}` : `PLO-${seq}`;
+      } else if (plantCode) {
+        shortId = `PLO-${plantCode}`;
       } else {
         const prefix = trimmed.slice(0, dateSeqMatch.index);
         shortId = prefix.length <= 16 ? prefix : "";
@@ -368,12 +399,12 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
   const deferMatch =
     /^Defer\s+['"]?([^'"]+)['"]?\s+from\s+(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})(.*)$/i.exec(raw);
   if (deferMatch) {
-    const doc = formatPlanningDocumentLabel(deferMatch[1], deferMatch[2]).label;
+    const doc = formatPlanningDocumentLabel(deferMatch[1], deferMatch[2], exc.plant).label;
     return `Push ${doc} from ${formatShortDate(deferMatch[2])} to ${formatShortDate(deferMatch[3])} — not needed earlier`;
   }
   const cancelMatch = /^Cancel\s+['"]?([^'"]+)['"]?(.*)$/i.exec(raw);
   if (cancelMatch) {
-    const doc = formatPlanningDocumentLabel(cancelMatch[1], exc.date).label;
+    const doc = formatPlanningDocumentLabel(cancelMatch[1], exc.date, exc.plant).label;
     return `Cancel ${doc} — no remaining demand`;
   }
   return raw
@@ -2144,6 +2175,7 @@ export function PlanningApsView() {
       return;
     }
     const key = `${row.part_id}|${row.plant_id}|${row.active_plant_id}`;
+    const dispatchNow = caps.can_post_stock;
     setExpeditingTransferKey(key);
     try {
       const res = await bomcadApi.expediteTransfer(activeTenant, {
@@ -2154,15 +2186,20 @@ export function PlanningApsView() {
         qty: String(transferQty),
         required_date: planningDate || todayIsoDate(),
         priority: "expedite",
-        dispatch_now: true,
+        dispatch_now: dispatchNow,
         notes: `MD04 rescue transfer from ${row.plant_id} to ${row.active_plant_id}`,
       });
       await invalidatePlanningQueries();
       const stoId = String(res.transfer_id ?? res.sto_id ?? "STO-EXP");
+      const wasDispatched = res.dispatched !== undefined ? Boolean(res.dispatched) : dispatchNow;
       pushToast({
         tone: "ok",
-        title: `Dispatched Expedite Transfer ${stoId}`,
-        detail: `${transferQty} of ${row.part_id} shipped (SAP 641) from ${row.plant_id} to ${row.active_plant_id}.`,
+        title: wasDispatched
+          ? `Dispatched Expedite Transfer ${stoId}`
+          : `Queued Expedite Transfer ${stoId}`,
+        detail: wasDispatched
+          ? `${transferQty} of ${row.part_id} shipped (SAP 641) from ${row.plant_id} to ${row.active_plant_id}.`
+          : `Expedited STO created and queued for Warehouse Ship Transfer (${transferQty} of ${row.part_id}, ${row.plant_id} → ${row.active_plant_id}).`,
       });
     } catch (err) {
       reportApiError(`Expedite transfer ${row.part_id}`, err);
@@ -2570,7 +2607,7 @@ export function PlanningApsView() {
         ...(targetDate ? { target_date: targetDate } : {}),
         ...(exc.partId ? { part_id: exc.partId } : {}),
         ...(resolvedPlant ? { plant: resolvedPlant } : {}),
-        ...(resolvedQty > 0 ? { quantity: String(resolvedQty) } : {}),
+        ...(action === "create_order" && resolvedQty > 0 ? { quantity: String(resolvedQty) } : {}),
         company: activeCompany,
       };
       const res = (await bomcadApi.executeMrpException(activeTenant, payload)) as Record<string, unknown>;
@@ -3042,8 +3079,12 @@ export function PlanningApsView() {
           ? {
               label:
                 expeditingTransferKey === rescueKey
-                  ? "Dispatching…"
-                  : `Expedite ${rescue.recommended_expedite_qty} from ${rescue.plant_id}`,
+                  ? caps.can_post_stock
+                    ? "Dispatching…"
+                    : "Queueing…"
+                  : caps.can_post_stock
+                    ? `Expedite ${rescue.recommended_expedite_qty} from ${rescue.plant_id}`
+                    : `Queue ${rescue.recommended_expedite_qty} from ${rescue.plant_id}`,
               disabled: expeditingTransferKey === rescueKey,
               testId: `md04-row-expedite-${r.docRef}`,
               onClick: () => void handleExpediteMd04Transfer(rescue),
@@ -3083,8 +3124,12 @@ export function PlanningApsView() {
             primary={{
               label:
                 expeditingTransferKey === rescueKey
-                  ? "Dispatching…"
-                  : `Expedite from ${rescue.plant_id}`,
+                  ? caps.can_post_stock
+                    ? "Dispatching…"
+                    : "Queueing…"
+                  : caps.can_post_stock
+                    ? `Expedite from ${rescue.plant_id}`
+                    : `Queue from ${rescue.plant_id}`,
               disabled: expeditingTransferKey === rescueKey,
               testId: `md04-row-expedite-${r.docRef}`,
               onClick: () => void handleExpediteMd04Transfer(rescue),
@@ -4114,7 +4159,13 @@ export function PlanningApsView() {
                                 primary={
                                   canExpediteTransfer && netAvail > 0
                                     ? {
-                                        label: isBusy ? "Dispatching…" : "Expedite transfer",
+                                        label: isBusy
+                                          ? caps.can_post_stock
+                                            ? "Dispatching…"
+                                            : "Queueing…"
+                                          : caps.can_post_stock
+                                            ? "Expedite transfer"
+                                            : "Queue expedite transfer",
                                         disabled: isBusy,
                                         testId: `md04-expedite-transfer-${row.part_id}-${row.plant_id}`,
                                         onClick: () => void handleExpediteMd04Transfer(row),
@@ -4556,7 +4607,7 @@ export function PlanningApsView() {
                     <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                       <colgroup>
                         <col style={{ width: 146 }} />
-                        <col style={{ width: 240 }} />
+                        <col style={{ width: 280 }} />
                         <col />
                         <col style={{ width: 118 }} />
                         <col style={{ width: 48 }} />
@@ -4578,7 +4629,7 @@ export function PlanningApsView() {
                         {liveExceptions.map((exc) => {
                           const triageStatus = resolveTriageStatus(exc);
                           const omduState = omduStatusByRef[exc.referenceId];
-                          const docDisplay = formatPlanningDocumentLabel(exc.referenceId, exc.date);
+                          const docDisplay = formatPlanningDocumentLabel(exc.referenceId, exc.date, exc.plant);
                           const triageMeta = resolveExceptionTriageMeta(exc);
                           const humanMessage = formatPlanningExceptionMessage(exc);
                           const partName = partNameById.get(exc.partId);

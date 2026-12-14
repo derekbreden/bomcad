@@ -81,6 +81,29 @@ function formatVaultFileOptionLabel(file: TenantFileMeta): string {
   return `${file.filename} · ${revPart}${statePart}`;
 }
 
+function isPdfVaultFile(file: TenantFileMeta): boolean {
+  const name = (file.filename ?? "").trim().toLowerCase();
+  const mime = (file.mime_type ?? "").trim().toLowerCase();
+  return name.endsWith(".pdf") || mime === "application/pdf" || mime.includes("pdf");
+}
+
+function isEligibleAfterFile(
+  file: TenantFileMeta,
+  beforeFileId: string,
+  fromRev: string,
+): boolean {
+  if (beforeFileId && file.file_id === beforeFileId) return false;
+  if (isPdfVaultFile(file)) return false;
+  const state = (file.pdm_state ?? "").trim().toLowerCase();
+  if (state === "obsolete") return false;
+  if (state === "released") {
+    const fromNorm = fromRev.trim().toLowerCase();
+    const fileRev = (file.revision ?? "").trim().toLowerCase();
+    if (fromNorm && fileRev === fromNorm) return false;
+  }
+  return true;
+}
+
 function emptyBomRedlineDraft(): BomRedlineDraft {
   return {
     action: "add",
@@ -952,6 +975,14 @@ export function ChangesEcoView() {
     }
     return { partVaultFiles: matched, otherVaultFiles: other };
   }, [liveVaultFiles, partId]);
+  const afterPartVaultFiles = useMemo(
+    () => partVaultFiles.filter((f) => isEligibleAfterFile(f, beforeFileId, fromRev)),
+    [beforeFileId, fromRev, partVaultFiles],
+  );
+  const afterOtherVaultFiles = useMemo(
+    () => otherVaultFiles.filter((f) => isEligibleAfterFile(f, beforeFileId, fromRev)),
+    [beforeFileId, fromRev, otherVaultFiles],
+  );
   const liveCadFiles = useMemo<TenantFileMeta[]>(() => {
     const base = liveVaultFiles.filter(
       (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
@@ -1021,15 +1052,15 @@ export function ChangesEcoView() {
         ? ext.escalation_role.trim()
         : null;
 
-    if (st === "implemented" || st === "rejected") {
+    if (st === "draft" || st === "implemented" || st === "rejected") {
       return {
         overdue: false,
         slaHours: null,
         hasSla: false,
-        slaDueAt,
+        slaDueAt: st === "draft" ? null : slaDueAt,
         workflowVersion,
         activeStageName,
-        escalationRole,
+        escalationRole: st === "draft" ? null : escalationRole,
       };
     }
     const stageSlaSum = (wf?.stages ?? []).reduce(
@@ -1151,8 +1182,13 @@ export function ChangesEcoView() {
       return;
     }
     const validIds = new Set(liveVaultFiles.map((f) => f.file_id));
+    const eligibleAfterIds = new Set(
+      liveVaultFiles
+        .filter((f) => isEligibleAfterFile(f, beforeFileId, fromRev))
+        .map((f) => f.file_id),
+    );
     const currentBeforeValid = Boolean(beforeFileId && validIds.has(beforeFileId));
-    const currentAfterValid = Boolean(afterFileId && validIds.has(afterFileId));
+    const currentAfterValid = Boolean(afterFileId && eligibleAfterIds.has(afterFileId));
     if (beforeFileId && !currentBeforeValid) setBeforeFileId("");
     if (afterFileId && !currentAfterValid) setAfterFileId("");
 
@@ -1175,17 +1211,13 @@ export function ChangesEcoView() {
     };
 
     const pickDefaultAfter = (chosenBeforeId: string): string => {
-      if (pool.length === 0) return "";
+      const eligiblePool = pool.filter((f) => isEligibleAfterFile(f, chosenBeforeId, fromRev));
+      if (eligiblePool.length === 0) return "";
       const byRev = toRevLower
-        ? pool.find(
-            (f) =>
-              f.file_id !== chosenBeforeId &&
-              (f.revision ?? "").trim().toLowerCase() === toRevLower,
-          )
+        ? eligiblePool.find((f) => (f.revision ?? "").trim().toLowerCase() === toRevLower)
         : undefined;
       if (byRev) return byRev.file_id;
-      const distinct = pool.find((f) => f.file_id !== chosenBeforeId);
-      return distinct?.file_id ?? "";
+      return eligiblePool[0]?.file_id ?? "";
     };
 
     if (partChanged) {
@@ -2606,7 +2638,7 @@ export function ChangesEcoView() {
                                   {eco.assignee || "Unassigned"}
                                 </div>
                                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3, alignItems: "center" }}>
-                                  {sla.hasSla && (
+                                  {sla.hasSla && statusLower !== "draft" && (
                                     <span
                                       className={`badge ${overdue ? "badge-red" : "badge-green"} mono`}
                                       style={{ fontSize: 10 }}
@@ -3510,8 +3542,12 @@ export function ChangesEcoView() {
                 className="select mono"
                 value={beforeFileId}
                 onChange={(e) => {
+                  const nextBefore = e.target.value;
                   setBeforeFileTouched(true);
-                  setBeforeFileId(e.target.value);
+                  setBeforeFileId(nextBefore);
+                  if (nextBefore && nextBefore === afterFileId) {
+                    setAfterFileId("");
+                  }
                 }}
                 data-testid="eco-create-before-file-select"
               >
@@ -3552,22 +3588,24 @@ export function ChangesEcoView() {
                 data-testid="eco-create-after-file-select"
               >
                 <option value="">None (leave blank if no 3D/file change)</option>
-                {partVaultFiles.length > 0 && (
-                  <optgroup label={`Files for ${partId.trim() || "Selected Part"}`}>
-                    {partVaultFiles.map((f) => (
+                {afterPartVaultFiles.length > 0 && (
+                  <optgroup label={`3D CAD Candidates for ${partId.trim() || "Selected Part"}`}>
+                    {afterPartVaultFiles.map((f) => (
                       <option key={f.file_id} value={f.file_id}>
                         {formatVaultFileOptionLabel(f)}
                       </option>
                     ))}
                   </optgroup>
                 )}
-                {otherVaultFiles.length > 0 && (
+                {afterOtherVaultFiles.length > 0 && (
                   <optgroup
                     label={
-                      partVaultFiles.length > 0 ? "Other Workspace Vault Files" : "Workspace Vault Files"
+                      afterPartVaultFiles.length > 0
+                        ? "Other Eligible 3D CAD Files"
+                        : "Eligible 3D CAD Files"
                     }
                   >
-                    {otherVaultFiles.map((f) => (
+                    {afterOtherVaultFiles.map((f) => (
                       <option key={f.file_id} value={f.file_id}>
                         {formatVaultFileOptionLabel(f)}
                       </option>
@@ -3578,7 +3616,7 @@ export function ChangesEcoView() {
             </label>
           </div>
           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: -6 }}>
-            Attach baseline and revised vault files to compare CAD or drawings, or leave blank for BOM/routing-only ECOs.
+            Attach baseline and revised 3D CAD vault files to compare revisions, or leave blank for BOM/routing-only ECOs.
           </div>
           <datalist id="eco-member-options">
             {liveMembers.map((m) => (

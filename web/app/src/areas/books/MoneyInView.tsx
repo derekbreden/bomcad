@@ -338,6 +338,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   } = useAppState();
   const caps = useCapabilities();
   const canPostAr = caps.can_post_invoice || caps.can_post_journal;
+  const canPostCashReceipt =
+    caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
   const canIssueCreditNote =
     caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
   const canWriteEstimates = caps.can_write_sales || canPostAr;
@@ -960,6 +962,17 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         cell: ({ row }) => {
           const inv = row.original;
           const openForPayment = inv.status !== "Paid" && inv.status !== "Credit Memo";
+          const openPaymentAction = () => {
+            if (!canPostCashReceipt) return;
+            setPaymentInvoice({
+              id: inv.id,
+              customerId: inv.customerId,
+              customer: inv.customer,
+              total: inv.total,
+              balanceDue: inv.balanceDue,
+              paymentLinkUrl: inv.paymentLinkUrl,
+            });
+          };
           const openCreditAction = () => {
             if (!canIssueCreditNote) return;
             setCreditInvoice({
@@ -978,16 +991,11 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 menuLabel={`Actions for invoice ${inv.id}`}
                 primary={{
                   label: "Pay",
-                  disabled: !canPostAr,
-                  onClick: () =>
-                    setPaymentInvoice({
-                      id: inv.id,
-                      customerId: inv.customerId,
-                      customer: inv.customer,
-                      total: inv.total,
-                      balanceDue: inv.balanceDue,
-                      paymentLinkUrl: inv.paymentLinkUrl,
-                    }),
+                  disabled: !canPostCashReceipt,
+                  title: !canPostCashReceipt
+                    ? "Journal posting permission required to record payments"
+                    : undefined,
+                  onClick: openPaymentAction,
                 }}
                 overflow={[
                   {
@@ -1028,7 +1036,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [activeTenant, isLiveServerConnected, canPostAr, canIssueCreditNote],
+    [activeTenant, isLiveServerConnected, canPostCashReceipt, canIssueCreditNote],
   );
 
   const routeColumns = useMemo<ColumnDef<DemoRecurringRoute, unknown>[]>(
@@ -1117,11 +1125,14 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
               <span>Estimate</span>
             </button>
           )}
-          {canPostAr && (
+          {canPostCashReceipt && (
             <button
               type="button"
               className="btn"
-              onClick={() => setDepositDrawerOpen(true)}
+              onClick={() => {
+                if (!canPostCashReceipt) return;
+                setDepositDrawerOpen(true);
+              }}
               data-testid="record-deposit-btn"
             >
               <Landmark size={13} />
@@ -1863,7 +1874,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       />
 
       <RecordPaymentModal
-        open={Boolean(paymentInvoice)}
+        open={canPostCashReceipt && Boolean(paymentInvoice)}
         onClose={() => setPaymentInvoice(null)}
         invoice={paymentInvoice}
         onPaidPreview={(invId, paidAmount) =>
@@ -1882,7 +1893,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       />
 
       <CustomerDepositModal
-        open={depositDrawerOpen}
+        open={canPostCashReceipt && depositDrawerOpen}
         onClose={() => setDepositDrawerOpen(false)}
       />
 

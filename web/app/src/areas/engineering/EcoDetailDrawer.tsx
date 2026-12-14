@@ -478,6 +478,26 @@ function isPdfDrawingFile(f: TenantFileMeta): boolean {
   return name.endsWith(".pdf") || mime.includes("pdf");
 }
 
+function isReleasedOrObsoleteFromRev(f: TenantFileMeta, fromRev?: string | null): boolean {
+  const state = (f.pdm_state ?? "").trim().toLowerCase();
+  if (state === "obsolete") return true;
+  if (state !== "released") return false;
+  const fromNorm = (fromRev ?? "").trim().toLowerCase();
+  const fileRev = (f.revision ?? "").trim().toLowerCase();
+  return Boolean(fromNorm) && fileRev === fromNorm;
+}
+
+function isEligibleAfterFile(
+  f: TenantFileMeta,
+  beforeFileId: string,
+  fromRev?: string | null,
+): boolean {
+  if (beforeFileId && f.file_id === beforeFileId) return false;
+  if (isPdfDrawingFile(f)) return false;
+  if (isReleasedOrObsoleteFromRev(f, fromRev)) return false;
+  return true;
+}
+
 interface EcoVolumetricDiffSummary {
   addedMm3: number;
   removedMm3: number;
@@ -802,8 +822,17 @@ export function EcoDetailDrawer({
     setEditAssignee(eco.assignee || "");
     setEditDueDate(eco.due_date || "");
     setEditEffectiveDate(eco.effective_date || "");
-    setEditBeforeFileId(ecoExt.before_file_id || "");
-    setEditAfterFileId(ecoExt.after_file_id || "");
+    const initialBefore = (ecoExt.before_file_id || "").trim();
+    const rawAfter = (ecoExt.after_file_id || "").trim();
+    const afterFileMeta = rawAfter
+      ? (tenantFilesQuery.data?.files ?? []).find((f) => f.file_id === rawAfter)
+      : undefined;
+    const initialAfter =
+      rawAfter && (!afterFileMeta || isEligibleAfterFile(afterFileMeta, initialBefore, eco.from_rev))
+        ? rawAfter
+        : "";
+    setEditBeforeFileId(initialBefore);
+    setEditAfterFileId(initialAfter);
     setEditBomChanges((eco.bom_changes ?? []).map((b) => ({ ...b })));
     setEditRoutingChanges((eco.routing_changes ?? []).map((r) => ({ ...r })));
     setEditingDraft(true);
@@ -842,6 +871,15 @@ export function EcoDetailDrawer({
 
   const handleAttachAfterFile = async (file: TenantFileMeta) => {
     if (!eco) return;
+    if (!isEligibleAfterFile(file, ecoBeforeFileId, eco.from_rev)) {
+      pushToast({
+        tone: "warn",
+        title: "File cannot be set as ECO After File",
+        detail:
+          "Choose a revised 3D CAD file that differs from the Before File and is not a released baseline or 2D PDF.",
+      });
+      return;
+    }
     setBusyAction("attach-after-file");
     try {
       await bomcadApi.patchEco(activeTenant, eco.eco_id, {
@@ -1302,6 +1340,32 @@ export function EcoDetailDrawer({
   const missingArtifacts: string[] = Array.isArray(approvalProgress.missing_required_artifacts)
     ? approvalProgress.missing_required_artifacts
     : [];
+  const { missingArtifactReasonMap, extraArtifactReasons } = useMemo(() => {
+    const reasonMap = new Map<string, string>();
+    const extras: string[] = [];
+    const raw = (approvalProgress as { missing_required_artifact_reasons?: unknown })
+      .missing_required_artifact_reasons;
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        if (typeof entry === "string" && entry.trim()) {
+          extras.push(entry.trim());
+        } else if (entry && typeof entry === "object") {
+          const rec = entry as Record<string, unknown>;
+          const key = String(rec.artifact ?? rec.code ?? "").trim().toLowerCase();
+          const reason = String(rec.reason ?? rec.message ?? "").trim();
+          if (key && reason) reasonMap.set(key, reason);
+          else if (reason) extras.push(reason);
+        }
+      }
+    } else if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        const key = k.trim().toLowerCase();
+        const reason = typeof v === "string" ? v.trim() : "";
+        if (key && reason) reasonMap.set(key, reason);
+      }
+    }
+    return { missingArtifactReasonMap: reasonMap, extraArtifactReasons: extras };
+  }, [approvalProgress]);
   const fitGateFailures: Array<Record<string, unknown>> = Array.isArray(detail?.fit_gate_failures)
     ? (detail.fit_gate_failures as Array<Record<string, unknown>>)
     : Array.isArray(approvalProgress.fit_gate_failures)
@@ -1394,6 +1458,7 @@ export function EcoDetailDrawer({
 
   const canToggleChecklist =
     !caps.is_agent &&
+    statusLower !== "approved" &&
     statusLower !== "implemented" &&
     statusLower !== "rejected" &&
     (canEditEng || canApproveEco || matchesAnyWorkflowStage || caps.can_write_draft);
@@ -1451,6 +1516,39 @@ export function EcoDetailDrawer({
     }
     return { ecoPartVaultFiles: matched, ecoOtherVaultFiles: other };
   }, [affectedPartSet, eco, ecoAfterFileId, ecoBeforeFileId, tenantFilesQuery.data]);
+
+  const editFromRevEffective = editFromRev.trim() || eco?.from_rev || "";
+  const editBeforeIdTrimmed = editBeforeFileId.trim();
+  const editAfterPartVaultFiles = useMemo(
+    () =>
+      ecoPartVaultFiles.filter((f) =>
+        isEligibleAfterFile(f, editBeforeIdTrimmed, editFromRevEffective),
+      ),
+    [ecoPartVaultFiles, editBeforeIdTrimmed, editFromRevEffective],
+  );
+  const editAfterOtherVaultFiles = useMemo(
+    () =>
+      ecoOtherVaultFiles.filter((f) =>
+        isEligibleAfterFile(f, editBeforeIdTrimmed, editFromRevEffective),
+      ),
+    [ecoOtherVaultFiles, editBeforeIdTrimmed, editFromRevEffective],
+  );
+
+  useEffect(() => {
+    if (!editingDraft || !editAfterFileId || !tenantFilesQuery.data) return;
+    const stillEligible =
+      editAfterPartVaultFiles.some((f) => f.file_id === editAfterFileId) ||
+      editAfterOtherVaultFiles.some((f) => f.file_id === editAfterFileId);
+    if (!stillEligible) {
+      setEditAfterFileId("");
+    }
+  }, [
+    editAfterFileId,
+    editAfterOtherVaultFiles,
+    editAfterPartVaultFiles,
+    editingDraft,
+    tenantFilesQuery.data,
+  ]);
 
   const ecoScopedFiles = useMemo<TenantFileMeta[]>(() => {
     const all = (tenantFilesQuery.data?.files ?? []).filter(
@@ -1513,15 +1611,20 @@ export function EcoDetailDrawer({
       ecoCadFiles[0];
     const preferredAfter =
       (ecoExt.after_file_id
-        ? ecoCadFiles.find((f) => f.file_id === ecoExt.after_file_id)
+        ? ecoCadFiles.find(
+            (f) =>
+              f.file_id === ecoExt.after_file_id &&
+              isEligibleAfterFile(f, preferredBefore?.file_id ?? "", eco.from_rev),
+          )
         : undefined) ??
       (toRevLower
         ? ecoCadFiles.find(
             (f) =>
-              f.file_id !== preferredBefore?.file_id &&
+              isEligibleAfterFile(f, preferredBefore?.file_id ?? "", eco.from_rev) &&
               (f.revision ?? "").trim().toLowerCase() === toRevLower,
           )
         : undefined) ??
+      ecoCadFiles.find((f) => isEligibleAfterFile(f, preferredBefore?.file_id ?? "", eco.from_rev)) ??
       ecoCadFiles.find((f) => f.file_id !== preferredBefore?.file_id) ??
       preferredBefore;
     setCadBeforeFileId((prev) =>
@@ -1737,7 +1840,9 @@ export function EcoDetailDrawer({
   }, [detailRecord?.escalation_role, eco?.escalation_role]);
 
   const isOverdue = useMemo(() => {
-    if (statusLower === "implemented" || statusLower === "rejected") return false;
+    if (statusLower === "draft" || statusLower === "implemented" || statusLower === "rejected") {
+      return false;
+    }
     const explicit = eco?.is_overdue ?? detailRecord?.is_overdue;
     if (typeof explicit === "boolean") return explicit;
     if (slaDueAt) {
@@ -1815,7 +1920,7 @@ export function EcoDetailDrawer({
                 Assignee: {formatEcoActor(undefined, eco.assignee, memberDisplayById)}
               </span>
             )}
-            {(slaDueAt || eco.due_date) && (
+            {statusLower !== "draft" && (slaDueAt || eco.due_date) && (
               <span
                 className={`badge ${isOverdue ? "badge-red" : "badge-neutral"} mono`}
                 data-testid="eco-detail-sla-badge"
@@ -1825,6 +1930,12 @@ export function EcoDetailDrawer({
                   {isOverdue ? "Overdue SLA" : "SLA Due"}{" "}
                   {slaDueAt ? slaDueAt.slice(0, 16).replace("T", " ") : eco.due_date}
                 </span>
+              </span>
+            )}
+            {statusLower === "draft" && eco.due_date && (
+              <span className="badge badge-neutral mono">
+                <Clock size={11} />
+                <span>Due {eco.due_date}</span>
               </span>
             )}
             {escalationRole && (
@@ -2471,7 +2582,13 @@ export function EcoDetailDrawer({
                     <select
                       className="select mono"
                       value={editBeforeFileId}
-                      onChange={(e) => setEditBeforeFileId(e.target.value)}
+                      onChange={(e) => {
+                        const nextBefore = e.target.value;
+                        setEditBeforeFileId(nextBefore);
+                        if (nextBefore && nextBefore === editAfterFileId) {
+                          setEditAfterFileId("");
+                        }
+                      }}
                       data-testid="eco-edit-before-file-select"
                     >
                       <option value="">None (no file attached)</option>
@@ -2510,24 +2627,24 @@ export function EcoDetailDrawer({
                       data-testid="eco-edit-after-file-select"
                     >
                       <option value="">None (no file attached)</option>
-                      {ecoPartVaultFiles.length > 0 && (
-                        <optgroup label={`Files for ${eco.part_id}`}>
-                          {ecoPartVaultFiles.map((f) => (
+                      {editAfterPartVaultFiles.length > 0 && (
+                        <optgroup label={`3D CAD Candidates for ${eco.part_id}`}>
+                          {editAfterPartVaultFiles.map((f) => (
                             <option key={f.file_id} value={f.file_id}>
                               {formatVaultFileOption(f)}
                             </option>
                           ))}
                         </optgroup>
                       )}
-                      {ecoOtherVaultFiles.length > 0 && (
+                      {editAfterOtherVaultFiles.length > 0 && (
                         <optgroup
                           label={
-                            ecoPartVaultFiles.length > 0
-                              ? "Other Workspace Vault Files"
-                              : "Workspace Vault Files"
+                            editAfterPartVaultFiles.length > 0
+                              ? "Other Eligible 3D CAD Files"
+                              : "Eligible 3D CAD Files"
                           }
                         >
-                          {ecoOtherVaultFiles.map((f) => (
+                          {editAfterOtherVaultFiles.map((f) => (
                             <option key={f.file_id} value={f.file_id}>
                               {formatVaultFileOption(f)}
                             </option>
@@ -2822,7 +2939,10 @@ export function EcoDetailDrawer({
           )}
 
           {/* Missing Required Artifacts & Fit Rule Gate Failures */}
-          {(missingArtifacts.length > 0 || fitGateFailures.length > 0) && (
+          {(missingArtifacts.length > 0 ||
+            missingArtifactReasonMap.size > 0 ||
+            extraArtifactReasons.length > 0 ||
+            fitGateFailures.length > 0) && (
             <div
               className="banner banner-error"
               data-testid="eco-approval-gates-banner"
@@ -2832,14 +2952,60 @@ export function EcoDetailDrawer({
                 <ShieldAlert size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
                 <span>Release Gates Blocking Approval</span>
               </div>
-              {missingArtifacts.length > 0 && (
-                <div data-testid="eco-missing-artifacts" style={{ fontSize: "var(--text-xs)", display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                  <strong>Missing Required Artifacts:</strong>
-                  {missingArtifacts.map((art) => (
-                    <span key={art} className="badge badge-red">
-                      {formatArtifactLabel(art)}
-                    </span>
-                  ))}
+              {(missingArtifacts.length > 0 ||
+                missingArtifactReasonMap.size > 0 ||
+                extraArtifactReasons.length > 0) && (
+                <div
+                  data-testid="eco-missing-artifacts"
+                  style={{
+                    fontSize: "var(--text-xs)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    width: "100%",
+                  }}
+                >
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                    <strong>Missing Required Artifacts:</strong>
+                    {missingArtifacts.map((art) => (
+                      <span key={art} className="badge badge-red">
+                        {formatArtifactLabel(art)}
+                      </span>
+                    ))}
+                  </div>
+                  {(missingArtifactReasonMap.size > 0 || extraArtifactReasons.length > 0) && (
+                    <div
+                      data-testid="eco-missing-artifact-reasons"
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {missingArtifacts.map((art) => {
+                        const reason = missingArtifactReasonMap.get(art.trim().toLowerCase());
+                        if (!reason) return null;
+                        return (
+                          <div key={`reason-${art}`}>
+                            <strong>{formatArtifactLabel(art)}:</strong> {reason}
+                          </div>
+                        );
+                      })}
+                      {Array.from(missingArtifactReasonMap.entries())
+                        .filter(
+                          ([k]) => !missingArtifacts.some((art) => art.trim().toLowerCase() === k),
+                        )
+                        .map(([k, reason]) => (
+                          <div key={`reason-extra-${k}`}>
+                            <strong>{formatArtifactLabel(k)}:</strong> {reason}
+                          </div>
+                        ))}
+                      {extraArtifactReasons.map((reason, idx) => (
+                        <div key={`reason-str-${idx}`}>{reason}</div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
               {fitGateFailures.length > 0 && (
@@ -2897,21 +3063,13 @@ export function EcoDetailDrawer({
                 <div
                   data-testid="eco-ccb-draft-pill"
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
                     fontSize: "var(--text-xs)",
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <span className="badge badge-neutral">Draft — awaiting submission</span>
-                  <span>
-                    {canEditEng
-                      ? "Submit this ECO for review before recording CCB sign-offs."
-                      : "CCB sign-offs open after Engineering submits this ECO for review."}
-                  </span>
+                  {canEditEng
+                    ? "Submit this ECO for review before recording CCB sign-offs."
+                    : "CCB sign-offs open after Engineering submits this ECO for review."}
                 </div>
               )}
               {evaluatedStages.length === 0 ? (
@@ -3169,7 +3327,7 @@ export function EcoDetailDrawer({
                         padding: "6px 8px",
                         borderRadius: "var(--radius-sm)",
                         border: "1px solid var(--border-hairline)",
-                        cursor: statusLower === "implemented" ? "default" : "pointer",
+                        cursor: canToggleChecklist ? "pointer" : "default",
                         background: item.completed ? "var(--bg-panel)" : undefined,
                       }}
                     >
@@ -3291,41 +3449,42 @@ export function EcoDetailDrawer({
                       </select>
                     </label>
                   </div>
-                  {canEditDraft && (
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "flex-end",
-                        alignItems: "center",
-                        gap: 8,
-                      }}
-                    >
-                      {selectedAfterCad.file_id === ecoAfterFileId ? (
-                        <span
-                          className="badge badge-green"
-                          data-testid="eco-after-file-attached-badge"
-                        >
-                          Attached as ECO After File
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
-                          disabled={busyAction !== null}
-                          onClick={() => void handleAttachAfterFile(selectedAfterCad)}
-                          data-testid="eco-set-after-file-btn"
-                        >
-                          <CheckCircle2 size={12} />
-                          <span>
-                            {busyAction === "attach-after-file"
-                              ? "Attaching…"
-                              : "Set as ECO After File"}
+                  {canEditDraft &&
+                    isEligibleAfterFile(selectedAfterCad, ecoBeforeFileId, eco.from_rev) && (
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "flex-end",
+                          alignItems: "center",
+                          gap: 8,
+                        }}
+                      >
+                        {selectedAfterCad.file_id === ecoAfterFileId ? (
+                          <span
+                            className="badge badge-green"
+                            data-testid="eco-after-file-attached-badge"
+                          >
+                            Attached as ECO After File
                           </span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
+                            disabled={busyAction !== null}
+                            onClick={() => void handleAttachAfterFile(selectedAfterCad)}
+                            data-testid="eco-set-after-file-btn"
+                          >
+                            <CheckCircle2 size={12} />
+                            <span>
+                              {busyAction === "attach-after-file"
+                                ? "Attaching…"
+                                : "Set as ECO After File"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   <div className="grid-2" data-testid="eco-drawer-3d-compare">
                     {[
                       { label: `Rev ${eco.from_rev} Baseline`, file: selectedBeforeCad, accent: "var(--text-primary)" },
@@ -3515,6 +3674,7 @@ export function EcoDetailDrawer({
                     </span>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                       {canEditDraft &&
+                        isEligibleAfterFile(selectedBeforeCad, ecoBeforeFileId, eco.from_rev) &&
                         (selectedBeforeCad.file_id === ecoAfterFileId ? (
                           <span
                             className="badge badge-green"
@@ -3562,102 +3722,129 @@ export function EcoDetailDrawer({
                 {ecoDrawingFiles.length === 0 ? (
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                     No 2D drawing PDFs linked to {eco.part_id} or affected parts yet.
+                    {canEditDraft && ` Upload revised 2D PDF for Rev ${eco.to_rev} in Drawings & Vault.`}
                   </div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {ecoDrawingFiles.map((drw) => {
-                      const fileRedlines = ecoDrawingRedlines.filter((r) => r.file_id === drw.file_id);
-                      const openCount = fileRedlines.filter(
-                        (r) => String(r.status ?? "open").toLowerCase() !== "resolved",
-                      ).length;
-                      const otherDrw = ecoDrawingFiles.find((f) => f.file_id !== drw.file_id);
+                    {(() => {
+                      const ecoIdLower = eco.eco_id.trim().toLowerCase();
+                      const toRevLower = (eco.to_rev ?? "").trim().toLowerCase();
+                      const isDrwLinkedToEco = (drw: TenantFileMeta): boolean => {
+                        if (isReleasedOrObsoleteFromRev(drw, eco.from_rev)) return false;
+                        const drwEco = (drw.eco_id ?? "").trim().toLowerCase();
+                        const drwKind = (drw.linked_entity_kind ?? "").trim().toLowerCase();
+                        const drwEntity = (drw.linked_entity_id ?? "").trim().toLowerCase();
+                        const drwRev = (drw.revision ?? "").trim().toLowerCase();
+                        return (
+                          drwEco === ecoIdLower ||
+                          (drwKind === "eco" && drwEntity === ecoIdLower) ||
+                          (Boolean(toRevLower) && drwRev === toRevLower)
+                        );
+                      };
+                      const hasLinkedRevDrawing = ecoDrawingFiles.some(isDrwLinkedToEco);
                       return (
-                        <div
-                          key={drw.file_id}
-                          data-testid={`eco-drawing-row-${drw.file_id}`}
-                          style={{
-                            padding: "7px 10px",
-                            borderRadius: "var(--radius-sm)",
-                            border: "1px solid var(--border-hairline)",
-                            background: "var(--bg-panel)",
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            flexWrap: "wrap",
-                            gap: 8,
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <FileText size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                            <strong className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                              {drw.filename}
-                            </strong>
-                            <span className="badge badge-neutral mono" style={{ fontSize: 10 }}>
-                              {formatRevDisplay(drw.revision)}
-                            </span>
-                            <span className="badge badge-teal" style={{ fontSize: 10 }}>
-                              {formatPdmState(drw.pdm_state)}
-                            </span>
-                            {fileRedlines.length > 0 && (
-                              <span
-                                className={`badge ${openCount > 0 ? "badge-amber" : "badge-green"} mono`}
-                                style={{ fontSize: 10 }}
+                        <>
+                          {ecoDrawingFiles.map((drw) => {
+                            const fileRedlines = ecoDrawingRedlines.filter((r) => r.file_id === drw.file_id);
+                            const openCount = fileRedlines.filter(
+                              (r) => String(r.status ?? "open").toLowerCase() !== "resolved",
+                            ).length;
+                            const otherDrw = ecoDrawingFiles.find((f) => f.file_id !== drw.file_id);
+                            const drwLinkedToEco = isDrwLinkedToEco(drw);
+                            return (
+                              <div
+                                key={drw.file_id}
+                                data-testid={`eco-drawing-row-${drw.file_id}`}
+                                style={{
+                                  padding: "7px 10px",
+                                  borderRadius: "var(--radius-sm)",
+                                  border: "1px solid var(--border-hairline)",
+                                  background: "var(--bg-panel)",
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: 8,
+                                }}
                               >
-                                {openCount} open / {fileRedlines.length} redline{fileRedlines.length === 1 ? "" : "s"}
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                            {canEditDraft && drw.file_id !== ecoAfterFileId && (
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
-                                disabled={busyAction !== null}
-                                data-testid={`eco-drawing-set-after-file-${drw.file_id}`}
-                                onClick={() => void handleAttachAfterFile(drw)}
-                              >
-                                <CheckCircle2 size={11} />
-                                <span>Set as ECO After File</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
-                              data-testid={`eco-drawing-inspect-${drw.file_id}`}
-                              onClick={() =>
-                                setDrawingModalState({
-                                  file: drw,
-                                  initialTab: fileRedlines.length > 0 ? "redlines" : "balloons",
-                                })
-                              }
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  <FileText size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                                  <strong className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                                    {drw.filename}
+                                  </strong>
+                                  <span className="badge badge-neutral mono" style={{ fontSize: 10 }}>
+                                    {formatRevDisplay(drw.revision)}
+                                  </span>
+                                  <span className="badge badge-teal" style={{ fontSize: 10 }}>
+                                    {formatPdmState(drw.pdm_state)}
+                                  </span>
+                                  {drwLinkedToEco && (
+                                    <span
+                                      className="badge badge-green"
+                                      style={{ fontSize: 10 }}
+                                      data-testid={`eco-drawing-linked-${drw.file_id}`}
+                                    >
+                                      Linked to ECO
+                                    </span>
+                                  )}
+                                  {fileRedlines.length > 0 && (
+                                    <span
+                                      className={`badge ${openCount > 0 ? "badge-amber" : "badge-green"} mono`}
+                                      style={{ fontSize: 10 }}
+                                    >
+                                      {openCount} open / {fileRedlines.length} redline{fileRedlines.length === 1 ? "" : "s"}
+                                    </span>
+                                  )}
+                                </div>
+                                <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                                    data-testid={`eco-drawing-inspect-${drw.file_id}`}
+                                    onClick={() =>
+                                      setDrawingModalState({
+                                        file: drw,
+                                        initialTab: fileRedlines.length > 0 ? "redlines" : "balloons",
+                                      })
+                                    }
+                                  >
+                                    <Eye size={11} />
+                                    <span>Inspect</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                                    data-testid={`eco-drawing-compare-${drw.file_id}`}
+                                    onClick={() =>
+                                      setDrawingModalState({
+                                        file: drw,
+                                        initialTab: "compare",
+                                        initialCompareBeforeId: otherDrw?.file_id,
+                                        initialCompareAfterId: drw.file_id,
+                                        initialCompareLayout: "side_by_side",
+                                      })
+                                    }
+                                  >
+                                    <Columns2 size={11} />
+                                    <span>Compare</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {canEditDraft && !hasLinkedRevDrawing && (
+                            <div
+                              data-testid="eco-drawing-revise-hint"
+                              style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}
                             >
-                              <Eye size={11} />
-                              <span>Inspect</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
-                              data-testid={`eco-drawing-compare-${drw.file_id}`}
-                              onClick={() =>
-                                setDrawingModalState({
-                                  file: drw,
-                                  initialTab: "compare",
-                                  initialCompareBeforeId: otherDrw?.file_id,
-                                  initialCompareAfterId: drw.file_id,
-                                  initialCompareLayout: "side_by_side",
-                                })
-                              }
-                            >
-                              <Columns2 size={11} />
-                              <span>Compare</span>
-                            </button>
-                          </div>
-                        </div>
+                              Upload revised 2D PDF for Rev {eco.to_rev} in Drawings &amp; Vault (2D drawings attach independently of the 3D CAD After File).
+                            </div>
+                          )}
+                        </>
                       );
-                    })}
+                    })()}
                     {ecoDrawingRedlines.length > 0 && (
                       <div
                         data-testid="eco-drawer-redlines-summary"

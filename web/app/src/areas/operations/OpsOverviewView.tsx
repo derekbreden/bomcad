@@ -60,6 +60,7 @@ interface AttentionRow {
 export function OpsOverviewView() {
   const {
     activeTenant,
+    activeCompany,
     activeTenantObj,
     activeTenantProfile,
     isLiveServerConnected,
@@ -68,6 +69,7 @@ export function OpsOverviewView() {
   } = useAppState();
   const caps = useCapabilities();
   const isNonMfg = NON_MFG_PROFILES.has(activeTenantProfile);
+  const canSeeEcoReviewPill = !isNonMfg && (caps.can_review_eco || caps.can_edit_planning_params);
 
   const overviewQuery = useQuery({
     queryKey: ["overview", activeTenant, "operations"],
@@ -75,6 +77,24 @@ export function OpsOverviewView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const openEcosQuery = useQuery({
+    queryKey: ["ops-overview-ecos-in-review", activeTenant, activeCompany],
+    queryFn: () =>
+      bomcadApi.listEcos(activeTenant, {
+        company: activeCompany,
+        status: "in_review",
+      }),
+    enabled: Boolean(liveAuthenticated && activeTenant && canSeeEcoReviewPill),
+    staleTime: 20_000,
+    retry: false,
+  });
+
+  const ecosInReviewCount = (() => {
+    if (!isLiveServerConnected || !canSeeEcoReviewPill) return 0;
+    const list = Array.isArray(openEcosQuery.data?.ecos) ? openEcosQuery.data.ecos : [];
+    return list.filter((eco) => String(eco.status ?? "").trim().toLowerCase() === "in_review").length;
+  })();
 
   const companiesQuery = useQuery({
     queryKey: ["master", activeTenant, "companies"],
@@ -346,12 +366,48 @@ export function OpsOverviewView() {
             )}
           </div>
           <OpenEscalationsChip />
+          {ecosInReviewCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              data-testid="ops-eco-review-chip"
+              onClick={() => navigate("eng.eco")}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                fontWeight: 500,
+                color: "var(--run-ink, #1d4ed8)",
+                borderColor: "color-mix(in srgb, var(--run-dot, #2563eb) 28%, var(--line-default))",
+                background: "color-mix(in srgb, var(--run-dot, #2563eb) 8%, var(--bg-ground))",
+              }}
+              title="Open Engineering Changes awaiting CCB review"
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: "var(--run-dot, #2563eb)",
+                  flexShrink: 0,
+                }}
+              />
+              <span>
+                {ecosInReviewCount} {ecosInReviewCount === 1 ? "ECO" : "ECOs"} in review
+              </span>
+            </button>
+          )}
           {isLiveServerConnected && (
             <button
               type="button"
               className="btn"
               disabled={overviewQuery.isFetching}
-              onClick={() => void overviewQuery.refetch()}
+              onClick={() => {
+                void overviewQuery.refetch();
+                if (canSeeEcoReviewPill) void openEcosQuery.refetch();
+              }}
               title="Refresh operations status"
             >
               <RefreshCw size={13} />

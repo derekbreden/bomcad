@@ -667,7 +667,16 @@ export function SalesCustomer360Panel({
         ["sales-orders-readiness", tenant],
         ["sales-order-diagnostics", tenant],
       );
-      const cmId = typeof res.credit_memo_id === "string" ? res.credit_memo_id : "";
+      const creditMemoObj =
+        res.credit_memo && typeof res.credit_memo === "object"
+          ? (res.credit_memo as Record<string, unknown>)
+          : null;
+      const cmId =
+        typeof creditMemoObj?.credit_memo_id === "string" && creditMemoObj.credit_memo_id.trim()
+          ? creditMemoObj.credit_memo_id
+          : typeof res.credit_memo_id === "string"
+            ? res.credit_memo_id
+            : "";
       onToast({ tone: "ok", title: cmId ? `Issued Credit Memo ${cmId}` : `Issued credit memo for ${rma.id}` });
     } catch (err) { onError("Issue RMA credit memo", err); } finally { setCreditingRmaId(null); }
   };

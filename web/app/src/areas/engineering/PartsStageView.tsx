@@ -45,7 +45,13 @@ import {
   isHanaSandboxTenant,
 } from "../../data/hanaSandboxData";
 import { formatEnumLabel, formatPdmState } from "../../lib/enumLabels";
-import { arrayBufferToBase64, formatDualLength, formatMoney, parseDecimal } from "../../lib/format";
+import {
+  arrayBufferToBase64,
+  formatDualLength,
+  formatMoney,
+  parseDecimal,
+  todayIsoDate,
+} from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -1167,8 +1173,59 @@ export function PartsStageView() {
 
   const selectedPartBom = useMemo(() => {
     if (!selectedPart) return null;
-    return liveBoms.find((b) => b.parent_item_id === selectedPart.id) ?? null;
+    const candidates = liveBoms.filter((b) => b.parent_item_id === selectedPart.id);
+    if (candidates.length === 0) return null;
+    const today = todayIsoDate();
+    const partRev = (selectedPart.revision ?? "").trim().toLowerCase();
+    const rankBom = (b: BomRecord): number => {
+      const bomRev = (b.revision ?? "").trim().toLowerCase();
+      const revMatches = Boolean(partRev) && bomRev === partRev;
+      const validTo = (b.valid_to ?? "").trim();
+      const openNoEnd = !validTo;
+      if (revMatches && openNoEnd) return 4;
+      if (revMatches) return 3;
+      if (openNoEnd) return 2.5;
+      return validTo >= today ? 2 : 1;
+    };
+    let best = candidates[0];
+    let bestRank = rankBom(best);
+    for (let i = 1; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      const candidateRank = rankBom(candidate);
+      if (
+        candidateRank > bestRank ||
+        (candidateRank === bestRank &&
+          (candidate.revision ?? "")
+            .trim()
+            .localeCompare((best.revision ?? "").trim(), undefined, {
+              numeric: true,
+              sensitivity: "base",
+            }) >= 0)
+      ) {
+        best = candidate;
+        bestRank = candidateRank;
+      }
+    }
+    return best;
   }, [liveBoms, selectedPart]);
+
+  const selectedPartActiveBomLines = useMemo(() => {
+    if (!selectedPartBom) return [];
+    const today = todayIsoDate();
+    const bomFrom = (selectedPartBom.valid_from ?? "").trim();
+    const refDate = bomFrom && bomFrom > today ? bomFrom : today;
+    return selectedPartBom.lines.filter((line) => {
+      const ext = line as BomRecord["lines"][number] & {
+        effective_from?: string | null;
+        effective_to?: string | null;
+      };
+      const to = String(ext.effective_to ?? line.valid_to ?? "").trim();
+      if (to && to < refDate) return false;
+      const from = String(ext.effective_from ?? line.valid_from ?? "").trim();
+      if (from && from > refDate) return false;
+      return true;
+    });
+  }, [selectedPartBom]);
 
   const selectedPartFiles = useMemo(() => {
     if (!selectedPart) return [];
@@ -2630,7 +2687,7 @@ export function PartsStageView() {
             >
               <span>BOM</span>
               {selectedPartBom && (
-                <span className="tab-count">{selectedPartBom.lines.length}</span>
+                <span className="tab-count">{selectedPartActiveBomLines.length}</span>
               )}
             </button>
             <button
@@ -3373,10 +3430,12 @@ export function PartsStageView() {
                   <span>Assembly Components</span>
                 </h3>
                 <span className="badge badge-neutral mono">
-                  {selectedPartBom ? `${selectedPartBom.lines.length} lines · ${formatRevDisplay(selectedPartBom.revision)}` : "No BOM"}
+                  {selectedPartBom
+                    ? `${selectedPartActiveBomLines.length} lines · ${formatRevDisplay(selectedPartBom.revision)}`
+                    : "No BOM"}
                 </span>
               </div>
-              {!selectedPartBom || selectedPartBom.lines.length === 0 ? (
+              {!selectedPartBom || selectedPartActiveBomLines.length === 0 ? (
                 <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
                   No child BOM lines attached to <strong className="mono">{selectedPart?.id || "this part"}</strong>.
                 </div>
@@ -3393,7 +3452,7 @@ export function PartsStageView() {
                       </tr>
                     </thead>
                     <tbody>
-                      {selectedPartBom.lines.map((line, idx) => (
+                      {selectedPartActiveBomLines.map((line, idx) => (
                         <tr key={`${line.component_item_id}-${idx}`}>
                           <td className="mono cell-focal">{line.component_item_id}</td>
                           <td className="align-right mono num">{line.qty_per}</td>

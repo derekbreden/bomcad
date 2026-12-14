@@ -1837,11 +1837,13 @@ function formatSobslTag(raw: unknown): string {
 
 function pickMrpLeadDays(cfg: Record<string, unknown>): number | null {
   const proc = String(cfg.procurement_type ?? "").trim().toUpperCase();
+  const sobsl = String(cfg.special_procurement ?? cfg.sobsl ?? "").trim().toLowerCase();
+  const isStoTransfer = sobsl === "sto_transfer40" || sobsl === "40";
   const candidates =
-    proc === "E"
-      ? [cfg.in_house_production_days, cfg.lead_time_days, cfg.planned_delivery_days]
-      : proc === "F"
-        ? [cfg.planned_delivery_days, cfg.lead_time_days, cfg.in_house_production_days]
+    isStoTransfer || proc === "F"
+      ? [cfg.planned_delivery_days, cfg.lead_time_days, cfg.in_house_production_days]
+      : proc === "E"
+        ? [cfg.in_house_production_days, cfg.lead_time_days, cfg.planned_delivery_days]
         : [cfg.lead_time_days, cfg.in_house_production_days, cfg.planned_delivery_days];
   let zeroSeen = false;
   for (const c of candidates) {
@@ -1882,8 +1884,8 @@ function formatSinglePlantMrpGlance(cfg: Record<string, unknown>): string {
 function formatItemMrpGlance(
   raw: Record<string, unknown> | undefined,
   defaultPlant: string,
-): { summary: string; title?: string } {
-  if (!raw) return { summary: "—" };
+): { summary: string; lines: string[]; extraPlants: number; title?: string } {
+  if (!raw) return { summary: "—", lines: [], extraPlants: 0 };
   const plantMrp =
     raw.plant_mrp && typeof raw.plant_mrp === "object"
       ? (raw.plant_mrp as Record<string, Record<string, unknown>>)
@@ -1895,26 +1897,43 @@ function formatItemMrpGlance(
       .map(([plantId, cfg]) => ({
         plantId,
         text: formatSinglePlantMrpGlance(cfg),
-        sobsl: formatSobslTag(cfg.special_procurement ?? cfg.sobsl),
       }))
-      .filter((e) => e.text.length > 0);
+      .filter((e) => e.text.length > 0)
+      .sort((a, b) => {
+        if (a.plantId === defaultPlant && b.plantId !== defaultPlant) return -1;
+        if (b.plantId === defaultPlant && a.plantId !== defaultPlant) return 1;
+        return a.plantId.localeCompare(b.plantId, undefined, { numeric: true });
+      });
 
     if (entries.length > 0) {
       const fullTitle = entries.map((e) => `${e.plantId}: ${e.text}`).join(" | ");
-      const primary =
-        entries.find((e) => e.plantId === defaultPlant) ??
-        entries.find((e) => e.sobsl.length > 0) ??
-        entries[0];
-      const otherSobsl = !primary.sobsl
-        ? entries.find((e) => e.sobsl.length > 0)?.sobsl ?? ""
-        : "";
-      const summary = otherSobsl ? `${primary.text} · ${otherSobsl}` : primary.text;
-      return { summary, title: fullTitle };
+      if (entries.length === 1) {
+        return {
+          summary: entries[0].text,
+          lines: [entries[0].text],
+          extraPlants: 0,
+          title: fullTitle,
+        };
+      }
+      const labeled = entries.map((e) => `${e.plantId}: ${e.text}`);
+      const visibleLines = labeled.slice(0, 2);
+      const extraPlants = Math.max(0, entries.length - visibleLines.length);
+      return {
+        summary: labeled.join(" / "),
+        lines: visibleLines,
+        extraPlants,
+        title: fullTitle,
+      };
     }
   }
 
   const topLevel = formatSinglePlantMrpGlance(raw);
-  return { summary: topLevel || "—", title: topLevel || undefined };
+  return {
+    summary: topLevel || "—",
+    lines: topLevel ? [topLevel] : [],
+    extraPlants: 0,
+    title: topLevel || undefined,
+  };
 }
 
 export function MasterDataView() {
@@ -2732,19 +2751,46 @@ export function MasterDataView() {
             accessorFn: (row) => formatItemMrpGlance(row.rawData, defaultPlant).summary,
             cell: ({ row }) => {
               const glance = formatItemMrpGlance(row.original.rawData, defaultPlant);
+              if (glance.lines.length <= 1) {
+                return (
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: glance.summary === "—" ? "var(--text-muted)" : "var(--text-secondary)",
+                      whiteSpace: "nowrap",
+                    }}
+                    title={glance.title}
+                    data-testid={`md-item-mrp-${row.original.id}`}
+                  >
+                    {glance.summary}
+                  </span>
+                );
+              }
               return (
-                <span
+                <div
                   className="mono"
                   style={{
+                    display: "inline-flex",
+                    flexDirection: "column",
+                    gap: 1,
                     fontSize: "var(--text-xs)",
-                    color: glance.summary === "—" ? "var(--text-muted)" : "var(--text-secondary)",
+                    lineHeight: 1.35,
+                    color: "var(--text-secondary)",
                     whiteSpace: "nowrap",
                   }}
                   title={glance.title}
                   data-testid={`md-item-mrp-${row.original.id}`}
                 >
-                  {glance.summary}
-                </span>
+                  {glance.lines.map((line) => (
+                    <span key={line}>{line}</span>
+                  ))}
+                  {glance.extraPlants > 0 && (
+                    <span style={{ color: "var(--text-muted)" }}>
+                      +{glance.extraPlants} plant{glance.extraPlants === 1 ? "" : "s"}
+                    </span>
+                  )}
+                </div>
               );
             },
           }

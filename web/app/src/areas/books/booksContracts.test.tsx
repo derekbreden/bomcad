@@ -1497,10 +1497,12 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("checkbook-register-table")).toHaveTextContent("Grain Elevator Deposit");
     });
 
-    // Overflow Void calls books.checks.void for check entry
+    // Overflow Void opens confirmation modal, then calls books.checks.void on confirm
     const chkRow = screen.getByText(/Frontier Co-op/i).closest("tr")!;
     fireEvent.click(within(chkRow).getByRole("button", { name: /^Actions for /i }));
     fireEvent.click(screen.getByTestId("checkbook-void-btn-JE-CHK-10"));
+    expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.void"))).toBe(false);
+    fireEvent.click(await screen.findByTestId("void-confirm-submit-btn"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.void"))).toBe(true);
     });

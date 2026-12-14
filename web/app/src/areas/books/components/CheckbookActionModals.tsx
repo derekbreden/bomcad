@@ -178,6 +178,20 @@ function defaultRevenueAccount(accounts: CheckbookAccountOption[], excludeCode: 
   );
 }
 
+function readStoredCheckOffsets(): { offsetX: number; offsetY: number; hasOffset: boolean } {
+  let rawX: string | null = null;
+  let rawY: string | null = null;
+  try {
+    rawX = localStorage.getItem("bomcad.checkOffsetX");
+    rawY = localStorage.getItem("bomcad.checkOffsetY");
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+  const offsetX = rawX && Number.isFinite(Number(rawX)) ? Number(rawX) : 0;
+  const offsetY = rawY && Number.isFinite(Number(rawY)) ? Number(rawY) : 0;
+  return { offsetX, offsetY, hasOffset: offsetX !== 0 || offsetY !== 0 };
+}
+
 export interface CheckbookWriteCheckModalProps {
   open: boolean;
   onClose: () => void;
@@ -397,12 +411,23 @@ export function CheckbookWriteCheckModal({
       const writtenCheckNum = String(res.check_number ?? checkNumber);
       if (printPdf) {
         try {
-          if (res.check_id) {
+          const { offsetX, offsetY, hasOffset } = readStoredCheckOffsets();
+          if (res.check_id && !hasOffset) {
             const pdf = await bomcadApi.downloadCheckPdfWithStock(
               activeTenant,
               res.check_id,
               checkStock,
             );
+            triggerBlobDownload(pdf.blob, pdf.filename);
+          } else if (res.check_id) {
+            const pdf = await bomcadApi.downloadCheckPdf(activeTenant, {
+              company: activeTenantObj?.companies?.[0],
+              check_id: res.check_id,
+              preprinted_stock: checkStock === "preprinted",
+              draw_form_guides: checkStock === "blank",
+              offset_x_mm: offsetX,
+              offset_y_mm: offsetY,
+            });
             triggerBlobDownload(pdf.blob, pdf.filename);
           } else {
             const pdf = await bomcadApi.downloadCheckPdf(activeTenant, {
@@ -414,6 +439,7 @@ export function CheckbookWriteCheckModal({
               memo: memo.trim(),
               preprinted_stock: checkStock === "preprinted",
               draw_form_guides: checkStock === "blank",
+              ...(hasOffset ? { offset_x_mm: offsetX, offset_y_mm: offsetY } : {}),
               stub_lines: cleanedLines.map((cl) => ({
                 reference: `CHK-${writtenCheckNum}`,
                 date,
@@ -794,21 +820,21 @@ export function CheckbookRecordDepositModal({
     if (depositKind === "customer_retainer") {
       return Math.max(0, parseDecimal(retainerAmount));
     }
-    return splitLines.reduce((sum, l) => sum + Math.max(0, parseDecimal(l.amount)), 0);
+    return normalizeZero(splitLines.reduce((sum, l) => sum + parseDecimal(l.amount), 0));
   }, [depositKind, retainerAmount, splitLines]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (totalDepositAmount <= 0) {
-      pushToast({ tone: "warn", title: "Deposit amount must be greater than $0.00" });
-      return;
-    }
 
     const desc =
       memo.trim() ||
       (fromName.trim() ? `Deposit — ${fromName.trim()}` : "Bank Deposit");
 
     if (depositKind === "customer_retainer") {
+      if (totalDepositAmount <= 0) {
+        pushToast({ tone: "warn", title: "Deposit amount must be greater than $0.00" });
+        return;
+      }
       if (!isLiveServerConnected) {
         const bankName =
           bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
@@ -871,22 +897,50 @@ export function CheckbookRecordDepositModal({
       return;
     }
 
+    const hasInvalidLine = splitLines.some((l) => {
+      const raw = l.amount.trim();
+      if (!raw) return false;
+      const parsed = Number(raw.replace(/[$,\s]/g, ""));
+      return !Number.isFinite(parsed) || normalizeZero(parsed) === 0;
+    });
+    if (hasInvalidLine) {
+      pushToast({
+        tone: "warn",
+        title: "Split line amounts must be non-zero numbers",
+        detail:
+          "Signed negative deduction lines (e.g. -$450.00 drying or checkoff fee) are supported when the net deposit total is positive.",
+      });
+      return;
+    }
+
     const cleanedSplits = splitLines
-      .filter((l) => l.accountCode.trim() && parseDecimal(l.amount) > 0)
+      .filter((l) => {
+        if (!l.accountCode.trim() || !l.amount.trim()) return false;
+        const parsed = parseDecimal(l.amount);
+        return Number.isFinite(parsed) && normalizeZero(parsed) !== 0;
+      })
       .map((l) => {
+        const amt = parseDecimal(l.amount);
         const dims: Record<string, string> = {};
         if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
         if (l.fieldTract.trim()) dims.field_tract = l.fieldTract.trim();
         return {
           account: l.accountCode.trim(),
-          credit: parseDecimal(l.amount).toFixed(2),
+          ...(amt > 0 ? { credit: amt.toFixed(2) } : { debit: Math.abs(amt).toFixed(2) }),
+          signedAmount: amt,
           memo: l.memo.trim() || desc,
           ...(Object.keys(dims).length > 0 ? { dimensions: dims } : {}),
         };
       });
 
-    if (cleanedSplits.length === 0) {
-      pushToast({ tone: "warn", title: "Add at least one deposit source line" });
+    const netTotal = normalizeZero(cleanedSplits.reduce((sum, cl) => sum + cl.signedAmount, 0));
+    if (cleanedSplits.length === 0 || netTotal <= 0) {
+      pushToast({
+        tone: "warn",
+        title: "Net deposit amount must be greater than $0.00",
+        detail:
+          "Signed negative deduction lines (e.g. -$450.00 drying or checkoff fee) are allowed when the net deposit stays positive.",
+      });
       return;
     }
 
@@ -894,36 +948,39 @@ export function CheckbookRecordDepositModal({
       const bankName =
         bankAccounts.find((a) => a.code === effectiveBankAccount)?.name ??
         `Account ${effectiveBankAccount}`;
+      const grossCredits = cleanedSplits
+        .filter((cl) => cl.signedAmount > 0)
+        .reduce((sum, cl) => sum + cl.signedAmount, 0);
       onPreviewPosted?.(effectiveBankAccount, {
         id: `JE-DEP-${Date.now().toString().slice(-5)}`,
         date,
         description: desc,
         reference: reference.trim() || "DEPOSIT",
         is_reversed: false,
-        total_debit: totalDepositAmount.toFixed(2),
-        total_credit: totalDepositAmount.toFixed(2),
-        account_delta: totalDepositAmount.toFixed(2),
+        total_debit: grossCredits.toFixed(2),
+        total_credit: grossCredits.toFixed(2),
+        account_delta: netTotal.toFixed(2),
         running_balance: "0.00",
         lines: [
           {
             account: effectiveBankAccount,
             account_name: bankName,
-            debit: totalDepositAmount.toFixed(2),
+            debit: netTotal.toFixed(2),
             credit: "0.00",
             memo: desc,
           },
           ...cleanedSplits.map((cl) => ({
             account: cl.account,
             account_name: allAccounts.find((a) => a.code === cl.account)?.name ?? `Account ${cl.account}`,
-            debit: "0.00",
-            credit: cl.credit,
+            debit: "debit" in cl ? cl.debit : "0.00",
+            credit: "credit" in cl ? cl.credit : "0.00",
             memo: cl.memo,
           })),
         ],
       });
       pushToast({
         tone: "ok",
-        title: `Recorded Deposit (${formatMoney(totalDepositAmount)})`,
+        title: `Recorded Deposit (${formatMoney(netTotal)})`,
         detail: `Added to ${effectiveBankAccount} preview register.`,
       });
       onClose();
@@ -932,14 +989,15 @@ export function CheckbookRecordDepositModal({
 
     setSubmitting(true);
     try {
+      const journalSplits = cleanedSplits.map(({ signedAmount: _signedAmount, ...rest }) => rest);
       await bomcadApi.booksOp(activeTenant, "books.journal.post", {
         entry_id: `DEP-${date.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
         date,
         reference: reference.trim() || (depositKind === "undeposited" ? "UNDEP-1120" : "DEPOSIT"),
         memo: desc,
         lines: [
-          { account: effectiveBankAccount, debit: totalDepositAmount.toFixed(2), memo: desc },
-          ...cleanedSplits,
+          { account: effectiveBankAccount, debit: netTotal.toFixed(2), memo: desc },
+          ...journalSplits,
         ],
       });
       await Promise.all([
@@ -951,7 +1009,7 @@ export function CheckbookRecordDepositModal({
       ]);
       pushToast({
         tone: "ok",
-        title: `Recorded Deposit (${formatMoney(totalDepositAmount)})`,
+        title: `Recorded Deposit (${formatMoney(netTotal)})`,
         detail:
           depositKind === "undeposited"
             ? "Held in Undeposited Funds (1120) until your bank deposit batch."
@@ -1107,7 +1165,12 @@ export function CheckbookRecordDepositModal({
         {depositKind !== "customer_retainer" && (
           <div className="card" style={{ margin: 0 }}>
             <div className="card-header">
-              <span className="card-title">Deposit Source Splits ({splitLines.length})</span>
+              <span className="card-title">
+                Deposit Source Splits ({splitLines.length}) · Net{" "}
+                <span className="money" data-testid="checkbook-deposit-net-total">
+                  {formatMoney(totalDepositAmount)}
+                </span>
+              </span>
               <button
                 type="button"
                 className="btn"
@@ -1164,7 +1227,7 @@ export function CheckbookRecordDepositModal({
                     <input
                       id={`cb-dep-amt-${idx}`}
                       className="input mono num"
-                      placeholder="0.00"
+                      placeholder="0.00 or -deduction"
                       value={line.amount}
                       onChange={(e) =>
                         setSplitLines((prev) =>
@@ -1459,6 +1522,135 @@ export function CheckbookTransferModal({
             placeholder="e.g. Monthly credit card payment or savings transfer"
             value={memo}
             onChange={(e) => setMemo(e.target.value)}
+          />
+        </div>
+      </form>
+    </DrawerModal>
+  );
+}
+
+export interface VoidConfirmTarget {
+  mode: "void_check" | "reverse_entry";
+  label: string;
+  entryDate: string;
+  amount?: string;
+  defaultReason: string;
+  onConfirm: (date: string, reason: string) => Promise<boolean>;
+}
+
+export interface VoidCheckConfirmModalProps {
+  target: VoidConfirmTarget | null;
+  onClose: () => void;
+}
+
+export function VoidCheckConfirmModal({ target, onClose }: VoidCheckConfirmModalProps) {
+  const [voidDate, setVoidDate] = useState(todayIsoDate);
+  const [reason, setReason] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!target) return;
+    const today = todayIsoDate();
+    const initialDate =
+      target.entryDate && target.entryDate > today ? target.entryDate : today;
+    setVoidDate(initialDate);
+    setReason(target.defaultReason);
+    setSubmitting(false);
+  }, [target]);
+
+  const isCheck = target?.mode === "void_check";
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!target || !voidDate.trim()) return;
+    const trimmedReason = reason.trim() || target.defaultReason;
+    setSubmitting(true);
+    try {
+      const ok = await target.onConfirm(voidDate.trim(), trimmedReason);
+      if (ok) onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DrawerModal
+      open={Boolean(target)}
+      onClose={submitting ? () => {} : onClose}
+      title={isCheck ? "Void Check" : "Reverse Journal Entry"}
+      subtitle={
+        target
+          ? `${target.label}${target.amount ? ` · ${formatMoney(target.amount)}` : ""}${target.entryDate ? ` · Original date ${target.entryDate}` : ""}`
+          : undefined
+      }
+      variant="modal"
+      width="sm"
+      testId="void-check-confirm-modal"
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="void-check-confirm-form"
+            className="btn btn-danger"
+            disabled={submitting || !voidDate.trim() || !reason.trim()}
+            data-testid="void-confirm-submit-btn"
+          >
+            {submitting
+              ? isCheck
+                ? "Voiding…"
+                : "Reversing…"
+              : isCheck
+                ? "Void check"
+                : "Reverse entry"}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="void-check-confirm-form"
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+      >
+        <div className="field">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <label htmlFor="void-confirm-date">
+              {isCheck ? "Void Date" : "Reversal Date"}
+            </label>
+            {target?.entryDate && voidDate !== target.entryDate && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+                onClick={() => setVoidDate(target.entryDate)}
+                data-testid="void-confirm-use-orig-date-btn"
+              >
+                Use original date ({target.entryDate})
+              </button>
+            )}
+          </div>
+          <input
+            id="void-confirm-date"
+            type="date"
+            className="input mono"
+            value={voidDate}
+            onChange={(e) => setVoidDate(e.target.value)}
+            required
+            data-testid="void-confirm-date-input"
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="void-confirm-reason">Reason</label>
+          <input
+            id="void-confirm-reason"
+            className="input"
+            placeholder={isCheck ? "e.g. Lost in mail, misprinted, or wrong payee" : "Reason for reversing entry"}
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            required
+            data-testid="void-confirm-reason-input"
           />
         </div>
       </form>

@@ -1498,6 +1498,9 @@ export function SalesCpqView() {
     !caps.is_agent &&
     !isAuditor &&
     (caps.can_write_sales || caps.can_write_draft || caps.can_configure_quote || caps.is_admin);
+  const canEditOrders =
+    !caps.is_agent &&
+    (caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin);
   const queryClient = useQueryClient();
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -7054,6 +7057,39 @@ export function SalesCpqView() {
                                 {displayBlockers.map((blocker, idx) => {
                                   const isErr = blocker.severity === "error";
                                   const code = blocker.code.toUpperCase();
+                                  const isStockBlocker =
+                                    code === "STOCK_SHORTAGE" || code === "STOCK_PARTIAL_SHORTAGE";
+                                  const stockLineMatch = isStockBlocker
+                                    ? /\bLine\s+(\d+)\b/i.exec(blocker.detail ?? "")
+                                    : null;
+                                  const stockLineNoFromDetail = stockLineMatch
+                                    ? Number(stockLineMatch[1])
+                                    : null;
+                                  const stockLineForBlocker = isStockBlocker
+                                    ? (stockLineNoFromDetail != null
+                                        ? (activeSelectedOrder.lines ?? []).find(
+                                            (l) => l.line_no === stockLineNoFromDetail,
+                                          )
+                                        : undefined) ??
+                                      (activeSelectedOrder.lines ?? []).find(
+                                        (l) =>
+                                          l.item_id === blocker.target_id &&
+                                          parseDecimal(
+                                            activeDiagnostics.line_availability.find(
+                                              (a) => a.line_no === l.line_no,
+                                            )?.shortfall ?? "0",
+                                          ) > 0,
+                                      ) ??
+                                      (activeSelectedOrder.lines ?? []).find(
+                                        (l) => l.item_id === blocker.target_id,
+                                      ) ??
+                                      activeSelectedOrder.lines?.[0]
+                                    : undefined;
+                                  const stockAvailForBlocker = stockLineForBlocker
+                                    ? activeDiagnostics.line_availability.find(
+                                        (a) => a.line_no === stockLineForBlocker.line_no,
+                                      )
+                                    : undefined;
 
                                   const resolveBlockerAction = (): {
                                     label: string;
@@ -7104,14 +7140,10 @@ export function SalesCpqView() {
                                         },
                                       };
                                     }
-                                    if (
-                                      code === "STOCK_SHORTAGE" ||
-                                      code === "STOCK_PARTIAL_SHORTAGE"
-                                    ) {
-                                      const matchedLine = (activeSelectedOrder.lines ?? []).find(
-                                        (l) => l.item_id === blocker.target_id,
-                                      );
+                                    if (isStockBlocker) {
+                                      const matchedLine = stockLineForBlocker;
                                       const matchedAvail =
+                                        stockAvailForBlocker ??
                                         activeDiagnostics.line_availability.find(
                                           (a) =>
                                             a.item_id ===
@@ -7242,17 +7274,27 @@ export function SalesCpqView() {
                                   };
 
                                   const primaryAction = resolveBlockerAction();
-                                  const stockLineForBlocker =
-                                    code === "STOCK_SHORTAGE" || code === "STOCK_PARTIAL_SHORTAGE"
-                                      ? (activeSelectedOrder.lines ?? []).find(
-                                          (l) => l.item_id === blocker.target_id,
-                                        ) ?? activeSelectedOrder.lines?.[0]
-                                      : undefined;
-                                  const stockAvailForBlocker = stockLineForBlocker
-                                    ? activeDiagnostics.line_availability.find(
-                                        (a) => a.line_no === stockLineForBlocker.line_no,
-                                      )
-                                    : undefined;
+                                  const stockLineOrderedNum = parseDecimal(
+                                    stockLineForBlocker?.qty_ordered ?? "0",
+                                  );
+                                  const stockLineShippedNum = parseDecimal(
+                                    stockLineForBlocker?.qty_shipped ?? "0",
+                                  );
+                                  const stockLineOpenNum = Math.max(
+                                    0,
+                                    stockAvailForBlocker?.qty_open != null
+                                      ? parseDecimal(stockAvailForBlocker.qty_open)
+                                      : stockLineOrderedNum - stockLineShippedNum,
+                                  );
+                                  const canSplitShortLine = Boolean(
+                                    isStockBlocker &&
+                                      stockLineForBlocker &&
+                                      canEditOrders &&
+                                      !shipClosed &&
+                                      isLiveServerConnected &&
+                                      stockLineOpenNum > 0 &&
+                                      stockLineOrderedNum > 1,
+                                  );
                                   const stockLinePlant = resolveLineFulfillmentPlant(
                                     stockLineForBlocker,
                                     activeSelectedOrder.plant_id,
@@ -7336,7 +7378,7 @@ export function SalesCpqView() {
                                           ? ` (${blocker.owner_name}, ${blocker.owner_contact})`
                                           : ""}
                                       </div>
-                                      <div className="issue-acts">
+                                      <div className="issue-acts" style={{ flexWrap: "wrap", rowGap: 6 }}>
                                         {code === "BELOW_MARGIN_FLOOR" && canRequestMarginApproval && (
                                           <button
                                             type="button"
@@ -7353,6 +7395,23 @@ export function SalesCpqView() {
                                             {requestingPricingApproval
                                               ? "Staging…"
                                               : "Request margin approval →"}
+                                          </button>
+                                        )}
+                                        {canSplitShortLine && stockLineForBlocker && (
+                                          <button
+                                            type="button"
+                                            className="btn-link"
+                                            data-testid={`so-blocker-split-${blocker.code}`}
+                                            onClick={() => {
+                                              if (!canEditOrders || shipClosed) return;
+                                              openOrderRescue(
+                                                "split",
+                                                activeSelectedOrder,
+                                                stockLineForBlocker,
+                                              );
+                                            }}
+                                          >
+                                            Split line →
                                           </button>
                                         )}
                                         {primaryAction && (
@@ -7536,10 +7595,7 @@ export function SalesCpqView() {
                                         },
                                         ...(!shipClosed &&
                                         isLiveServerConnected &&
-                                        !caps.is_agent &&
-                                        (caps.can_write_sales ||
-                                          caps.can_manage_finance_master ||
-                                          caps.is_admin)
+                                        canEditOrders
                                           ? [
                                               {
                                                 label: "Split Line",

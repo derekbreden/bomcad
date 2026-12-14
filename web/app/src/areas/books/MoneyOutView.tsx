@@ -37,14 +37,16 @@ import type {
 } from "../../types/domain";
 import {
   CheckbookWriteCheckModal,
+  VoidCheckConfirmModal,
   type CheckbookAccountOption,
+  type VoidConfirmTarget,
 } from "./components/CheckbookActionModals";
 import {
   CompanyTaxInfoModal,
   defaultTaxYear,
   TaxYearSelect,
 } from "./components/CompanyTaxInfoModal";
-import { ContactsBookPanel } from "./components/ContactsBookPanel";
+import { ContactsBookPanel, extractMasterContacts } from "./components/ContactsBookPanel";
 import {
   ReceiptInboxPanel,
   type StagedPreviewReceipt,
@@ -60,6 +62,8 @@ import {
 interface RichBillRow extends DemoVendorBill {
   vendorId?: string;
   openAmount: string;
+  form1099Type?: string;
+  lineAccounts?: string[];
 }
 
 interface Vendor1099Row {
@@ -105,17 +109,23 @@ interface LiveGoodsReceiptRow {
   total_cost: string;
 }
 
+function extractArrayField(raw: unknown, key: string): Array<Record<string, unknown>> | null {
+  if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
+  if (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>)[key])) {
+    return (raw as Record<string, unknown>)[key] as Array<Record<string, unknown>>;
+  }
+  return null;
+}
+
 function extractLiveBills(raw: unknown): RichBillRow[] | null {
-  if (!raw || typeof raw !== "object") return null;
-  const list = Array.isArray(raw)
-    ? raw
-    : Array.isArray((raw as Record<string, unknown>).bills)
-      ? ((raw as Record<string, unknown>).bills as unknown[])
-      : null;
+  const list = extractArrayField(raw, "bills");
   if (!list) return null;
-  return (list as Array<Record<string, unknown>>).map((b, idx) => {
+  return list.map((b, idx) => {
     const st = String(b.status ?? "open").toLowerCase();
     const amount = String(b.amount ?? "0.00");
+    const lineAccounts = Array.isArray(b.lines)
+      ? (b.lines as Array<Record<string, unknown>>).map((l) => String(l.account_code ?? l.account ?? "").trim()).filter(Boolean)
+      : undefined;
     return {
       id: String(b.bill_id ?? b.internal_bill_id ?? `BILL-${idx + 1}`),
       vendorId: typeof b.vendor_id === "string" ? b.vendor_id : undefined,
@@ -128,6 +138,8 @@ function extractLiveBills(raw: unknown): RichBillRow[] | null {
       poRef: String(b.receipt_id ?? b.printed_reference ?? "—"),
       category: String(b.offset_account ?? "5000"),
       is1099: Boolean(b.is_1099 ?? false),
+      form1099Type: typeof b.form_1099_type === "string" ? b.form_1099_type : undefined,
+      lineAccounts,
     };
   });
 }
@@ -194,12 +206,7 @@ function extractLive1099Summary(
 }
 
 function extractLiveChecks(raw: unknown): LiveCheckRow[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).checks)
-      ? ((raw as Record<string, unknown>).checks as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>).map((c, idx) => ({
+  return (extractArrayField(raw, "checks") ?? []).map((c, idx) => ({
     check_id: String(c.check_id ?? `CHK-${idx + 1}`),
     check_number: String(c.check_number ?? ""),
     bank_account_code: String(c.bank_account_code ?? "1100"),
@@ -212,12 +219,7 @@ function extractLiveChecks(raw: unknown): LiveCheckRow[] {
 }
 
 function extractLivePos(raw: unknown): LivePoRow[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).purchase_orders)
-      ? ((raw as Record<string, unknown>).purchase_orders as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>).map((p, idx) => ({
+  return (extractArrayField(raw, "purchase_orders") ?? []).map((p, idx) => ({
     po_id: String(p.po_id ?? p.id ?? `PO-${idx + 1}`),
     date: String(p.date ?? p.order_date ?? ""),
     vendor_name: String(p.vendor_name ?? p.vendor_id ?? "Supplier"),
@@ -228,12 +230,7 @@ function extractLivePos(raw: unknown): LivePoRow[] {
 }
 
 function extractLiveGoodsReceipts(raw: unknown): LiveGoodsReceiptRow[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).receipts)
-      ? ((raw as Record<string, unknown>).receipts as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>).map((g, idx) => ({
+  return (extractArrayField(raw, "receipts") ?? []).map((g, idx) => ({
     receipt_id: String(g.receipt_id ?? g.gr_id ?? `GR-${idx + 1}`),
     po_id: String(g.po_id ?? ""),
     date: String(g.date ?? ""),
@@ -243,15 +240,34 @@ function extractLiveGoodsReceipts(raw: unknown): LiveGoodsReceiptRow[] {
   }));
 }
 
-function extractCoaOptions(raw: unknown): Array<{ code: string; name: string }> {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-      ? ((raw as Record<string, unknown>).accounts as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>)
+type CoaOptionWithMeta = CheckbookAccountOption & { taxLineHint?: string };
+
+function extractCoaOptions(raw: unknown): CoaOptionWithMeta[] {
+  return (extractArrayField(raw, "accounts") ?? [])
     .filter((a) => typeof a?.code === "string")
-    .map((a) => ({ code: String(a.code), name: String(a.name ?? a.code) }));
+    .map((a) => ({
+      code: String(a.code),
+      name: String(a.name ?? a.code),
+      role: String(a.role ?? "other").toLowerCase(),
+      accountType: String(a.account_type ?? ""),
+      balance: String(a.balance ?? "0.00"),
+      active: a.active !== false,
+      taxLineHint: typeof a.tax_line_hint === "string" ? a.tax_line_hint : undefined,
+    }));
+}
+
+function formatBill1099Label(raw?: string): string | null {
+  if (!raw) return null;
+  const k = raw.trim().toLowerCase();
+  if (!k || k === "none") return null;
+  if (k === "misc_medical" || k.includes("box 6") || k.includes("medical")) return "1099-MISC Box 6";
+  if (k === "misc_rent" || k.includes("misc box 1") || k.includes("rent")) return "1099-MISC Box 1";
+  if (k === "nec" || k.includes("1099-nec")) return "1099-NEC";
+  return null;
+}
+
+function billVendorKey(b: RichBillRow): string {
+  return (b.vendorId?.trim() || b.vendor.trim()).toLowerCase();
 }
 
 function formatEntityTypeLabel(raw: string | undefined): string {
@@ -324,6 +340,7 @@ export function MoneyOutView() {
   const [w9ModalOpen, setW9ModalOpen] = useState(false);
   const [nachaModalOpen, setNachaModalOpen] = useState(false);
   const [writeCheckModalOpen, setWriteCheckModalOpen] = useState(false);
+  const [voidCheckTarget, setVoidCheckTarget] = useState<VoidConfirmTarget | null>(null);
 
   const [checkBankAccount, setCheckBankAccount] = useState("1100");
   const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("preprinted");
@@ -418,6 +435,12 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+  const vendorsQuery = useQuery({
+    queryKey: ["master-contacts", activeTenant, "vendors"],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "vendors", { company: activeTenantObj?.companies?.[0] ?? "US01", limit: 500 }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
   const posQuery = useQuery({
     queryKey: ["books-pos", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.po.list", {}),
@@ -500,6 +523,11 @@ export function MoneyOutView() {
     () => extractLive1099Summary(summary1099Query.data, threshold1099Label, irisMissingW9Ids),
     [summary1099Query.data, threshold1099Label, irisMissingW9Ids],
   );
+  const coaMetaByCode = useMemo(() => {
+    const map = new Map<string, CoaOptionWithMeta>();
+    for (const a of coaOptions) map.set(a.code, a);
+    return map;
+  }, [coaOptions]);
   const coaNameByCode = useMemo(() => {
     const map = new Map<string, string>();
     for (const a of coaOptions) map.set(a.code, a.name);
@@ -514,37 +542,89 @@ export function MoneyOutView() {
     if (parsed1099Summary) return parsed1099Summary.reportable;
     if (liveAuthenticated) return [];
     return DEMO_BILLS.filter((b) => b.is1099).map((b) => ({
-      id: b.id,
-      vendor: b.vendor,
-      category: b.category,
-      amount: b.amount,
-      boxLabel: "1099-NEC Required",
-      w9OnFile: true,
+      id: b.id, vendor: b.vendor, category: b.category, amount: b.amount, boxLabel: "1099-NEC Required", w9OnFile: true,
     }));
   }, [parsed1099Summary, liveAuthenticated]);
 
   const belowThreshold1099 = parsed1099Summary?.belowThreshold ?? [];
   const excludedCorporate1099 = parsed1099Summary?.excludedCorporate ?? [];
   const missingW9Count = useMemo(() => vendors1099.filter((v) => !v.w9OnFile).length, [vendors1099]);
+  const vendor1099Lookup = useMemo(() => {
+    const forms = new Map<string, string>();
+    const excluded = new Set<string>();
+    for (const v of excludedCorporate1099) {
+      excluded.add(v.id.toLowerCase());
+      excluded.add(v.vendor.toLowerCase());
+    }
+    for (const v of extractMasterContacts(vendorsQuery.data)) {
+      if (!v.track1099) continue;
+      const lbl = formatBill1099Label(v.form1099Type) ?? "1099-NEC";
+      forms.set(v.id.toLowerCase(), lbl);
+      forms.set(v.name.toLowerCase(), lbl);
+    }
+    for (const v of [...belowThreshold1099, ...vendors1099]) {
+      const lbl = formatBill1099Label(v.boxLabel) ?? formatBill1099Label(v.category) ?? "1099-NEC";
+      forms.set(v.id.toLowerCase(), lbl);
+      forms.set(v.vendor.toLowerCase(), lbl);
+    }
+    return { forms, excluded };
+  }, [vendorsQuery.data, vendors1099, belowThreshold1099, excludedCorporate1099]);
 
-  const checkbookCoaOptions = useMemo<CheckbookAccountOption[]>(() => {
-    const raw = accountsQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-        ? ((raw as Record<string, unknown>).accounts as unknown[])
-        : [];
-    return (list as Array<Record<string, unknown>>)
-      .filter((a) => typeof a?.code === "string" && a.active !== false)
-      .map((a) => ({
-        code: String(a.code),
-        name: String(a.name ?? a.code),
-        role: String(a.role ?? "other").toLowerCase(),
-        accountType: String(a.account_type ?? ""),
-        balance: String(a.balance ?? "0.00"),
-        active: a.active !== false,
-      }));
-  }, [accountsQuery.data]);
+  const resolveBill1099Badge = useMemo(() => {
+    const isMedicalAcct = (raw: string) => {
+      const code = raw.split(/\s+/)[0] ?? raw;
+      const acct = coaMetaByCode.get(code);
+      const nameLc = (acct?.name ?? raw).toLowerCase();
+      const hintLc = (acct?.taxLineHint ?? "").toLowerCase();
+      if (nameLc.includes("software") || nameLc.includes("subscription")) return false;
+      return (
+        nameLc.includes("veterinary") ||
+        nameLc.includes("breeding & medicine") ||
+        nameLc.includes("medical") ||
+        nameLc.includes("health care") ||
+        hintLc.includes("line 31") ||
+        hintLc.includes("medical") ||
+        (isAgFarm && code === "6310")
+      );
+    };
+    const isRentAcct = (raw: string) => {
+      const code = raw.split(/\s+/)[0] ?? raw;
+      const acct = coaMetaByCode.get(code);
+      const nameLc = (acct?.name ?? raw).toLowerCase();
+      const hintLc = (acct?.taxLineHint ?? "").toLowerCase();
+      return (
+        code === "6240" ||
+        code === "6245" ||
+        nameLc.includes("cash rent") ||
+        nameLc.includes("equipment rent") ||
+        (nameLc.includes("machinery") && nameLc.includes("rent")) ||
+        hintLc.includes("24a") ||
+        hintLc.includes("24b")
+      );
+    };
+    return (bill: RichBillRow): string | null => {
+      const explicit = formatBill1099Label(bill.form1099Type);
+      if (explicit) return explicit;
+      const accts = [bill.category, ...(bill.lineAccounts ?? [])].filter(Boolean);
+      if (accts.some(isMedicalAcct)) return "1099-MISC Box 6";
+      const vKeys = [bill.vendorId?.toLowerCase(), bill.vendor.toLowerCase()].filter(Boolean) as string[];
+      const vendorForm = vKeys.map((k) => vendor1099Lookup.forms.get(k)).find(Boolean) ?? null;
+      const isExemptCorp = vKeys.some((k) => vendor1099Lookup.excluded.has(k));
+      if (vendorForm === "1099-MISC Box 6") return vendorForm;
+      if (isExemptCorp && !bill.is1099) return null;
+      const hasRent = accts.some(isRentAcct);
+      const hasContractorRole = accts.some((a) => coaMetaByCode.get(a.split(/\s+/)[0] ?? a)?.role === "contractors_1099");
+      if (hasRent && (bill.is1099 || Boolean(vendorForm) || isAgFarm)) return "1099-MISC Box 1";
+      if (vendorForm) return vendorForm;
+      if (bill.is1099 || hasContractorRole) return hasRent ? "1099-MISC Box 1" : "1099-NEC";
+      return null;
+    };
+  }, [coaMetaByCode, isAgFarm, vendor1099Lookup]);
+
+  const checkbookCoaOptions = useMemo<CheckbookAccountOption[]>(
+    () => coaOptions.filter((a) => a.active),
+    [coaOptions],
+  );
 
   const bankAccountOptions = useMemo<CheckbookAccountOption[]>(() => {
     const filtered = checkbookCoaOptions.filter(
@@ -621,6 +701,8 @@ export function MoneyOutView() {
     () => openBills.filter((b) => selectedBillIdsForCheck.includes(b.id)),
     [openBills, selectedBillIdsForCheck],
   );
+  const selectedCheckVendorKey = selectedBillsForCheck.length > 0 ? billVendorKey(selectedBillsForCheck[0]) : null;
+  const selectedCheckVendorName = selectedBillsForCheck[0]?.vendor ?? null;
 
   const selectedBillsSum = useMemo(
     () => selectedBillsForCheck.reduce((s, b) => s + parseDecimal(b.openAmount), 0),
@@ -763,8 +845,11 @@ export function MoneyOutView() {
   /** C6: Unified `books.checks.write` (GL + AP bill settlement) + real PDF download */
   const handleWriteAndPrintCheck = async (e: React.FormEvent) => {
     e.preventDefault();
-    const payeeName =
-      checkPayee.trim() || selectedBillsForCheck[0]?.vendor || "Payee";
+    if (new Set(selectedBillsForCheck.map(billVendorKey)).size > 1) {
+      pushToast({ tone: "warn", title: "One vendor per check", detail: "Select open bills for a single vendor per check." });
+      return;
+    }
+    const payeeName = checkPayee.trim() || selectedBillsForCheck[0]?.vendor || "Payee";
     const totalAmt = parseDecimal(effectiveCheckAmount);
     if (totalAmt <= 0) {
       pushToast({ tone: "warn", title: "Check amount must be positive" });
@@ -871,25 +956,21 @@ export function MoneyOutView() {
     });
   };
 
-  const handleVoidCheck = async (chk: LiveCheckRow) => {
-    if (!isLiveServerConnected) return;
+  const handleVoidCheck = async (chk: LiveCheckRow, voidDate: string, reason: string): Promise<boolean> => {
+    if (!isLiveServerConnected) return true;
     try {
-      await bomcadApi.booksOp(activeTenant, "books.checks.void", {
-        check_id: chk.check_id,
-        void_date: todayIsoDate(),
-        reason: "Voided from Money Out Check Register",
-      });
+      await bomcadApi.booksOp(activeTenant, "books.checks.void", { check_id: chk.check_id, void_date: voidDate, reason });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
       ]);
-      pushToast({
-        tone: "warn",
-        title: `Voided Check #${chk.check_number}`,
-        detail: "Posted append-only reversal journal entry.",
-      });
+      pushToast({ tone: "warn", title: `Voided Check #${chk.check_number}`, detail: `Marked void on ${voidDate} and posted reversal journal entry.` });
+      return true;
     } catch (err) {
       reportApiError(`Void check #${chk.check_number}`, err);
+      return false;
     }
   };
 
@@ -1064,12 +1145,16 @@ export function MoneyOutView() {
       {
         accessorKey: "is1099",
         header: "1099",
-        cell: ({ row }) =>
-          row.original.is1099 ? (
-            <span className="badge badge-amber">1099-NEC</span>
+        cell: ({ row }) => {
+          const badge = resolveBill1099Badge(row.original);
+          return badge ? (
+            <span className="badge badge-amber" data-testid={`bill-1099-badge-${row.original.id}`}>
+              {badge}
+            </span>
           ) : (
             <span style={{ color: "var(--text-muted)" }}>—</span>
-          ),
+          );
+        },
       },
       {
         accessorKey: "amount",
@@ -1112,7 +1197,7 @@ export function MoneyOutView() {
         },
       },
     ],
-    [caps.can_post_journal, coaNameByCode],
+    [caps.can_post_journal, coaNameByCode, resolveBill1099Badge],
   );
 
   return (
@@ -1256,7 +1341,7 @@ export function MoneyOutView() {
                         { label: "Open Balance", value: formatMoney(bill.openAmount), mono: true },
                         { label: "GL Expense / Asset", value: formatGlLabel(bill.category), mono: true },
                         { label: "PO Reference", value: bill.poRef, mono: true },
-                        { label: "1099-NEC Reportable", value: bill.is1099 ? "Yes" : "No" },
+                        { label: "1099 Form", value: resolveBill1099Badge(bill) ?? "Not reportable" },
                         { label: "Due Date", value: bill.dueDate, mono: true },
                       ],
                     },
@@ -1296,182 +1381,101 @@ export function MoneyOutView() {
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="chk-bank">Paying Bank Account</label>
-                  <select
-                    id="chk-bank"
-                    className="select mono"
-                    value={checkBankAccount}
-                    onChange={(e) => setCheckBankAccount(e.target.value)}
-                    data-testid="money-out-check-bank-select"
-                  >
+                  <select id="chk-bank" className="select mono" value={checkBankAccount} onChange={(e) => setCheckBankAccount(e.target.value)} data-testid="money-out-check-bank-select">
                     {bankAccountOptions.map((acct) => (
-                      <option key={acct.code} value={acct.code}>
-                        {acct.code} — {acct.name}
-                      </option>
+                      <option key={acct.code} value={acct.code}>{acct.code} — {acct.name}</option>
                     ))}
                   </select>
                 </div>
                 <div className="field">
                   <label htmlFor="chk-stock">Check Stock</label>
-                  <select
-                    id="chk-stock"
-                    className="select"
-                    value={checkStock}
-                    onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")}
-                    data-testid="money-out-check-stock-select"
-                  >
+                  <select id="chk-stock" className="select" value={checkStock} onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")} data-testid="money-out-check-stock-select">
                     <option value="preprinted">Pre-Printed Check Stock (data only)</option>
                     <option value="blank">Blank Check Stock (with guides)</option>
                   </select>
                 </div>
                 <div className="field">
                   <label htmlFor="chk-offset-x">Offset X (mm)</label>
-                  <input
-                    id="chk-offset-x"
-                    type="number"
-                    step="0.5"
-                    min="-25"
-                    max="25"
-                    className="input mono num"
-                    value={checkOffsetX}
-                    onChange={(e) => {
-                      setCheckOffsetX(e.target.value);
-                      try { localStorage.setItem("bomcad.checkOffsetX", e.target.value); } catch { /* ignore */ }
-                    }}
-                    data-testid="money-out-offset-x-input"
-                  />
+                  <input id="chk-offset-x" type="number" step="0.5" min="-25" max="25" className="input mono num" value={checkOffsetX} onChange={(e) => { setCheckOffsetX(e.target.value); try { localStorage.setItem("bomcad.checkOffsetX", e.target.value); } catch { /* ignore */ } }} data-testid="money-out-offset-x-input" />
                 </div>
                 <div className="field">
                   <label htmlFor="chk-offset-y">Offset Y (mm)</label>
-                  <input
-                    id="chk-offset-y"
-                    type="number"
-                    step="0.5"
-                    min="-25"
-                    max="25"
-                    className="input mono num"
-                    value={checkOffsetY}
-                    onChange={(e) => {
-                      setCheckOffsetY(e.target.value);
-                      try { localStorage.setItem("bomcad.checkOffsetY", e.target.value); } catch { /* ignore */ }
-                    }}
-                    data-testid="money-out-offset-y-input"
-                  />
+                  <input id="chk-offset-y" type="number" step="0.5" min="-25" max="25" className="input mono num" value={checkOffsetY} onChange={(e) => { setCheckOffsetY(e.target.value); try { localStorage.setItem("bomcad.checkOffsetY", e.target.value); } catch { /* ignore */ } }} data-testid="money-out-offset-y-input" />
                 </div>
                 <div className="field">
                   <label htmlFor="chk-num">Check #</label>
-                  <input
-                    id="chk-num"
-                    className="input mono"
-                    value={checkNumber}
-                    onChange={(e) => setCheckNumber(e.target.value)}
-                  />
+                  <input id="chk-num" className="input mono" value={checkNumber} onChange={(e) => setCheckNumber(e.target.value)} />
                 </div>
                 <div className="field">
                   <label htmlFor="chk-date">Check Date</label>
-                  <input
-                    id="chk-date"
-                    type="date"
-                    className="input mono"
-                    value={checkDate}
-                    onChange={(e) => setCheckDate(e.target.value)}
-                  />
+                  <input id="chk-date" type="date" className="input mono" value={checkDate} onChange={(e) => setCheckDate(e.target.value)} />
                 </div>
                 <div className="field">
                   <label htmlFor="chk-payee">Pay to the Order Of</label>
-                  <input
-                    id="chk-payee"
-                    className="input"
-                    placeholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder}
-                    value={checkPayee}
-                    onChange={(e) => setCheckPayee(e.target.value)}
-                    required
-                  />
+                  <input id="chk-payee" className="input" placeholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} value={checkPayee} onChange={(e) => setCheckPayee(e.target.value)} required />
                 </div>
                 <div className="field">
                   <label htmlFor="chk-amt">Amount ($)</label>
-                  <input
-                    id="chk-amt"
-                    className="input mono num"
-                    value={
-                      selectedBillsForCheck.length > 0 ? effectiveCheckAmount : checkAmount
-                    }
-                    readOnly={selectedBillsForCheck.length > 0}
-                    onChange={(e) => setCheckAmount(e.target.value)}
-                    required
-                  />
+                  <input id="chk-amt" className="input mono num" value={selectedBillsForCheck.length > 0 ? effectiveCheckAmount : checkAmount} readOnly={selectedBillsForCheck.length > 0} onChange={(e) => setCheckAmount(e.target.value)} required />
                 </div>
                 {selectedBillsForCheck.length === 0 && (
                   <div className="field">
                     <label htmlFor="chk-exp-gl">Direct Expense / Asset GL</label>
-                    <input
-                      id="chk-exp-gl"
-                      className="input mono"
-                      value={checkExpenseAccount}
-                      onChange={(e) => setCheckExpenseAccount(e.target.value)}
-                    />
+                    <input id="chk-exp-gl" className="input mono" value={checkExpenseAccount} onChange={(e) => setCheckExpenseAccount(e.target.value)} />
                   </div>
                 )}
                 <div className="field">
                   <label htmlFor="chk-memo">Memo</label>
-                  <input
-                    id="chk-memo"
-                    className="input"
-                    placeholder="Invoice reference or payment memo"
-                    value={checkMemo}
-                    onChange={(e) => setCheckMemo(e.target.value)}
-                  />
+                  <input id="chk-memo" className="input" placeholder="Invoice reference or payment memo" value={checkMemo} onChange={(e) => setCheckMemo(e.target.value)} />
                 </div>
               </div>
 
               {openBills.length > 0 && (
-                <div
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: "var(--radius-sm)",
-                    padding: 10,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                  }}
-                >
+                <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
                   <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
                     Apply Check to Open AP Bills (GL 2100 Settlement — Optional)
+                    {selectedCheckVendorName && (
+                      <span style={{ fontWeight: 500, color: "var(--text-muted)" }}>
+                        {" "}· Locked to {selectedCheckVendorName} (one vendor per check)
+                      </span>
+                    )}
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     {openBills.slice(0, 10).map((b) => {
                       const checked = selectedBillIdsForCheck.includes(b.id);
+                      const sameVendor = !selectedCheckVendorKey || billVendorKey(b) === selectedCheckVendorKey;
+                      const disabled = !checked && !sameVendor;
                       return (
                         <label
                           key={b.id}
+                          title={disabled ? `One vendor per check — unselect ${selectedCheckVendorName} bills first` : undefined}
                           style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6,
-                            padding: "5px 8px",
-                            borderRadius: "var(--radius-sm)",
-                            border: "1px solid var(--border-hairline)",
+                            display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 8px",
+                            borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)",
                             background: checked ? "var(--accent-subtle)" : "var(--bg-card)",
-                            cursor: "pointer",
+                            cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.45 : 1,
                             fontSize: "var(--text-xs)",
                           }}
                         >
                           <input
                             type="checkbox"
                             checked={checked}
+                            disabled={disabled}
+                            data-testid={`check-bill-checkbox-${b.id}`}
                             onChange={(e) => {
                               if (e.target.checked) {
+                                if (!sameVendor) {
+                                  pushToast({ tone: "warn", title: "One vendor per check", detail: `This check is locked to ${selectedCheckVendorName}.` });
+                                  return;
+                                }
                                 setSelectedBillIdsForCheck((prev) => [...prev, b.id]);
-                                if (!checkPayee.trim()) setCheckPayee(b.vendor);
+                                if (selectedBillsForCheck.length === 0 || !checkPayee.trim()) setCheckPayee(b.vendor);
                               } else {
-                                setSelectedBillIdsForCheck((prev) =>
-                                  prev.filter((id) => id !== b.id),
-                                );
+                                setSelectedBillIdsForCheck((prev) => prev.filter((id) => id !== b.id));
                               }
                             }}
                           />
-                          <span className="mono" style={{ fontWeight: 600 }}>
-                            {b.id}
-                          </span>
+                          <span className="mono" style={{ fontWeight: 600 }}>{b.id}</span>
                           <span>{b.vendor}</span>
                           <span className="money">{formatMoney(b.openAmount)}</span>
                         </label>
@@ -1566,7 +1570,13 @@ export function MoneyOutView() {
                                 { label: "Print Check (Pre-Printed)", onClick: () => reprintCheckRow(c, "preprinted") },
                                 { label: "Print Check (Blank Stock)", onClick: () => reprintCheckRow(c, "blank") },
                                 ...(c.status !== "voided"
-                                  ? [{ label: "Void Check", tone: "danger" as const, dividerBefore: true, disabled: !caps.can_post_journal, onClick: () => void handleVoidCheck(c) }]
+                                  ? [{
+                                      label: "Void Check", tone: "danger" as const, dividerBefore: true, disabled: !caps.can_post_journal,
+                                      onClick: () => setVoidCheckTarget({
+                                        mode: "void_check", label: `Check #${c.check_number} — ${c.payee_name}`, entryDate: c.date, amount: c.total_amount,
+                                        defaultReason: "Voided check", onConfirm: (d, r) => handleVoidCheck(c, d, r),
+                                      }),
+                                    }]
                                   : []),
                               ]}
                             />
@@ -1630,68 +1640,30 @@ export function MoneyOutView() {
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="lc-po">Purchase Order</label>
-                  <input
-                    id="lc-po"
-                    list="live-po-list"
-                    className="input mono"
-                    value={landedPo}
-                    onChange={(e) => setLandedPo(e.target.value)}
-                    required
-                  />
+                  <input id="lc-po" list="live-po-list" className="input mono" value={landedPo} onChange={(e) => setLandedPo(e.target.value)} required />
                 </div>
                 <div className="field">
                   <label htmlFor="lc-gr">Goods Receipt ID</label>
-                  <input
-                    id="lc-gr"
-                    list="live-gr-list"
-                    className="input mono"
-                    value={landedGrId}
-                    onChange={(e) => setLandedGrId(e.target.value)}
-                    required
-                  />
+                  <input id="lc-gr" list="live-gr-list" className="input mono" value={landedGrId} onChange={(e) => setLandedGrId(e.target.value)} required />
                 </div>
                 <div className="field">
                   <label htmlFor="lc-freight">Freight & Brokerage ($)</label>
-                  <input
-                    id="lc-freight"
-                    className="input mono num"
-                    value={freightAmt}
-                    onChange={(e) => setFreightAmt(e.target.value)}
-                  />
+                  <input id="lc-freight" className="input mono num" value={freightAmt} onChange={(e) => setFreightAmt(e.target.value)} />
                 </div>
                 <div className="field">
                   <label htmlFor="lc-tariff">Customs Duty / Tariff ($)</label>
-                  <input
-                    id="lc-tariff"
-                    className="input mono num"
-                    value={tariffAmt}
-                    onChange={(e) => setTariffAmt(e.target.value)}
-                  />
+                  <input id="lc-tariff" className="input mono num" value={tariffAmt} onChange={(e) => setTariffAmt(e.target.value)} />
                 </div>
                 <div className="field">
                   <label htmlFor="lc-duty-type">Duty Classification</label>
-                  <select
-                    id="lc-duty-type"
-                    className="select"
-                    value={dutyCostType}
-                    onChange={(e) =>
-                      setDutyCostType(
-                        e.target.value === "customs_duty" ? "customs_duty" : "tariff",
-                      )
-                    }
-                  >
+                  <select id="lc-duty-type" className="select" value={dutyCostType} onChange={(e) => setDutyCostType(e.target.value === "customs_duty" ? "customs_duty" : "tariff")}>
                     <option value="tariff">Section 301 / Import Tariff</option>
                     <option value="customs_duty">Customs Duty</option>
                   </select>
                 </div>
                 <div className="field">
                   <label htmlFor="lc-basis">Allocation Basis</label>
-                  <select
-                    id="lc-basis"
-                    className="select"
-                    value={allocationBasis}
-                    onChange={(e) => setAllocationBasis(e.target.value as AllocationBasis)}
-                  >
+                  <select id="lc-basis" className="select" value={allocationBasis} onChange={(e) => setAllocationBasis(e.target.value as AllocationBasis)}>
                     <option value="by_value">Proportional by Line Value</option>
                     <option value="by_quantity">Proportional by Quantity</option>
                     <option value="by_weight">Proportional by Weight (kg)</option>
@@ -1699,22 +1671,11 @@ export function MoneyOutView() {
                 </div>
                 <div className="field">
                   <label htmlFor="lc-vendor">Carrier / Broker Vendor ID (Optional)</label>
-                  <input
-                    id="lc-vendor"
-                    className="input mono"
-                    placeholder="e.g. V-DHL"
-                    value={freightVendorId}
-                    onChange={(e) => setFreightVendorId(e.target.value)}
-                  />
+                  <input id="lc-vendor" className="input mono" placeholder="e.g. V-DHL" value={freightVendorId} onChange={(e) => setFreightVendorId(e.target.value)} />
                 </div>
               </div>
               <div>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={postingLanded || !(caps.can_manage_procurement || caps.can_post_journal)}
-                  data-testid="capitalize-landed-cost-btn"
-                >
+                <button type="submit" className="btn btn-primary" disabled={postingLanded || !(caps.can_manage_procurement || caps.can_post_journal)} data-testid="capitalize-landed-cost-btn">
                   {postingLanded ? "Allocating…" : "Capitalize onto Inventory Layers"}
                 </button>
               </div>
@@ -1984,13 +1945,8 @@ export function MoneyOutView() {
         }}
         isFarm={isAgFarm}
       />
-      <CheckbookWriteCheckModal
-        open={writeCheckModalOpen}
-        onClose={() => setWriteCheckModalOpen(false)}
-        defaultBankAccount={checkBankAccount}
-        bankAccounts={bankAccountOptions}
-        allAccounts={checkbookCoaOptions}
-      />
+      <CheckbookWriteCheckModal open={writeCheckModalOpen} onClose={() => setWriteCheckModalOpen(false)} defaultBankAccount={checkBankAccount} bankAccounts={bankAccountOptions} allAccounts={checkbookCoaOptions} />
+      <VoidCheckConfirmModal target={voidCheckTarget} onClose={() => setVoidCheckTarget(null)} />
     </>
   );
 }

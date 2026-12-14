@@ -1983,6 +1983,7 @@ export function InventoryRemnantsView() {
     }
     const key = `${params.partId}|${params.fromPlantId}|${params.toPlantId}`;
     const destSloc = resolveDestinationStorageLocation(params.toPlantId, params.partId);
+    const dispatchNow = caps.can_post_stock;
     setExpeditingTransferKey(key);
     try {
       const res = await bomcadApi.expediteTransfer(activeTenant, {
@@ -1993,16 +1994,19 @@ export function InventoryRemnantsView() {
         qty: String(qtyNum),
         required_date: todayIsoDate(),
         priority: "expedite",
-        dispatch_now: true,
+        dispatch_now: dispatchNow,
         ...(destSloc ? { dest_storage_location: destSloc } : {}),
         notes: params.notes?.trim() || `Expedite transfer from ${params.fromPlantId} to ${params.toPlantId}`,
       });
       await invalidateInventoryQueries();
       const transferId = String(res.transfer_id ?? res.sto_id ?? "STO-EXP");
+      const wasDispatched = res.dispatched !== undefined ? Boolean(res.dispatched) : dispatchNow;
       pushToast({
         tone: "ok",
-        title: `Dispatched Transfer ${transferId}`,
-        detail: `${qtyNum} of ${params.partId} shipped (SAP 641) from ${params.fromPlantId} to ${params.toPlantId}${destSloc ? ` (${destSloc})` : ""}.`,
+        title: wasDispatched ? `Dispatched Transfer ${transferId}` : `Queued Expedite Transfer ${transferId}`,
+        detail: wasDispatched
+          ? `${qtyNum} of ${params.partId} shipped (SAP 641) from ${params.fromPlantId} to ${params.toPlantId}${destSloc ? ` (${destSloc})` : ""}.`
+          : `Expedited STO created and queued for Warehouse Ship Transfer (${qtyNum} of ${params.partId}, ${params.fromPlantId} → ${params.toPlantId}${destSloc ? `, ${destSloc}` : ""}).`,
       });
     } catch (err) {
       reportApiError(`Expedite transfer ${params.partId}`, err);
@@ -3668,8 +3672,12 @@ export function InventoryRemnantsView() {
                         overflow.push({
                           label:
                             expeditingTransferKey === tKey
-                              ? "Dispatching Transfer…"
-                              : `Expedite ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`,
+                              ? caps.can_post_stock
+                                ? "Dispatching Transfer…"
+                                : "Queueing Transfer…"
+                              : caps.can_post_stock
+                                ? `Expedite ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`
+                                : `Queue Expedite ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`,
                           disabled: expeditingTransferKey === tKey,
                           testId: `shelf-row-expedite-${row.partId}`,
                           onClick: () =>
@@ -3859,7 +3867,7 @@ export function InventoryRemnantsView() {
                         }}
                       >
                         <ArrowRightLeft size={11} />
-                        <span>Expedite Transfer</span>
+                        <span>{caps.can_post_stock ? "Expedite Transfer" : "Queue Expedite Transfer"}</span>
                       </button>
                     )}
                   </div>
@@ -3930,7 +3938,13 @@ export function InventoryRemnantsView() {
                                   primary={
                                     rec && canExpediteTransfer
                                       ? {
-                                          label: isBusy ? "Dispatching…" : "Expedite Transfer",
+                                          label: isBusy
+                                            ? caps.can_post_stock
+                                              ? "Dispatching…"
+                                              : "Queueing…"
+                                            : caps.can_post_stock
+                                              ? "Expedite Transfer"
+                                              : "Queue Expedite Transfer",
                                           disabled: isBusy,
                                           testId: `shelf-expedite-transfer-${mp.part_id}-${rec.from_plant_id}-${rec.to_plant_id}`,
                                           onClick: () =>
@@ -4005,7 +4019,7 @@ export function InventoryRemnantsView() {
                               orderedNum > 0 ? orderedNum - shippedNum : openNum - inTransitNum,
                             );
                             const canReceiveRow = !isFinished && inTransitNum > 0;
-                            const canShipRow = !isFinished && inTransitNum <= 0 && unshippedNum > 0;
+                            const canShipRow = !isFinished && unshippedNum > 0;
                             const isShipping = shippingTransferId === transferId;
                             const isReceiving = receivingTransferId === transferId;
                             return (
@@ -4027,28 +4041,33 @@ export function InventoryRemnantsView() {
                                 </td>
                                 {caps.can_post_stock && (
                                   <td className="align-right" style={{ whiteSpace: "nowrap" }}>
-                                    {canReceiveRow ? (
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary"
-                                        style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
-                                        data-testid={`shelf-receive-sto-${transferId}`}
-                                        disabled={isReceiving || isShipping}
-                                        onClick={() => void handleReceiveShelfTransfer(t)}
-                                      >
-                                        {isReceiving ? "Receiving…" : "Receive Transfer"}
-                                      </button>
-                                    ) : canShipRow ? (
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary"
-                                        style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
-                                        data-testid={`shelf-ship-sto-${transferId}`}
-                                        disabled={isShipping || isReceiving}
-                                        onClick={() => void handleShipShelfTransfer(t)}
-                                      >
-                                        {isShipping ? "Shipping…" : "Ship Transfer"}
-                                      </button>
+                                    {canReceiveRow || canShipRow ? (
+                                      <div style={{ display: "inline-flex", gap: 6, justifyContent: "flex-end" }}>
+                                        {canShipRow && (
+                                          <button
+                                            type="button"
+                                            className={canReceiveRow ? "btn" : "btn btn-primary"}
+                                            style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
+                                            data-testid={`shelf-ship-sto-${transferId}`}
+                                            disabled={isShipping || isReceiving}
+                                            onClick={() => void handleShipShelfTransfer(t)}
+                                          >
+                                            {isShipping ? "Shipping…" : "Ship Transfer"}
+                                          </button>
+                                        )}
+                                        {canReceiveRow && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-primary"
+                                            style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
+                                            data-testid={`shelf-receive-sto-${transferId}`}
+                                            disabled={isReceiving || isShipping}
+                                            onClick={() => void handleReceiveShelfTransfer(t)}
+                                          >
+                                            {isReceiving ? "Receiving…" : "Receive Transfer"}
+                                          </button>
+                                        )}
+                                      </div>
                                     ) : (
                                       <span className="cell-muted">—</span>
                                     )}
@@ -6439,7 +6458,11 @@ export function InventoryRemnantsView() {
         open={manualTransferOpen}
         onClose={() => setManualTransferOpen(false)}
         title="Expedite Inter-Plant Stock Transfer"
-        subtitle="Dispatch an expedited Stock Transfer Order (SAP 641) between sibling plants."
+        subtitle={
+          caps.can_post_stock
+            ? "Dispatch an expedited Stock Transfer Order (SAP 641) between sibling plants."
+            : "Create an expedited Stock Transfer Order queued for Warehouse Ship Transfer."
+        }
         variant="modal"
         width="sm"
         testId="shelf-expedite-transfer-modal"
@@ -6456,7 +6479,15 @@ export function InventoryRemnantsView() {
               data-testid="shelf-expedite-transfer-submit-btn"
             >
               <Truck size={12} />
-              <span>{submittingManualTransfer ? "Dispatching…" : "Dispatch Transfer (641)"}</span>
+              <span>
+                {submittingManualTransfer
+                  ? caps.can_post_stock
+                    ? "Dispatching…"
+                    : "Queueing…"
+                  : caps.can_post_stock
+                    ? "Dispatch Transfer (641)"
+                    : "Queue Expedite Transfer"}
+              </span>
             </button>
           </div>
         }

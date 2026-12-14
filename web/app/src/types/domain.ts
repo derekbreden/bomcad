@@ -3700,6 +3700,7 @@ export interface EcoApprovalProgressDto {
   incomplete_required_checklist_items?: string[];
   incomplete_required_checklist_count: number;
   missing_required_artifacts?: string[];
+  missing_required_artifact_reasons?: Record<string, string> | string[];
   fit_gate_failures?: unknown[];
 }
 

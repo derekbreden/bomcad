@@ -343,8 +343,11 @@ export function PaperReconcilePanel({
   }) => {
     const targetDate = override?.statement_date ?? statementDate;
     const targetEnding =
-      override?.statement_ending_balance ??
-      (report?.ending_balance ?? endingBalNum.toFixed(2));
+      override?.statement_ending_balance !== undefined
+        ? override.statement_ending_balance
+        : hasEndingBalance
+          ? endingBalNum.toFixed(2)
+          : undefined;
     const targetReconId = override?.reconciliation_id ?? report?.reconciliation_id;
 
     if (!isLiveServerConnected) {
@@ -362,7 +365,7 @@ export function PaperReconcilePanel({
         company: companyCode,
         account_code: accountCode,
         statement_date: targetDate,
-        statement_ending_balance: targetEnding,
+        ...(targetEnding !== undefined ? { statement_ending_balance: targetEnding } : {}),
         ...(targetReconId ? { reconciliation_id: targetReconId } : {}),
       });
       triggerBlobDownload(
