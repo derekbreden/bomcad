@@ -74,8 +74,8 @@ const GALLERY = [
     src: "../images/erp/fl-books-checkbook.webp",
     w: 1440,
     h: 900,
-    title: "Books · Checkbook & Bank Register ($56,569.10 Running Balance)",
-    caption: "Calm Books-focused workspace for Cedar Ridge Orchard & Cider Mill LLC showing 1100 Farm Checking ($56,569.10 running balance), + Write Check, + Record Deposit, + Transfer, and Upload OFX / QBO / CSV.",
+    title: "Books · Checkbook & Bank Register ($58,754.18 Running Balance)",
+    caption: "Calm Books-focused workspace for Cedar Ridge Orchard & Cider Mill LLC showing 1100 Farm Checking ($58,754.18 running balance), + Write Check, + Record Deposit, + Transfer, and Upload OFX / QBO / CSV.",
     tcodes: ["Checkbook", "OFX / QBO / CSV", "Open SQLite"],
   },
   {
@@ -84,7 +84,7 @@ const GALLERY = [
     w: 1440,
     h: 900,
     title: "Books · Chart of Accounts (69) with Schedule F Tax Lines & View Register",
-    caption: "All 69 accounts with live balances ($56,569.10 Farm Checking, $9,820.00 AR, $145,000.00 Machinery), Schedule F tax line mappings, instant category filters, + Add Account, and 1-click View Register into the General Ledger.",
+    caption: "All 69 accounts with live balances ($58,754.18 Farm Checking, $9,820.00 AR, $145,000.00 Machinery), Schedule F tax line mappings, instant category filters, + Add Account, and 1-click View Register into the General Ledger.",
     tcodes: ["Chart of Accounts", "Schedule F", "View Register"],
   },
   {
@@ -92,8 +92,8 @@ const GALLERY = [
     src: "../images/erp/fl-books-pnl.webp",
     w: 1440,
     h: 900,
-    title: "Books · Cash-Basis Profit & Loss ($13,769.10 Net Income) & CPA .zip",
-    caption: "Decluttered Cash vs. Accrual Profit & Loss ($17,374.38 total revenue, $3,605.28 operating expenses, $13,769.10 net cash income) with local Backup (.tar.gz) and 1-click Download CPA .zip.",
+    title: "Books · Cash-Basis Profit & Loss ($17,872.43 Net Income) & CPA .zip",
+    caption: "Decluttered Cash vs. Accrual Profit & Loss ($24,083.00 total revenue, $6,210.57 operating expenses, $17,872.43 net cash income) with local Backup (.tar.gz) and 1-click Download CPA .zip.",
     tcodes: ["Cash & Accrual", "Backup .tar.gz", "CPA .zip"],
   },
   {
@@ -110,7 +110,7 @@ const GALLERY = [
     src: "../images/erp/fl-sales-orders-top.webp",
     w: 1440,
     h: 900,
-    title: "Sales · Sales Orders & Quotes ($26,730.00 Open Order Backlog)",
+    title: "Sales · Sales Orders & Quotes ($17,700.00 Open Order Backlog)",
     caption: "Manage customer orders, requested ship dates, 1-click Ship and Edit controls, Order Detail with plain-English Sales and Operations blocker banners, and live Order Summary in the Properties Inspector.",
     tcodes: ["Sales Orders", "1-Click Ship", "Blockers"],
   },
@@ -715,7 +715,7 @@ const STUDIO_MATRIX = {
   "books|comfortable|light": {
     galleryId: "fl-books-checkbook",
     badge: "Books · Light · Checkbook Register",
-    headline: "Calm Books-focused Checkbook & Bank ($56,569.10 running balance)",
+    headline: "Calm Books-focused Checkbook & Bank ($58,754.18 running balance)",
     note: "Write checks, record deposits, transfer funds, and upload OFX / QBO / CSV bank files in one local SQLite file with zero manufacturing clutter.",
     rowHeight: "Checkbook register",
     sidebar: "Books-only shell",
@@ -742,7 +742,7 @@ const STUDIO_MATRIX = {
   "books|dense|dark": {
     galleryId: "fl-books-pnl",
     badge: "Books · Cash P&L & CPA .zip",
-    headline: "Decluttered Cash-Basis Profit & Loss ($13,769.10 net income)",
+    headline: "Decluttered Cash-Basis Profit & Loss ($17,872.43 net income)",
     note: "Flip live between Cash and Accrual statements, save a local Backup (.tar.gz), and hand your accountant a 1-click Download CPA .zip package.",
     rowHeight: "Cash & Accrual P&L",
     sidebar: "Open SQLite Books",
@@ -760,7 +760,7 @@ const STUDIO_MATRIX = {
   "overview|dense|light": {
     galleryId: "fl-sales-orders-top",
     badge: "Operations · Light · Sales Orders",
-    headline: "Sales Orders & Quotes ($26,730.00 backlog) with readiness banners",
+    headline: "Sales Orders & Quotes ($17,700.00 backlog) with readiness banners",
     note: "Manage multi-line customer orders, requested ship dates, 1-click Ship & Edit, and plain-English department blocker alerts.",
     rowHeight: "Order workbench",
     sidebar: "Company → Area",
@@ -1227,7 +1227,7 @@ function initCountryTabs() {
  * -------------------------------------------------------------------------- */
 const CLIENT_SHOWCASE = {
   "fl-books-checkbook": {
-    title: "Books · Checkbook & Bank Register ($56,569.10 Running Balance)",
+    title: "Books · Checkbook & Bank Register ($58,754.18 Running Balance)",
     desc: "Calm Books-focused workspace for Cedar Ridge Orchard showing 1100 Farm Checking, + Write Check, + Record Deposit, + Transfer, and OFX / QBO / CSV bank import.",
     pills: ["Checkbook", "OFX / QBO / CSV", "Open SQLite"],
   },
@@ -1238,11 +1238,11 @@ const CLIENT_SHOWCASE = {
   },
   "fl-books-pnl": {
     title: "Books · Cash-Basis Profit & Loss & 1-Click CPA .zip",
-    desc: "Clean Cash vs. Accrual Profit & Loss ($17,374.38 revenue, $13,769.10 net cash income) with local Backup (.tar.gz) and Download CPA .zip.",
+    desc: "Clean Cash vs. Accrual Profit & Loss ($24,083.00 revenue, $17,872.43 net cash income) with local Backup (.tar.gz) and Download CPA .zip.",
     pills: ["Cash & Accrual", "Backup .tar.gz", "CPA .zip"],
   },
   "fl-sales-orders-top": {
-    title: "Sales · Sales Orders & Quotes ($26,730.00 Backlog)",
+    title: "Sales · Sales Orders & Quotes ($17,700.00 Backlog)",
     desc: "Track open customer orders, requested ship dates, 1-click Ship and Edit controls, and plain-English department blocker banners.",
     pills: ["Sales Orders", "1-Click Ship", "Blockers"],
   },
