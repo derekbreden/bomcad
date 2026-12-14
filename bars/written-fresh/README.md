@@ -2,9 +2,13 @@
 
 The stack reads as if one author wrote all of it in one sitting, knowing everything we know now.
 
-That is the bar. It looks at the inside: the code, its names, its tests and its documents. A
-product can pass every review of its screens while its inside is several attempts stacked on
-each other, because a review of screens cannot see that. This bar is the one that looks.
+That is the bar. It is there so Bomcad can keep taking on new areas. On a stack that is one
+coherent whole, a new area costs its own engine and its own lines in the route table. On several
+attempts stacked together, every new area pays for all of them again.
+
+It looks at the inside: the code, its names, its tests and its documents. A product can pass
+every review of its screens while its inside is several attempts stacked on each other, because
+a review of screens cannot see that. This bar is the one that looks.
 
 ## What it asks
 
@@ -68,7 +72,7 @@ Each of these is reasonable in the moment, and each adds a layer.
 
 ## How it is judged
 
-Three checks. All three are needed.
+Four checks. All four are needed.
 
 **The audit** counts symptoms. Run it when you want the numbers:
 
@@ -80,13 +84,18 @@ python3 bars/written-fresh/audit.py --map routes.html
 The audit exits 0 when every measure with a target meets it. A change that moves a number
 without making the code simpler to explain is gaming it: renaming `phase2_routes.rs`, cutting a
 12,000-line file into ten files of the same tangle, deleting a defensive comment and keeping the
-defensive code. Until a part is written fresh its numbers need not fall. No change makes one rise.
+defensive code. Until a part is written fresh its numbers need not fall. No change makes one rise,
+and a new area built in the fresh shape raises none.
 
 **The cold read** hands the source to readers who know nothing else and asks where things are:
 [cold-read.md](cold-read.md). It passes when each answer is one place and the readers agree.
 
 **The product still works.** The outside description written before the rewrite passes after it,
 against the server as it ships. This bar lowers no other.
+
+**The next area costs only itself.** When an area is added, list everything it touched outside
+its own engine and its own lines in the route table. Each item on the list is a place the stack
+fell short.
 
 ## Where it applies
 

@@ -4,9 +4,24 @@
 callers in, decides what each may do, and turns requests into calls on the engines that hold the
 books, the stock, the plans and the models.
 
-This page says what the server looks like today and what it looks like when it meets
+New areas keep arriving, and issue tracking, the ground Jira covers, is next. This page says
+what the server looks like today, what an area costs on it, and what it looks like when it meets
 [the bar](README.md). The numbers are from `audit.py` at commit `5e1c982`. Run the audit for
 today's.
+
+## What an area costs today
+
+The newest area, customer relationships, landed in `102cbbd`. Every file it touched is in the
+server.
+
+- All of its rules are in one new route file of 6,251 lines: 32 handlers, 69 other functions and
+  45 types. No engine crate changed.
+- Sign-in is called by hand 29 times in that file.
+- The contract does not mention it.
+- The role test matrix was extended by hand, 666 lines.
+- The same change rewrote most of two existing route files and edited two more.
+
+On a server that meets the bar the same area is an engine crate and its lines in the route table.
 
 ## What is there
 
@@ -64,22 +79,25 @@ The web app calls none of it. These do:
 
 ## What done looks like
 
-1. **One table.** One place lists every route with its method, its path, who may call it and the
+1. **A new area costs only itself.** Adding one means writing its engine and adding its lines to
+   the table. It changes nothing about sign-in, storage, the contract, the role tests or any other
+   area. Everything below is in service of this.
+2. **One table.** One place lists every route with its method, its path, who may call it and the
    engine call behind it. Adding a route touches that place and the engine.
-2. **One way in.** The caller is established before any handler code runs, the same way for every
+3. **One way in.** The caller is established before any handler code runs, the same way for every
    route. A public route says so in the table. No header a caller sets can name a role.
-3. **One state and one store.** A company's records live in one kind of file, opened one way.
+4. **One state and one store.** A company's records live in one kind of file, opened one way.
    The Postgres store goes unless Derek asks for it. If he does, it sits behind the same
    interface and the server can open it.
-4. **One contract.** It is produced from the table, or the table from it. Nobody keeps them in step.
-5. **Thin handlers.** Rules are in the engine crates and are tested there without HTTP.
-6. **One assembly.** Tests run the server the product ships.
-7. **One of every client path.** The remote host, the iOS app, the OData bridge, the agent tools
+5. **One contract.** It is produced from the table, or the table from it. Nobody keeps them in step.
+6. **Thin handlers.** Rules are in the engine crates and are tested there without HTTP.
+7. **One assembly.** Tests run the server the product ships.
+8. **One of every client path.** The remote host, the iOS app, the OData bridge, the agent tools
    and the commands use the one API, or are gone.
-8. **Plain names.** Nothing is named for a stage of the work, and nothing carries `v2`.
-9. **Its tests run on this Mac in minutes.** Today they are sent to a cloud machine because the
+9. **Plain names.** Nothing is named for a stage of the work, and nothing carries `v2`.
+10. **Its tests run on this Mac in minutes.** Today they are sent to a cloud machine because the
    crate is too heavy to test here beside other work.
-10. **The audit's measures are at target and the cold read passes.**
+11. **The audit's measures are at target and the cold read passes.**
 
 What carries over is behaviour: every call the web app makes and what it gets back, what the agent
 tools and commands answer, the PDFs, and the company files already on disk. A company file either
@@ -92,8 +110,11 @@ behaviour those suites protect that is still wanted is restated against the one 
 
 ## Working on it here
 
-- **One owner.** While the server is being written fresh, no other session adds a route or a
-  handler to it. What they need goes to the owner.
+- **New areas keep coming while this is under way.** Their rules go in engine crates, which do
+  not wait for the server. Their routes go in the fresh table. Nothing new goes into the older
+  half or the long route files.
+- **One owner for the server itself.** One session writes the table, the way in and the store. A
+  session building an area hands that owner its routes.
 - **Other sessions share this checkout.** Commit your own paths and leave theirs.
 - **The old server is heavy for this 8 GB Mac.** `scripts/ci/modal_cargo.py` runs its cargo
   commands in the cloud.
@@ -113,3 +134,5 @@ think further than this.
   the description of behaviour, in place of porting the old unit tests.
 - Write the new server as its own crate, switch `bomcad serve` to it, and delete the old crate in
   the same change.
+- Build issue tracking on the fresh server first. It proves the table, the way in and the store
+  on an area with no old half to carry, before the existing areas move onto them.
