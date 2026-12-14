@@ -49,6 +49,10 @@ pub(crate) fn build_search_text(
     parts.join(" ")
 }
 
+pub(crate) const PROJECT_SELECT_COLUMNS: &str = "project_key, name, description, company, \
+    board_kind, lead_id, default_assignee_id, workflow_json, next_issue_number, archived, \
+    version, created_at, updated_at";
+
 pub(crate) fn read_project_row(row: &Row<'_>) -> rusqlite::Result<IssueProject> {
     let key: String = row.get(0)?;
     let name: String = row.get(1)?;
@@ -100,17 +104,14 @@ pub(crate) fn read_project_row(row: &Row<'_>) -> rusqlite::Result<IssueProject> 
 
 pub(crate) fn load_project(conn: &Connection, project_key: &str) -> ErpResult<IssueProject> {
     let normalized = project_key.trim().to_ascii_uppercase();
-    conn.query_row(
-        "SELECT project_key, name, description, company, board_kind, lead_id, \
-                default_assignee_id, workflow_json, next_issue_number, archived, \
-                version, created_at, updated_at \
-         FROM issues_projects WHERE project_key = ?1",
-        params![normalized],
-        read_project_row,
-    )
-    .optional()?
-    .ok_or_else(|| ErpError::NotFound(format!("issue project '{normalized}' not found")))
+    let sql = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM issues_projects WHERE project_key = ?1");
+    conn.query_row(&sql, params![normalized], read_project_row)
+        .optional()?
+        .ok_or_else(|| ErpError::NotFound(format!("issue project '{normalized}' not found")))
 }
+
+pub(crate) const SPRINT_SELECT_COLUMNS: &str = "id, project_key, name, goal, state, start_date, \
+    end_date, started_at, completed_at, created_at, updated_at";
 
 pub(crate) fn read_sprint_row(row: &Row<'_>) -> rusqlite::Result<Sprint> {
     let id: String = row.get(0)?;
@@ -184,15 +185,16 @@ pub(crate) fn read_sprint_row(row: &Row<'_>) -> rusqlite::Result<Sprint> {
 
 pub(crate) fn load_sprint(conn: &Connection, project_key: &str, sprint_id: &str) -> ErpResult<Sprint> {
     let project = project_key.trim().to_ascii_uppercase();
-    conn.query_row(
-        "SELECT id, project_key, name, goal, state, start_date, end_date, \
-                started_at, completed_at, created_at, updated_at \
-         FROM issues_sprints WHERE project_key = ?1 AND id = ?2",
-        params![project, sprint_id],
-        read_sprint_row,
-    )
-    .optional()?
-    .ok_or_else(|| ErpError::NotFound(format!("sprint '{sprint_id}' not found in project '{project}'")))
+    let sql = format!(
+        "SELECT {SPRINT_SELECT_COLUMNS} FROM issues_sprints WHERE project_key = ?1 AND id = ?2"
+    );
+    conn.query_row(&sql, params![project, sprint_id], read_sprint_row)
+        .optional()?
+        .ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "sprint '{sprint_id}' not found in project '{project}'"
+            ))
+        })
 }
 
 pub(crate) const ISSUE_SELECT_COLUMNS: &str = "i.id, i.issue_key, i.project_key, i.company, \
@@ -340,24 +342,77 @@ pub(crate) fn load_comments(conn: &Connection, issue_key: &str) -> ErpResult<Vec
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
-pub(crate) fn load_links_for_issue(conn: &Connection, issue_key: &str) -> ErpResult<Vec<IssueLink>> {
+pub(crate) fn insert_comment_in_tx(
+    tx: &Transaction<'_>,
+    issue_key: &str,
+    actor: &Actor,
+    body: &str,
+    internal_only: bool,
+    now: DateTime<Utc>,
+) -> ErpResult<IssueComment> {
+    let id = Uuid::now_v7().to_string();
+    let now_str = format_utc(now);
+    tx.execute(
+        "INSERT INTO issues_comments \
+         (id, issue_key, author_id, author_name, body, internal_only, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![
+            &id,
+            issue_key,
+            &actor.id,
+            &actor.display_name,
+            body,
+            if internal_only { 1i64 } else { 0i64 },
+            &now_str,
+        ],
+    )?;
+    Ok(IssueComment {
+        id,
+        issue_key: issue_key.to_string(),
+        author_id: actor.id.clone(),
+        author_name: actor.display_name.clone(),
+        body: body.to_string(),
+        internal_only,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+pub(crate) fn load_links_for_issue(
+    conn: &Connection,
+    issue_key: &str,
+    actor: &Actor,
+) -> ErpResult<Vec<IssueLink>> {
     let mut out = Vec::new();
 
-    // Direct links owned by this issue.
+    // Direct links owned by this issue (joining target issue company for scope filtering).
     let mut stmt = conn.prepare(
-        "SELECT id, issue_key, target_kind, relation, target_key, entity_kind, entity_id, label, \
-                created_by, created_at \
-         FROM issues_links WHERE issue_key = ?1 ORDER BY created_at ASC",
+        "SELECT l.id, l.issue_key, l.target_kind, l.relation, l.target_key, l.entity_kind, \
+                l.entity_id, l.label, l.created_by, l.created_at, t.company \
+         FROM issues_links l \
+         LEFT JOIN issues_items t ON l.target_kind = 'issue' AND t.issue_key = l.target_key \
+         WHERE l.issue_key = ?1 ORDER BY l.created_at ASC",
     )?;
-    let direct = stmt.query_map(params![issue_key], read_direct_link_row)?;
+    let direct = stmt.query_map(params![issue_key], |r| {
+        let target_company: Option<String> = r.get(10)?;
+        Ok((read_direct_link_row(r)?, target_company))
+    })?;
     for item in direct {
-        out.push(item?);
+        let (link, target_company) = item?;
+        if let Some(co) = target_company
+            && !actor.can_access_scope(&CompanyCode::new(co), None)
+        {
+            continue;
+        }
+        out.push(link);
     }
 
     // Incoming issue-to-issue links presented with their inverse relation.
     let mut rev_stmt = conn.prepare(
-        "SELECT id, issue_key, relation, created_by, created_at \
-         FROM issues_links WHERE target_kind = 'issue' AND target_key = ?1 ORDER BY created_at ASC",
+        "SELECT l.id, l.issue_key, l.relation, l.created_by, l.created_at, s.company \
+         FROM issues_links l \
+         INNER JOIN issues_items s ON s.issue_key = l.issue_key \
+         WHERE l.target_kind = 'issue' AND l.target_key = ?1 ORDER BY l.created_at ASC",
     )?;
     let incoming = rev_stmt.query_map(params![issue_key], |r| {
         let rel_raw: String = r.get(2)?;
@@ -372,19 +427,26 @@ pub(crate) fn load_links_for_issue(conn: &Connection, issue_key: &str) -> ErpRes
         let created_at = parse_utc(&created_raw).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
         })?;
-        Ok(IssueLink {
-            id: r.get(0)?,
-            issue_key: issue_key.to_string(),
-            target: LinkTarget::Issue {
-                target_key: r.get(1)?,
-                relation: rel.inverse(),
+        let source_company: String = r.get(5)?;
+        Ok((
+            IssueLink {
+                id: r.get(0)?,
+                issue_key: issue_key.to_string(),
+                target: LinkTarget::Issue {
+                    target_key: r.get(1)?,
+                    relation: rel.inverse(),
+                },
+                created_by: r.get(3)?,
+                created_at,
             },
-            created_by: r.get(3)?,
-            created_at,
-        })
+            source_company,
+        ))
     })?;
     for item in incoming {
-        out.push(item?);
+        let (link, source_company) = item?;
+        if actor.can_access_scope(&CompanyCode::new(source_company), None) {
+            out.push(link);
+        }
     }
 
     Ok(out)
@@ -443,32 +505,37 @@ fn read_direct_link_row(r: &Row<'_>) -> rusqlite::Result<IssueLink> {
     })
 }
 
+const ATTACHMENT_META_COLUMNS: &str = "id, issue_key, filename, content_type, size_bytes, \
+    sha256, uploaded_by, uploaded_by_name, created_at";
+
+fn read_attachment_meta_row(r: &Row<'_>) -> rusqlite::Result<IssueAttachmentMeta> {
+    let created_raw: String = r.get(8)?;
+    let created_at = parse_utc(&created_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(IssueAttachmentMeta {
+        id: r.get(0)?,
+        issue_key: r.get(1)?,
+        filename: r.get(2)?,
+        content_type: r.get(3)?,
+        size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+        sha256: r.get(5)?,
+        uploaded_by: r.get(6)?,
+        uploaded_by_name: r.get(7)?,
+        created_at,
+    })
+}
+
 pub(crate) fn load_attachments_meta(
     conn: &Connection,
     issue_key: &str,
 ) -> ErpResult<Vec<IssueAttachmentMeta>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, issue_key, filename, content_type, size_bytes, sha256, \
-                uploaded_by, uploaded_by_name, created_at \
-         FROM issues_attachments WHERE issue_key = ?1 ORDER BY created_at ASC",
-    )?;
-    let rows = stmt.query_map(params![issue_key], |r| {
-        let created_raw: String = r.get(8)?;
-        let created_at = parse_utc(&created_raw).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
-        })?;
-        Ok(IssueAttachmentMeta {
-            id: r.get(0)?,
-            issue_key: r.get(1)?,
-            filename: r.get(2)?,
-            content_type: r.get(3)?,
-            size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
-            sha256: r.get(5)?,
-            uploaded_by: r.get(6)?,
-            uploaded_by_name: r.get(7)?,
-            created_at,
-        })
-    })?;
+    let sql = format!(
+        "SELECT {ATTACHMENT_META_COLUMNS} FROM issues_attachments \
+         WHERE issue_key = ?1 ORDER BY created_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![issue_key], read_attachment_meta_row)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
@@ -477,36 +544,16 @@ pub(crate) fn load_attachment(
     issue_key: &str,
     attachment_id: &str,
 ) -> ErpResult<IssueAttachment> {
-    conn.query_row(
-        "SELECT id, issue_key, filename, content_type, size_bytes, sha256, \
-                uploaded_by, uploaded_by_name, created_at, content_blob \
-         FROM issues_attachments WHERE issue_key = ?1 AND id = ?2",
-        params![issue_key, attachment_id],
-        |r| {
-            let created_raw: String = r.get(8)?;
-            let created_at = parse_utc(&created_raw).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    8,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            Ok(IssueAttachment {
-                meta: IssueAttachmentMeta {
-                    id: r.get(0)?,
-                    issue_key: r.get(1)?,
-                    filename: r.get(2)?,
-                    content_type: r.get(3)?,
-                    size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
-                    sha256: r.get(5)?,
-                    uploaded_by: r.get(6)?,
-                    uploaded_by_name: r.get(7)?,
-                    created_at,
-                },
-                bytes: r.get(9)?,
-            })
-        },
-    )
+    let sql = format!(
+        "SELECT {ATTACHMENT_META_COLUMNS}, content_blob FROM issues_attachments \
+         WHERE issue_key = ?1 AND id = ?2"
+    );
+    conn.query_row(&sql, params![issue_key, attachment_id], |r| {
+        Ok(IssueAttachment {
+            meta: read_attachment_meta_row(r)?,
+            bytes: r.get(9)?,
+        })
+    })
     .optional()?
     .ok_or_else(|| {
         ErpError::NotFound(format!(

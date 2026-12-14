@@ -50,9 +50,8 @@ pub struct ApiErrorEnvelope {
     pub error: ApiErrorBody,
 }
 
-/// HTTP response carrying a serialized JSON success payload and optional extra headers.
+/// HTTP 200 JSON success response wrapped in [`ApiSuccessEnvelope`].
 pub struct ApiOk<T> {
-    status: StatusCode,
     data: T,
     tenant_id: Option<String>,
     headers: Vec<(HeaderName, HeaderValue)>,
@@ -61,16 +60,6 @@ pub struct ApiOk<T> {
 impl<T: Serialize> ApiOk<T> {
     pub fn ok(data: T) -> Self {
         Self {
-            status: StatusCode::OK,
-            data,
-            tenant_id: None,
-            headers: Vec::new(),
-        }
-    }
-
-    pub fn status_created(data: T) -> Self {
-        Self {
-            status: StatusCode::CREATED,
             data,
             tenant_id: None,
             headers: Vec::new(),
@@ -90,20 +79,64 @@ impl<T: Serialize> ApiOk<T> {
 
 impl<T: Serialize> IntoResponse for ApiOk<T> {
     fn into_response(self) -> Response {
-        let envelope = ApiSuccessEnvelope {
-            ok: true,
-            data: self.data,
-            meta: ResponseMeta {
-                request_id: None,
-                tenant_id: self.tenant_id,
-                server_time: Utc::now(),
-            },
-        };
-        let mut resp = (self.status, Json(envelope)).into_response();
-        for (name, value) in self.headers {
-            resp.headers_mut().append(name, value);
+        render_envelope(StatusCode::OK, self.data, self.tenant_id, self.headers)
+    }
+}
+
+/// HTTP 201 Created JSON response wrapped in [`ApiSuccessEnvelope`].
+pub struct ApiCreated<T> {
+    data: T,
+    tenant_id: Option<String>,
+}
+
+impl<T: Serialize> ApiCreated<T> {
+    pub fn new(data: T) -> Self {
+        Self {
+            data,
+            tenant_id: None,
         }
-        resp
+    }
+
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant.into());
+        self
+    }
+}
+
+impl<T: Serialize> IntoResponse for ApiCreated<T> {
+    fn into_response(self) -> Response {
+        render_envelope(StatusCode::CREATED, self.data, self.tenant_id, Vec::new())
+    }
+}
+
+fn render_envelope<T: Serialize>(
+    status: StatusCode,
+    data: T,
+    tenant_id: Option<String>,
+    headers: Vec<(HeaderName, HeaderValue)>,
+) -> Response {
+    let envelope = ApiSuccessEnvelope {
+        ok: true,
+        data,
+        meta: ResponseMeta {
+            request_id: crate::current_request_id(),
+            tenant_id,
+            server_time: Utc::now(),
+        },
+    };
+    let mut resp = (status, Json(envelope)).into_response();
+    for (name, value) in headers {
+        resp.headers_mut().append(name, value);
+    }
+    resp
+}
+
+/// Raw `application/json` response returned without wrapping in [`ApiSuccessEnvelope`].
+pub struct RawJson<T>(pub T);
+
+impl<T: Serialize> IntoResponse for RawJson<T> {
+    fn into_response(self) -> Response {
+        (StatusCode::OK, Json(self.0)).into_response()
     }
 }
 
@@ -181,16 +214,6 @@ impl ApiError {
             message: message.into(),
             details: None,
             retryable: false,
-        }
-    }
-
-    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            code,
-            message: message.into(),
-            details: None,
-            retryable: true,
         }
     }
 
@@ -301,7 +324,7 @@ impl IntoResponse for ApiError {
                 code: self.code.to_string(),
                 message: self.message,
                 details: self.details,
-                request_id: None,
+                request_id: crate::current_request_id(),
                 retryable: self.retryable,
             },
         };
@@ -310,6 +333,7 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<ApiOk<T>, ApiError>;
+pub type ApiCreatedResult<T> = Result<ApiCreated<T>, ApiError>;
 
 /// JSON body extractor returning canonical `422 VALIDATION_ERROR` envelopes on parse failure.
 pub struct JsonBody<T>(pub T);

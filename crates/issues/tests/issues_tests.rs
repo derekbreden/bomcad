@@ -288,10 +288,10 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
     let active_s1 = IssueEngine::start_sprint(&db, &admin, "OPS", &s1.id).expect("start s1");
     assert_eq!(active_s1.state, SprintState::Active);
 
-    // Starting a second concurrent active sprint fails with conflict.
+    // Starting a second concurrent active sprint fails validation.
     assert!(matches!(
         IssueEngine::start_sprint(&db, &admin, "OPS", &s2.id),
-        Err(ErpError::ConcurrencyConflict { .. })
+        Err(ErpError::Validation(_))
     ));
 
     // Create epic, story in sprint 1, and subtask under story.
@@ -582,4 +582,431 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
     // Clean link & attachment deletion.
     assert!(IssueEngine::remove_link(&db, &admin, "OPS-3", &link.id).expect("unlink"));
     assert!(IssueEngine::delete_attachment(&db, &admin, "OPS-3", &att_meta.id).expect("del att"));
+
+    // Verify unlink and attachment removal emitted canonical domain events.
+    let event_types: Vec<String> = db
+        .with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT event_type FROM events WHERE aggregate_id = 'OPS-3' ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .expect("query events");
+    assert!(event_types.iter().any(|t| t == "issue.unlinked"));
+    assert!(event_types.iter().any(|t| t == "issue.attachment_removed"));
+}
+
+#[test]
+fn reads_on_fresh_database_stay_read_only_without_creating_tables() {
+    let db = TenantDb::open_in_memory().expect("in-memory db");
+    let admin = human("derek", Role::Admin, &[]);
+
+    assert!(IssueEngine::list_projects(&db, &admin, true).expect("list projects").is_empty());
+    let empty_page = IssueEngine::list_issues(&db, &admin, &IssueFilter::default()).expect("list");
+    assert_eq!(empty_page.total, 0);
+    assert!(empty_page.items.is_empty());
+    assert!(matches!(
+        IssueEngine::get_project(&db, &admin, "ENG"),
+        Err(ErpError::NotFound(_))
+    ));
+    assert!(matches!(
+        IssueEngine::list_sprints(&db, &admin, "ENG"),
+        Err(ErpError::NotFound(_))
+    ));
+    assert!(matches!(
+        IssueEngine::board_view(&db, &admin, "ENG", None),
+        Err(ErpError::NotFound(_))
+    ));
+    assert!(matches!(
+        IssueEngine::project_metrics(&db, &admin, "ENG"),
+        Err(ErpError::NotFound(_))
+    ));
+    assert!(matches!(
+        IssueEngine::get_issue(&db, &admin, "ENG-1"),
+        Err(ErpError::NotFound(_))
+    ));
+    assert!(matches!(
+        IssueEngine::get_attachment(&db, &admin, "ENG-1", "att-1"),
+        Err(ErpError::NotFound(_))
+    ));
+
+    let table_count: i64 = db
+        .with_reader(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'issues_%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("sqlite_master");
+    assert_eq!(table_count, 0, "pure GET paths should not initialize tables");
+}
+
+#[test]
+fn json_null_clears_optional_fields_and_noop_patch_preserves_version() {
+    let db = TenantDb::open_in_memory().expect("in-memory db");
+    let admin = human("derek", Role::Admin, &[]);
+
+    let project = IssueEngine::create_project(
+        &db,
+        &admin,
+        CreateProjectRequest {
+            key: "QA".into(),
+            name: "Quality".into(),
+            description: String::new(),
+            company: CompanyCode::new("US01"),
+            board_kind: BoardKind::Kanban,
+            lead_id: Some("derek".into()),
+            default_assignee_id: Some("derek".into()),
+            workflow_preset: Some(WorkflowPreset::Standard),
+            workflow: None,
+        },
+    )
+    .expect("project");
+
+    // JSON null clears lead_id while leaving omitted default_assignee_id intact.
+    let proj_patch: UpdateProjectRequest = serde_json::from_value(serde_json::json!({
+        "expected_version": project.version,
+        "lead_id": null
+    }))
+    .expect("deserialize project patch");
+    assert_eq!(proj_patch.lead_id, Some(None));
+    assert_eq!(proj_patch.default_assignee_id, None);
+    let updated_proj =
+        IssueEngine::update_project(&db, &admin, "QA", proj_patch).expect("clear lead_id");
+    assert_eq!(updated_proj.lead_id, None);
+    assert_eq!(updated_proj.default_assignee_id.as_deref(), Some("derek"));
+    assert_eq!(updated_proj.version, 2);
+
+    // No-op project PATCH preserves version.
+    let noop_proj = IssueEngine::update_project(
+        &db,
+        &admin,
+        "QA",
+        UpdateProjectRequest {
+            expected_version: 2,
+            name: Some("Quality".into()),
+            ..Default::default()
+        },
+    )
+    .expect("noop project patch");
+    assert_eq!(noop_proj.version, 2);
+
+    let sprint = IssueEngine::create_sprint(
+        &db,
+        &admin,
+        "QA",
+        CreateSprintRequest {
+            name: "S1".into(),
+            goal: String::new(),
+            start_date: None,
+            end_date: None,
+        },
+    )
+    .expect("sprint");
+    let parent = IssueEngine::create_issue(
+        &db,
+        &admin,
+        CreateIssueRequest {
+            project_key: "QA".into(),
+            issue_type: IssueType::Epic,
+            title: "Parent epic".into(),
+            description: String::new(),
+            priority: Priority::Medium,
+            assignee_id: None,
+            parent_key: None,
+            sprint_id: None,
+            story_points: None,
+            estimate_minutes: None,
+            labels: vec![],
+            components: vec![],
+            due_date: None,
+            custom_fields: BTreeMap::new(),
+            initial_links: vec![],
+        },
+    )
+    .expect("parent");
+    let created = IssueEngine::create_issue(
+        &db,
+        &admin,
+        CreateIssueRequest {
+            project_key: "QA".into(),
+            issue_type: IssueType::Task,
+            title: "Check 100% seal_test".into(),
+            description: "Initial notes".into(),
+            priority: Priority::Medium,
+            assignee_id: Some("alice".into()),
+            parent_key: Some(parent.issue.key.clone()),
+            sprint_id: Some(sprint.id.clone()),
+            story_points: Some(8),
+            estimate_minutes: Some(180),
+            labels: vec![],
+            components: vec!["seals".into()],
+            due_date: Some(Utc::now().date_naive()),
+            custom_fields: BTreeMap::from([("lot".into(), serde_json::json!("L-1"))]),
+            initial_links: vec![],
+        },
+    )
+    .expect("child issue");
+
+    // No-op issue PATCH does not increment version or append activity.
+    let before_act = created.activity.len();
+    let noop_issue = IssueEngine::update_issue(
+        &db,
+        &admin,
+        &created.issue.key,
+        UpdateIssueRequest {
+            expected_version: 1,
+            title: Some("Check 100% seal_test".into()),
+            ..Default::default()
+        },
+    )
+    .expect("noop issue patch");
+    assert_eq!(noop_issue.issue.version, 1);
+    assert_eq!(noop_issue.activity.len(), before_act);
+
+    // Explicit JSON nulls clear nullable fields while updating the other 6 activity-tracked fields.
+    let patch: UpdateIssueRequest = serde_json::from_value(serde_json::json!({
+        "expected_version": 1,
+        "description": "Updated spec",
+        "assignee_id": null,
+        "parent_key": null,
+        "sprint_id": null,
+        "story_points": null,
+        "estimate_minutes": null,
+        "rank": 42,
+        "components": ["valves"],
+        "due_date": null,
+        "custom_fields": { "lot": "L-2" }
+    }))
+    .expect("deserialize issue patch");
+    let cleared =
+        IssueEngine::update_issue(&db, &admin, &created.issue.key, patch).expect("apply patch");
+    assert_eq!(cleared.issue.version, 2);
+    assert_eq!(cleared.issue.description, "Updated spec");
+    assert_eq!(cleared.issue.assignee_id, None);
+    assert_eq!(cleared.issue.parent_key, None);
+    assert_eq!(cleared.issue.sprint_id, None);
+    assert_eq!(cleared.issue.story_points, None);
+    assert_eq!(cleared.issue.estimate_minutes, None);
+    assert_eq!(cleared.issue.rank, 42);
+    assert_eq!(cleared.issue.components, vec!["valves"]);
+    assert_eq!(cleared.issue.due_date, None);
+    assert_eq!(
+        cleared.issue.custom_fields.get("lot"),
+        Some(&serde_json::json!("L-2"))
+    );
+
+    let logged_fields: Vec<&str> = cleared
+        .activity
+        .iter()
+        .filter_map(|a| a.field.as_deref())
+        .collect();
+    for expected in [
+        "description",
+        "assignee_id",
+        "parent_key",
+        "sprint_id",
+        "story_points",
+        "estimate_minutes",
+        "rank",
+        "components",
+        "due_date",
+        "custom_fields",
+    ] {
+        assert!(
+            logged_fields.contains(&expected),
+            "missing activity entry for field '{expected}' in {logged_fields:?}"
+        );
+    }
+
+    // LIKE wildcard characters '%' and '_' match literally rather than as wildcards.
+    let literal_pct = IssueEngine::list_issues(
+        &db,
+        &admin,
+        &IssueFilter {
+            text: Some("100%".into()),
+            ..Default::default()
+        },
+    )
+    .expect("literal %");
+    assert_eq!(literal_pct.total, 1);
+    let bogus_wildcard = IssueEngine::list_issues(
+        &db,
+        &admin,
+        &IssueFilter {
+            text: Some("sealXtest".into()),
+            ..Default::default()
+        },
+    )
+    .expect("underscore not wildcard");
+    assert_eq!(bogus_wildcard.total, 0);
+    let literal_underscore = IssueEngine::list_issues(
+        &db,
+        &admin,
+        &IssueFilter {
+            query: Some(r#"text ~ "seal_test""#.into()),
+            ..Default::default()
+        },
+    )
+    .expect("literal _ in query");
+    assert_eq!(literal_underscore.total, 1);
+}
+
+#[test]
+fn company_scope_blocks_cross_company_links_parents_and_child_visibility() {
+    let db = TenantDb::open_in_memory().expect("in-memory db");
+    let admin = human("derek", Role::Admin, &[]);
+    let us_eng = human("alice", Role::Engineer, &["US01"]);
+
+    for (key, company) in [("US", "US01"), ("DE", "DE01")] {
+        IssueEngine::create_project(
+            &db,
+            &admin,
+            CreateProjectRequest {
+                key: key.into(),
+                name: format!("{key} Project"),
+                description: String::new(),
+                company: CompanyCode::new(company),
+                board_kind: BoardKind::Kanban,
+                lead_id: None,
+                default_assignee_id: None,
+                workflow_preset: Some(WorkflowPreset::Standard),
+                workflow: None,
+            },
+        )
+        .expect("project");
+    }
+
+    let us_epic = IssueEngine::create_issue(
+        &db,
+        &admin,
+        CreateIssueRequest {
+            project_key: "US".into(),
+            issue_type: IssueType::Epic,
+            title: "US parent".into(),
+            description: String::new(),
+            priority: Priority::Medium,
+            assignee_id: None,
+            parent_key: None,
+            sprint_id: None,
+            story_points: None,
+            estimate_minutes: None,
+            labels: vec![],
+            components: vec![],
+            due_date: None,
+            custom_fields: BTreeMap::new(),
+            initial_links: vec![],
+        },
+    )
+    .expect("us epic");
+    let de_epic = IssueEngine::create_issue(
+        &db,
+        &admin,
+        CreateIssueRequest {
+            project_key: "DE".into(),
+            issue_type: IssueType::Epic,
+            title: "DE parent".into(),
+            description: String::new(),
+            priority: Priority::Medium,
+            assignee_id: None,
+            parent_key: None,
+            sprint_id: None,
+            story_points: None,
+            estimate_minutes: None,
+            labels: vec![],
+            components: vec![],
+            due_date: None,
+            custom_fields: BTreeMap::new(),
+            initial_links: vec![],
+        },
+    )
+    .expect("de epic");
+    let de_child = IssueEngine::create_issue(
+        &db,
+        &admin,
+        CreateIssueRequest {
+            project_key: "DE".into(),
+            issue_type: IssueType::Task,
+            title: "DE child under US epic".into(),
+            description: String::new(),
+            priority: Priority::Low,
+            assignee_id: None,
+            parent_key: Some(us_epic.issue.key.clone()),
+            sprint_id: None,
+            story_points: None,
+            estimate_minutes: None,
+            labels: vec![],
+            components: vec![],
+            due_date: None,
+            custom_fields: BTreeMap::new(),
+            initial_links: vec![],
+        },
+    )
+    .expect("de child");
+    IssueEngine::add_link(
+        &db,
+        &admin,
+        &us_epic.issue.key,
+        AddLinkRequest {
+            target: LinkTarget::Issue {
+                target_key: de_epic.issue.key.clone(),
+                relation: IssueRelation::RelatesTo,
+            },
+        },
+    )
+    .expect("admin cross-company link");
+
+    // US-only user cannot link a US issue to a DE issue.
+    assert!(matches!(
+        IssueEngine::add_link(
+            &db,
+            &us_eng,
+            &us_epic.issue.key,
+            AddLinkRequest {
+                target: LinkTarget::Issue {
+                    target_key: de_child.issue.key.clone(),
+                    relation: IssueRelation::Blocks,
+                },
+            },
+        ),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // US-only user cannot parent a US issue under a DE issue.
+    assert!(matches!(
+        IssueEngine::create_issue(
+            &db,
+            &us_eng,
+            CreateIssueRequest {
+                project_key: "US".into(),
+                issue_type: IssueType::Task,
+                title: "Cross-company parent attempt".into(),
+                description: String::new(),
+                priority: Priority::Low,
+                assignee_id: None,
+                parent_key: Some(de_epic.issue.key.clone()),
+                sprint_id: None,
+                story_points: None,
+                estimate_minutes: None,
+                labels: vec![],
+                components: vec![],
+                due_date: None,
+                custom_fields: BTreeMap::new(),
+                initial_links: vec![],
+            },
+        ),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // Reading the US epic as US-only user omits DE children and DE issue links.
+    let us_view = IssueEngine::get_issue(&db, &us_eng, &us_epic.issue.key).expect("us view");
+    assert!(us_view.children.is_empty());
+    assert!(us_view.links.is_empty());
+
+    // Admin still sees both the DE child and DE link.
+    let admin_view = IssueEngine::get_issue(&db, &admin, &us_epic.issue.key).expect("admin view");
+    assert_eq!(admin_view.children.len(), 1);
+    assert_eq!(admin_view.links.len(), 1);
 }

@@ -106,6 +106,16 @@ pub enum AuthMethod {
     JwtBearer,
 }
 
+/// Verified caller identity before narrowing to a single tenant vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthenticatedSession {
+    pub user: UserRecord,
+    pub auth_method: AuthMethod,
+    pub is_agent: bool,
+    pub is_local_owner: bool,
+    pub pinned_tenant: Option<String>,
+}
+
 /// Verified, tenant-scoped principal attached to an authenticated request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthenticatedPrincipal {
@@ -530,6 +540,16 @@ impl AuthService {
         self.store.revoke_api_token(token_id)
     }
 
+    /// Immediately revokes an API or agent token belonging to `tenant_slug`.
+    pub fn revoke_api_token_for_tenant(
+        &self,
+        token_id: &str,
+        tenant_slug: &str,
+    ) -> ErpResult<bool> {
+        let tenant = validate_tenant_slug(tenant_slug)?;
+        self.store.revoke_api_token_for_tenant(token_id, &tenant)
+    }
+
     /// Lists API/agent token metadata owned by `user_id`, optionally filtered to one tenant.
     pub fn list_api_tokens(
         &self,
@@ -539,7 +559,7 @@ impl AuthService {
         self.store.list_api_tokens(user_id, tenant_slug)
     }
 
-    /// Verifies a session cookie token against `tenant_slug`. Always fails closed on missing,
+    /// Verifies a session cookie token against `tenant_slug`. Fails closed on missing,
     /// invalid, expired, revoked, inactive-user, or unauthorized-tenant sessions.
     pub fn verify_session_token(
         &self,
@@ -548,24 +568,7 @@ impl AuthService {
     ) -> ErpResult<AuthenticatedPrincipal> {
         let tenant = validate_tenant_slug(tenant_slug)
             .map_err(|_| auth_denied("anonymous", "session", tenant_slug))?;
-        if raw_token.trim().is_empty() {
-            return Err(auth_denied("anonymous", "session", &tenant));
-        }
-
-        let Some(session) = self.store.find_session_by_token(raw_token)? else {
-            return Err(auth_denied("anonymous", "session", &tenant));
-        };
-        if session.revoked || session.expires_at <= Utc::now() {
-            return Err(auth_denied(&session.user_id, "session", &tenant));
-        }
-
-        let Some(user) = self.store.get_user_by_id(&session.user_id)? else {
-            return Err(auth_denied(&session.user_id, "session", &tenant));
-        };
-        if !user.is_active {
-            return Err(auth_denied(&user.user_id, "session", &tenant));
-        }
-
+        let user = self.resolve_session_cookie(raw_token, &tenant)?;
         let actor = self.resolve_actor_for_tenant(&user, &tenant)?;
         Ok(AuthenticatedPrincipal {
             user_id: user.user_id,
@@ -583,7 +586,7 @@ impl AuthService {
     /// Verification order (fail-closed at every step):
     /// 1. Per-launch loopback token when in [`AuthMode::LocalSingleOwner`].
     /// 2. Scoped API or agent token in `api_tokens` (strictly tenant-pinned, revocation/expiry
-    ///    checked, and hard `Role::Agent` invariant enforced on agent tokens).
+    ///    checked, and `Role::Agent` invariant enforced on agent tokens).
     /// 3. Optional HS256 JWT/OIDC bearer token via [`JwtVerifier`].
     pub fn verify_bearer_token(
         &self,
@@ -597,57 +600,23 @@ impl AuthService {
         }
 
         // 1. Local single-owner loopback token check (constant time on SHA-256 hex digest).
-        if let AuthMode::LocalSingleOwner {
-            loopback_token_hash,
-            owner_user_id,
-            owner_display_name,
-        } = &self.mode
-        {
-            let candidate_hash = sha256_hex(raw_token);
-            if constant_time_eq(candidate_hash.as_bytes(), loopback_token_hash.as_bytes()) {
-                let user = match self.store.get_user_by_id(owner_user_id)? {
-                    Some(u) => {
-                        if !u.is_active {
-                            return Err(auth_denied(owner_user_id, "loopback_token", &tenant));
-                        }
-                        u
-                    }
-                    None => UserRecord {
-                        user_id: owner_user_id.clone(),
-                        email: local_owner_email(owner_user_id),
-                        display_name: owner_display_name.clone(),
-                        password_hash: String::new(),
-                        is_active: true,
-                        created_at: Utc::now(),
-                    },
-                };
-                let actor = self.resolve_actor_for_tenant(&user, &tenant)?;
-                return Ok(AuthenticatedPrincipal {
-                    user_id: user.user_id,
-                    email: user.email,
-                    display_name: user.display_name,
-                    tenant_slug: tenant,
-                    actor,
-                    is_agent: false,
-                    auth_method: AuthMethod::LoopbackToken,
-                });
-            }
+        if let Some(user) = self.resolve_loopback_owner(raw_token, &tenant)? {
+            let actor = self.resolve_actor_for_tenant(&user, &tenant)?;
+            return Ok(AuthenticatedPrincipal {
+                user_id: user.user_id,
+                email: user.email,
+                display_name: user.display_name,
+                tenant_slug: tenant,
+                actor,
+                is_agent: false,
+                auth_method: AuthMethod::LoopbackToken,
+            });
         }
 
         // 2. Scoped API / agent token lookup.
-        if let Some(tok) = self.store.find_api_token_by_raw(raw_token)? {
-            let now = Utc::now();
-            if tok.revoked || tok.expires_at.is_some_and(|exp| exp <= now) {
-                return Err(auth_denied(&tok.user_id, "api_token", &tenant));
-            }
+        if let Some((tok, user)) = self.resolve_active_api_token(raw_token, &tenant)? {
             if !constant_time_eq(tok.tenant_slug.as_bytes(), tenant.as_bytes()) {
                 return Err(auth_denied(&tok.user_id, "tenant_access", &tenant));
-            }
-            let Some(user) = self.store.get_user_by_id(&tok.user_id)? else {
-                return Err(auth_denied(&tok.user_id, "api_token", &tenant));
-            };
-            if !user.is_active {
-                return Err(auth_denied(&user.user_id, "api_token", &tenant));
             }
 
             let membership = self.store.get_membership(&user.user_id, &tenant)?;
@@ -656,7 +625,6 @@ impl AuthService {
             }
 
             let effective_roles = if tok.is_agent {
-                // Hard invariant: agent tokens may NEVER carry non-Agent roles.
                 if tok.roles.len() != 1 || tok.roles[0] != Role::Agent {
                     return Err(auth_denied(&user.user_id, "agent_token", &tenant));
                 }
@@ -747,6 +715,58 @@ impl AuthService {
         Err(auth_denied("anonymous", "authenticate", &tenant))
     }
 
+    /// Verifies a session cookie or bearer token for routes that are not scoped to one tenant
+    /// path parameter (such as `/api/auth/me` and `/api/tenants`).
+    pub fn verify_user_credentials(
+        &self,
+        session_cookie_token: Option<&str>,
+        bearer_token: Option<&str>,
+    ) -> ErpResult<AuthenticatedSession> {
+        if let Some(raw_bearer) = bearer_token {
+            if raw_bearer.trim().is_empty() {
+                return Err(auth_denied("anonymous", "bearer", "auth"));
+            }
+            if let Some(user) = self.resolve_loopback_owner(raw_bearer, "auth")? {
+                return Ok(AuthenticatedSession {
+                    user,
+                    auth_method: AuthMethod::LoopbackToken,
+                    is_agent: false,
+                    is_local_owner: true,
+                    pinned_tenant: None,
+                });
+            }
+            if let Some((tok, user)) = self.resolve_active_api_token(raw_bearer, "auth")? {
+                let is_local_owner = !tok.is_agent && self.is_local_owner(&user.user_id);
+                return Ok(AuthenticatedSession {
+                    user,
+                    auth_method: if tok.is_agent {
+                        AuthMethod::AgentToken
+                    } else {
+                        AuthMethod::ApiToken
+                    },
+                    is_agent: tok.is_agent,
+                    is_local_owner,
+                    pinned_tenant: Some(tok.tenant_slug),
+                });
+            }
+            return Err(auth_denied("anonymous", "authenticate", "auth"));
+        }
+
+        if let Some(raw_cookie) = session_cookie_token {
+            let user = self.resolve_session_cookie(raw_cookie, "auth")?;
+            let is_local_owner = self.is_local_owner(&user.user_id);
+            return Ok(AuthenticatedSession {
+                user,
+                auth_method: AuthMethod::SessionCookie,
+                is_agent: false,
+                is_local_owner,
+                pinned_tenant: None,
+            });
+        }
+
+        Err(auth_denied("anonymous", "authenticate", "auth"))
+    }
+
     /// Convenience entrypoint for HTTP middleware: checks `Authorization: Bearer` first (failing
     /// closed if explicitly presented and invalid), otherwise checks the `HttpOnly` session
     /// cookie; fails closed when neither is provided.
@@ -763,6 +783,72 @@ impl AuthService {
             return self.verify_session_token(cookie, tenant_slug);
         }
         Err(auth_denied("anonymous", "authenticate", tenant_slug))
+    }
+
+    fn resolve_session_cookie(&self, raw_token: &str, scope: &str) -> ErpResult<UserRecord> {
+        if raw_token.trim().is_empty() {
+            return Err(auth_denied("anonymous", "session", scope));
+        }
+        let Some(session) = self.store.find_session_by_token(raw_token)? else {
+            return Err(auth_denied("anonymous", "session", scope));
+        };
+        if session.revoked || session.expires_at <= Utc::now() {
+            return Err(auth_denied(&session.user_id, "session", scope));
+        }
+        let Some(user) = self.store.get_user_by_id(&session.user_id)? else {
+            return Err(auth_denied(&session.user_id, "session", scope));
+        };
+        if !user.is_active {
+            return Err(auth_denied(&user.user_id, "session", scope));
+        }
+        Ok(user)
+    }
+
+    fn resolve_loopback_owner(
+        &self,
+        raw_token: &str,
+        scope: &str,
+    ) -> ErpResult<Option<UserRecord>> {
+        let AuthMode::LocalSingleOwner {
+            loopback_token_hash,
+            owner_user_id,
+            ..
+        } = &self.mode
+        else {
+            return Ok(None);
+        };
+        let candidate_hash = sha256_hex(raw_token);
+        if !constant_time_eq(candidate_hash.as_bytes(), loopback_token_hash.as_bytes()) {
+            return Ok(None);
+        }
+        let Some(user) = self.store.get_user_by_id(owner_user_id)? else {
+            return Err(auth_denied(owner_user_id, "loopback_token", scope));
+        };
+        if !user.is_active {
+            return Err(auth_denied(owner_user_id, "loopback_token", scope));
+        }
+        Ok(Some(user))
+    }
+
+    fn resolve_active_api_token(
+        &self,
+        raw_token: &str,
+        scope: &str,
+    ) -> ErpResult<Option<(ApiTokenRecord, UserRecord)>> {
+        let Some(tok) = self.store.find_api_token_by_raw(raw_token)? else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        if tok.revoked || tok.expires_at.is_some_and(|exp| exp <= now) {
+            return Err(auth_denied(&tok.user_id, "api_token", scope));
+        }
+        let Some(user) = self.store.get_user_by_id(&tok.user_id)? else {
+            return Err(auth_denied(&tok.user_id, "api_token", scope));
+        };
+        if !user.is_active {
+            return Err(auth_denied(&user.user_id, "api_token", scope));
+        }
+        Ok(Some((tok, user)))
     }
 
     fn mint_session_for_user(&self, user_id: &str) -> ErpResult<MintedSession> {

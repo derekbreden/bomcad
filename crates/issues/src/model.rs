@@ -627,6 +627,14 @@ fn default_board_kind() -> BoardKind {
     BoardKind::Kanban
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateProjectRequest {
     pub expected_version: u64,
@@ -636,9 +644,17 @@ pub struct UpdateProjectRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub board_kind: Option<BoardKind>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub lead_id: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub default_assignee_id: Option<Option<String>>,
     #[serde(default)]
     pub workflow: Option<Workflow>,
@@ -714,15 +730,35 @@ pub struct UpdateIssueRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub priority: Option<Priority>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub assignee_id: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub parent_key: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub sprint_id: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub story_points: Option<Option<u32>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub estimate_minutes: Option<Option<u32>>,
     #[serde(default)]
     pub add_logged_minutes: Option<u32>,
@@ -732,7 +768,11 @@ pub struct UpdateIssueRequest {
     pub labels: Option<Vec<String>>,
     #[serde(default)]
     pub components: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub due_date: Option<Option<NaiveDate>>,
     #[serde(default)]
     pub custom_fields: Option<BTreeMap<String, serde_json::Value>>,

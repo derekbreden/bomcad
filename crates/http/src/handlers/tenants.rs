@@ -4,7 +4,9 @@ use bomcad_platform_db::TenantDescriptor;
 use serde::{Deserialize, Serialize};
 
 use crate::caller::{Session, TenantContext};
-use crate::envelope::{ApiOk, ApiResult, JsonBody, PathParams};
+use crate::envelope::{
+    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, PathParams,
+};
 use crate::handlers::auth::DeletedReply;
 
 #[derive(Debug, Deserialize)]
@@ -51,14 +53,14 @@ pub async fn list_tenants(session: Session) -> ApiResult<Vec<TenantDescriptor>> 
 pub async fn create_tenant(
     session: Session,
     JsonBody(req): JsonBody<CreateTenantRequest>,
-) -> ApiResult<TenantDescriptor> {
+) -> ApiCreatedResult<TenantDescriptor> {
     let descriptor = session.create_tenant(
         &req.slug,
         req.business_profile.as_deref(),
         req.allowed_companies,
         req.allowed_plants,
     )?;
-    Ok(ApiOk::status_created(descriptor))
+    Ok(ApiCreated::new(descriptor))
 }
 
 pub async fn get_member(
@@ -71,13 +73,13 @@ pub async fn get_member(
         .store()
         .get_membership(&path.user_id, ctx.tenant())?
     else {
-        return Err(crate::envelope::ApiError::not_found(
+        return Err(ApiError::not_found(
             "NOT_FOUND",
             format!("user '{}' is not a member of '{}'", path.user_id, ctx.tenant()),
         ));
     };
     let Some(user) = ctx.app.auth().store().get_user_by_id(&m.user_id)? else {
-        return Err(crate::envelope::ApiError::not_found(
+        return Err(ApiError::not_found(
             "NOT_FOUND",
             format!("user '{}' not found", m.user_id),
         ));
@@ -96,7 +98,7 @@ pub async fn get_member(
 pub async fn grant_member(
     ctx: TenantContext,
     JsonBody(req): JsonBody<GrantMemberRequest>,
-) -> ApiResult<TenantMembership> {
+) -> ApiCreatedResult<TenantMembership> {
     let membership = ctx.app.auth().grant_membership(
         &req.user_id,
         ctx.tenant(),
@@ -104,7 +106,7 @@ pub async fn grant_member(
         req.allowed_companies,
         req.allowed_plants,
     )?;
-    Ok(ApiOk::status_created(membership).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(membership).with_tenant(ctx.tenant()))
 }
 
 pub async fn revoke_member(

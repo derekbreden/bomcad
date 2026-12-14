@@ -1,5 +1,5 @@
 use bomcad_erp_core::ErpResult;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Idempotent SQLite DDL for issue tracking tables stored inside a tenant database.
 pub const ISSUES_SCHEMA_SQL: &str = r#"
@@ -156,4 +156,16 @@ CREATE INDEX IF NOT EXISTS idx_issues_activity_issue
 pub fn ensure_issues_schema(conn: &Connection) -> ErpResult<()> {
     conn.execute_batch(ISSUES_SCHEMA_SQL)?;
     Ok(())
+}
+
+/// Returns `true` when the issue-tracking schema has already been created on `conn`.
+pub(crate) fn has_issues_schema(conn: &Connection) -> ErpResult<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'issues_projects'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
 }

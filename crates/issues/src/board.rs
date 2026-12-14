@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use bomcad_erp_core::{Actor, ErpResult};
+use bomcad_erp_core::{Actor, ErpError, ErpResult};
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
 use rusqlite::params;
@@ -10,8 +10,10 @@ use crate::model::{
     BoardColumn, BoardKind, BoardView, Issue, ProjectMetrics, Sprint, SprintState,
     SprintVelocityEntry, StatusCategory,
 };
+use crate::schema::has_issues_schema;
 use crate::store::{
-    ISSUE_SELECT_COLUMNS, load_project, parse_utc, read_issue_row, read_sprint_row,
+    ISSUE_SELECT_COLUMNS, SPRINT_SELECT_COLUMNS, load_project, parse_utc, read_issue_row,
+    read_sprint_row,
 };
 
 impl IssueEngine {
@@ -21,17 +23,22 @@ impl IssueEngine {
         project_key: &str,
         sprint_id: Option<&str>,
     ) -> ErpResult<BoardView> {
-        Self::ensure_schema(db)?;
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                let normalized = project_key.trim().to_ascii_uppercase();
+                return Err(ErpError::NotFound(format!(
+                    "issue project '{normalized}' not found"
+                )));
+            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_issue_board")?;
 
-            let mut s_stmt = conn.prepare(
-                "SELECT id, project_key, name, goal, state, start_date, end_date, \
-                        started_at, completed_at, created_at, updated_at \
-                 FROM issues_sprints WHERE project_key = ?1 AND state IN ('active', 'planned') \
-                 ORDER BY created_at ASC",
-            )?;
+            let sprint_sql = format!(
+                "SELECT {SPRINT_SELECT_COLUMNS} FROM issues_sprints \
+                 WHERE project_key = ?1 AND state IN ('active', 'planned') \
+                 ORDER BY created_at ASC"
+            );
+            let mut s_stmt = conn.prepare(&sprint_sql)?;
             let sprints = s_stmt
                 .query_map(params![&project.key], read_sprint_row)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -121,10 +128,15 @@ impl IssueEngine {
         actor: &Actor,
         project_key: &str,
     ) -> ErpResult<ProjectMetrics> {
-        Self::ensure_schema(db)?;
         let today = Utc::now().date_naive();
 
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                let normalized = project_key.trim().to_ascii_uppercase();
+                return Err(ErpError::NotFound(format!(
+                    "issue project '{normalized}' not found"
+                )));
+            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_issue_metrics")?;
 

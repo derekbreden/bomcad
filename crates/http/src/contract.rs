@@ -4,8 +4,9 @@ use serde_json::{Map, Value as JsonValue, json};
 
 use crate::caller::Access;
 use crate::routes::{RouteEntry, RouteTable};
+use crate::schema::ResponseContract;
 
-/// Generates an OpenAPI 3.1.0 JSON document directly from the live [`RouteTable`].
+/// Generates a complete OpenAPI 3.1.0 JSON document directly from the live [`RouteTable`].
 pub fn openapi_json(table: &RouteTable) -> JsonValue {
     let mut paths_map: BTreeMap<&str, Vec<&RouteEntry>> = BTreeMap::new();
     for entry in table.entries() {
@@ -17,7 +18,7 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
         let mut ops = Map::new();
         for entry in entries {
             let method_key = entry.method.as_str().to_ascii_lowercase();
-            let params: Vec<JsonValue> = extract_path_params(path)
+            let mut params: Vec<JsonValue> = extract_path_params(path)
                 .into_iter()
                 .map(|name| {
                     json!({
@@ -28,6 +29,15 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                     })
                 })
                 .collect();
+
+            for qp in &entry.contract.query_params {
+                params.push(json!({
+                    "name": qp.name,
+                    "in": "query",
+                    "required": qp.required,
+                    "schema": qp.schema,
+                }));
+            }
 
             let mut op = Map::new();
             op.insert("operationId".into(), json!(entry.doc.operation_id));
@@ -42,15 +52,31 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                     op.insert("security".into(), json!([]));
                     op.insert("x-bomcad-access".into(), json!({ "kind": "public" }));
                 }
-                Access::SignedIn => {
-                    op.insert("security".into(), json!([{ "cookieAuth": [] }, { "bearerAuth": [] }]));
-                    op.insert("x-bomcad-access".into(), json!({ "kind": "signed_in" }));
+                Access::SignedIn {
+                    allow_agent,
+                    allow_pinned,
+                } => {
+                    op.insert(
+                        "security".into(),
+                        json!([{ "cookieAuth": [] }, { "bearerAuth": [] }]),
+                    );
+                    op.insert(
+                        "x-bomcad-access".into(),
+                        json!({
+                            "kind": "signed_in",
+                            "allow_agent": allow_agent,
+                            "allow_pinned": allow_pinned,
+                        }),
+                    );
                 }
                 Access::TenantAny {
                     permissions,
                     allow_agent,
                 } => {
-                    op.insert("security".into(), json!([{ "cookieAuth": [] }, { "bearerAuth": [] }]));
+                    op.insert(
+                        "security".into(),
+                        json!([{ "cookieAuth": [] }, { "bearerAuth": [] }]),
+                    );
                     let perms: Vec<String> = permissions.iter().map(ToString::to_string).collect();
                     op.insert(
                         "x-bomcad-access".into(),
@@ -63,28 +89,32 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                 }
             }
 
-            if let Some(req_schema) = entry.doc.request_schema {
+            if let Some(req_schema) = &entry.contract.request_body {
                 op.insert(
                     "requestBody".into(),
                     json!({
                         "required": true,
                         "content": {
                             "application/json": {
-                                "schema": { "$ref": format!("#/components/schemas/{req_schema}") }
+                                "schema": req_schema
                             }
                         }
                     }),
                 );
             }
 
-            let ok_content = if entry.doc.response_schema == "binary" {
-                json!({
-                    "application/octet-stream": {
+            let ok_content = match &entry.contract.response {
+                ResponseContract::Binary => json!({
+                    "*/*": {
                         "schema": { "type": "string", "format": "binary" }
                     }
-                })
-            } else {
-                json!({
+                }),
+                ResponseContract::RawJson { schema, .. } => json!({
+                    "application/json": {
+                        "schema": schema
+                    }
+                }),
+                ResponseContract::Envelope { data_schema, .. } => json!({
                     "application/json": {
                         "schema": {
                             "allOf": [
@@ -92,18 +122,18 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                                 {
                                     "type": "object",
                                     "properties": {
-                                        "data": { "$ref": format!("#/components/schemas/{}", entry.doc.response_schema) }
+                                        "data": data_schema
                                     }
                                 }
                             ]
                         }
                     }
-                })
+                }),
             };
 
             let mut responses = Map::new();
             responses.insert(
-                entry.doc.success_status.to_string(),
+                entry.contract.response.status().to_string(),
                 json!({
                     "description": "Success",
                     "content": ok_content,
@@ -127,6 +157,57 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
         paths_obj.insert(path.to_string(), JsonValue::Object(ops));
     }
 
+    let mut schemas = table.schemas().clone().into_map();
+    schemas.insert(
+        "ResponseMeta".into(),
+        json!({
+            "type": "object",
+            "required": ["server_time"],
+            "properties": {
+                "request_id": { "type": "string" },
+                "tenant_id": { "type": "string" },
+                "server_time": { "type": "string", "format": "date-time" },
+            },
+        }),
+    );
+    schemas.insert(
+        "ApiSuccessEnvelope".into(),
+        json!({
+            "type": "object",
+            "required": ["ok", "data", "meta"],
+            "properties": {
+                "ok": { "const": true },
+                "data": {},
+                "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+            },
+        }),
+    );
+    schemas.insert(
+        "ApiErrorBody".into(),
+        json!({
+            "type": "object",
+            "required": ["code", "message", "retryable"],
+            "properties": {
+                "code": { "type": "string" },
+                "message": { "type": "string" },
+                "details": {},
+                "request_id": { "type": "string" },
+                "retryable": { "type": "boolean" },
+            },
+        }),
+    );
+    schemas.insert(
+        "ApiErrorEnvelope".into(),
+        json!({
+            "type": "object",
+            "required": ["ok", "error"],
+            "properties": {
+                "ok": { "const": false },
+                "error": { "$ref": "#/components/schemas/ApiErrorBody" },
+            },
+        }),
+    );
+
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -145,120 +226,10 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                     "scheme": "bearer",
                 },
             },
-            "schemas": {
-                "ApiSuccessEnvelope": {
-                    "type": "object",
-                    "required": ["ok", "data", "meta"],
-                    "properties": {
-                        "ok": { "const": true },
-                        "data": {},
-                        "meta": { "type": "object" },
-                    },
-                },
-                "ApiErrorEnvelope": {
-                    "type": "object",
-                    "required": ["ok", "error"],
-                    "properties": {
-                        "ok": { "const": false },
-                        "error": {
-                            "type": "object",
-                            "required": ["code", "message", "retryable"],
-                            "properties": {
-                                "code": { "type": "string" },
-                                "message": { "type": "string" },
-                                "retryable": { "type": "boolean" },
-                            },
-                        },
-                    },
-                },
-            },
+            "schemas": JsonValue::Object(schemas),
         },
         "paths": paths_obj,
     })
-}
-
-/// Generates a deterministic OpenAPI 3.1.0 YAML document directly from the live [`RouteTable`].
-pub fn openapi_yaml(table: &RouteTable) -> String {
-    let mut out = String::new();
-    out.push_str("openapi: \"3.1.0\"\n");
-    out.push_str("info:\n");
-    out.push_str("  title: \"Bomcad HTTP API\"\n");
-    out.push_str(&format!("  version: \"{}\"\n", env!("CARGO_PKG_VERSION")));
-    out.push_str("components:\n");
-    out.push_str("  securitySchemes:\n");
-    out.push_str("    cookieAuth:\n");
-    out.push_str("      type: apiKey\n");
-    out.push_str("      in: cookie\n");
-    out.push_str("      name: bomcad_session\n");
-    out.push_str("    bearerAuth:\n");
-    out.push_str("      type: http\n");
-    out.push_str("      scheme: bearer\n");
-    out.push_str("paths:\n");
-
-    let mut by_path: BTreeMap<&str, Vec<&RouteEntry>> = BTreeMap::new();
-    for entry in table.entries() {
-        by_path.entry(entry.path).or_default().push(entry);
-    }
-
-    for (path, entries) in by_path {
-        out.push_str(&format!("  {path}:\n"));
-        for entry in entries {
-            let method = entry.method.as_str().to_ascii_lowercase();
-            out.push_str(&format!("    {method}:\n"));
-            out.push_str(&format!("      operationId: {}\n", entry.doc.operation_id));
-            out.push_str(&format!("      summary: \"{}\"\n", escape_yaml(entry.doc.summary)));
-            out.push_str(&format!("      tags: [{}]\n", entry.doc.area));
-            match entry.access {
-                Access::Public => {
-                    out.push_str("      security: []\n");
-                }
-                Access::SignedIn | Access::TenantAny { .. } => {
-                    out.push_str("      security:\n");
-                    out.push_str("        - cookieAuth: []\n");
-                    out.push_str("        - bearerAuth: []\n");
-                }
-            }
-            out.push_str("      responses:\n");
-            out.push_str(&format!("        \"{}\":\n", entry.doc.success_status));
-            out.push_str(&format!("          description: {}\n", entry.doc.response_schema));
-        }
-    }
-
-    out
-}
-
-/// Generates a TypeScript route manifest directly from [`RouteTable`].
-pub fn typescript_manifest(table: &RouteTable) -> String {
-    let mut out = String::new();
-    out.push_str("// Generated from crates/http/src/routes.rs.\n\n");
-    out.push_str("export type HttpMethod = \"GET\" | \"POST\" | \"PATCH\" | \"PUT\" | \"DELETE\";\n\n");
-    out.push_str("export interface BomcadRouteDescriptor {\n");
-    out.push_str("  readonly operationId: string;\n");
-    out.push_str("  readonly method: HttpMethod;\n");
-    out.push_str("  readonly path: string;\n");
-    out.push_str("  readonly area: string;\n");
-    out.push_str("  readonly access: \"public\" | \"signed_in\" | \"tenant\";\n");
-    out.push_str("  readonly response: string;\n");
-    out.push_str("}\n\n");
-    out.push_str("export const BOMCAD_ROUTES = [\n");
-    for entry in table.entries() {
-        let access = match entry.access {
-            Access::Public => "public",
-            Access::SignedIn => "signed_in",
-            Access::TenantAny { .. } => "tenant",
-        };
-        out.push_str(&format!(
-            "  {{ operationId: \"{}\", method: \"{}\", path: \"{}\", area: \"{}\", access: \"{}\", response: \"{}\" }},\n",
-            entry.doc.operation_id,
-            entry.method.as_str(),
-            entry.path,
-            entry.doc.area,
-            access,
-            entry.doc.response_schema,
-        ));
-    }
-    out.push_str("] as const satisfies readonly BomcadRouteDescriptor[];\n");
-    out
 }
 
 pub fn extract_path_params(path: &str) -> Vec<&str> {
@@ -273,8 +244,4 @@ pub fn extract_path_params(path: &str) -> Vec<&str> {
         rest = &after[close + 1..];
     }
     out
-}
-
-fn escape_yaml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

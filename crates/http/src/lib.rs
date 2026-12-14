@@ -1,8 +1,8 @@
 //! HTTP server for Bomcad.
 //!
 //! Declares every route once in [`routes::route_table`], enforces authentication and RBAC in
-//! [`caller`] before handler code runs, and generates the OpenAPI contract and client manifest
-//! from that same table.
+//! [`caller`] before handler code runs, and generates the OpenAPI 3.1 contract from the same
+//! typed route table.
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +11,7 @@ pub mod contract;
 pub mod envelope;
 pub mod handlers;
 pub mod routes;
+pub mod schema;
 pub mod state;
 
 use std::net::SocketAddr;
@@ -30,15 +31,22 @@ use bomcad_erp_core::ErpResult;
 use bomcad_platform_db::TenantRegistry;
 use uuid::Uuid;
 
-use crate::envelope::{ApiError, HEADER_REQUEST_ID};
+use crate::envelope::HEADER_REQUEST_ID;
 use crate::routes::build_http_router;
-use crate::state::App;
 
-pub use caller::{Access, Gate, PublicContext, Session, TenantContext};
-pub use contract::{openapi_json, openapi_yaml, typescript_manifest};
-pub use envelope::{ApiError as HttpError, ApiOk, ApiResult, BinaryReply};
+pub use caller::{Access, Gate, PublicContext, Session, SessionCookie, TenantContext};
+pub use contract::openapi_json;
+pub use envelope::{ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, RawJson};
 pub use routes::{RouteDoc, RouteEntry, RouteTable, route_table};
-pub use state::{App as ServerApp, TenantNotification};
+pub use state::App;
+
+tokio::task_local! {
+    static CURRENT_REQUEST_ID: String;
+}
+
+pub(crate) fn current_request_id() -> Option<String> {
+    CURRENT_REQUEST_ID.try_with(Clone::clone).ok()
+}
 
 /// Runtime configuration for starting the HTTP server.
 #[derive(Debug, Clone)]
@@ -69,38 +77,28 @@ pub struct BootedServer {
     pub data_root: PathBuf,
 }
 
-/// Resolves the storage root inside `workspace` without breaking existing vaults on disk.
-pub fn resolve_data_root(workspace: &Path) -> PathBuf {
-    let base = workspace.join(".bomcad");
-    let direct = base.join("tenants");
-    if direct.is_dir() {
-        return base;
-    }
-    let existing = base.join("v2");
-    if existing.join("tenants").is_dir() || existing.join("auth").is_dir() {
-        return existing;
-    }
-    base
+/// Returns the canonical Bomcad storage directory inside `workspace`.
+pub fn data_root(workspace: &Path) -> PathBuf {
+    workspace.join(".bomcad")
 }
 
 /// Opens the workspace's single `auth.sqlite` and `TenantRegistry`, returning a ready [`App`].
 pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
-    let data_root = resolve_data_root(&config.workspace);
-    let auth_store = AuthStore::open_in_dir(data_root.join("auth"))?;
+    let root = data_root(&config.workspace);
+    let auth_store = AuthStore::open_in_dir(&root)?;
     let (auth_service, loopback_token) =
         AuthService::local_single_owner(auth_store, "local-owner", "Local Owner")?;
-    let tenants = TenantRegistry::open(&data_root)?;
+    let tenants = TenantRegistry::open(&root)?;
     let app = App::new(
         Arc::new(auth_service),
         Arc::new(tenants),
         config.cors.clone(),
-        &config.workspace,
         config.secure_cookies,
     );
     Ok(BootedServer {
         app,
         loopback_token: Some(loopback_token),
-        data_root,
+        data_root: root,
     })
 }
 
@@ -116,7 +114,8 @@ pub async fn serve(config: ServerConfig) -> ErpResult<()> {
     Ok(())
 }
 
-/// Enforces strict CORS allowlisting and attaches an `X-Request-Id` header to every response.
+/// Enforces strict CORS allowlisting and attaches an `X-Request-Id` header and JSON body
+/// `request_id` to every response.
 pub(crate) async fn cors_and_request_id(
     cors: CorsPolicy,
     req: Request,
@@ -137,33 +136,37 @@ pub(crate) async fn cors_and_request_id(
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
 
-    if let Some(ref origin_val) = origin
-        && !cors.is_origin_allowed(origin_val)
-    {
-        let mut resp = ApiError::forbidden(
-            "ORIGIN_NOT_ALLOWED",
-            format!("origin '{origin_val}' is not permitted by server CORS policy"),
-        )
-        .into_response();
-        attach_request_id(&mut resp, &req_id);
-        return resp;
-    }
+    CURRENT_REQUEST_ID
+        .scope(req_id.clone(), async move {
+            if let Some(ref origin_val) = origin
+                && !cors.is_origin_allowed(origin_val)
+            {
+                let mut resp = ApiError::forbidden(
+                    "ORIGIN_NOT_ALLOWED",
+                    format!("origin '{origin_val}' is not permitted by server CORS policy"),
+                )
+                .into_response();
+                attach_request_id(&mut resp, &req_id);
+                return resp;
+            }
 
-    if req.method() == Method::OPTIONS && origin.is_some() {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        if let Some(ref origin_val) = origin {
-            attach_cors_headers(&mut resp, origin_val);
-        }
-        attach_request_id(&mut resp, &req_id);
-        return resp;
-    }
+            if req.method() == Method::OPTIONS && origin.is_some() {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                if let Some(ref origin_val) = origin {
+                    attach_cors_headers(&mut resp, origin_val);
+                }
+                attach_request_id(&mut resp, &req_id);
+                return resp;
+            }
 
-    let mut resp = next.run(req).await;
-    if let Some(ref origin_val) = origin {
-        attach_cors_headers(&mut resp, origin_val);
-    }
-    attach_request_id(&mut resp, &req_id);
-    resp
+            let mut resp = next.run(req).await;
+            if let Some(ref origin_val) = origin {
+                attach_cors_headers(&mut resp, origin_val);
+            }
+            attach_request_id(&mut resp, &req_id);
+            resp
+        })
+        .await
 }
 
 fn attach_cors_headers(resp: &mut Response, origin: &str) {
@@ -177,7 +180,7 @@ fn attach_cors_headers(resp: &mut Response, origin: &str) {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PATCH, PUT, DELETE, OPTIONS"),
+        HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,

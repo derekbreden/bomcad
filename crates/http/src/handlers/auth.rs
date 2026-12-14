@@ -1,15 +1,18 @@
-use axum::http::header::{COOKIE, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::HeaderValue;
+use axum::http::header::SET_COOKIE;
 use bomcad_auth::{
-    ApiTokenRecord, AuthMethod, TenantMembership, extract_session_cookie,
-    format_clear_session_cookie, format_session_set_cookie,
+    ApiTokenRecord, AuthMethod, MintedSession, format_clear_session_cookie,
+    format_session_set_cookie,
 };
-use bomcad_erp_core::{CapabilityMap, CompanyCode, PlantId, Role, capabilities_for_actor};
+use bomcad_erp_core::{CapabilityMap, CompanyCode, PlantId, Role};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::caller::{PublicContext, Session, TenantContext};
-use crate::envelope::{ApiError, ApiOk, ApiResult, JsonBody, PathParams};
+use crate::caller::{PublicContext, Session, SessionCookie, TenantContext};
+use crate::envelope::{
+    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, PathParams,
+};
+use crate::state::App;
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -84,16 +87,11 @@ pub struct TokenPath {
     pub token_id: String,
 }
 
-pub async fn login(ctx: PublicContext, JsonBody(req): JsonBody<LoginRequest>) -> ApiResult<SessionReply> {
-    let session = ctx
-        .app
-        .auth()
-        .authenticate_password(&req.email, &req.password)
-        .map_err(|_| ApiError::invalid_credentials("invalid email or password"))?;
+fn session_cookie_reply(app: &App, session: MintedSession) -> ApiResult<SessionReply> {
     let cookie = format_session_set_cookie(
         &session.raw_token,
-        ctx.app.auth().session_ttl_secs(),
-        ctx.app.secure_cookies(),
+        app.auth().session_ttl_secs(),
+        app.secure_cookies(),
     );
     let header_val = HeaderValue::from_str(&cookie)
         .map_err(|_| ApiError::internal("failed to format session cookie"))?;
@@ -102,6 +100,18 @@ pub async fn login(ctx: PublicContext, JsonBody(req): JsonBody<LoginRequest>) ->
         expires_at: session.expires_at,
     })
     .with_header(SET_COOKIE, header_val))
+}
+
+pub async fn login(
+    ctx: PublicContext,
+    JsonBody(req): JsonBody<LoginRequest>,
+) -> ApiResult<SessionReply> {
+    let session = ctx
+        .app
+        .auth()
+        .authenticate_password(&req.email, &req.password)
+        .map_err(|_| ApiError::invalid_credentials("invalid email or password"))?;
+    session_cookie_reply(&ctx.app, session)
 }
 
 pub async fn loopback_exchange(
@@ -113,26 +123,11 @@ pub async fn loopback_exchange(
         .auth()
         .exchange_loopback_token(&req.token)
         .map_err(|_| ApiError::invalid_credentials("invalid loopback token"))?;
-    let cookie = format_session_set_cookie(
-        &session.raw_token,
-        ctx.app.auth().session_ttl_secs(),
-        ctx.app.secure_cookies(),
-    );
-    let header_val = HeaderValue::from_str(&cookie)
-        .map_err(|_| ApiError::internal("failed to format session cookie"))?;
-    Ok(ApiOk::ok(SessionReply {
-        user_id: session.user_id,
-        expires_at: session.expires_at,
-    })
-    .with_header(SET_COOKIE, header_val))
+    session_cookie_reply(&ctx.app, session)
 }
 
-pub async fn logout(ctx: PublicContext, headers: HeaderMap) -> ApiResult<LogoutReply> {
-    let raw = headers
-        .get(COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(extract_session_cookie);
-    let revoked = match raw {
+pub async fn logout(ctx: PublicContext, SessionCookie(raw): SessionCookie) -> ApiResult<LogoutReply> {
+    let revoked = match raw.as_deref() {
         Some(token) => ctx.app.auth().logout_session(token)?,
         None => false,
     };
@@ -143,43 +138,7 @@ pub async fn logout(ctx: PublicContext, headers: HeaderMap) -> ApiResult<LogoutR
 }
 
 pub async fn me(session: Session) -> ApiResult<MeReply> {
-    let raw_memberships: Vec<TenantMembership> = session
-        .app
-        .auth()
-        .store()
-        .list_user_memberships(&session.user.user_id)?;
-
-    let memberships = raw_memberships
-        .into_iter()
-        .filter(|m| {
-            session
-                .pinned_tenant
-                .as_deref()
-                .is_none_or(|pinned| pinned == m.tenant_slug)
-        })
-        .map(|m| {
-            let actor = bomcad_erp_core::Actor {
-                id: session.user.user_id.clone(),
-                display_name: session.user.display_name.clone(),
-                roles: if session.is_agent {
-                    vec![Role::Agent]
-                } else {
-                    m.roles.clone()
-                },
-                allowed_companies: m.allowed_companies.clone(),
-                allowed_plants: m.allowed_plants.clone(),
-            };
-            let capabilities = capabilities_for_actor(&actor, session.is_agent);
-            MembershipView {
-                tenant_slug: m.tenant_slug,
-                roles: actor.roles,
-                allowed_companies: m.allowed_companies,
-                allowed_plants: m.allowed_plants,
-                capabilities,
-            }
-        })
-        .collect();
-
+    let memberships = session.memberships()?;
     Ok(ApiOk::ok(MeReply {
         user_id: session.user.user_id,
         email: session.user.email,
@@ -202,7 +161,7 @@ pub async fn list_tokens(ctx: TenantContext) -> ApiResult<Vec<ApiTokenRecord>> {
 pub async fn mint_token(
     ctx: TenantContext,
     JsonBody(req): JsonBody<MintTokenRequest>,
-) -> ApiResult<MintedTokenReply> {
+) -> ApiCreatedResult<MintedTokenReply> {
     let minted = if req.is_agent {
         ctx.app.auth().mint_agent_token(
             &ctx.principal.user_id,
@@ -223,7 +182,7 @@ pub async fn mint_token(
             req.expires_at,
         )?
     };
-    Ok(ApiOk::status_created(MintedTokenReply {
+    Ok(ApiCreated::new(MintedTokenReply {
         token: minted.raw_token,
         record: minted.record,
     })
@@ -234,6 +193,9 @@ pub async fn revoke_token(
     ctx: TenantContext,
     PathParams(path): PathParams<TokenPath>,
 ) -> ApiResult<DeletedReply> {
-    let deleted = ctx.app.auth().revoke_api_token(&path.token_id)?;
+    let deleted = ctx
+        .app
+        .auth()
+        .revoke_api_token_for_tenant(&path.token_id, ctx.tenant())?;
     Ok(ApiOk::ok(DeletedReply { deleted }).with_tenant(ctx.tenant()))
 }

@@ -704,6 +704,17 @@ impl AuthStore {
         Ok(updated > 0)
     }
 
+    /// Revokes an API or agent token only when it belongs to `tenant_slug`.
+    pub fn revoke_api_token_for_tenant(&self, token_id: &str, tenant_slug: &str) -> ErpResult<bool> {
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE api_tokens SET revoked = 1 \
+             WHERE token_id = ?1 AND tenant_slug = ?2 AND revoked = 0",
+            params![token_id, tenant_slug],
+        )?;
+        Ok(updated > 0)
+    }
+
     /// Lists API/agent token metadata owned by `user_id`, optionally filtered to one `tenant_slug`.
     pub fn list_api_tokens(
         &self,

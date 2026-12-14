@@ -1,19 +1,23 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, RawPathParams};
+use axum::http::HeaderMap;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use bomcad_auth::{
-    AuthMethod, AuthMode, AuthenticatedPrincipal, UserRecord, constant_time_eq,
-    extract_bearer_token, extract_session_cookie, sha256_hex,
+    AuthMethod, AuthenticatedPrincipal, TenantMembership, UserRecord, extract_bearer_token,
+    extract_session_cookie,
 };
-use bomcad_erp_core::{Actor, CompanyCode, ErpError, ErpResult, Permission, PlantId, Role};
+use bomcad_erp_core::{
+    Actor, CompanyCode, ErpError, ErpResult, Permission, PlantId, Role, capabilities_for_actor,
+};
 use bomcad_platform_db::{TenantDb, TenantDescriptor};
-use chrono::Utc;
 
 use crate::envelope::ApiError;
+use crate::handlers::auth::MembershipView;
 use crate::state::App;
 
 /// Declarative access rule attached to every route in the route table.
@@ -22,10 +26,13 @@ use crate::state::App;
 /// generated OpenAPI specification, and drives the exhaustive role-matrix tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Route answers without credentials (health check, OpenAPI spec, sign-in endpoints).
+    /// Route answers without credentials (status check, OpenAPI spec, sign-in endpoints).
     Public,
     /// Route requires a verified user session or bearer token (no tenant path parameter).
-    SignedIn,
+    SignedIn {
+        allow_agent: bool,
+        allow_pinned: bool,
+    },
     /// Route requires verified membership in `{tenant}` holding at least one listed permission.
     TenantAny {
         permissions: &'static [Permission],
@@ -37,7 +44,8 @@ impl Access {
     /// Returns true if a tenant member holding `role` (and `is_agent`) satisfies this rule.
     pub fn allows_role(self, role: Role, is_agent: bool) -> bool {
         match self {
-            Self::Public | Self::SignedIn => true,
+            Self::Public => true,
+            Self::SignedIn { allow_agent, .. } => !is_agent || allow_agent,
             Self::TenantAny {
                 permissions,
                 allow_agent,
@@ -98,13 +106,6 @@ impl Session {
         companies: Vec<CompanyCode>,
         plants: Vec<PlantId>,
     ) -> ErpResult<TenantDescriptor> {
-        if self.is_agent || self.pinned_tenant.is_some() {
-            return Err(ErpError::Unauthorized {
-                actor: self.user.user_id.clone(),
-                permission: "create_tenant".into(),
-                company: slug.to_string(),
-            });
-        }
         self.app.create_tenant_for_user(
             &self.user.user_id,
             slug,
@@ -112,6 +113,64 @@ impl Session {
             companies,
             plants,
         )
+    }
+
+    /// Projects the caller's effective memberships and UI capability flags across visible tenants.
+    pub fn memberships(&self) -> ErpResult<Vec<MembershipView>> {
+        let mut by_tenant: BTreeMap<String, TenantMembership> = self
+            .app
+            .auth()
+            .store()
+            .list_user_memberships(&self.user.user_id)?
+            .into_iter()
+            .filter(|m| {
+                self.pinned_tenant
+                    .as_deref()
+                    .is_none_or(|pinned| pinned == m.tenant_slug)
+            })
+            .map(|m| (m.tenant_slug.clone(), m))
+            .collect();
+
+        if self.is_local_owner {
+            for tenant in self.list_tenants()? {
+                by_tenant
+                    .entry(tenant.slug.clone())
+                    .or_insert_with(|| TenantMembership {
+                        user_id: self.user.user_id.clone(),
+                        tenant_slug: tenant.slug,
+                        roles: vec![Role::Admin],
+                        allowed_companies: Vec::new(),
+                        allowed_plants: Vec::new(),
+                    });
+            }
+        }
+
+        let views = by_tenant
+            .into_values()
+            .map(|m| {
+                let actor = Actor {
+                    id: self.user.user_id.clone(),
+                    display_name: self.user.display_name.clone(),
+                    roles: if self.is_agent {
+                        vec![Role::Agent]
+                    } else {
+                        m.roles
+                    },
+                    allowed_companies: m.allowed_companies.clone(),
+                    allowed_plants: m.allowed_plants.clone(),
+                };
+                let capabilities = capabilities_for_actor(&actor, self.is_agent);
+                MembershipView {
+                    tenant_slug: m.tenant_slug,
+                    roles: actor.roles,
+                    allowed_companies: m.allowed_companies,
+                    allowed_plants: m.allowed_plants,
+                    capabilities,
+                }
+            })
+            .collect();
+
+        Ok(views)
     }
 }
 
@@ -132,11 +191,6 @@ impl TenantContext {
 
     pub fn actor(&self) -> &Actor {
         &self.principal.actor
-    }
-
-    pub fn publish(&self, area: &str, event_type: &str, entity_id: &str) {
-        self.app
-            .publish_event(&self.principal.tenant_slug, area, event_type, entity_id);
     }
 }
 
@@ -174,19 +228,24 @@ impl RouteGate for PublicGate {
 /// Gate for routes requiring a signed-in user session or bearer token.
 #[derive(Clone, Copy)]
 pub struct SessionGate {
-    verifier: fn(&App, &Parts) -> Result<Session, ApiError>,
+    allow_agent: bool,
+    allow_pinned: bool,
 }
 
 impl RouteGate for SessionGate {
     type Context = Session;
 
     fn access(&self) -> Access {
-        Access::SignedIn
+        Access::SignedIn {
+            allow_agent: self.allow_agent,
+            allow_pinned: self.allow_pinned,
+        }
     }
 
     fn authorize<'a>(&'a self, app: &'a App, parts: &'a mut Parts) -> GateFuture<'a, Session> {
-        let verifier = self.verifier;
-        Box::pin(async move { verifier(app, parts) })
+        let allow_agent = self.allow_agent;
+        let allow_pinned = self.allow_pinned;
+        Box::pin(async move { verify_session_request(app, parts, allow_agent, allow_pinned) })
     }
 }
 
@@ -195,7 +254,6 @@ impl RouteGate for SessionGate {
 pub struct TenantGate {
     permissions: &'static [Permission],
     allow_agent: bool,
-    verifier: fn(&App, &mut Parts, &'static [Permission], bool) -> Result<TenantContext, ApiError>,
 }
 
 impl RouteGate for TenantGate {
@@ -211,8 +269,7 @@ impl RouteGate for TenantGate {
     fn authorize<'a>(&'a self, app: &'a App, parts: &'a mut Parts) -> GateFuture<'a, TenantContext> {
         let perms = self.permissions;
         let allow_agent = self.allow_agent;
-        let verifier = self.verifier;
-        Box::pin(async move { verifier(app, parts, perms, allow_agent) })
+        Box::pin(verify_tenant_request(app, parts, perms, allow_agent))
     }
 }
 
@@ -228,9 +285,19 @@ impl Gate {
         PublicGate
     }
 
+    /// Any signed-in caller (session cookie, loopback token, or scoped API/agent token).
     pub fn signed_in() -> SessionGate {
         SessionGate {
-            verifier: |app, parts| verify_session_request(app, parts),
+            allow_agent: true,
+            allow_pinned: true,
+        }
+    }
+
+    /// Human workspace session only; rejects agent tokens and tenant-pinned tokens.
+    pub fn signed_in_human() -> SessionGate {
+        SessionGate {
+            allow_agent: false,
+            allow_pinned: false,
         }
     }
 
@@ -239,7 +306,6 @@ impl Gate {
         TenantGate {
             permissions: READ_ALL,
             allow_agent: true,
-            verifier: |app, parts, perms, allow| verify_tenant_request(app, parts, perms, allow),
         }
     }
 
@@ -248,7 +314,6 @@ impl Gate {
         TenantGate {
             permissions: WRITE_DRAFT,
             allow_agent: true,
-            verifier: |app, parts, perms, allow| verify_tenant_request(app, parts, perms, allow),
         }
     }
 
@@ -257,7 +322,6 @@ impl Gate {
         TenantGate {
             permissions: WRITE_DRAFT,
             allow_agent: false,
-            verifier: |app, parts, perms, allow| verify_tenant_request(app, parts, perms, allow),
         }
     }
 
@@ -266,148 +330,95 @@ impl Gate {
         TenantGate {
             permissions: ADMIN_ONLY,
             allow_agent: false,
-            verifier: |app, parts, perms, allow| verify_tenant_request(app, parts, perms, allow),
-        }
-    }
-
-    /// Custom tenant permission set with explicit agent allowance flag.
-    pub fn tenant_any(permissions: &'static [Permission], allow_agent: bool) -> TenantGate {
-        TenantGate {
-            permissions,
-            allow_agent,
-            verifier: |app, parts, perms, allow| verify_tenant_request(app, parts, perms, allow),
         }
     }
 }
 
-/// Extracts `Authorization: Bearer` and `Cookie: bomcad_session` from HTTP headers.
-pub(crate) fn extract_credentials(parts: &Parts) -> (Option<&str>, Option<&str>) {
-    let bearer = parts
-        .headers
+/// Extractor for an optional session cookie used by public logout without duplicating header
+/// parsing outside `caller.rs`.
+pub struct SessionCookie(pub Option<String>);
+
+impl FromRequestParts<App> for SessionCookie {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &App) -> Result<Self, Self::Rejection> {
+        let (cookie, _) = extract_credentials_from_headers(&parts.headers);
+        Ok(Self(cookie.map(ToString::to_string)))
+    }
+}
+
+/// Extracts `(session_cookie, bearer_token)` from HTTP request headers.
+fn extract_credentials_from_headers(headers: &HeaderMap) -> (Option<&str>, Option<&str>) {
+    let bearer = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(extract_bearer_token);
-    let cookie = parts
-        .headers
+    let cookie = headers
         .get(COOKIE)
         .and_then(|v| v.to_str().ok())
         .and_then(extract_session_cookie);
     (cookie, bearer)
 }
 
-/// Verifies a session cookie or bearer token without requiring a tenant path parameter.
-pub(crate) fn verify_session_request(app: &App, parts: &Parts) -> Result<Session, ApiError> {
-    let (cookie, bearer) = extract_credentials(parts);
-    let auth = app.auth();
-
-    if let Some(raw_bearer) = bearer {
-        if let AuthMode::LocalSingleOwner {
-            loopback_token_hash,
-            owner_user_id,
-            owner_display_name,
-        } = auth.mode()
-        {
-            let hash = sha256_hex(raw_bearer);
-            if constant_time_eq(hash.as_bytes(), loopback_token_hash.as_bytes()) {
-                let user = match auth.store().get_user_by_id(owner_user_id)? {
-                    Some(u) if u.is_active => u,
-                    Some(_) => return Err(ApiError::unauthenticated("owner account is inactive")),
-                    None => UserRecord {
-                        user_id: owner_user_id.clone(),
-                        email: format!("{owner_user_id}@localhost.local"),
-                        display_name: owner_display_name.clone(),
-                        password_hash: String::new(),
-                        is_active: true,
-                        created_at: Utc::now(),
-                    },
-                };
-                return Ok(Session {
-                    app: app.clone(),
-                    user,
-                    auth_method: AuthMethod::LoopbackToken,
-                    is_agent: false,
-                    is_local_owner: true,
-                    pinned_tenant: None,
-                    _sealed: Sealed,
-                });
-            }
-        }
-
-        if let Some(tok) = auth.store().find_api_token_by_raw(raw_bearer)? {
-            let now = Utc::now();
-            if tok.revoked || tok.expires_at.is_some_and(|exp| exp <= now) {
-                return Err(ApiError::unauthenticated("token is expired or revoked"));
-            }
-            let Some(user) = auth.store().get_user_by_id(&tok.user_id)? else {
-                return Err(ApiError::unauthenticated("unknown token owner"));
-            };
-            if !user.is_active {
-                return Err(ApiError::unauthenticated("user account is inactive"));
-            }
-            return Ok(Session {
-                app: app.clone(),
-                user,
-                auth_method: if tok.is_agent {
-                    AuthMethod::AgentToken
-                } else {
-                    AuthMethod::ApiToken
-                },
-                is_agent: tok.is_agent,
-                is_local_owner: false,
-                pinned_tenant: Some(tok.tenant_slug),
-                _sealed: Sealed,
-            });
-        }
-
-        return Err(ApiError::unauthenticated("invalid bearer token"));
+fn verify_session_request(
+    app: &App,
+    parts: &Parts,
+    allow_agent: bool,
+    allow_pinned: bool,
+) -> Result<Session, ApiError> {
+    let (cookie, bearer) = extract_credentials_from_headers(&parts.headers);
+    if cookie.is_none() && bearer.is_none() {
+        return Err(ApiError::unauthenticated("authentication required"));
     }
 
-    if let Some(raw_cookie) = cookie {
-        let Some(sess) = auth.store().find_session_by_token(raw_cookie)? else {
-            return Err(ApiError::unauthenticated("invalid session cookie"));
-        };
-        if sess.revoked || sess.expires_at <= Utc::now() {
-            return Err(ApiError::unauthenticated("session expired or revoked"));
+    let verified = match app.auth().verify_user_credentials(cookie, bearer) {
+        Ok(session) => session,
+        Err(ErpError::Unauthorized { .. }) => {
+            return Err(ApiError::unauthenticated("invalid or expired credentials"));
         }
-        let Some(user) = auth.store().get_user_by_id(&sess.user_id)? else {
-            return Err(ApiError::unauthenticated("unknown session user"));
-        };
-        if !user.is_active {
-            return Err(ApiError::unauthenticated("user account is inactive"));
-        }
-        let is_local_owner = matches!(
-            auth.mode(),
-            AuthMode::LocalSingleOwner { owner_user_id, .. } if owner_user_id == &user.user_id
-        );
-        return Ok(Session {
-            app: app.clone(),
-            user,
-            auth_method: AuthMethod::SessionCookie,
-            is_agent: false,
-            is_local_owner,
-            pinned_tenant: None,
-            _sealed: Sealed,
-        });
+        Err(other) => return Err(other.into()),
+    };
+
+    if !allow_agent && verified.is_agent {
+        return Err(ApiError::forbidden(
+            "INSUFFICIENT_PERMISSION",
+            "agent tokens are not permitted on this human-only endpoint",
+        ));
+    }
+    if !allow_pinned && verified.pinned_tenant.is_some() {
+        return Err(ApiError::forbidden(
+            "INSUFFICIENT_PERMISSION",
+            "tenant-pinned tokens cannot perform workspace-level actions",
+        ));
     }
 
-    Err(ApiError::unauthenticated("authentication required"))
+    Ok(Session {
+        app: app.clone(),
+        user: verified.user,
+        auth_method: verified.auth_method,
+        is_agent: verified.is_agent,
+        is_local_owner: verified.is_local_owner,
+        pinned_tenant: verified.pinned_tenant,
+        _sealed: Sealed,
+    })
 }
 
-/// Verifies credentials, tenant membership, RBAC permissions, and opens the tenant database.
-pub(crate) fn verify_tenant_request(
+async fn verify_tenant_request(
     app: &App,
     parts: &mut Parts,
     required_permissions: &'static [Permission],
     allow_agent: bool,
 ) -> Result<TenantContext, ApiError> {
-    let raw_params = futures_extract_path_params(parts, app)?;
+    let raw_params = RawPathParams::from_request_parts(parts, app)
+        .await
+        .map_err(|e| ApiError::validation(e.to_string()))?;
     let tenant = raw_params
         .iter()
         .find(|(k, _)| *k == "tenant")
         .map(|(_, v)| v.to_string())
         .ok_or_else(|| ApiError::validation("missing required 'tenant' path parameter"))?;
 
-    let (cookie, bearer) = extract_credentials(parts);
+    let (cookie, bearer) = extract_credentials_from_headers(&parts.headers);
     if cookie.is_none() && bearer.is_none() {
         return Err(ApiError::unauthenticated("authentication required"));
     }
@@ -463,16 +474,4 @@ pub(crate) fn verify_tenant_request(
         db,
         _sealed: Sealed,
     })
-}
-
-fn futures_extract_path_params(parts: &mut Parts, app: &App) -> Result<RawPathParams, ApiError> {
-    // RawPathParams::from_request_parts is an immediate synchronous extension lookup in Axum.
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    let mut fut = std::pin::pin!(RawPathParams::from_request_parts(parts, app));
-    match fut.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(Ok(p)) => Ok(p),
-        std::task::Poll::Ready(Err(e)) => Err(ApiError::validation(e.to_string())),
-        std::task::Poll::Pending => Err(ApiError::internal("unexpected pending path extraction")),
-    }
 }

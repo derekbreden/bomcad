@@ -1,7 +1,7 @@
 use bomcad_erp_core::{Actor, ErpError, ErpResult};
 use bomcad_platform_db::TenantDb;
-use chrono::Utc;
-use rusqlite::{Connection, params, params_from_iter};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, Transaction, params, params_from_iter};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -15,11 +15,11 @@ use crate::model::{
 };
 use crate::query::compile_filter;
 use crate::relations::insert_link_in_tx;
-use crate::schema::ensure_issues_schema;
+use crate::schema::{ensure_issues_schema, has_issues_schema};
 use crate::store::{
     ISSUE_SELECT_COLUMNS, build_search_text, emit_issue_event, format_date, format_utc,
-    load_activity, load_attachments_meta, load_comments, load_issue, load_links_for_issue,
-    load_project, load_sprint, read_issue_row, record_activity,
+    insert_comment_in_tx, load_activity, load_attachments_meta, load_comments, load_issue,
+    load_links_for_issue, load_project, load_sprint, read_issue_row, record_activity,
 };
 use crate::workflow::{
     TransitionInput, allowed_transitions, initial_status, validate_transition,
@@ -31,7 +31,6 @@ impl IssueEngine {
         actor: &Actor,
         filter: &IssueFilter,
     ) -> ErpResult<IssuePage> {
-        Self::ensure_schema(db)?;
         let allowed_companies: Vec<String> = actor
             .allowed_companies
             .iter()
@@ -40,6 +39,14 @@ impl IssueEngine {
         let compiled = compile_filter(filter, &allowed_companies)?;
 
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                return Ok(IssuePage {
+                    items: Vec::new(),
+                    total: 0,
+                    limit: compiled.limit,
+                    offset: compiled.offset,
+                });
+            }
             let count_sql = format!("SELECT COUNT(*) FROM issues_items i {}", compiled.where_sql);
             let total: i64 = conn.query_row(
                 &count_sql,
@@ -74,15 +81,18 @@ impl IssueEngine {
         actor: &Actor,
         issue_key: &str,
     ) -> ErpResult<IssueDetail> {
-        Self::ensure_schema(db)?;
         let is_agent = is_agent_actor(actor);
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                let normalized = issue_key.trim().to_ascii_uppercase();
+                return Err(ErpError::NotFound(format!("issue '{normalized}' not found")));
+            }
             let issue = load_issue(conn, issue_key)?;
             ensure_company_scope(actor, &issue.company, "read_issue")?;
             let project = load_project(conn, &issue.project_key)?;
 
             let comments = load_comments(conn, &issue.key)?;
-            let links = load_links_for_issue(conn, &issue.key)?;
+            let links = load_links_for_issue(conn, &issue.key, actor)?;
             let attachments = load_attachments_meta(conn, &issue.key)?;
             let activity = load_activity(conn, &issue.key)?;
 
@@ -93,7 +103,10 @@ impl IssueEngine {
             let mut child_stmt = conn.prepare(&child_sql)?;
             let children = child_stmt
                 .query_map(params![&issue.key], read_issue_row)?
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|child| actor.can_access_scope(&child.company, None))
+                .collect();
 
             let transitions = allowed_transitions(&project.workflow, &issue.status, is_agent);
 
@@ -134,7 +147,7 @@ impl IssueEngine {
             let initial = initial_status(&project.workflow)?;
             let parent_key = clean_optional(req.parent_key.as_deref())
                 .map(|s| s.to_ascii_uppercase());
-            validate_parent_assignment(tx, None, req.issue_type, parent_key.as_deref())?;
+            validate_parent_assignment(tx, actor, None, req.issue_type, parent_key.as_deref())?;
 
             let sprint_id = clean_optional(req.sprint_id.as_deref());
             if let Some(ref sid) = sprint_id {
@@ -257,95 +270,116 @@ impl IssueEngine {
                 });
             }
 
+            let mut changed = false;
+            let mut issue_type_changed = false;
+
             if let Some(title) = req.title {
                 let clean = validate_non_empty(&title, "issue title", 240)?;
                 if clean != issue.title {
-                    record_activity(
+                    record_field_change(
                         tx,
                         &issue.key,
                         actor,
-                        "updated",
-                        Some("title"),
+                        "title",
                         Some(issue.title.clone()),
                         Some(clean.clone()),
                         now,
+                        &mut changed,
                     )?;
                     issue.title = clean;
                 }
             }
             if let Some(desc) = req.description {
-                issue.description = desc.trim().to_string();
+                let clean = desc.trim().to_string();
+                if clean != issue.description {
+                    record_field_change(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "description",
+                        Some(issue.description.clone()),
+                        Some(clean.clone()),
+                        now,
+                        &mut changed,
+                    )?;
+                    issue.description = clean;
+                }
             }
             if let Some(kind) = req.issue_type
                 && kind != issue.issue_type
             {
-                record_activity(
+                record_field_change(
                     tx,
                     &issue.key,
                     actor,
-                    "updated",
-                    Some("issue_type"),
+                    "issue_type",
                     Some(issue.issue_type.as_str().to_string()),
                     Some(kind.as_str().to_string()),
                     now,
+                    &mut changed,
                 )?;
                 issue.issue_type = kind;
+                issue_type_changed = true;
             }
             if let Some(priority) = req.priority
                 && priority != issue.priority
             {
-                record_activity(
+                record_field_change(
                     tx,
                     &issue.key,
                     actor,
-                    "updated",
-                    Some("priority"),
+                    "priority",
                     Some(issue.priority.as_str().to_string()),
                     Some(priority.as_str().to_string()),
                     now,
+                    &mut changed,
                 )?;
                 issue.priority = priority;
             }
             if let Some(assignee) = req.assignee_id {
                 let clean = clean_optional(assignee.as_deref());
                 if clean != issue.assignee_id {
-                    record_activity(
+                    record_field_change(
                         tx,
                         &issue.key,
                         actor,
-                        "updated",
-                        Some("assignee_id"),
+                        "assignee_id",
                         issue.assignee_id.clone(),
                         clean.clone(),
                         now,
+                        &mut changed,
                     )?;
                     issue.assignee_id = clean;
                 }
             }
             if let Some(parent_opt) = req.parent_key {
                 let clean = clean_optional(parent_opt.as_deref()).map(|s| s.to_ascii_uppercase());
-                if clean != issue.parent_key {
+                if clean != issue.parent_key || issue_type_changed {
                     validate_parent_assignment(
                         tx,
+                        actor,
                         Some(&issue.key),
                         issue.issue_type,
                         clean.as_deref(),
                     )?;
-                    record_activity(
+                }
+                if clean != issue.parent_key {
+                    record_field_change(
                         tx,
                         &issue.key,
                         actor,
-                        "updated",
-                        Some("parent_key"),
+                        "parent_key",
                         issue.parent_key.clone(),
                         clean.clone(),
                         now,
+                        &mut changed,
                     )?;
                     issue.parent_key = clean;
                 }
-            } else {
+            } else if issue_type_changed {
                 validate_parent_assignment(
                     tx,
+                    actor,
                     Some(&issue.key),
                     issue.issue_type,
                     issue.parent_key.as_deref(),
@@ -357,15 +391,15 @@ impl IssueEngine {
                     if let Some(ref sid) = clean {
                         validate_sprint_assignment(tx, &issue.project_key, sid)?;
                     }
-                    record_activity(
+                    record_field_change(
                         tx,
                         &issue.key,
                         actor,
-                        "updated",
-                        Some("sprint_id"),
+                        "sprint_id",
                         issue.sprint_id.clone(),
                         clean.clone(),
                         now,
+                        &mut changed,
                     )?;
                     issue.sprint_id = clean;
                 }
@@ -373,26 +407,39 @@ impl IssueEngine {
             if let Some(pts) = req.story_points {
                 validate_optional_points(pts)?;
                 if pts != issue.story_points {
-                    record_activity(
+                    record_field_change(
                         tx,
                         &issue.key,
                         actor,
-                        "updated",
-                        Some("story_points"),
+                        "story_points",
                         issue.story_points.map(|v| v.to_string()),
                         pts.map(|v| v.to_string()),
                         now,
+                        &mut changed,
                     )?;
                     issue.story_points = pts;
                 }
             }
-            if let Some(est) = req.estimate_minutes {
+            if let Some(est) = req.estimate_minutes
+                && est != issue.estimate_minutes
+            {
+                record_field_change(
+                    tx,
+                    &issue.key,
+                    actor,
+                    "estimate_minutes",
+                    issue.estimate_minutes.map(|v| v.to_string()),
+                    est.map(|v| v.to_string()),
+                    now,
+                    &mut changed,
+                )?;
                 issue.estimate_minutes = est;
             }
             if let Some(logged_delta) = req.add_logged_minutes
                 && logged_delta > 0
             {
                 let next_logged = issue.logged_minutes.saturating_add(logged_delta);
+                changed = true;
                 record_activity(
                     tx,
                     &issue.key,
@@ -405,33 +452,88 @@ impl IssueEngine {
                 )?;
                 issue.logged_minutes = next_logged;
             }
-            if let Some(rank) = req.rank {
+            if let Some(rank) = req.rank
+                && rank != issue.rank
+            {
+                record_field_change(
+                    tx,
+                    &issue.key,
+                    actor,
+                    "rank",
+                    Some(issue.rank.to_string()),
+                    Some(rank.to_string()),
+                    now,
+                    &mut changed,
+                )?;
                 issue.rank = rank;
             }
             if let Some(labels) = req.labels {
                 let clean = normalize_tags(&labels, "label")?;
                 if clean != issue.labels {
-                    record_activity(
+                    record_field_change(
                         tx,
                         &issue.key,
                         actor,
-                        "updated",
-                        Some("labels"),
+                        "labels",
                         Some(issue.labels.join(",")),
                         Some(clean.join(",")),
                         now,
+                        &mut changed,
                     )?;
                     issue.labels = clean;
                 }
             }
             if let Some(components) = req.components {
-                issue.components = normalize_tags(&components, "component")?;
+                let clean = normalize_tags(&components, "component")?;
+                if clean != issue.components {
+                    record_field_change(
+                        tx,
+                        &issue.key,
+                        actor,
+                        "components",
+                        Some(issue.components.join(",")),
+                        Some(clean.join(",")),
+                        now,
+                        &mut changed,
+                    )?;
+                    issue.components = clean;
+                }
             }
-            if let Some(due) = req.due_date {
+            if let Some(due) = req.due_date
+                && due != issue.due_date
+            {
+                record_field_change(
+                    tx,
+                    &issue.key,
+                    actor,
+                    "due_date",
+                    issue.due_date.map(format_date),
+                    due.map(format_date),
+                    now,
+                    &mut changed,
+                )?;
                 issue.due_date = due;
             }
-            if let Some(fields) = req.custom_fields {
+            if let Some(fields) = req.custom_fields
+                && fields != issue.custom_fields
+            {
+                let old_json = serde_json::to_string(&issue.custom_fields)?;
+                let new_json = serde_json::to_string(&fields)?;
+                record_field_change(
+                    tx,
+                    &issue.key,
+                    actor,
+                    "custom_fields",
+                    Some(old_json),
+                    Some(new_json),
+                    now,
+                    &mut changed,
+                )?;
                 issue.custom_fields = fields;
+            }
+
+            if !changed {
+                return Ok(issue.key);
             }
 
             let next_version = issue.version + 1;
@@ -560,19 +662,7 @@ impl IssueEngine {
             )?;
 
             if let Some(body) = clean_optional(req.comment.as_deref()) {
-                tx.execute(
-                    "INSERT INTO issues_comments \
-                     (id, issue_key, author_id, author_name, body, internal_only, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
-                    params![
-                        Uuid::now_v7().to_string(),
-                        &issue.key,
-                        &actor.id,
-                        &actor.display_name,
-                        &body,
-                        format_utc(now),
-                    ],
-                )?;
+                insert_comment_in_tx(tx, &issue.key, actor, &body, false, now)?;
             }
 
             emit_issue_event(
@@ -599,6 +689,30 @@ impl IssueEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_field_change(
+    tx: &Transaction<'_>,
+    issue_key: &str,
+    actor: &Actor,
+    field: &str,
+    old_value: Option<String>,
+    new_value: Option<String>,
+    now: DateTime<Utc>,
+    changed: &mut bool,
+) -> ErpResult<()> {
+    *changed = true;
+    record_activity(
+        tx,
+        issue_key,
+        actor,
+        "updated",
+        Some(field),
+        old_value,
+        new_value,
+        now,
+    )
+}
+
 fn validate_sprint_assignment(conn: &Connection, project_key: &str, sprint_id: &str) -> ErpResult<()> {
     let sprint = load_sprint(conn, project_key, sprint_id)?;
     if sprint.state == SprintState::Completed {
@@ -612,6 +726,7 @@ fn validate_sprint_assignment(conn: &Connection, project_key: &str, sprint_id: &
 
 fn validate_parent_assignment(
     conn: &Connection,
+    actor: &Actor,
     self_key: Option<&str>,
     issue_type: IssueType,
     parent_key: Option<&str>,
@@ -632,6 +747,7 @@ fn validate_parent_assignment(
     }
 
     let parent = load_issue(conn, parent_key)?;
+    ensure_company_scope(actor, &parent.company, "update_issue")?;
     if parent.issue_type == IssueType::Subtask {
         return Err(ErpError::Validation(
             "a subtask cannot have child issues".into(),
@@ -658,7 +774,9 @@ fn validate_parent_assignment(
                     "issue hierarchy exceeds maximum depth".into(),
                 ));
             }
-            cursor = load_issue(conn, &ancestor_key)?.parent_key;
+            let ancestor = load_issue(conn, &ancestor_key)?;
+            ensure_company_scope(actor, &ancestor.company, "update_issue")?;
+            cursor = ancestor.parent_key;
         }
     }
     Ok(())

@@ -1,27 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use bomcad_auth::{AuthService, AuthenticatedPrincipal, CorsPolicy};
 use bomcad_erp_core::{CompanyCode, ErpError, ErpResult, PlantId, Role};
 use bomcad_platform_db::{TenantDb, TenantDescriptor, TenantRegistry};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
-
-/// Live event broadcast to SSE subscribers when tenant state changes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TenantNotification {
-    pub tenant: String,
-    pub area: String,
-    pub event_type: String,
-    pub entity_id: String,
-    pub occurred_at: DateTime<Utc>,
-}
 
 /// Shared application state for the HTTP server.
 ///
-/// The underlying [`TenantRegistry`] is kept private so handlers can open a company store
-/// only through [`App::open_verified_tenant`] with a caller verified by `caller.rs`.
+/// The underlying [`TenantRegistry`] stays private so handlers open a company store only through
+/// [`App::open_verified_tenant`] after `caller.rs` has verified the caller.
 #[derive(Clone)]
 pub struct App {
     inner: Arc<AppInner>,
@@ -31,9 +18,7 @@ struct AppInner {
     auth: Arc<AuthService>,
     tenants: Arc<TenantRegistry>,
     cors: CorsPolicy,
-    workspace_root: PathBuf,
     secure_cookies: bool,
-    events: broadcast::Sender<TenantNotification>,
 }
 
 impl App {
@@ -41,18 +26,14 @@ impl App {
         auth: Arc<AuthService>,
         tenants: Arc<TenantRegistry>,
         cors: CorsPolicy,
-        workspace_root: impl AsRef<Path>,
         secure_cookies: bool,
     ) -> Self {
-        let (events, _) = broadcast::channel(512);
         Self {
             inner: Arc::new(AppInner {
                 auth,
                 tenants,
                 cors,
-                workspace_root: workspace_root.as_ref().to_path_buf(),
                 secure_cookies,
-                events,
             }),
         }
     }
@@ -65,26 +46,8 @@ impl App {
         &self.inner.cors
     }
 
-    pub fn workspace_root(&self) -> &Path {
-        &self.inner.workspace_root
-    }
-
     pub fn secure_cookies(&self) -> bool {
         self.inner.secure_cookies
-    }
-
-    pub fn subscribe_events(&self) -> broadcast::Receiver<TenantNotification> {
-        self.inner.events.subscribe()
-    }
-
-    pub fn publish_event(&self, tenant: &str, area: &str, event_type: &str, entity_id: &str) {
-        let _ = self.inner.events.send(TenantNotification {
-            tenant: tenant.to_string(),
-            area: area.to_string(),
-            event_type: event_type.to_string(),
-            entity_id: entity_id.to_string(),
-            occurred_at: Utc::now(),
-        });
     }
 
     /// Opens the tenant database identified by a verified caller principal.

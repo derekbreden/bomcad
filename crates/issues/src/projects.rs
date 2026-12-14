@@ -12,10 +12,10 @@ use crate::model::{
     CompleteSprintRequest, CreateProjectRequest, CreateSprintRequest, IssueProject, Sprint,
     SprintCompletionReport, SprintState, StatusCategory, UpdateProjectRequest, WorkflowPreset,
 };
-use crate::schema::ensure_issues_schema;
+use crate::schema::{ensure_issues_schema, has_issues_schema};
 use crate::store::{
-    emit_issue_event, format_date, format_utc, load_project, load_sprint, read_project_row,
-    read_sprint_row, record_activity,
+    PROJECT_SELECT_COLUMNS, SPRINT_SELECT_COLUMNS, emit_issue_event, format_date, format_utc,
+    load_project, load_sprint, read_project_row, read_sprint_row, record_activity,
 };
 use crate::workflow::{find_status, preset_workflow, validate_workflow};
 
@@ -25,20 +25,21 @@ impl IssueEngine {
         actor: &Actor,
         include_archived: bool,
     ) -> ErpResult<Vec<IssueProject>> {
-        Self::ensure_schema(db)?;
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                return Ok(Vec::new());
+            }
             let sql = if include_archived {
-                "SELECT project_key, name, description, company, board_kind, lead_id, \
-                        default_assignee_id, workflow_json, next_issue_number, archived, \
-                        version, created_at, updated_at \
-                 FROM issues_projects ORDER BY project_key ASC"
+                format!(
+                    "SELECT {PROJECT_SELECT_COLUMNS} FROM issues_projects ORDER BY project_key ASC"
+                )
             } else {
-                "SELECT project_key, name, description, company, board_kind, lead_id, \
-                        default_assignee_id, workflow_json, next_issue_number, archived, \
-                        version, created_at, updated_at \
-                 FROM issues_projects WHERE archived = 0 ORDER BY project_key ASC"
+                format!(
+                    "SELECT {PROJECT_SELECT_COLUMNS} FROM issues_projects \
+                     WHERE archived = 0 ORDER BY project_key ASC"
+                )
             };
-            let mut stmt = conn.prepare(sql)?;
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], read_project_row)?;
             let mut out = Vec::new();
             for item in rows {
@@ -56,8 +57,13 @@ impl IssueEngine {
         actor: &Actor,
         project_key: &str,
     ) -> ErpResult<IssueProject> {
-        Self::ensure_schema(db)?;
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                let normalized = project_key.trim().to_ascii_uppercase();
+                return Err(ErpError::NotFound(format!(
+                    "issue project '{normalized}' not found"
+                )));
+            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_issue_project")?;
             Ok(project)
@@ -93,11 +99,9 @@ impl IssueEngine {
                 )
                 .optional()?;
             if exists.is_some() {
-                return Err(ErpError::ConcurrencyConflict {
-                    aggregate: format!("issue_project:{key}"),
-                    expected: 0,
-                    actual: 1,
-                });
+                return Err(ErpError::Validation(format!(
+                    "issue project '{key}' already exists"
+                )));
             }
 
             tx.execute(
@@ -156,40 +160,70 @@ impl IssueEngine {
                 });
             }
 
+            let mut changed = false;
             if let Some(name) = req.name {
-                project.name = validate_non_empty(&name, "project name", 120)?;
+                let clean = validate_non_empty(&name, "project name", 120)?;
+                if clean != project.name {
+                    project.name = clean;
+                    changed = true;
+                }
             }
             if let Some(desc) = req.description {
-                project.description = desc.trim().to_string();
+                let clean = desc.trim().to_string();
+                if clean != project.description {
+                    project.description = clean;
+                    changed = true;
+                }
             }
-            if let Some(kind) = req.board_kind {
+            if let Some(kind) = req.board_kind
+                && kind != project.board_kind
+            {
                 project.board_kind = kind;
+                changed = true;
             }
             if let Some(lead) = req.lead_id {
-                project.lead_id = clean_optional(lead.as_deref());
+                let clean = clean_optional(lead.as_deref());
+                if clean != project.lead_id {
+                    project.lead_id = clean;
+                    changed = true;
+                }
             }
             if let Some(assignee) = req.default_assignee_id {
-                project.default_assignee_id = clean_optional(assignee.as_deref());
+                let clean = clean_optional(assignee.as_deref());
+                if clean != project.default_assignee_id {
+                    project.default_assignee_id = clean;
+                    changed = true;
+                }
             }
             if let Some(wf) = req.workflow {
                 validate_workflow(&wf)?;
-                let mut stmt = tx.prepare(
-                    "SELECT DISTINCT status FROM issues_items WHERE project_key = ?1",
-                )?;
-                let existing_statuses = stmt
-                    .query_map(params![&project.key], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for st in existing_statuses {
-                    if find_status(&wf, &st).is_none() {
-                        return Err(ErpError::Validation(format!(
-                            "cannot remove workflow status '{st}' while issues still use it"
-                        )));
+                if wf != project.workflow {
+                    let mut stmt = tx.prepare(
+                        "SELECT DISTINCT status FROM issues_items WHERE project_key = ?1",
+                    )?;
+                    let existing_statuses = stmt
+                        .query_map(params![&project.key], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for st in existing_statuses {
+                        if find_status(&wf, &st).is_none() {
+                            return Err(ErpError::Validation(format!(
+                                "cannot remove workflow status '{st}' while issues still use it"
+                            )));
+                        }
                     }
+                    project.workflow = wf;
+                    changed = true;
                 }
-                project.workflow = wf;
             }
-            if let Some(archived) = req.archived {
+            if let Some(archived) = req.archived
+                && archived != project.archived
+            {
                 project.archived = archived;
+                changed = true;
+            }
+
+            if !changed {
+                return Ok(project);
             }
 
             let next_version = project.version + 1;
@@ -233,15 +267,20 @@ impl IssueEngine {
         actor: &Actor,
         project_key: &str,
     ) -> ErpResult<Vec<Sprint>> {
-        Self::ensure_schema(db)?;
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                let normalized = project_key.trim().to_ascii_uppercase();
+                return Err(ErpError::NotFound(format!(
+                    "issue project '{normalized}' not found"
+                )));
+            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_sprints")?;
-            let mut stmt = conn.prepare(
-                "SELECT id, project_key, name, goal, state, start_date, end_date, \
-                        started_at, completed_at, created_at, updated_at \
-                 FROM issues_sprints WHERE project_key = ?1 ORDER BY created_at ASC",
-            )?;
+            let sql = format!(
+                "SELECT {SPRINT_SELECT_COLUMNS} FROM issues_sprints \
+                 WHERE project_key = ?1 ORDER BY created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![&project.key], read_sprint_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
@@ -327,11 +366,10 @@ impl IssueEngine {
                 )
                 .optional()?;
             if let Some(other_id) = active_exists {
-                return Err(ErpError::ConcurrencyConflict {
-                    aggregate: format!("active_sprint:{}:{other_id}", project.key),
-                    expected: 0,
-                    actual: 1,
-                });
+                return Err(ErpError::Validation(format!(
+                    "project '{}' already has active sprint '{other_id}'",
+                    project.key
+                )));
             }
 
             let now_str = format_utc(now);

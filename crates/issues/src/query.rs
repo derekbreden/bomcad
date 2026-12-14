@@ -16,23 +16,25 @@ pub struct CompiledIssueQuery {
     pub offset: usize,
 }
 
-/// Compiles structured filters and an optional Jira-style `query` string into safe parameterized SQL.
+/// Compiles structured filters and an optional Jira-style `query` string into parameterized SQL.
 ///
 /// Supported query clauses (joined by `AND`, case-insensitive keywords):
 /// - `project = ENG`, `project != ENG`
 /// - `status = in_progress`, `status != done`
-/// - `category = in_progress` (`todo`, `in_progress`, `done`)
-/// - `type = bug` (`epic`, `story`, `task`, `bug`, `subtask`, `change_request`)
+/// - `category = in_progress` or `status_category = in_progress` (`todo`, `in_progress`, `done`)
+/// - `type = bug` or `issue_type = bug` (`epic`, `story`, `task`, `bug`, `subtask`, `change_request`)
 /// - `priority = high`, `priority >= high`, `priority <= medium`, `priority != lowest`
-/// - `assignee = alice`, `assignee = unassigned`, `assignee != unassigned`
+/// - `assignee = alice`, `assignee = unassigned` (or `empty`), `assignee != unassigned`
 /// - `reporter = bob`
-/// - `sprint = <id>`, `sprint = backlog`
-/// - `label = eco-blocker`
-/// - `component = hydraulics`
-/// - `parent = ENG-1`
-/// - `text ~ "valve housing"`
+/// - `sprint = <id>`, `sprint = backlog` (or `empty`), `sprint != backlog`
+/// - `label = eco-blocker`, `label != eco-blocker`
+/// - `component = hydraulics`, `component != hydraulics`
+/// - `parent = ENG-1`, `parent != ENG-1`
+/// - `linked_entity = eco:ECO-2026-004`, `linked_entity != part:PN-100`
+/// - `text ~ "valve housing"`, `text = "valve housing"`
 /// - Optional trailing `ORDER BY <field> [ASC|DESC], ...` where field is one of
-///   `priority`, `rank`, `created`, `updated`, `due`, `key`.
+///   `priority`, `rank`, `created` (`created_at`), `updated` (`updated_at`), `due` (`due_date`),
+///   or `key`.
 pub fn compile_filter(
     filter: &IssueFilter,
     allowed_companies: &[String],
@@ -48,81 +50,58 @@ pub fn compile_filter(
         }
     }
 
-    if let Some(project) = filter.project_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("i.project_key = ?".into());
-        params.push(SqlValue::Text(project.to_ascii_uppercase()));
+    if let Some(project) = trimmed(filter.project_key.as_deref()) {
+        push_text_cmp("i.project_key", "=", project.to_ascii_uppercase(), &mut clauses, &mut params);
     }
-    if let Some(status) = filter.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("i.status = ?".into());
-        params.push(SqlValue::Text(status.to_ascii_lowercase()));
+    if let Some(status) = trimmed(filter.status.as_deref()) {
+        push_text_cmp("i.status", "=", status.to_ascii_lowercase(), &mut clauses, &mut params);
     }
     if let Some(cat) = filter.status_category {
-        clauses.push("i.status_category = ?".into());
-        params.push(SqlValue::Text(cat.as_str().to_string()));
+        push_text_cmp("i.status_category", "=", cat.as_str().to_string(), &mut clauses, &mut params);
     }
     if let Some(kind) = filter.issue_type {
-        clauses.push("i.issue_type = ?".into());
-        params.push(SqlValue::Text(kind.as_str().to_string()));
+        push_text_cmp("i.issue_type", "=", kind.as_str().to_string(), &mut clauses, &mut params);
     }
     if let Some(priority) = filter.priority {
-        clauses.push("i.priority = ?".into());
-        params.push(SqlValue::Text(priority.as_str().to_string()));
+        push_text_cmp("i.priority", "=", priority.as_str().to_string(), &mut clauses, &mut params);
     }
     if filter.unassigned_only {
         clauses.push("i.assignee_id IS NULL".into());
-    } else if let Some(assignee) = filter.assignee_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("i.assignee_id = ?".into());
-        params.push(SqlValue::Text(assignee.to_string()));
+    } else if let Some(assignee) = trimmed(filter.assignee_id.as_deref()) {
+        push_text_cmp("i.assignee_id", "=", assignee.to_string(), &mut clauses, &mut params);
     }
-    if let Some(reporter) = filter.reporter_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("i.reporter_id = ?".into());
-        params.push(SqlValue::Text(reporter.to_string()));
+    if let Some(reporter) = trimmed(filter.reporter_id.as_deref()) {
+        push_text_cmp("i.reporter_id", "=", reporter.to_string(), &mut clauses, &mut params);
     }
     if filter.backlog_only {
         clauses.push("i.sprint_id IS NULL".into());
-    } else if let Some(sprint_id) = filter.sprint_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("i.sprint_id = ?".into());
-        params.push(SqlValue::Text(sprint_id.to_string()));
+    } else if let Some(sprint_id) = trimmed(filter.sprint_id.as_deref()) {
+        push_text_cmp("i.sprint_id", "=", sprint_id.to_string(), &mut clauses, &mut params);
     }
-    if let Some(parent) = filter.parent_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("i.parent_key = ?".into());
-        params.push(SqlValue::Text(parent.to_ascii_uppercase()));
+    if let Some(parent) = trimmed(filter.parent_key.as_deref()) {
+        push_text_cmp("i.parent_key", "=", parent.to_ascii_uppercase(), &mut clauses, &mut params);
     }
-    if let Some(label) = filter.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("EXISTS (SELECT 1 FROM json_each(i.labels_json) WHERE value = ?)".into());
-        params.push(SqlValue::Text(label.to_ascii_lowercase()));
+    if let Some(label) = trimmed(filter.label.as_deref()) {
+        push_json_tag_clause("i.labels_json", "=", label, &mut clauses, &mut params);
     }
-    if let Some(comp) = filter.component.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("EXISTS (SELECT 1 FROM json_each(i.components_json) WHERE value = ?)".into());
-        params.push(SqlValue::Text(comp.to_ascii_lowercase()));
+    if let Some(comp) = trimmed(filter.component.as_deref()) {
+        push_json_tag_clause("i.components_json", "=", comp, &mut clauses, &mut params);
     }
-    if let (Some(ek), Some(eid)) = (
-        filter.linked_entity_kind,
-        filter.linked_entity_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-    ) {
-        clauses.push(
-            "EXISTS (SELECT 1 FROM issues_links l WHERE l.issue_key = i.issue_key AND l.target_kind = 'domain_entity' AND l.entity_kind = ? AND l.entity_id = ?)".into(),
-        );
-        params.push(SqlValue::Text(ek.as_str().to_string()));
-        params.push(SqlValue::Text(eid.to_string()));
-    } else if let Some(ek) = filter.linked_entity_kind {
-        clauses.push(
-            "EXISTS (SELECT 1 FROM issues_links l WHERE l.issue_key = i.issue_key AND l.target_kind = 'domain_entity' AND l.entity_kind = ?)".into(),
-        );
-        params.push(SqlValue::Text(ek.as_str().to_string()));
+    if let Some(ek) = filter.linked_entity_kind {
+        let eid = trimmed(filter.linked_entity_id.as_deref());
+        push_linked_entity_clause("=", ek, eid, &mut clauses, &mut params);
     }
     if filter.overdue_only {
         let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
         clauses.push("i.due_date IS NOT NULL AND i.due_date < ? AND i.status_category != 'done'".into());
         params.push(SqlValue::Text(today));
     }
-    if let Some(text) = filter.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("i.search_text LIKE ?".into());
-        params.push(SqlValue::Text(format!("%{}%", text.to_ascii_lowercase())));
+    if let Some(text) = trimmed(filter.text.as_deref()) {
+        push_text_search(text, &mut clauses, &mut params);
     }
 
     let mut order_by_sql = "i.rank ASC, i.created_at DESC".to_string();
-    if let Some(raw_q) = filter.query.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    if let Some(raw_q) = trimmed(filter.query.as_deref())
         && let Some(custom_order) = parse_query_language(raw_q, &mut clauses, &mut params)?
     {
         order_by_sql = custom_order;
@@ -142,6 +121,77 @@ pub fn compile_filter(
         limit,
         offset: filter.offset,
     })
+}
+
+fn trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn push_text_cmp(
+    col: &str,
+    sql_op: &str,
+    val: String,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+) {
+    clauses.push(format!("{col} {sql_op} ?"));
+    params.push(SqlValue::Text(val));
+}
+
+fn push_json_tag_clause(
+    json_col: &str,
+    sql_op: &str,
+    raw_value: &str,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+) {
+    let prefix = if sql_op == "=" { "EXISTS" } else { "NOT EXISTS" };
+    clauses.push(format!("{prefix} (SELECT 1 FROM json_each({json_col}) WHERE value = ?)"));
+    params.push(SqlValue::Text(raw_value.to_ascii_lowercase()));
+}
+
+fn push_linked_entity_clause(
+    sql_op: &str,
+    entity_kind: LinkedEntityKind,
+    entity_id: Option<&str>,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+) {
+    let prefix = if sql_op == "=" { "EXISTS" } else { "NOT EXISTS" };
+    if let Some(id) = entity_id {
+        clauses.push(format!(
+            "{prefix} (SELECT 1 FROM issues_links l \
+             WHERE l.issue_key = i.issue_key AND l.target_kind = 'domain_entity' \
+               AND l.entity_kind = ? AND l.entity_id = ?)"
+        ));
+        params.push(SqlValue::Text(entity_kind.as_str().to_string()));
+        params.push(SqlValue::Text(id.to_string()));
+    } else {
+        clauses.push(format!(
+            "{prefix} (SELECT 1 FROM issues_links l \
+             WHERE l.issue_key = i.issue_key AND l.target_kind = 'domain_entity' \
+               AND l.entity_kind = ?)"
+        ));
+        params.push(SqlValue::Text(entity_kind.as_str().to_string()));
+    }
+}
+
+fn push_text_search(raw: &str, clauses: &mut Vec<String>, params: &mut Vec<SqlValue>) {
+    clauses.push(r"i.search_text LIKE ? ESCAPE '\'".into());
+    params.push(SqlValue::Text(escape_like_pattern(raw)));
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.to_ascii_lowercase().chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +238,9 @@ fn tokenize(input: &str) -> ErpResult<Vec<Token>> {
                 i += 1;
             }
             if !closed {
-                return Err(ErpError::Validation("unterminated quoted string in query".into()));
+                return Err(ErpError::Validation(
+                    "unterminated quoted string in query".into(),
+                ));
             }
             out.push(Token::Quoted(buf));
             continue;
@@ -233,7 +285,9 @@ fn parse_query_language(
     while i < tokens.len() {
         if is_word(&tokens[i], "ORDER") {
             if i + 1 >= tokens.len() || !is_word(&tokens[i + 1], "BY") {
-                return Err(ErpError::Validation("expected 'BY' after 'ORDER' in query".into()));
+                return Err(ErpError::Validation(
+                    "expected 'BY' after 'ORDER' in query".into(),
+                ));
             }
             i += 2;
             custom_order = Some(parse_order_by(&tokens[i..])?);
@@ -290,29 +344,25 @@ fn compile_clause(
     match field {
         "project" => {
             let sql_op = eq_or_ne(field, op)?;
-            clauses.push(format!("i.project_key {sql_op} ?"));
-            params.push(SqlValue::Text(raw_value.to_ascii_uppercase()));
+            push_text_cmp("i.project_key", sql_op, raw_value.to_ascii_uppercase(), clauses, params);
         }
         "status" => {
             let sql_op = eq_or_ne(field, op)?;
-            clauses.push(format!("i.status {sql_op} ?"));
-            params.push(SqlValue::Text(raw_value.to_ascii_lowercase()));
+            push_text_cmp("i.status", sql_op, raw_value.to_ascii_lowercase(), clauses, params);
         }
         "category" | "status_category" => {
             let sql_op = eq_or_ne(field, op)?;
             let cat = StatusCategory::from_db(&raw_value.to_ascii_lowercase()).ok_or_else(|| {
                 ErpError::Validation(format!("unknown status category '{raw_value}'"))
             })?;
-            clauses.push(format!("i.status_category {sql_op} ?"));
-            params.push(SqlValue::Text(cat.as_str().to_string()));
+            push_text_cmp("i.status_category", sql_op, cat.as_str().to_string(), clauses, params);
         }
         "type" | "issue_type" => {
             let sql_op = eq_or_ne(field, op)?;
             let kind = IssueType::from_db(&raw_value.to_ascii_lowercase()).ok_or_else(|| {
                 ErpError::Validation(format!("unknown issue type '{raw_value}'"))
             })?;
-            clauses.push(format!("i.issue_type {sql_op} ?"));
-            params.push(SqlValue::Text(kind.as_str().to_string()));
+            push_text_cmp("i.issue_type", sql_op, kind.as_str().to_string(), clauses, params);
         }
         "priority" => {
             let sql_op = match op {
@@ -339,54 +389,42 @@ fn compile_clause(
             if raw_value.eq_ignore_ascii_case("unassigned")
                 || raw_value.eq_ignore_ascii_case("empty")
             {
-                if sql_op == "=" {
-                    clauses.push("i.assignee_id IS NULL".into());
+                clauses.push(if sql_op == "=" {
+                    "i.assignee_id IS NULL".into()
                 } else {
-                    clauses.push("i.assignee_id IS NOT NULL".into());
-                }
+                    "i.assignee_id IS NOT NULL".into()
+                });
             } else {
-                clauses.push(format!("i.assignee_id {sql_op} ?"));
-                params.push(SqlValue::Text(raw_value.to_string()));
+                push_text_cmp("i.assignee_id", sql_op, raw_value.to_string(), clauses, params);
             }
         }
         "reporter" => {
             let sql_op = eq_or_ne(field, op)?;
-            clauses.push(format!("i.reporter_id {sql_op} ?"));
-            params.push(SqlValue::Text(raw_value.to_string()));
+            push_text_cmp("i.reporter_id", sql_op, raw_value.to_string(), clauses, params);
         }
         "sprint" => {
             let sql_op = eq_or_ne(field, op)?;
             if raw_value.eq_ignore_ascii_case("backlog") || raw_value.eq_ignore_ascii_case("empty") {
-                if sql_op == "=" {
-                    clauses.push("i.sprint_id IS NULL".into());
+                clauses.push(if sql_op == "=" {
+                    "i.sprint_id IS NULL".into()
                 } else {
-                    clauses.push("i.sprint_id IS NOT NULL".into());
-                }
+                    "i.sprint_id IS NOT NULL".into()
+                });
             } else {
-                clauses.push(format!("i.sprint_id {sql_op} ?"));
-                params.push(SqlValue::Text(raw_value.to_string()));
+                push_text_cmp("i.sprint_id", sql_op, raw_value.to_string(), clauses, params);
             }
         }
         "parent" => {
             let sql_op = eq_or_ne(field, op)?;
-            clauses.push(format!("i.parent_key {sql_op} ?"));
-            params.push(SqlValue::Text(raw_value.to_ascii_uppercase()));
+            push_text_cmp("i.parent_key", sql_op, raw_value.to_ascii_uppercase(), clauses, params);
         }
         "label" => {
             let sql_op = eq_or_ne(field, op)?;
-            let prefix = if sql_op == "=" { "EXISTS" } else { "NOT EXISTS" };
-            clauses.push(format!(
-                "{prefix} (SELECT 1 FROM json_each(i.labels_json) WHERE value = ?)"
-            ));
-            params.push(SqlValue::Text(raw_value.to_ascii_lowercase()));
+            push_json_tag_clause("i.labels_json", sql_op, raw_value, clauses, params);
         }
         "component" => {
             let sql_op = eq_or_ne(field, op)?;
-            let prefix = if sql_op == "=" { "EXISTS" } else { "NOT EXISTS" };
-            clauses.push(format!(
-                "{prefix} (SELECT 1 FROM json_each(i.components_json) WHERE value = ?)"
-            ));
-            params.push(SqlValue::Text(raw_value.to_ascii_lowercase()));
+            push_json_tag_clause("i.components_json", sql_op, raw_value, clauses, params);
         }
         "linked_entity" => {
             let sql_op = eq_or_ne(field, op)?;
@@ -396,12 +434,7 @@ fn compile_clause(
             let kind = LinkedEntityKind::from_db(&kind_raw.to_ascii_lowercase()).ok_or_else(|| {
                 ErpError::Validation(format!("unknown linked entity kind '{kind_raw}'"))
             })?;
-            let prefix = if sql_op == "=" { "EXISTS" } else { "NOT EXISTS" };
-            clauses.push(format!(
-                "{prefix} (SELECT 1 FROM issues_links l WHERE l.issue_key = i.issue_key AND l.target_kind = 'domain_entity' AND l.entity_kind = ? AND l.entity_id = ?)"
-            ));
-            params.push(SqlValue::Text(kind.as_str().to_string()));
-            params.push(SqlValue::Text(id_raw.to_string()));
+            push_linked_entity_clause(sql_op, kind, Some(id_raw), clauses, params);
         }
         "text" => {
             if op != "~" && op != "=" {
@@ -409,8 +442,7 @@ fn compile_clause(
                     "field 'text' only supports '~' or '='".into(),
                 ));
             }
-            clauses.push("i.search_text LIKE ?".into());
-            params.push(SqlValue::Text(format!("%{}%", raw_value.to_ascii_lowercase())));
+            push_text_search(raw_value, clauses, params);
         }
         other => {
             return Err(ErpError::Validation(format!(
@@ -470,7 +502,9 @@ fn parse_order_by(tokens: &[Token]) -> ErpResult<String> {
                     return Err(ErpError::Validation("trailing comma in ORDER BY".into()));
                 }
             } else {
-                return Err(ErpError::Validation("expected comma between ORDER BY terms".into()));
+                return Err(ErpError::Validation(
+                    "expected comma between ORDER BY terms".into(),
+                ));
             }
         }
     }

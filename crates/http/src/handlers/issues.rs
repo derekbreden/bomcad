@@ -1,15 +1,29 @@
+use std::collections::BTreeMap;
+
+use bomcad_erp_core::CompanyCode;
 use bomcad_issues::{
-    AddAttachmentRequest, AddCommentRequest, AddLinkRequest, BoardView, CompleteSprintRequest,
-    CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, IssueAttachmentMeta,
-    IssueComment, IssueDetail, IssueEngine, IssueFilter, IssueLink, IssuePage, IssueProject,
-    ProjectMetrics, Sprint, SprintCompletionReport, TransitionIssueRequest, UpdateIssueRequest,
-    UpdateProjectRequest,
+    AddAttachmentRequest, AddCommentRequest, AddLinkRequest, BoardColumn, BoardKind, BoardView,
+    CompleteSprintRequest, CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, Issue,
+    IssueActivity, IssueAttachmentMeta, IssueComment, IssueDetail, IssueEngine, IssueFilter,
+    IssueLink, IssuePage, IssueProject, IssueRelation, IssueType, LinkTarget, LinkedEntityKind,
+    Priority, ProjectMetrics, Resolution, Sprint, SprintCompletionReport, SprintState,
+    SprintVelocityEntry, StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
+    UpdateProjectRequest, Workflow, WorkflowPreset, WorkflowStatus, WorkflowTransition,
 };
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
+use serde_json::{Value as JsonValue, json};
 
 use crate::caller::TenantContext;
-use crate::envelope::{ApiError, ApiOk, ApiResult, BinaryReply, JsonBody, PathParams, QueryParams};
+use crate::envelope::{
+    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, JsonBody, PathParams,
+    QueryParams,
+};
 use crate::handlers::auth::DeletedReply;
+use crate::schema::{
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, impl_enum_schema, impl_object_schema,
+    object_schema, qparam,
+};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProjectListQuery {
@@ -62,10 +76,9 @@ pub async fn list_projects(
 pub async fn create_project(
     ctx: TenantContext,
     JsonBody(req): JsonBody<CreateProjectRequest>,
-) -> ApiResult<IssueProject> {
+) -> ApiCreatedResult<IssueProject> {
     let project = IssueEngine::create_project(&ctx.db, ctx.actor(), req)?;
-    ctx.publish("issues", "issue_project.created", &project.key);
-    Ok(ApiOk::status_created(project).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(project).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_project(
@@ -82,7 +95,6 @@ pub async fn update_project(
     JsonBody(req): JsonBody<UpdateProjectRequest>,
 ) -> ApiResult<IssueProject> {
     let project = IssueEngine::update_project(&ctx.db, ctx.actor(), &path.project_key, req)?;
-    ctx.publish("issues", "issue_project.updated", &project.key);
     Ok(ApiOk::ok(project).with_tenant(ctx.tenant()))
 }
 
@@ -116,10 +128,9 @@ pub async fn create_sprint(
     ctx: TenantContext,
     PathParams(path): PathParams<ProjectPath>,
     JsonBody(req): JsonBody<CreateSprintRequest>,
-) -> ApiResult<Sprint> {
+) -> ApiCreatedResult<Sprint> {
     let sprint = IssueEngine::create_sprint(&ctx.db, ctx.actor(), &path.project_key, req)?;
-    ctx.publish("issues", "sprint.created", &sprint.id);
-    Ok(ApiOk::status_created(sprint).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(sprint).with_tenant(ctx.tenant()))
 }
 
 pub async fn start_sprint(
@@ -128,7 +139,6 @@ pub async fn start_sprint(
 ) -> ApiResult<Sprint> {
     let sprint =
         IssueEngine::start_sprint(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id)?;
-    ctx.publish("issues", "sprint.started", &sprint.id);
     Ok(ApiOk::ok(sprint).with_tenant(ctx.tenant()))
 }
 
@@ -144,7 +154,6 @@ pub async fn complete_sprint(
         &path.sprint_id,
         req,
     )?;
-    ctx.publish("issues", "sprint.completed", &report.sprint.id);
     Ok(ApiOk::ok(report).with_tenant(ctx.tenant()))
 }
 
@@ -159,10 +168,9 @@ pub async fn list_issues(
 pub async fn create_issue(
     ctx: TenantContext,
     JsonBody(req): JsonBody<CreateIssueRequest>,
-) -> ApiResult<IssueDetail> {
+) -> ApiCreatedResult<IssueDetail> {
     let detail = IssueEngine::create_issue(&ctx.db, ctx.actor(), req)?;
-    ctx.publish("issues", "issue.created", &detail.issue.key);
-    Ok(ApiOk::status_created(detail).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(detail).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_issue(
@@ -179,7 +187,6 @@ pub async fn update_issue(
     JsonBody(req): JsonBody<UpdateIssueRequest>,
 ) -> ApiResult<IssueDetail> {
     let detail = IssueEngine::update_issue(&ctx.db, ctx.actor(), &path.issue_key, req)?;
-    ctx.publish("issues", "issue.updated", &detail.issue.key);
     Ok(ApiOk::ok(detail).with_tenant(ctx.tenant()))
 }
 
@@ -189,7 +196,6 @@ pub async fn transition_issue(
     JsonBody(req): JsonBody<TransitionIssueRequest>,
 ) -> ApiResult<IssueDetail> {
     let detail = IssueEngine::transition_issue(&ctx.db, ctx.actor(), &path.issue_key, req)?;
-    ctx.publish("issues", "issue.transitioned", &detail.issue.key);
     Ok(ApiOk::ok(detail).with_tenant(ctx.tenant()))
 }
 
@@ -197,20 +203,18 @@ pub async fn add_comment(
     ctx: TenantContext,
     PathParams(path): PathParams<IssuePath>,
     JsonBody(req): JsonBody<AddCommentRequest>,
-) -> ApiResult<IssueComment> {
+) -> ApiCreatedResult<IssueComment> {
     let comment = IssueEngine::add_comment(&ctx.db, ctx.actor(), &path.issue_key, req)?;
-    ctx.publish("issues", "issue.commented", &comment.issue_key);
-    Ok(ApiOk::status_created(comment).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(comment).with_tenant(ctx.tenant()))
 }
 
 pub async fn add_link(
     ctx: TenantContext,
     PathParams(path): PathParams<IssuePath>,
     JsonBody(req): JsonBody<AddLinkRequest>,
-) -> ApiResult<IssueLink> {
+) -> ApiCreatedResult<IssueLink> {
     let link = IssueEngine::add_link(&ctx.db, ctx.actor(), &path.issue_key, req)?;
-    ctx.publish("issues", "issue.linked", &link.issue_key);
-    Ok(ApiOk::status_created(link).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(link).with_tenant(ctx.tenant()))
 }
 
 pub async fn remove_link(
@@ -218,7 +222,6 @@ pub async fn remove_link(
     PathParams(path): PathParams<IssueLinkPath>,
 ) -> ApiResult<DeletedReply> {
     let deleted = IssueEngine::remove_link(&ctx.db, ctx.actor(), &path.issue_key, &path.link_id)?;
-    ctx.publish("issues", "issue.unlinked", &path.issue_key);
     Ok(ApiOk::ok(DeletedReply { deleted }).with_tenant(ctx.tenant()))
 }
 
@@ -226,10 +229,9 @@ pub async fn add_attachment(
     ctx: TenantContext,
     PathParams(path): PathParams<IssuePath>,
     JsonBody(req): JsonBody<AddAttachmentRequest>,
-) -> ApiResult<IssueAttachmentMeta> {
+) -> ApiCreatedResult<IssueAttachmentMeta> {
     let meta = IssueEngine::add_attachment(&ctx.db, ctx.actor(), &path.issue_key, req)?;
-    ctx.publish("issues", "issue.attached", &meta.issue_key);
-    Ok(ApiOk::status_created(meta).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(meta).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_attachment(
@@ -250,6 +252,371 @@ pub async fn delete_attachment(
 ) -> ApiResult<DeletedReply> {
     let deleted =
         IssueEngine::delete_attachment(&ctx.db, ctx.actor(), &path.issue_key, &path.attachment_id)?;
-    ctx.publish("issues", "issue.attachment_removed", &path.issue_key);
     Ok(ApiOk::ok(DeletedReply { deleted }).with_tenant(ctx.tenant()))
+}
+
+// ---------------------------------------------------------------- Issue Tracking OpenAPI schemas
+
+impl_enum_schema!(BoardKind, "BoardKind", ["kanban", "scrum"]);
+impl_enum_schema!(StatusCategory, "StatusCategory", ["todo", "in_progress", "done"]);
+impl_enum_schema!(WorkflowPreset, "WorkflowPreset", [
+    "standard", "engineering_quality", "customer_escalation"
+]);
+impl_enum_schema!(SprintState, "SprintState", ["planned", "active", "completed"]);
+impl_enum_schema!(IssueType, "IssueType", [
+    "epic", "story", "task", "bug", "subtask", "change_request"
+]);
+impl_enum_schema!(Priority, "Priority", ["lowest", "low", "medium", "high", "highest"]);
+impl_enum_schema!(Resolution, "Resolution", [
+    "done", "fixed", "wont_do", "duplicate", "cannot_reproduce", "superseded"
+]);
+impl_enum_schema!(IssueRelation, "IssueRelation", [
+    "blocks", "is_blocked_by", "relates_to", "duplicates", "clones", "causes", "caused_by"
+]);
+impl_enum_schema!(LinkedEntityKind, "LinkedEntityKind", [
+    "part", "eco", "ncr", "capa", "work_order", "sales_order", "purchase_order",
+    "customer", "drawing", "cad_file", "journal_entry", "url"
+]);
+
+impl_object_schema!(WorkflowStatus, "WorkflowStatus", {
+    "key": String,
+    "name": String,
+    "category": StatusCategory,
+    "wip_limit": Option<u32> => opt,
+    "is_initial": bool => opt,
+});
+
+impl_object_schema!(WorkflowTransition, "WorkflowTransition", {
+    "name": String,
+    "from": Vec<String> => opt,
+    "to": String,
+    "require_resolution": bool => opt,
+    "require_comment": bool => opt,
+    "human_only": bool => opt,
+});
+
+impl_object_schema!(Workflow, "Workflow", {
+    "statuses": Vec<WorkflowStatus>,
+    "transitions": Vec<WorkflowTransition>,
+});
+
+impl_object_schema!(IssueProject, "IssueProject", {
+    "key": String,
+    "name": String,
+    "description": String,
+    "company": CompanyCode,
+    "board_kind": BoardKind,
+    "lead_id": Option<String> => opt,
+    "default_assignee_id": Option<String> => opt,
+    "workflow": Workflow,
+    "next_issue_number": u64,
+    "archived": bool,
+    "version": u64,
+    "created_at": DateTime<Utc>,
+    "updated_at": DateTime<Utc>,
+});
+
+impl_object_schema!(Sprint, "Sprint", {
+    "id": String,
+    "project_key": String,
+    "name": String,
+    "goal": String,
+    "state": SprintState,
+    "start_date": Option<NaiveDate> => opt,
+    "end_date": Option<NaiveDate> => opt,
+    "started_at": Option<DateTime<Utc>> => opt,
+    "completed_at": Option<DateTime<Utc>> => opt,
+    "created_at": DateTime<Utc>,
+    "updated_at": DateTime<Utc>,
+});
+
+impl_object_schema!(SprintCompletionReport, "SprintCompletionReport", {
+    "sprint": Sprint,
+    "completed_issues": u64,
+    "completed_points": u64,
+    "rolled_over_issues": u64,
+    "rolled_over_points": u64,
+    "rolled_over_keys": Vec<String>,
+    "rollover_sprint_id": Option<String> => opt,
+});
+
+impl_object_schema!(Issue, "Issue", {
+    "id": String,
+    "key": String,
+    "project_key": String,
+    "company": CompanyCode,
+    "issue_type": IssueType,
+    "title": String,
+    "description": String,
+    "status": String,
+    "status_category": StatusCategory,
+    "priority": Priority,
+    "resolution": Option<Resolution> => opt,
+    "assignee_id": Option<String> => opt,
+    "reporter_id": String,
+    "parent_key": Option<String> => opt,
+    "sprint_id": Option<String> => opt,
+    "story_points": Option<u32> => opt,
+    "estimate_minutes": Option<u32> => opt,
+    "logged_minutes": u32,
+    "rank": i64,
+    "labels": Vec<String>,
+    "components": Vec<String>,
+    "due_date": Option<NaiveDate> => opt,
+    "custom_fields": BTreeMap<String, JsonValue>,
+    "version": u64,
+    "created_at": DateTime<Utc>,
+    "updated_at": DateTime<Utc>,
+    "resolved_at": Option<DateTime<Utc>> => opt,
+});
+
+impl_object_schema!(IssueComment, "IssueComment", {
+    "id": String,
+    "issue_key": String,
+    "author_id": String,
+    "author_name": String,
+    "body": String,
+    "internal_only": bool,
+    "created_at": DateTime<Utc>,
+    "updated_at": DateTime<Utc>,
+});
+
+impl ApiSchema for LinkTarget {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("LinkTarget", |r| {
+            let issue_variant = object_schema(vec![
+                ("kind", json!({ "const": "issue" }), true),
+                ("target_key", String::schema(r), true),
+                ("relation", IssueRelation::schema(r), true),
+            ]);
+            let domain_variant = object_schema(vec![
+                ("kind", json!({ "const": "domain_entity" }), true),
+                ("entity_kind", LinkedEntityKind::schema(r), true),
+                ("entity_id", String::schema(r), true),
+                ("label", Option::<String>::schema(r), false),
+            ]);
+            json!({ "oneOf": [issue_variant, domain_variant] })
+        })
+    }
+}
+
+impl_object_schema!(IssueLink, "IssueLink", {
+    "id": String,
+    "issue_key": String,
+    "target": LinkTarget,
+    "created_by": String,
+    "created_at": DateTime<Utc>,
+});
+
+impl_object_schema!(IssueAttachmentMeta, "IssueAttachmentMeta", {
+    "id": String,
+    "issue_key": String,
+    "filename": String,
+    "content_type": String,
+    "size_bytes": u64,
+    "sha256": String,
+    "uploaded_by": String,
+    "uploaded_by_name": String,
+    "created_at": DateTime<Utc>,
+});
+
+impl_object_schema!(IssueActivity, "IssueActivity", {
+    "id": String,
+    "issue_key": String,
+    "actor_id": String,
+    "actor_name": String,
+    "action": String,
+    "field": Option<String> => opt,
+    "old_value": Option<String> => opt,
+    "new_value": Option<String> => opt,
+    "created_at": DateTime<Utc>,
+});
+
+impl_object_schema!(IssueDetail, "IssueDetail", {
+    "issue": Issue,
+    "comments": Vec<IssueComment>,
+    "links": Vec<IssueLink>,
+    "attachments": Vec<IssueAttachmentMeta>,
+    "children": Vec<Issue>,
+    "activity": Vec<IssueActivity>,
+    "allowed_transitions": Vec<WorkflowTransition>,
+});
+
+impl_object_schema!(IssuePage, "IssuePage", {
+    "items": Vec<Issue>,
+    "total": u64,
+    "limit": usize,
+    "offset": usize,
+});
+
+impl_object_schema!(BoardColumn, "BoardColumn", {
+    "status": WorkflowStatus,
+    "wip_exceeded": bool,
+    "issues": Vec<Issue>,
+});
+
+impl_object_schema!(BoardView, "BoardView", {
+    "project": IssueProject,
+    "active_sprint": Option<Sprint> => opt,
+    "planned_sprints": Vec<Sprint>,
+    "columns": Vec<BoardColumn>,
+    "backlog_count": u64,
+    "total_story_points": u64,
+});
+
+impl_object_schema!(SprintVelocityEntry, "SprintVelocityEntry", {
+    "sprint_id": String,
+    "sprint_name": String,
+    "completed_at": DateTime<Utc>,
+    "completed_issues": u64,
+    "completed_points": u64,
+    "rolled_over_issues": u64,
+    "rolled_over_points": u64,
+});
+
+impl_object_schema!(ProjectMetrics, "ProjectMetrics", {
+    "project_key": String,
+    "total_issues": u64,
+    "open_issues": u64,
+    "done_issues": u64,
+    "unassigned_open": u64,
+    "overdue_open": u64,
+    "by_category": BTreeMap<String, u64>,
+    "by_priority": BTreeMap<String, u64>,
+    "by_type": BTreeMap<String, u64>,
+    "wip_violations": Vec<String>,
+    "avg_cycle_hours": Option<f64> => opt,
+    "sprint_velocity": Vec<SprintVelocityEntry>,
+});
+
+impl_object_schema!(CreateProjectRequest, "CreateProjectRequest", {
+    "key": String,
+    "name": String,
+    "description": String => opt,
+    "company": CompanyCode,
+    "board_kind": BoardKind => opt,
+    "lead_id": Option<String> => opt,
+    "default_assignee_id": Option<String> => opt,
+    "workflow_preset": Option<WorkflowPreset> => opt,
+    "workflow": Option<Workflow> => opt,
+});
+
+impl_object_schema!(UpdateProjectRequest, "UpdateProjectRequest", {
+    "expected_version": u64,
+    "name": String => opt,
+    "description": String => opt,
+    "board_kind": BoardKind => opt,
+    "lead_id": Option<String> => opt,
+    "default_assignee_id": Option<String> => opt,
+    "workflow": Workflow => opt,
+    "archived": bool => opt,
+});
+
+impl_object_schema!(CreateSprintRequest, "CreateSprintRequest", {
+    "name": String,
+    "goal": String => opt,
+    "start_date": Option<NaiveDate> => opt,
+    "end_date": Option<NaiveDate> => opt,
+});
+
+impl_object_schema!(CompleteSprintRequest, "CompleteSprintRequest", {
+    "rollover_sprint_id": Option<String> => opt,
+});
+
+impl_object_schema!(CreateIssueRequest, "CreateIssueRequest", {
+    "project_key": String,
+    "issue_type": IssueType => opt,
+    "title": String,
+    "description": String => opt,
+    "priority": Priority => opt,
+    "assignee_id": Option<String> => opt,
+    "parent_key": Option<String> => opt,
+    "sprint_id": Option<String> => opt,
+    "story_points": Option<u32> => opt,
+    "estimate_minutes": Option<u32> => opt,
+    "labels": Vec<String> => opt,
+    "components": Vec<String> => opt,
+    "due_date": Option<NaiveDate> => opt,
+    "custom_fields": BTreeMap<String, JsonValue> => opt,
+    "initial_links": Vec<LinkTarget> => opt,
+});
+
+impl_object_schema!(UpdateIssueRequest, "UpdateIssueRequest", {
+    "expected_version": u64,
+    "issue_type": IssueType => opt,
+    "title": String => opt,
+    "description": String => opt,
+    "priority": Priority => opt,
+    "assignee_id": Option<String> => opt,
+    "parent_key": Option<String> => opt,
+    "sprint_id": Option<String> => opt,
+    "story_points": Option<u32> => opt,
+    "estimate_minutes": Option<u32> => opt,
+    "add_logged_minutes": u32 => opt,
+    "rank": i64 => opt,
+    "labels": Vec<String> => opt,
+    "components": Vec<String> => opt,
+    "due_date": Option<NaiveDate> => opt,
+    "custom_fields": BTreeMap<String, JsonValue> => opt,
+});
+
+impl_object_schema!(TransitionIssueRequest, "TransitionIssueRequest", {
+    "expected_version": u64,
+    "to_status": String,
+    "resolution": Option<Resolution> => opt,
+    "comment": Option<String> => opt,
+});
+
+impl_object_schema!(AddCommentRequest, "AddCommentRequest", {
+    "body": String,
+    "internal_only": bool => opt,
+});
+
+impl_object_schema!(AddLinkRequest, "AddLinkRequest", {
+    "target": LinkTarget,
+});
+
+impl_object_schema!(AddAttachmentRequest, "AddAttachmentRequest", {
+    "filename": String,
+    "content_type": String => opt,
+    "content_base64": String,
+});
+
+impl QuerySchema for ProjectListQuery {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qparam("include_archived", bool::schema(reg))]
+    }
+}
+
+impl QuerySchema for BoardQuery {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qparam("sprint_id", String::schema(reg))]
+    }
+}
+
+impl QuerySchema for IssueFilter {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![
+            qparam("project_key", String::schema(reg)),
+            qparam("status", String::schema(reg)),
+            qparam("status_category", StatusCategory::schema(reg)),
+            qparam("issue_type", IssueType::schema(reg)),
+            qparam("priority", Priority::schema(reg)),
+            qparam("assignee_id", String::schema(reg)),
+            qparam("unassigned_only", bool::schema(reg)),
+            qparam("reporter_id", String::schema(reg)),
+            qparam("sprint_id", String::schema(reg)),
+            qparam("backlog_only", bool::schema(reg)),
+            qparam("parent_key", String::schema(reg)),
+            qparam("label", String::schema(reg)),
+            qparam("component", String::schema(reg)),
+            qparam("linked_entity_kind", LinkedEntityKind::schema(reg)),
+            qparam("linked_entity_id", String::schema(reg)),
+            qparam("overdue_only", bool::schema(reg)),
+            qparam("text", String::schema(reg)),
+            qparam("query", String::schema(reg)),
+            qparam("limit", usize::schema(reg)),
+            qparam("offset", usize::schema(reg)),
+        ]
+    }
 }

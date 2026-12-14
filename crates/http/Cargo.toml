@@ -8,18 +8,18 @@ repository.workspace = true
 
 [dependencies]
 axum.workspace = true
-base64.workspace = true
 bomcad-auth.workspace = true
 bomcad-erp-core.workspace = true
 bomcad-issues.workspace = true
 bomcad-platform-db.workspace = true
 chrono.workspace = true
-http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tower.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+http-body-util.workspace = true
 tempfile.workspace = true
+tower.workspace = true

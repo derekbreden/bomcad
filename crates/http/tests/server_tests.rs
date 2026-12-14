@@ -10,10 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bomcad_auth::{AuthService, AuthStore, CorsPolicy, SESSION_COOKIE_NAME};
 use bomcad_erp_core::{CompanyCode, Role};
 use bomcad_http::routes::build_http_router;
-use bomcad_http::{
-    ServerApp, ServerConfig, boot_local_workspace, openapi_json, openapi_yaml, route_table,
-    typescript_manifest,
-};
+use bomcad_http::{Access, App, ServerConfig, boot_local_workspace, openapi_json, route_table};
 use bomcad_platform_db::TenantRegistry;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -37,7 +34,10 @@ async fn send(router: &Router, req: Request<Body>) -> (StatusCode, axum::http::H
     (status, headers, bytes)
 }
 
-async fn send_json(router: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
+async fn send_json(
+    router: &Router,
+    req: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
     let (status, headers, bytes) = send(router, req).await;
     let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
         panic!(
@@ -83,8 +83,27 @@ fn fill_path(template: &str, tenant: &str) -> String {
         .replace("{token_id}", "tok-missing")
 }
 
+fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get("$ref") {
+                refs.insert(r.clone());
+            }
+            for child in map.values() {
+                collect_refs(child, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_refs(item, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
-fn route_table_invariants_and_contract_generation_stay_in_sync() {
+fn route_table_and_generated_openapi_have_zero_dangling_refs_and_full_query_params() {
     let table = route_table();
     let entries = table.entries();
     assert!(!entries.is_empty());
@@ -124,6 +143,7 @@ fn route_table_invariants_and_contract_generation_stay_in_sync() {
 
     // OpenAPI JSON has an exact 1:1 set of (path, method) entries.
     let spec_json = openapi_json(&table);
+    assert_eq!(spec_json["openapi"], "3.1.0");
     let paths_obj = spec_json["paths"].as_object().expect("paths object");
     let mut json_pairs = BTreeSet::new();
     for (path, methods_val) in paths_obj {
@@ -133,32 +153,93 @@ fn route_table_invariants_and_contract_generation_stay_in_sync() {
     }
     assert_eq!(json_pairs, expected_pairs);
 
-    // OpenAPI YAML lists every path from the route table with zero extras.
-    let spec_yaml = openapi_yaml(&table);
-    let expected_paths: BTreeSet<&str> = entries.iter().map(|e| e.path).collect();
-    let mut yaml_paths = BTreeSet::new();
-    let mut in_paths = false;
-    for line in spec_yaml.lines() {
-        if !line.starts_with(' ') && !line.is_empty() {
-            in_paths = line.starts_with("paths:");
-            continue;
-        }
-        if in_paths
-            && let Some(rest) = line.strip_prefix("  /")
-            && let Some(path_part) = rest.strip_suffix(':')
-        {
-            yaml_paths.insert(format!("/{path_part}"));
-        }
+    // Every $ref in the entire OpenAPI document resolves to a defined schema in components.schemas.
+    let schemas_obj = spec_json["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas object");
+    let mut refs = BTreeSet::new();
+    collect_refs(&spec_json, &mut refs);
+    assert!(
+        refs.len() >= 30,
+        "expected rich typed component refs, found {}",
+        refs.len()
+    );
+    let mut referenced_names = BTreeSet::new();
+    for r in &refs {
+        let name = r
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("unexpected $ref target: {r}"));
+        assert!(
+            schemas_obj.contains_key(name),
+            "dangling $ref '{r}' is missing from components.schemas"
+        );
+        referenced_names.insert(name.to_string());
     }
-    let expected_path_strings: BTreeSet<String> =
-        expected_paths.into_iter().map(ToString::to_string).collect();
-    assert_eq!(yaml_paths, expected_path_strings);
+    // Every defined schema in components.schemas is referenced (zero orphan schemas).
+    for schema_name in schemas_obj.keys() {
+        assert!(
+            referenced_names.contains(schema_name),
+            "orphan schema '{schema_name}' in components.schemas"
+        );
+    }
 
-    // TypeScript manifest lists every operation id.
-    let ts = typescript_manifest(&table);
-    for op in &op_ids {
-        assert!(ts.contains(op), "TS manifest missing operation {op}");
+    // ApiErrorBody documents details and request_id; ResponseMeta documents request_id.
+    let err_props = schemas_obj["ApiErrorBody"]["properties"]
+        .as_object()
+        .expect("ApiErrorBody properties");
+    assert!(err_props.contains_key("details"));
+    assert!(err_props.contains_key("request_id"));
+
+    // Query parameters are emitted on all query-accepting routes.
+    let list_issues_params = paths_obj["/api/tenants/{tenant}/issues"]["get"]["parameters"]
+        .as_array()
+        .expect("list_issues parameters");
+    let query_names: BTreeSet<&str> = list_issues_params
+        .iter()
+        .filter(|p| p["in"] == "query")
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    for expected in [
+        "project_key",
+        "status",
+        "status_category",
+        "issue_type",
+        "priority",
+        "assignee_id",
+        "query",
+        "limit",
+        "offset",
+    ] {
+        assert!(
+            query_names.contains(expected),
+            "list_issues missing query param '{expected}'"
+        );
     }
+
+    let board_params = paths_obj["/api/tenants/{tenant}/issues/projects/{project_key}/board"]["get"]
+        ["parameters"]
+        .as_array()
+        .expect("board parameters");
+    assert!(
+        board_params
+            .iter()
+            .any(|p| p["in"] == "query" && p["name"] == "sprint_id")
+    );
+
+    let proj_params = paths_obj["/api/tenants/{tenant}/issues/projects"]["get"]["parameters"]
+        .as_array()
+        .expect("list_projects parameters");
+    assert!(
+        proj_params
+            .iter()
+            .any(|p| p["in"] == "query" && p["name"] == "include_archived")
+    );
+
+    // Attachment download documents arbitrary binary MIME type (*/*).
+    let att_resp =
+        &paths_obj["/api/tenants/{tenant}/issues/{issue_key}/attachments/{attachment_id}"]["get"]
+            ["responses"]["200"]["content"];
+    assert!(att_resp.get("*/*").is_some());
 }
 
 #[tokio::test]
@@ -167,8 +248,12 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
     let auth_store = AuthStore::open_in_memory().expect("auth store");
     let auth = Arc::new(AuthService::multi_user(auth_store));
     let tenants = Arc::new(TenantRegistry::open(dir.path()).expect("registry"));
-    tenants.create_tenant("alpha", Some("manufacturing")).expect("alpha");
-    tenants.create_tenant("beta", Some("manufacturing")).expect("beta");
+    tenants
+        .create_tenant("alpha", Some("manufacturing"))
+        .expect("alpha");
+    tenants
+        .create_tenant("beta", Some("manufacturing"))
+        .expect("beta");
 
     // Register one user per Role on alpha, plus an outsider who only belongs to beta.
     let mut role_tokens: Vec<(Role, bool, String)> = Vec::new();
@@ -177,6 +262,10 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
         .expect("admin");
     auth.grant_membership(&admin.user_id, "alpha", vec![Role::Admin], vec![], vec![])
         .expect("grant admin");
+    let admin_session = auth
+        .authenticate_password("admin@alpha.test", "password-admin")
+        .expect("admin session");
+    let admin_cookie = format!("{SESSION_COOKIE_NAME}={}", admin_session.raw_token);
 
     for role in Role::ALL {
         if *role == Role::Agent {
@@ -198,7 +287,15 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
             u
         };
         let tok = auth
-            .mint_api_token(&user.user_id, "alpha", "matrix", vec![*role], vec![], vec![], None)
+            .mint_api_token(
+                &user.user_id,
+                "alpha",
+                "matrix",
+                vec![*role],
+                vec![],
+                vec![],
+                None,
+            )
             .expect("mint role token");
         role_tokens.push((*role, false, format!("Bearer {}", tok.raw_token)));
     }
@@ -206,8 +303,14 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
     let outsider = auth
         .register_user("outsider@beta.test", "Outsider", "password-beta")
         .expect("outsider");
-    auth.grant_membership(&outsider.user_id, "beta", vec![Role::Admin], vec![], vec![])
-        .expect("grant outsider");
+    auth.grant_membership(
+        &outsider.user_id,
+        "beta",
+        vec![Role::Admin],
+        vec![],
+        vec![],
+    )
+    .expect("grant outsider");
     let outsider_tok = auth
         .mint_api_token(
             &outsider.user_id,
@@ -221,11 +324,10 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
         .expect("outsider token");
     let outsider_auth = format!("Bearer {}", outsider_tok.raw_token);
 
-    let app = ServerApp::new(
+    let app = App::new(
         Arc::clone(&auth),
         Arc::clone(&tenants),
         CorsPolicy::for_local_port(3480),
-        dir.path(),
         false,
     );
     let router = build_http_router(app);
@@ -233,7 +335,7 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
 
     for entry in table.entries() {
         let uri = fill_path(entry.path, "alpha");
-        let body = if matches!(entry.method, Method::POST | Method::PATCH | Method::PUT) {
+        let body = if matches!(entry.method, Method::POST | Method::PATCH) {
             Some(json!({}))
         } else {
             None
@@ -243,8 +345,8 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
             continue;
         }
 
-        // 1. Anonymous caller is rejected with 401.
-        let (st, _, resp) = send_json(
+        // 1. Anonymous caller is rejected with 401 and request_id in JSON error body.
+        let (st, hdrs, resp) = send_json(
             &router,
             json_req(entry.method.clone(), &uri, None, None, body.clone()),
         )
@@ -255,6 +357,10 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
             "anonymous {} {} must be 401, got {st} ({resp})",
             entry.method,
             entry.path
+        );
+        assert_eq!(
+            resp["error"]["request_id"].as_str(),
+            hdrs.get("x-request-id").and_then(|v| v.to_str().ok())
         );
 
         // 2. Forged X-Bomcad-Role header without real credentials is rejected with 401.
@@ -273,6 +379,56 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
             entry.method,
             entry.path
         );
+
+        if let Access::SignedIn {
+            allow_agent: false,
+            allow_pinned: false,
+        } = entry.access
+        {
+            // Tenant-pinned API token and agent token are rejected at the gate with 403.
+            let (_, _, api_hdr) = role_tokens
+                .iter()
+                .find(|(r, is_agent, _)| *r == Role::Admin && !*is_agent)
+                .expect("admin api token");
+            let (st, _, resp) = send_json(
+                &router,
+                json_req(entry.method.clone(), &uri, Some(api_hdr), None, body.clone()),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "pinned token on {} {} must be 403, got {st} ({resp})",
+                entry.method,
+                entry.path
+            );
+
+            let (_, _, agent_hdr) = role_tokens
+                .iter()
+                .find(|(_, is_agent, _)| *is_agent)
+                .expect("agent token");
+            let (st, _, _) = send_json(
+                &router,
+                json_req(entry.method.clone(), &uri, Some(agent_hdr), None, body.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+
+            // Human session cookie passes the gate (reaching validation on empty JSON body).
+            let (st, _, _) = send_json(
+                &router,
+                json_req(
+                    entry.method.clone(),
+                    &uri,
+                    None,
+                    Some(&admin_cookie),
+                    body.clone(),
+                ),
+            )
+            .await;
+            assert!(st != StatusCode::UNAUTHORIZED && st != StatusCode::FORBIDDEN);
+            continue;
+        }
 
         if !entry.access.is_tenant_scoped() {
             continue;
@@ -330,6 +486,64 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
             }
         }
     }
+
+    // 5. Cross-tenant token revocation: alpha admin cannot revoke beta's token ID.
+    let beta_token_id = outsider_tok.record.token_id.clone();
+    let (st, _, del_resp) = send_json(
+        &router,
+        json_req(
+            Method::DELETE,
+            &format!("/api/tenants/alpha/tokens/{beta_token_id}"),
+            None,
+            Some(&admin_cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_resp["data"]["deleted"], false);
+
+    // Beta's token still authenticates on beta after alpha's attempted revocation.
+    let (st, _, _) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/beta/tokens",
+            Some(&outsider_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Beta's own admin CAN revoke beta's token, after which it fails with 401.
+    let (st, _, del_own) = send_json(
+        &router,
+        json_req(
+            Method::DELETE,
+            &format!("/api/tenants/beta/tokens/{beta_token_id}"),
+            Some(&outsider_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_own["data"]["deleted"], true);
+
+    let (st, _, _) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/beta/tokens",
+            Some(&outsider_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -337,38 +551,71 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = ServerConfig::local(dir.path(), 3480);
     let booted = boot_local_workspace(&config).expect("boot local workspace");
+    assert_eq!(booted.data_root, dir.path().join(".bomcad"));
+    assert!(dir.path().join(".bomcad").join("auth.sqlite").is_file());
     let loopback = booted.loopback_token.expect("loopback token");
     let router = build_http_router(booted.app);
 
-    // Health, OpenAPI, 404, 405, and strict CORS.
-    let (st, hdrs, body) = send_json(&router, json_req(Method::GET, "/api/status", None, None, None)).await;
+    // Health echoes custom X-Request-Id in both response header and JSON meta.request_id.
+    let mut status_req = json_req(Method::GET, "/api/status", None, None, None);
+    status_req
+        .headers_mut()
+        .insert("x-request-id", "trace-status-42".parse().expect("hdr"));
+    let (st, hdrs, body) = send_json(&router, status_req).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"]["status"], "ok");
-    assert!(hdrs.contains_key("x-request-id"));
+    assert_eq!(body["meta"]["request_id"], "trace-status-42");
+    assert_eq!(
+        hdrs.get("x-request-id").and_then(|v| v.to_str().ok()),
+        Some("trace-status-42")
+    );
 
-    let (st, _, _) = send_json(
+    // GET /api/openapi.json returns a raw OpenAPI 3.1 JSON document (not wrapped in ApiSuccessEnvelope).
+    let (st, _, spec) = send_json(
         &router,
         json_req(Method::GET, "/api/openapi.json", None, None, None),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec.get("ok").is_none());
+    assert!(spec["paths"].is_object());
+    assert!(spec["components"]["schemas"]["IssueDetail"].is_object());
 
-    let (st, _, body) = send_json(&router, json_req(Method::DELETE, "/api/status", None, None, None)).await;
+    // 405, 404, and CORS rejections all carry request_id in error.request_id.
+    let (st, hdrs, body) =
+        send_json(&router, json_req(Method::DELETE, "/api/status", None, None, None)).await;
     assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(body["error"]["code"], "METHOD_NOT_ALLOWED");
+    assert_eq!(
+        body["error"]["request_id"].as_str(),
+        hdrs.get("x-request-id").and_then(|v| v.to_str().ok())
+    );
 
-    let (st, _, body) = send_json(&router, json_req(Method::GET, "/api/does-not-exist", None, None, None)).await;
+    let (st, hdrs, body) = send_json(
+        &router,
+        json_req(Method::GET, "/api/does-not-exist", None, None, None),
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "ROUTE_NOT_FOUND");
+    assert_eq!(
+        body["error"]["request_id"].as_str(),
+        hdrs.get("x-request-id").and_then(|v| v.to_str().ok())
+    );
 
     let mut evil_req = json_req(Method::GET, "/api/status", None, None, None);
     evil_req
         .headers_mut()
         .insert(ORIGIN, "https://evil.example".parse().expect("origin"));
-    let (st, _, body) = send_json(&router, evil_req).await;
+    let (st, hdrs, body) = send_json(&router, evil_req).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], "ORIGIN_NOT_ALLOWED");
+    assert_eq!(
+        body["error"]["request_id"].as_str(),
+        hdrs.get("x-request-id").and_then(|v| v.to_str().ok())
+    );
 
     // Exchange loopback token for HttpOnly session cookie.
     let (st, hdrs, _) = send_json(
@@ -407,13 +654,14 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(body["data"]["slug"], "volttrack");
 
-    // Verify /api/auth/me includes the new tenant membership.
+    // Verify /api/auth/me includes the new tenant membership and matches /api/tenants.
     let (st, _, me) = send_json(
         &router,
         json_req(Method::GET, "/api/auth/me", None, Some(&cookie_pair), None),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(me["data"]["is_local_owner"], true);
     assert_eq!(me["data"]["memberships"][0]["tenant_slug"], "volttrack");
 
     // Mint a draft-only agent token for volttrack.
@@ -429,7 +677,10 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let agent_bearer = format!("Bearer {}", tok_body["data"]["token"].as_str().expect("token"));
+    let agent_bearer = format!(
+        "Bearer {}",
+        tok_body["data"]["token"].as_str().expect("token")
+    );
 
     // Create an EngineeringQuality issue project (human-only).
     let (st, _, _) = send_json(
@@ -553,14 +804,38 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
                 "issue_type": "task",
                 "title": "Update CNC fixture drawing",
                 "priority": "medium",
+                "assignee_id": "local-owner",
                 "sprint_id": s1_id,
-                "story_points": 3
+                "story_points": 3,
+                "due_date": "2026-06-01"
             })),
         ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(eng2["data"]["issue"]["key"], "ENG-2");
+
+    // HTTP PATCH with explicit JSON null clears assignee_id and due_date while keeping story_points.
+    let (st, _, eng2_patched) = send_json(
+        &router,
+        json_req(
+            Method::PATCH,
+            "/api/tenants/volttrack/issues/ENG-2",
+            None,
+            Some(&cookie_pair),
+            Some(json!({
+                "expected_version": 1,
+                "assignee_id": null,
+                "due_date": null
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(eng2_patched["data"]["issue"].get("assignee_id").is_none());
+    assert!(eng2_patched["data"]["issue"].get("due_date").is_none());
+    assert_eq!(eng2_patched["data"]["issue"]["story_points"], 3);
+    assert_eq!(eng2_patched["data"]["issue"]["version"], 2);
 
     // Agent moves ENG-1 triage -> investigating -> verification, then gets 403 trying to close.
     for (ver, to) in [(1, "investigating"), (2, "verification")] {
@@ -628,7 +903,9 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(att_bytes, b"clearance=1.5mm");
     assert_eq!(
-        att_hdrs.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        att_hdrs
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
 

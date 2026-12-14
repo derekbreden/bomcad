@@ -11,8 +11,8 @@ pub mod store;
 pub use cors::CorsPolicy;
 pub use jwt::{JwtAudience, JwtClaims, JwtVerifier, base64url_decode, base64url_encode};
 pub use service::{
-    AuthMethod, AuthMode, AuthService, AuthenticatedPrincipal, DEFAULT_SESSION_TTL_SECS,
-    SESSION_COOKIE_NAME, extract_bearer_token, extract_session_cookie,
+    AuthMethod, AuthMode, AuthService, AuthenticatedPrincipal, AuthenticatedSession,
+    DEFAULT_SESSION_TTL_SECS, SESSION_COOKIE_NAME, extract_bearer_token, extract_session_cookie,
     format_clear_session_cookie, format_session_set_cookie,
 };
 pub use store::{
@@ -655,5 +655,77 @@ mod tests {
         assert_send_sync::<JwtVerifier>();
         assert_send_sync::<CorsPolicy>();
         assert_send_sync::<AuthenticatedPrincipal>();
+        assert_send_sync::<AuthenticatedSession>();
+    }
+
+    #[test]
+    fn verify_user_credentials_and_tenant_scoped_token_revocation() {
+        let store = AuthStore::open_in_memory().expect("store");
+        let (svc, loopback) =
+            AuthService::local_single_owner(store, "local-owner", "Local Owner").expect("local");
+
+        // Loopback bearer resolves to local owner without a tenant parameter.
+        let lb_sess = svc
+            .verify_user_credentials(None, Some(&loopback))
+            .expect("loopback user creds");
+        assert!(lb_sess.is_local_owner);
+        assert!(!lb_sess.is_agent);
+        assert_eq!(lb_sess.auth_method, AuthMethod::LoopbackToken);
+        assert_eq!(lb_sess.pinned_tenant, None);
+
+        // Exchanged session cookie resolves cleanly.
+        let minted = svc.exchange_loopback_token(&loopback).expect("exchange");
+        let cookie_sess = svc
+            .verify_user_credentials(Some(&minted.raw_token), None)
+            .expect("cookie user creds");
+        assert!(cookie_sess.is_local_owner);
+        assert_eq!(cookie_sess.auth_method, AuthMethod::SessionCookie);
+
+        // Tenant-scoped token revocation refuses to revoke a token owned by another tenant.
+        let tok_a = svc
+            .mint_api_token(
+                "local-owner",
+                "tenant-a",
+                "sync-a",
+                vec![Role::Engineer],
+                vec![],
+                vec![],
+                None,
+            )
+            .expect("mint tenant-a");
+        let tok_b = svc
+            .mint_agent_token("local-owner", "tenant-b", "bot-b", vec![], vec![], None)
+            .expect("mint tenant-b");
+
+        let api_sess = svc
+            .verify_user_credentials(None, Some(&tok_a.raw_token))
+            .expect("api user creds");
+        assert_eq!(api_sess.pinned_tenant.as_deref(), Some("tenant-a"));
+        assert!(!api_sess.is_agent);
+        assert!(api_sess.is_local_owner);
+
+        let agent_sess = svc
+            .verify_user_credentials(None, Some(&tok_b.raw_token))
+            .expect("agent user creds");
+        assert_eq!(agent_sess.pinned_tenant.as_deref(), Some("tenant-b"));
+        assert!(agent_sess.is_agent);
+        assert!(!agent_sess.is_local_owner);
+
+        assert!(
+            !svc.revoke_api_token_for_tenant(&tok_b.record.token_id, "tenant-a")
+                .expect("cross-tenant revoke must not revoke")
+        );
+        assert!(
+            svc.verify_bearer_token(&tok_b.raw_token, "tenant-b")
+                .is_ok(),
+            "tenant-b token must remain valid after cross-tenant revoke attempt"
+        );
+        assert!(
+            svc.revoke_api_token_for_tenant(&tok_b.record.token_id, "tenant-b")
+                .expect("same-tenant revoke")
+        );
+        assert!(is_unauthorized(
+            &svc.verify_bearer_token(&tok_b.raw_token, "tenant-b")
+        ));
     }
 }

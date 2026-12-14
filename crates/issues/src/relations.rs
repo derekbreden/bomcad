@@ -13,9 +13,10 @@ use crate::model::{
     AddAttachmentRequest, AddCommentRequest, AddLinkRequest, IssueAttachment, IssueAttachmentMeta,
     IssueComment, IssueLink, LinkTarget, LinkedEntityKind, MAX_ATTACHMENT_BYTES,
 };
-use crate::schema::ensure_issues_schema;
+use crate::schema::{ensure_issues_schema, has_issues_schema};
 use crate::store::{
-    emit_issue_event, format_utc, load_attachment, load_issue, record_activity,
+    emit_issue_event, format_utc, insert_comment_in_tx, load_attachment, load_issue,
+    record_activity,
 };
 
 impl IssueEngine {
@@ -27,31 +28,16 @@ impl IssueEngine {
     ) -> ErpResult<IssueComment> {
         let body = validate_non_empty(&req.body, "comment body", 16_000)?;
         let now = Utc::now();
-        let id = Uuid::now_v7().to_string();
 
         db.with_writer_tx(|tx| {
             ensure_issues_schema(tx)?;
             let issue = load_issue(tx, issue_key)?;
             ensure_company_scope(actor, &issue.company, "comment_issue")?;
 
-            let now_str = format_utc(now);
-            tx.execute(
-                "INSERT INTO issues_comments \
-                 (id, issue_key, author_id, author_name, body, internal_only, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                params![
-                    &id,
-                    &issue.key,
-                    &actor.id,
-                    &actor.display_name,
-                    &body,
-                    if req.internal_only { 1i64 } else { 0i64 },
-                    &now_str,
-                ],
-            )?;
+            let comment = insert_comment_in_tx(tx, &issue.key, actor, &body, req.internal_only, now)?;
             tx.execute(
                 "UPDATE issues_items SET updated_at = ?1 WHERE issue_key = ?2",
-                params![&now_str, &issue.key],
+                params![format_utc(now), &issue.key],
             )?;
 
             record_activity(tx, &issue.key, actor, "commented", None, None, None, now)?;
@@ -62,19 +48,10 @@ impl IssueEngine {
                 "issue",
                 &issue.key,
                 "issue.commented",
-                json!({ "issue_key": issue.key, "comment_id": id }),
+                json!({ "issue_key": issue.key, "comment_id": comment.id }),
             )?;
 
-            Ok(IssueComment {
-                id,
-                issue_key: issue.key,
-                author_id: actor.id.clone(),
-                author_name: actor.display_name.clone(),
-                body,
-                internal_only: req.internal_only,
-                created_at: now,
-                updated_at: now,
-            })
+            Ok(comment)
         })
     }
 
@@ -135,6 +112,15 @@ impl IssueEngine {
                 Some(link_id.to_string()),
                 None,
                 now,
+            )?;
+            emit_issue_event(
+                tx,
+                &issue.company,
+                actor,
+                "issue",
+                &issue.key,
+                "issue.unlinked",
+                json!({ "issue_key": issue.key, "link_id": link_id }),
             )?;
             Ok(true)
         })
@@ -234,8 +220,11 @@ impl IssueEngine {
         issue_key: &str,
         attachment_id: &str,
     ) -> ErpResult<IssueAttachment> {
-        Self::ensure_schema(db)?;
         db.with_reader(|conn| {
+            if !has_issues_schema(conn)? {
+                let normalized = issue_key.trim().to_ascii_uppercase();
+                return Err(ErpError::NotFound(format!("issue '{normalized}' not found")));
+            }
             let issue = load_issue(conn, issue_key)?;
             ensure_company_scope(actor, &issue.company, "read_issue_attachment")?;
             load_attachment(conn, &issue.key, attachment_id)
@@ -274,6 +263,15 @@ impl IssueEngine {
                 None,
                 now,
             )?;
+            emit_issue_event(
+                tx,
+                &issue.company,
+                actor,
+                "issue",
+                &issue.key,
+                "issue.attachment_removed",
+                json!({ "issue_key": issue.key, "attachment_id": attachment_id }),
+            )?;
             Ok(true)
         })
     }
@@ -300,7 +298,8 @@ pub(crate) fn insert_link_in_tx(
                     "an issue cannot link to itself".into(),
                 ));
             }
-            let _target_issue = load_issue(tx, &target_norm)?;
+            let target_issue = load_issue(tx, &target_norm)?;
+            ensure_company_scope(actor, &target_issue.company, "link_issue")?;
             let dup: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM issues_links \
@@ -317,11 +316,9 @@ pub(crate) fn insert_link_in_tx(
                 )
                 .optional()?;
             if dup.is_some() {
-                return Err(ErpError::ConcurrencyConflict {
-                    aggregate: format!("issue_link:{issue_key}:{target_norm}"),
-                    expected: 0,
-                    actual: 1,
-                });
+                return Err(ErpError::Validation(format!(
+                    "issue '{issue_key}' already has this link to '{target_norm}'"
+                )));
             }
 
             tx.execute(
@@ -377,14 +374,10 @@ pub(crate) fn insert_link_in_tx(
                 )
                 .optional()?;
             if dup.is_some() {
-                return Err(ErpError::ConcurrencyConflict {
-                    aggregate: format!(
-                        "issue_link:{issue_key}:{}:{clean_id}",
-                        entity_kind.as_str()
-                    ),
-                    expected: 0,
-                    actual: 1,
-                });
+                return Err(ErpError::Validation(format!(
+                    "issue '{issue_key}' is already linked to {} '{clean_id}'",
+                    entity_kind.as_str()
+                )));
             }
 
             tx.execute(
