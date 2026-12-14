@@ -1576,13 +1576,24 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
               {
                 estimate_id: "EST-99",
                 date: "2026-05-01",
-                valid_until: "2026-06-01",
+                valid_until: "2027-06-01",
                 customer_id: "CUST-1",
                 customer_name: "Cargill Grain",
                 total: "4500.00",
                 estimated_tax: "0.00",
                 status: "open",
                 lines: [{ part_id: "CORN-NO2", description: "No. 2 Corn", quantity: "1000", unit_price: "4.50" }],
+              },
+              {
+                estimate_id: "EST-EXP",
+                date: "2026-05-01",
+                valid_until: "2026-06-01",
+                customer_id: "CUST-1",
+                customer_name: "Cargill Grain",
+                total: "1200.00",
+                estimated_tax: "0.00",
+                status: "open",
+                lines: [{ part_id: "CORN-NO2", description: "No. 2 Corn", quantity: "300", unit_price: "4.00" }],
               },
             ],
           },
@@ -1780,6 +1791,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       <MoneyInView offlineSync={makeMockOfflineSync()} />,
     );
     const convertSoBtn = await screen.findByTestId("convert-est-so-EST-99");
+    expect(screen.getByTestId("convert-est-so-EST-EXP")).toBeDisabled();
     fireEvent.click(convertSoBtn);
     await waitFor(() => {
       expect(

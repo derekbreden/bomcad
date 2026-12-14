@@ -39,6 +39,7 @@ import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navH
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CreateQualityNcrRequest,
+  ItemRecord,
   MrbDispositionKind,
   QualityCapaDto,
   QualityCharacteristicDto,
@@ -431,6 +432,10 @@ export function QualityCertsView() {
   const [capa8dDraft, setCapa8dDraft] = useState<Capa8dDraft>(EMPTY_8D_DRAFT);
   const [submittingCapa8d, setSubmittingCapa8d] = useState(false);
 
+  // Modal: Target Part ID prompt when spawning ECO from a standalone CAPA
+  const [spawnEcoCapaTarget, setSpawnEcoCapaTarget] = useState<QualityCapaDto | null>(null);
+  const [spawnEcoPartId, setSpawnEcoPartId] = useState("");
+
   // Drawer 1: Register / Calibrate Gauge (`POST /quality/gauges` or `PUT /quality/gauges/{id}`)
   const [gaugeDrawerOpen, setGaugeDrawerOpen] = useState(false);
   const [editingGaugeId, setEditingGaugeId] = useState<string | null>(null);
@@ -761,6 +766,30 @@ export function QualityCertsView() {
     () => (workOrdersQuery.data?.items ?? []).map((item) => item.data),
     [workOrdersQuery.data],
   );
+
+  const spawnEcoItemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    enabled: liveAuthenticated && Boolean(spawnEcoCapaTarget),
+    retry: false,
+  });
+
+  const spawnEcoPartOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of spawnEcoItemsQuery.data?.items ?? []) {
+      if (!entry.archived && entry.data.id?.trim()) set.add(entry.data.id.trim());
+    }
+    for (const wo of liveWorkOrders) {
+      if (wo.item_id?.trim()) set.add(wo.item_id.trim());
+    }
+    for (const plan of livePlans) {
+      if (plan.part_id?.trim()) set.add(plan.part_id.trim());
+    }
+    for (const ncr of liveNcrs) {
+      if (ncr.part_id?.trim()) set.add(ncr.part_id.trim());
+    }
+    return Array.from(set).sort();
+  }, [liveNcrs, livePlans, liveWorkOrders, spawnEcoItemsQuery.data]);
 
   // Persisted MTR / Cert PDFs indexed per Work Order ID from `/files`
   const mtrFilesByWo = useMemo(() => {
@@ -1558,14 +1587,37 @@ export function QualityCertsView() {
     }
   };
 
-  const handleSpawnEcoFromCapa = async (capa: QualityCapaDto) => {
+  const resolveCapaPartId = (capa: QualityCapaDto): string => {
+    const directPart = typeof capa.part_id === "string" ? capa.part_id.trim() : "";
+    if (directPart) return directPart;
+    const linkedIds = [
+      ...(Array.isArray(capa.ncr_ids) ? capa.ncr_ids : []),
+      ...(typeof capa.ncr_id === "string" ? [capa.ncr_id] : []),
+    ]
+      .map((id) => id.trim())
+      .filter(Boolean);
+    for (const nid of linkedIds) {
+      const matched = liveNcrs.find(
+        (n) => (n.ncr_id || n.id || "").trim().toLowerCase() === nid.toLowerCase(),
+      );
+      const part = (matched?.part_id ?? "").trim();
+      if (part) return part;
+    }
+    return "";
+  };
+
+  const submitSpawnEcoFromCapa = async (capa: QualityCapaDto, explicitPartId?: string) => {
     const capaId = capa.capa_id || capa.id || "";
+    const trimmedPart = (explicitPartId ?? "").trim();
     setBusyCapaId(capaId);
     try {
       const res = await bomcadApi.spawnEcoFromCapa(activeTenant, capaId, {
         company: activeCompany,
         title: `CAPA ${capaId} Engineering Corrective Action`,
+        ...(trimmedPart ? { part_id: trimmedPart } : {}),
       });
+      setSpawnEcoCapaTarget(null);
+      setSpawnEcoPartId("");
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["quality-capas", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
@@ -1580,6 +1632,28 @@ export function QualityCertsView() {
     } finally {
       setBusyCapaId(null);
     }
+  };
+
+  const handleSpawnEcoFromCapa = (capa: QualityCapaDto) => {
+    const resolvedPart = resolveCapaPartId(capa);
+    if (!resolvedPart) {
+      setSpawnEcoCapaTarget(capa);
+      setSpawnEcoPartId("");
+      return;
+    }
+    const directPart = typeof capa.part_id === "string" ? capa.part_id.trim() : "";
+    void submitSpawnEcoFromCapa(capa, directPart || undefined);
+  };
+
+  const handleSubmitSpawnEcoPartModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!spawnEcoCapaTarget) return;
+    const trimmedPart = spawnEcoPartId.trim();
+    if (!trimmedPart) {
+      pushToast({ tone: "warn", title: "Enter a target Part ID" });
+      return;
+    }
+    await submitSpawnEcoFromCapa(spawnEcoCapaTarget, trimmedPart);
   };
 
   // Hydrated live PDF downloads (`GET /ops/work-orders/{id}/{fai,coc,cert-packet}.pdf`)
@@ -2804,7 +2878,7 @@ export function QualityCertsView() {
                             style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
                             disabled={isBusy}
                             data-testid={`capa-spawn-eco-btn-${capaId}`}
-                            onClick={() => void handleSpawnEcoFromCapa(capa)}
+                            onClick={() => handleSpawnEcoFromCapa(capa)}
                           >
                             {isBusy ? "Spawning ECO…" : "Spawn Engineering ECO"}
                           </button>
@@ -4702,6 +4776,79 @@ export function QualityCertsView() {
             </div>
           );
         })()}
+      </DrawerModal>
+      {/* Standalone CAPA -> Spawn Engineering ECO Part ID Modal */}
+      <DrawerModal
+        open={Boolean(spawnEcoCapaTarget)}
+        onClose={() => {
+          setSpawnEcoCapaTarget(null);
+          setSpawnEcoPartId("");
+        }}
+        title={
+          spawnEcoCapaTarget
+            ? `Spawn Engineering ECO · ${spawnEcoCapaTarget.capa_id || spawnEcoCapaTarget.id || "CAPA"}`
+            : "Spawn Engineering ECO"
+        }
+        subtitle="This CAPA has no linked NCR part. Enter the target part ID for the new Engineering ECO."
+        variant="modal"
+        width="sm"
+        testId="capa-spawn-eco-part-modal"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setSpawnEcoCapaTarget(null);
+                setSpawnEcoPartId("");
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="capa-spawn-eco-part-form"
+              className="btn btn-primary"
+              disabled={
+                !spawnEcoPartId.trim() ||
+                busyCapaId === (spawnEcoCapaTarget?.capa_id || spawnEcoCapaTarget?.id || "")
+              }
+              data-testid="capa-spawn-eco-submit-btn"
+            >
+              <span>
+                {busyCapaId === (spawnEcoCapaTarget?.capa_id || spawnEcoCapaTarget?.id || "")
+                  ? "Spawning ECO…"
+                  : "Spawn Engineering ECO"}
+              </span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="capa-spawn-eco-part-form"
+          onSubmit={(e) => void handleSubmitSpawnEcoPartModal(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        >
+          <div className="field">
+            <label htmlFor="capa-spawn-eco-part-input">Target Part ID</label>
+            <input
+              id="capa-spawn-eco-part-input"
+              className="input mono"
+              required
+              autoFocus
+              list="capa-spawn-eco-part-options"
+              placeholder="e.g. PRT-HOUSING-01"
+              value={spawnEcoPartId}
+              onChange={(e) => setSpawnEcoPartId(e.target.value)}
+              data-testid="capa-spawn-eco-part-input"
+            />
+            <datalist id="capa-spawn-eco-part-options">
+              {spawnEcoPartOptions.map((pid) => (
+                <option key={pid} value={pid} />
+              ))}
+            </datalist>
+          </div>
+        </form>
       </DrawerModal>
     </>
   );

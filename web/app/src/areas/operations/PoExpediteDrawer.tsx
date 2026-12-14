@@ -27,6 +27,10 @@ export const VENDOR_ACK_OPTIONS: Array<{ value: VendorAckStatus; label: string }
   { value: "at_risk", label: formatStatusLabel("at_risk") },
 ];
 
+function allowsVendorConfirmedDate(status: VendorAckStatus): boolean {
+  return status === "confirmed" || status === "expedited" || status === "in_transit";
+}
+
 export function formatVendorAckMeta(status?: string): {
   label: string;
   badgeClass: string;
@@ -151,7 +155,6 @@ export function PoExpediteDrawer({
     caps.can_edit_planning_params;
   const [requiredDate, setRequiredDate] = useState("");
   const [confirmedDate, setConfirmedDate] = useState("");
-  const [confirmedDateEdited, setConfirmedDateEdited] = useState(false);
   const [ackStatus, setAckStatus] = useState<VendorAckStatus>("unconfirmed");
   const [carrier, setCarrier] = useState("");
   const [trackingNumber, setTrackingNumber] = useState("");
@@ -175,14 +178,15 @@ export function PoExpediteDrawer({
 
     setRequiredDate(initRequired);
     setConfirmedDate(initConfirmed);
-    setConfirmedDateEdited(false);
     setAckStatus(validAck);
     setCarrier(po.carrier ?? "");
     setTrackingNumber(po.tracking_number ?? "");
     setNote("");
   }, [po]);
 
-  const liveDelta = computePoDeliveryDelta(requiredDate || undefined, confirmedDate || undefined, ackStatus);
+  const canSetConfirmedDate = allowsVendorConfirmedDate(ackStatus);
+  const effectiveConfirmedDate = canSetConfirmedDate ? confirmedDate.trim() || undefined : undefined;
+  const liveDelta = computePoDeliveryDelta(requiredDate || undefined, effectiveConfirmedDate, ackStatus);
   const ackMeta = formatVendorAckMeta(ackStatus);
   const historyNotes: PoExpediteNoteRecord[] = [...(po?.expedite_notes ?? [])].reverse();
 
@@ -192,12 +196,8 @@ export function PoExpediteDrawer({
     setSubmitting(true);
     try {
       const trimmedConfirmedDate = confirmedDate.trim();
-      const isConfirmedAck =
-        ackStatus === "confirmed" || ackStatus === "expedited" || ackStatus === "in_transit";
       const submittedConfirmedDate =
-        trimmedConfirmedDate && (confirmedDateEdited || isConfirmedAck)
-          ? trimmedConfirmedDate
-          : undefined;
+        canSetConfirmedDate && trimmedConfirmedDate ? trimmedConfirmedDate : undefined;
 
       if (isLiveServerConnected) {
         const res = await bomcadApi.expeditePurchaseOrder(activeTenant, po.id, {
@@ -213,7 +213,6 @@ export function PoExpediteDrawer({
         if (res.record) {
           onUpdated(res.record);
         }
-        setConfirmedDateEdited(false);
         setNote("");
         pushToast({
           tone: "ok",
@@ -239,7 +238,7 @@ export function PoExpediteDrawer({
         const updatedPo: PurchaseOrderRecord = {
           ...po,
           required_date: requiredDate.trim() || po.required_date,
-          vendor_confirmed_date: submittedConfirmedDate || po.vendor_confirmed_date,
+          vendor_confirmed_date: submittedConfirmedDate,
           expected_date: submittedConfirmedDate || po.expected_date,
           vendor_ack_status: ackStatus,
           carrier: carrier.trim() || undefined,
@@ -248,12 +247,11 @@ export function PoExpediteDrawer({
           lines: (po.lines ?? []).map((l) => ({
             ...l,
             required_date: requiredDate.trim() || l.required_date,
-            vendor_confirmed_date: submittedConfirmedDate || l.vendor_confirmed_date,
+            vendor_confirmed_date: submittedConfirmedDate,
             vendor_promise_date: submittedConfirmedDate || l.vendor_promise_date,
           })),
         };
         onUpdated(updatedPo);
-        setConfirmedDateEdited(false);
         setNote("");
         pushToast({
           tone: "ok",
@@ -310,7 +308,7 @@ export function PoExpediteDrawer({
             <div className="kpi-card">
               <span className="kpi-label">Vendor Confirmed</span>
               <span className="kpi-value mono date-cell" style={{ fontSize: "var(--text-md)" }}>
-                {confirmedDate || "Pending"}
+                {effectiveConfirmedDate || "Pending"}
               </span>
               <span className="kpi-sub">
                 <span className={`badge ${liveDelta.badgeClass}`} data-testid="po-expedite-delta-badge">
@@ -353,12 +351,25 @@ export function PoExpediteDrawer({
                   type="date"
                   className="input mono"
                   data-testid="po-expedite-confirmed-date"
-                  value={confirmedDate}
+                  value={canSetConfirmedDate ? confirmedDate : ""}
+                  disabled={!canSetConfirmedDate}
+                  title={
+                    !canSetConfirmedDate
+                      ? "Available once supplier confirms or ships"
+                      : undefined
+                  }
                   onChange={(e) => {
-                    setConfirmedDate(e.target.value);
-                    setConfirmedDateEdited(true);
+                    if (canSetConfirmedDate) setConfirmedDate(e.target.value);
                   }}
                 />
+                {!canSetConfirmedDate && (
+                  <span
+                    data-testid="po-expedite-confirmed-date-hint"
+                    style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                  >
+                    Available once supplier confirms or ships
+                  </span>
+                )}
               </div>
               <div className="field">
                 <label htmlFor="po-exp-ack">Vendor Ack Status</label>

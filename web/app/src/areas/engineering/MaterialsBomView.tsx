@@ -1039,7 +1039,7 @@ export function MaterialsBomView() {
           {isLiveServerConnected && liveBoms.length > 0 && (
             <select
               className="select mono"
-              style={{ minWidth: 280, maxWidth: 380, width: "auto" }}
+              style={{ minWidth: 280, maxWidth: 440, width: "auto" }}
               value={selectedBomId}
               onChange={(e) => { setBomSelectionTouched(true); setSelectedBomId(e.target.value); }}
               aria-label="Select assembly BOM"
@@ -1047,7 +1047,8 @@ export function MaterialsBomView() {
               {liveBoms.map((b) => {
                 const eff = datuv || todayIsoDate();
                 const n = b.lines.filter((ln) => { const to = String((ln as BomLineRecord & { effective_to?: string | null }).effective_to ?? ln.valid_to ?? "").trim(); return !to || to >= eff; }).length;
-                return <option key={b.id} value={b.id}>{b.parent_item_id} · Rev {b.revision || "A"} ({n} {n === 1 ? "line" : "lines"})</option>;
+                const meta = [(b.plant_id ?? "").trim() && `Plant ${b.plant_id.trim()}`, (b.alt_bom ?? "").trim() && `Alt ${b.alt_bom?.trim()}`].filter(Boolean).join(" · ");
+                return <option key={b.id} value={b.id}>{b.parent_item_id} · Rev {b.revision || "A"}{meta ? ` · ${meta}` : ""} ({n} {n === 1 ? "line" : "lines"})</option>;
               })}
             </select>
           )}

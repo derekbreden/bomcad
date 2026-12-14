@@ -8,6 +8,7 @@ import {
   GitCompare,
   Layers,
   Link2,
+  Lock,
   Play,
   Plus,
   Settings2,
@@ -115,24 +116,13 @@ function emptyBomRedlineDraft(): BomRedlineDraft {
   };
 }
 
-function dtoToBomRedlineDraft(ch: EcoBomChangeDto): BomRedlineDraft {
-  const act = String(ch.action ?? "add").toLowerCase();
-  const normalized: BomRedlineAction =
-    act === "remove"
-      ? "remove"
-      : act === "change_qty" || act === "update_qty"
-        ? "change_qty"
-        : act === "replace_part" || act === "replace"
-          ? "replace_part"
-          : "add";
-  return {
-    action: normalized,
-    part_id: String(ch.part_id ?? ""),
-    replacement_part_id: String(ch.replacement_part_id ?? ""),
-    qty_per: ch.qty_per !== undefined && ch.qty_per !== null ? String(ch.qty_per) : "1",
-    unit: String(ch.unit ?? "ea"),
-    note: String(ch.note ?? ""),
-  };
+function isDirectBuildWorkOrder(
+  woItemId: string | undefined | null,
+  ecoPartId: string | undefined | null,
+): boolean {
+  const woPart = (woItemId ?? "").trim().toLowerCase();
+  const targetPart = (ecoPartId ?? "").trim().toLowerCase();
+  return Boolean(woPart && targetPart && woPart === targetPart);
 }
 
 function draftsToEcoBomChanges(drafts: BomRedlineDraft[]): {
@@ -297,24 +287,6 @@ function emptyRoutingRedlineDraft(nextSeq = 10): RoutingRedlineDraft {
     setup_min: "15",
     run_min_per_unit: "5",
     instructions: "",
-  };
-}
-
-function dtoToRoutingRedlineDraft(rc: EcoRoutingChangeDto): RoutingRedlineDraft {
-  const act = String(rc.action ?? "update").toLowerCase();
-  const normalized: RoutingRedlineDraft["action"] =
-    act === "add" ? "add" : act === "remove" ? "remove" : "update";
-  return {
-    action: normalized,
-    seq: String(rc.seq ?? 10),
-    op_name: String(rc.op_name ?? ""),
-    work_center: String(rc.work_center ?? ""),
-    setup_min: rc.setup_min !== undefined && rc.setup_min !== null ? String(rc.setup_min) : "",
-    run_min_per_unit:
-      rc.run_min_per_unit !== undefined && rc.run_min_per_unit !== null
-        ? String(rc.run_min_per_unit)
-        : "",
-    instructions: String(rc.instructions ?? rc.note ?? ""),
   };
 }
 
@@ -743,8 +715,6 @@ export function ChangesEcoView() {
   const [savingEco, setSavingEco] = useState(false);
   const [busyEcoId, setBusyEcoId] = useState<string | null>(null);
   const [implementingEco, setImplementingEco] = useState<EcoRecordDto | null>(null);
-  const [implBomChanges, setImplBomChanges] = useState<BomRedlineDraft[]>([]);
-  const [implRoutingChanges, setImplRoutingChanges] = useState<RoutingRedlineDraft[]>([]);
   const [implPlaceMesHold, setImplPlaceMesHold] = useState(true);
   const [implBumpItemRev, setImplBumpItemRev] = useState(true);
   const [implementResult, setImplementResult] = useState<ExtendedImplementEcoResponse | null>(null);
@@ -1143,17 +1113,23 @@ export function ChangesEcoView() {
       .flatMap((b) => b.lines ?? []);
   }, [implementingEco?.part_id, liveBoms, partId]);
 
-  const postImplOpenWos = useMemo(() => {
-    if (!implementResult) return [];
+  const { postImplDirectWos, postImplParentAssemblyWos } = useMemo(() => {
+    if (!implementResult) {
+      return { postImplDirectWos: [] as WorkOrderRecord[], postImplParentAssemblyWos: [] as WorkOrderRecord[] };
+    }
     const targetPart = implementResult.eco.part_id;
-    return liveWorkOrders.filter((wo) => {
+    const direct: WorkOrderRecord[] = [];
+    const parentAssemblies: WorkOrderRecord[] = [];
+    for (const wo of liveWorkOrders) {
       const st = String(wo.status ?? "planned").toLowerCase();
-      if (st === "completed" || st === "closed" || st === "cancelled") return false;
-      return (
-        wo.item_id === targetPart ||
-        (wo.components ?? []).some((c) => c.part_id === targetPart)
-      );
-    });
+      if (st === "completed" || st === "closed" || st === "cancelled") continue;
+      if (isDirectBuildWorkOrder(wo.item_id, targetPart)) {
+        direct.push(wo);
+      } else if ((wo.components ?? []).some((c) => isDirectBuildWorkOrder(c.part_id, targetPart))) {
+        parentAssemblies.push(wo);
+      }
+    }
+    return { postImplDirectWos: direct, postImplParentAssemblyWos: parentAssemblies };
   }, [implementResult, liveWorkOrders]);
 
   useEffect(() => {
@@ -1586,8 +1562,6 @@ export function ChangesEcoView() {
 
   const openImplementModal = (eco: EcoRecordDto) => {
     setImplementingEco(eco);
-    setImplBomChanges((eco.bom_changes ?? []).map(dtoToBomRedlineDraft));
-    setImplRoutingChanges((eco.routing_changes ?? []).map(dtoToRoutingRedlineDraft));
     setImplPlaceMesHold(true);
     setImplBumpItemRev(true);
   };
@@ -1607,12 +1581,6 @@ export function ChangesEcoView() {
 
   const handleConfirmImplementEco = async () => {
     if (!implementingEco) return;
-    const { changes: bomChanges, error: bomErr } = draftsToEcoBomChanges(implBomChanges);
-    if (bomErr) {
-      pushToast({ tone: "error", title: bomErr });
-      return;
-    }
-    const routingChanges = draftsToEcoRoutingChanges(implRoutingChanges);
     const id = implementingEco.eco_id;
     setBusyEcoId(id);
     try {
@@ -1620,9 +1588,11 @@ export function ChangesEcoView() {
         company: activeCompany,
         place_mes_hold: implPlaceMesHold,
         bump_item_rev: implBumpItemRev,
-        ...(bomChanges.length > 0 ? { bom_changes: bomChanges } : {}),
-        ...(routingChanges.length > 0 ? { routing_changes: routingChanges } : {}),
       })) as ExtendedImplementEcoResponse;
+      const appliedBomCount = (res.eco.bom_changes ?? implementingEco.bom_changes ?? []).length;
+      const appliedRoutingCount = (
+        res.eco.routing_changes ?? implementingEco.routing_changes ?? []
+      ).length;
       setImplementResult(res);
       setPostImplPushWarnings([]);
       setPushWoIdsSelected(
@@ -1633,8 +1603,7 @@ export function ChangesEcoView() {
               st !== "completed" &&
               st !== "closed" &&
               st !== "cancelled" &&
-              (wo.item_id === res.eco.part_id ||
-                (wo.components ?? []).some((c) => c.part_id === res.eco.part_id))
+              isDirectBuildWorkOrder(wo.item_id, res.eco.part_id)
             );
           })
           .map((w) => w.id),
@@ -1655,8 +1624,8 @@ export function ChangesEcoView() {
         title: `Implemented ECO ${id}`,
         detail: `${res.held_work_orders.length} WO held · ${res.stale_nc_programs.length} stale NC flagged${
           cutoverCount > 0 ? ` · ${cutoverCount} WIP cutover warning(s)` : ""
-        }${bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s) applied` : ""}${
-          routingChanges.length > 0 ? ` · ${routingChanges.length} routing change(s)` : ""
+        }${appliedBomCount > 0 ? ` · ${appliedBomCount} BOM redline(s) applied` : ""}${
+          appliedRoutingCount > 0 ? ` · ${appliedRoutingCount} routing change(s)` : ""
         }${res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""}.`,
       });
     } catch (err) {
@@ -1667,12 +1636,15 @@ export function ChangesEcoView() {
   };
 
   const handlePushPostImplWorkOrders = async () => {
-    if (!implementResult || pushWoIdsSelected.length === 0) return;
+    if (!implementResult) return;
+    const directIds = new Set(postImplDirectWos.map((wo) => wo.id));
+    const directSelectedIds = pushWoIdsSelected.filter((id) => directIds.has(id));
+    if (directSelectedIds.length === 0) return;
     setPushingPostImplWos(true);
     try {
       const res = (await bomcadApi.pushEcoToWorkOrders(activeTenant, implementResult.eco.eco_id, {
         company: activeCompany,
-        work_order_ids: pushWoIdsSelected,
+        work_order_ids: directSelectedIds,
       })) as Awaited<ReturnType<typeof bomcadApi.pushEcoToWorkOrders>> & {
         wip_cutover_warnings?: Array<Record<string, unknown>>;
       };
@@ -2853,69 +2825,122 @@ export function ChangesEcoView() {
                   </div>
                 )}
 
-                {postImplOpenWos.length > 0 && canPushWo && (
-                  <div
-                    style={{
-                      borderTop: "1px solid var(--border-hairline)",
-                      paddingTop: 10,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
-                    data-testid="eco-post-impl-push-wos"
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                      <strong style={{ fontSize: "var(--text-sm)" }}>
-                        Push BOM Redlines to Open Work Orders ({postImplOpenWos.length})
-                      </strong>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={pushingPostImplWos || pushWoIdsSelected.length === 0}
-                        onClick={() => void handlePushPostImplWorkOrders()}
-                        data-testid="eco-post-impl-push-wos-btn"
-                      >
-                        <Play size={12} />
-                        <span>
-                          {pushingPostImplWos
-                            ? "Pushing…"
-                            : `Push BOM Redlines to ${pushWoIdsSelected.length} Work Order(s)`}
-                        </span>
-                      </button>
-                    </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                      {postImplOpenWos.map((wo) => (
-                        <label
-                          key={wo.id}
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6,
-                            padding: "4px 8px",
-                            borderRadius: "var(--radius-sm)",
-                            border: "1px solid var(--border-hairline)",
-                            fontSize: "var(--text-xs)",
-                            cursor: "pointer",
-                          }}
+                {(postImplDirectWos.length > 0 || postImplParentAssemblyWos.length > 0) && canPushWo && (() => {
+                  const directIdSet = new Set(postImplDirectWos.map((wo) => wo.id));
+                  const selectedDirectIds = pushWoIdsSelected.filter((id) => directIdSet.has(id));
+                  return (
+                    <div
+                      style={{
+                        borderTop: "1px solid var(--border-hairline)",
+                        paddingTop: 10,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                      data-testid="eco-post-impl-push-wos"
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                        <strong style={{ fontSize: "var(--text-sm)" }}>
+                          Push BOM Redlines to Open Work Orders ({postImplDirectWos.length})
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={pushingPostImplWos || postImplDirectWos.length === 0 || selectedDirectIds.length === 0}
+                          title={
+                            postImplDirectWos.length === 0
+                              ? "Only parent assembly work orders are open; BOM redlines push to direct-build work orders only"
+                              : "Push approved BOM redlines to selected direct-build work orders"
+                          }
+                          onClick={() => void handlePushPostImplWorkOrders()}
+                          data-testid="eco-post-impl-push-wos-btn"
                         >
-                          <input
-                            type="checkbox"
-                            checked={pushWoIdsSelected.includes(wo.id)}
-                            onChange={(e) =>
-                              setPushWoIdsSelected((prev) =>
-                                e.target.checked
-                                  ? [...prev, wo.id]
-                                  : prev.filter((id) => id !== wo.id),
-                              )
-                            }
-                          />
-                          <span className="mono" style={{ fontWeight: 650 }}>{wo.id}</span>
-                          <span>({formatStatusLabel(wo.status || "open")})</span>
-                        </label>
-                      ))}
+                          <Play size={12} />
+                          <span>
+                            {pushingPostImplWos
+                              ? "Pushing…"
+                              : postImplDirectWos.length === 0
+                                ? "No Direct-Build WOs to Push"
+                                : `Push BOM Redlines to ${selectedDirectIds.length} Work Order(s)`}
+                          </span>
+                        </button>
+                      </div>
+                      {postImplDirectWos.length > 0 ? (
+                        <div
+                          style={{ display: "flex", flexWrap: "wrap", gap: 8 }}
+                          data-testid="eco-post-impl-direct-wos"
+                        >
+                          {postImplDirectWos.map((wo) => (
+                            <label
+                              key={wo.id}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                padding: "4px 8px",
+                                borderRadius: "var(--radius-sm)",
+                                border: "1px solid var(--border-hairline)",
+                                fontSize: "var(--text-xs)",
+                                cursor: "pointer",
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={pushWoIdsSelected.includes(wo.id)}
+                                onChange={(e) =>
+                                  setPushWoIdsSelected((prev) =>
+                                    e.target.checked
+                                      ? [...prev, wo.id]
+                                      : prev.filter((id) => id !== wo.id),
+                                  )
+                                }
+                              />
+                              <span className="mono" style={{ fontWeight: 650 }}>{wo.id}</span>
+                              <span>({formatStatusLabel(wo.status || "open")})</span>
+                            </label>
+                          ))}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          No open direct-build work orders for <span className="mono">{implementResult.eco.part_id}</span>.
+                        </div>
+                      )}
+                      {postImplParentAssemblyWos.length > 0 && (
+                        <div
+                          style={{
+                            border: "1px solid var(--border-hairline)",
+                            borderRadius: "var(--radius-sm)",
+                            padding: "8px 10px",
+                            background: "var(--bg-panel)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                          data-testid="eco-post-impl-parent-wos"
+                        >
+                          <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
+                            Impacted Parent Assembly WOs ({postImplParentAssemblyWos.length})
+                          </div>
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                            Informational only — these open work orders consume{" "}
+                            <span className="mono">{implementResult.eco.part_id}</span> as a component and do not receive direct BOM redline pushes.
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {postImplParentAssemblyWos.map((wo) => (
+                              <span
+                                key={wo.id}
+                                className="badge badge-neutral mono"
+                                style={{ fontWeight: 500 }}
+                              >
+                                {wo.id} · {wo.item_id} ({formatStatusLabel(wo.status || "open")})
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -3652,14 +3677,14 @@ export function ChangesEcoView() {
         </div>
       </DrawerModal>
 
-      {/* Implement Approved ECO Modal (review / edit BOM & routing redlines before execution) */}
+      {/* Implement Approved ECO Modal */}
       <DrawerModal
         open={Boolean(implementingEco)}
         onClose={() => setImplementingEco(null)}
         title={implementingEco ? `Implement Approved ECO · ${implementingEco.eco_id}` : "Implement ECO"}
         subtitle={
           implementingEco
-            ? `${implementingEco.part_id} Rev ${implementingEco.from_rev} → ${implementingEco.to_rev} · Review BOM & routing redlines before release.`
+            ? `${implementingEco.part_id} Rev ${implementingEco.from_rev} → ${implementingEco.to_rev} · Confirm approved BOM & routing redlines before release.`
             : undefined
         }
         variant="modal"
@@ -3683,51 +3708,169 @@ export function ChangesEcoView() {
           </div>
         }
       >
-        {implementingEco && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--text-sm)" }}>
-                <input
-                  type="checkbox"
-                  checked={implPlaceMesHold}
-                  onChange={(e) => setImplPlaceMesHold(e.target.checked)}
-                />
-                <span>Place affected open work orders on stop-work hold</span>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--text-sm)" }}>
-                <input
-                  type="checkbox"
-                  checked={implBumpItemRev}
-                  onChange={(e) => setImplBumpItemRev(e.target.checked)}
-                />
-                <span>Bump item revision to Rev {implementingEco.to_rev}</span>
-              </label>
-            </div>
-            {currentPartBomLines.length > 0 && (
+        {implementingEco && (() => {
+          const approvedBomChanges = implementingEco.bom_changes ?? [];
+          const approvedRoutingChanges = implementingEco.routing_changes ?? [];
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--text-sm)" }}>
+                  <input
+                    type="checkbox"
+                    checked={implPlaceMesHold}
+                    onChange={(e) => setImplPlaceMesHold(e.target.checked)}
+                  />
+                  <span>Place affected open work orders on stop-work hold</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--text-sm)" }}>
+                  <input
+                    type="checkbox"
+                    checked={implBumpItemRev}
+                    onChange={(e) => setImplBumpItemRev(e.target.checked)}
+                  />
+                  <span>Bump item revision to Rev {implementingEco.to_rev}</span>
+                </label>
+              </div>
+              {currentPartBomLines.length > 0 && (
+                <div
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-sm)",
+                    padding: 8,
+                    background: "var(--bg-panel)",
+                  }}
+                >
+                  <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", marginBottom: 4 }}>
+                    CURRENT BOM LINES FOR {implementingEco.part_id} ({currentPartBomLines.length})
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                    {currentPartBomLines.map((ln, idx) => (
+                      <span key={`${ln.component_item_id}-${idx}`} className="badge badge-neutral mono">
+                        {ln.component_item_id} × {ln.qty_per} {ln.unit}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div
+                data-testid="eco-implement-redlines-locked-note"
                 style={{
-                  border: "1px solid var(--border-hairline)",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "8px 10px",
                   borderRadius: "var(--radius-sm)",
-                  padding: 8,
+                  border: "1px solid var(--border-hairline)",
                   background: "var(--bg-panel)",
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-secondary)",
                 }}
               >
-                <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", marginBottom: 4 }}>
-                  CURRENT BOM LINES FOR {implementingEco.part_id} ({currentPartBomLines.length})
-                </div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                  {currentPartBomLines.map((ln, idx) => (
-                    <span key={`${ln.component_item_id}-${idx}`} className="badge badge-neutral mono">
-                      {ln.component_item_id} × {ln.qty_per} {ln.unit}
-                    </span>
-                  ))}
-                </div>
+                <Lock size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                <span>
+                  CCB-approved redlines are locked for release. To edit BOM or routing changes, revise the ECO and obtain re-approval first.
+                </span>
               </div>
-            )}
-            {renderBomRedlineEditor(implBomChanges, setImplBomChanges, "eco-implement")}
-            {renderRoutingRedlineEditor(implRoutingChanges, setImplRoutingChanges, "eco-implement")}
-          </div>
-        )}
+
+              <div
+                data-testid="eco-implement-bom-redlines"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  paddingTop: 8,
+                  borderTop: "1px solid var(--border-hairline)",
+                }}
+              >
+                <strong style={{ fontSize: "var(--text-sm)" }}>
+                  Approved BOM Redlines ({approvedBomChanges.length})
+                </strong>
+                {approvedBomChanges.length === 0 ? (
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    No BOM redlines attached to this ECO.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {approvedBomChanges.map((ch, idx) => {
+                      const badge = formatBomChangeBadge(ch);
+                      return (
+                        <span key={idx} className={`badge ${badge.badgeClass} mono`}>
+                          {badge.label}
+                          {ch.note ? ` · ${ch.note}` : ""}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div
+                data-testid="eco-implement-routing-redlines"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  paddingTop: 8,
+                  borderTop: "1px solid var(--border-hairline)",
+                }}
+              >
+                <strong style={{ fontSize: "var(--text-sm)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <Wrench size={13} />
+                  <span>Approved Routing Changes ({approvedRoutingChanges.length})</span>
+                </strong>
+                {approvedRoutingChanges.length === 0 ? (
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    No routing operation changes attached to this ECO.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {approvedRoutingChanges.map((rc, idx) => {
+                      const badge = formatRoutingChangeBadge(rc);
+                      const timingNotes = [
+                        rc.setup_min !== undefined && rc.setup_min !== null && String(rc.setup_min).trim() !== ""
+                          ? `Setup ${rc.setup_min}m`
+                          : "",
+                        rc.run_min_per_unit !== undefined &&
+                        rc.run_min_per_unit !== null &&
+                        String(rc.run_min_per_unit).trim() !== ""
+                          ? `Run ${rc.run_min_per_unit}m/ea`
+                          : "",
+                        rc.instructions || rc.note || "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        <div
+                          key={idx}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 6,
+                            padding: "5px 8px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-panel)",
+                            fontSize: "var(--text-xs)",
+                          }}
+                        >
+                          <span className={`badge ${badge.badgeClass} mono`}>{badge.label}</span>
+                          {timingNotes && (
+                            <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                              {timingNotes}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </DrawerModal>
 
       {/* Link Sales Order to ECO Modal */}

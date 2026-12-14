@@ -121,6 +121,15 @@ function formatLinkSourceLabel(raw?: string): string {
   return formatEnumLabel(raw);
 }
 
+function isDirectBuildWorkOrder(
+  woItemId: string | undefined | null,
+  ecoPartId: string | undefined | null,
+): boolean {
+  const woPart = (woItemId ?? "").trim().toLowerCase();
+  const targetPart = (ecoPartId ?? "").trim().toLowerCase();
+  return Boolean(woPart && targetPart && woPart === targetPart);
+}
+
 const BOM_ACTIONS = ["add", "remove", "change_qty", "replace_part"] as const;
 const BOM_UNITS = ["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"] as const;
 const ROUTING_ACTIONS = ["add", "update", "remove"] as const;
@@ -614,6 +623,23 @@ export function EcoDetailDrawer({
   const detail = detailQuery.data ?? null;
   const eco = detail?.eco ?? null;
   const detailRecord = detail as (typeof detail & Record<string, unknown>) | null;
+  const openWorkOrders = useMemo(
+    () => (Array.isArray(detail?.open_work_orders) ? detail.open_work_orders : []),
+    [detail?.open_work_orders],
+  );
+  const { directBuildWorkOrders, parentAssemblyWorkOrders } = useMemo(() => {
+    const ecoPart = detail?.eco?.part_id ?? "";
+    const direct: typeof openWorkOrders = [];
+    const parentAssemblies: typeof openWorkOrders = [];
+    for (const wo of openWorkOrders) {
+      if (isDirectBuildWorkOrder(wo.item_id, ecoPart)) {
+        direct.push(wo);
+      } else {
+        parentAssemblies.push(wo);
+      }
+    }
+    return { directBuildWorkOrders: direct, parentAssemblyWorkOrders: parentAssemblies };
+  }, [detail?.eco?.part_id, openWorkOrders]);
 
   const embeddedSpecialOrderImpact = useMemo<EcoSpecialOrderImpactDto | null>(() => {
     const raw = detailRecord?.special_order_impact;
@@ -762,12 +788,12 @@ export function EcoDetailDrawer({
     setDrawingModalState(null);
   }, [ecoId]);
 
-  // Pre-select all open work orders when detail loads
+  // Pre-select direct-build open work orders when detail loads
   useEffect(() => {
     if (detail?.open_work_orders) {
-      setSelectedWoIds(detail.open_work_orders.map((w) => w.id));
+      setSelectedWoIds(directBuildWorkOrders.map((w) => w.id));
     }
-  }, [detail?.open_work_orders]);
+  }, [detail?.open_work_orders, directBuildWorkOrders]);
 
   const refreshEco = async () => {
     await Promise.all([
@@ -1099,15 +1125,18 @@ export function EcoDetailDrawer({
   };
 
   const handlePushToWorkOrders = async () => {
-    if (!eco || selectedWoIds.length === 0) {
-      pushToast({ tone: "warn", title: "Select at least one open work order" });
+    if (!eco) return;
+    const directIds = new Set(directBuildWorkOrders.map((w) => w.id));
+    const directSelectedIds = selectedWoIds.filter((id) => directIds.has(id));
+    if (directSelectedIds.length === 0) {
+      pushToast({ tone: "warn", title: "Select at least one direct-build work order" });
       return;
     }
     setBusyAction("push-wo");
     try {
       const res = (await bomcadApi.pushEcoToWorkOrders(activeTenant, eco.eco_id, {
         company: activeCompany,
-        work_order_ids: selectedWoIds,
+        work_order_ids: directSelectedIds,
       })) as Awaited<ReturnType<typeof bomcadApi.pushEcoToWorkOrders>> & {
         wip_cutover_warnings?: Array<Record<string, unknown>>;
       };
@@ -1156,6 +1185,7 @@ export function EcoDetailDrawer({
         eco_id: eco.eco_id,
         project_key: jiraProjectKey.trim() || "ENG",
         issue_type: jiraIssueType.trim() || "Task",
+        base_url: typeof window !== "undefined" ? window.location.origin : undefined,
         ...(trimmedKey
           ? { external_issue_key: trimmedKey, stamp_issue_key: true }
           : { stamp_issue_key: false }),
@@ -1340,7 +1370,6 @@ export function EcoDetailDrawer({
   const signoffs = Array.isArray(detail?.signoffs) ? detail.signoffs : [];
   const checklist = Array.isArray(detail?.checklist) ? detail.checklist : [];
   const currentBomLines = Array.isArray(detail?.current_bom_lines) ? detail.current_bom_lines : [];
-  const openWorkOrders = Array.isArray(detail?.open_work_orders) ? detail.open_work_orders : [];
   const openPoExposure = Array.isArray(detail?.open_po_exposure)
     ? (detail.open_po_exposure as Array<Record<string, unknown>>)
     : [];
@@ -4491,104 +4520,190 @@ export function EcoDetailDrawer({
           })()}
 
           {/* Open Work Orders & 1-Click Push BOM Redlines */}
-          <div className="card" data-testid="eco-push-wo-section">
-            <div className="card-header">
-              <h3 className="card-title">
-                <GitBranch size={14} />
-                <span>Open Work Orders ({openWorkOrders.length})</span>
-              </h3>
-              {openWorkOrders.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ padding: "4px 10px", fontSize: "var(--text-xs)" }}
-                  disabled={!canPushToWorkOrders || busyAction === "push-wo" || selectedWoIds.length === 0}
-                  title={
-                    !canPushToWorkOrders
-                      ? "Approve or implement ECO before pushing redlines to open shop work orders"
-                      : "Push approved BOM redlines to selected open work orders"
-                  }
-                  onClick={() => void handlePushToWorkOrders()}
-                  data-testid="eco-push-work-orders-btn"
-                >
-                  <Play size={11} />
-                  <span>
-                    {busyAction === "push-wo"
-                      ? "Pushing…"
-                      : `Push BOM Redlines to ${selectedWoIds.length} Work Order(s)`}
-                  </span>
-                </button>
-              )}
-            </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {pushWoSummary && (
-                <div className="banner banner-ok" data-testid="eco-push-wo-summary">
-                  <span>{pushWoSummary}</span>
-                </div>
-              )}
-              {pushWoWarnings.length > 0 && (
-                <div
-                  className="banner banner-warn"
-                  data-testid="eco-push-wo-warnings"
-                  style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
-                >
-                  <strong>WIP Cutover Warnings ({pushWoWarnings.length})</strong>
-                  {pushWoWarnings.map((w, idx) => (
-                    <div key={idx} style={{ fontSize: "var(--text-xs)" }}>
-                      {formatWipWarningText(w)}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {openWorkOrders.length === 0 ? (
-                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  No open work orders currently reference {eco.part_id}.
-                </div>
-              ) : (
-                openWorkOrders.map((wo) => {
-                  const checked = selectedWoIds.includes(wo.id);
-                  return (
-                    <label
-                      key={wo.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: "6px 8px",
-                        borderRadius: "var(--radius-sm)",
-                        border: "1px solid var(--border-hairline)",
-                        fontSize: "var(--text-xs)",
-                        cursor: "pointer",
-                      }}
+          {(() => {
+            const directIdSet = new Set(directBuildWorkOrders.map((wo) => wo.id));
+            const selectedDirectWoIds = selectedWoIds.filter((id) => directIdSet.has(id));
+            const hasDirectWos = directBuildWorkOrders.length > 0;
+            return (
+              <div className="card" data-testid="eco-push-wo-section">
+                <div className="card-header">
+                  <h3 className="card-title">
+                    <GitBranch size={14} />
+                    <span>Open Work Orders ({openWorkOrders.length})</span>
+                  </h3>
+                  {openWorkOrders.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ padding: "4px 10px", fontSize: "var(--text-xs)" }}
+                      disabled={
+                        !canPushToWorkOrders ||
+                        busyAction === "push-wo" ||
+                        !hasDirectWos ||
+                        selectedDirectWoIds.length === 0
+                      }
+                      title={
+                        !canPushToWorkOrders
+                          ? "Approve or implement ECO before pushing redlines to open shop work orders"
+                          : !hasDirectWos
+                            ? "Only parent assembly work orders are open; BOM redlines push to direct-build work orders only"
+                            : "Push approved BOM redlines to selected direct-build work orders"
+                      }
+                      onClick={() => void handlePushToWorkOrders()}
+                      data-testid="eco-push-work-orders-btn"
                     >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) =>
-                            setSelectedWoIds((prev) =>
-                              e.target.checked
-                                ? [...prev, wo.id]
-                                : prev.filter((id) => id !== wo.id),
-                            )
-                          }
-                        />
-                        <strong className="mono">{wo.id}</strong>
-                        <span className="mono">
-                          {wo.item_id} ({formatRevDisplay(wo.revision)})
-                        </span>
-                        <span>Qty {wo.qty_ordered}</span>
+                      <Play size={11} />
+                      <span>
+                        {busyAction === "push-wo"
+                          ? "Pushing…"
+                          : !hasDirectWos
+                            ? "No Direct-Build WOs to Push"
+                            : `Push BOM Redlines to ${selectedDirectWoIds.length} Work Order(s)`}
                       </span>
-                      <span className="badge badge-neutral">
-                        {formatStatusLabel(wo.status || "open")}
-                      </span>
-                    </label>
-                  );
-                })
-              )}
-            </div>
-          </div>
+                    </button>
+                  )}
+                </div>
+                <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {pushWoSummary && (
+                    <div className="banner banner-ok" data-testid="eco-push-wo-summary">
+                      <span>{pushWoSummary}</span>
+                    </div>
+                  )}
+                  {pushWoWarnings.length > 0 && (
+                    <div
+                      className="banner banner-warn"
+                      data-testid="eco-push-wo-warnings"
+                      style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
+                    >
+                      <strong>WIP Cutover Warnings ({pushWoWarnings.length})</strong>
+                      {pushWoWarnings.map((w, idx) => (
+                        <div key={idx} style={{ fontSize: "var(--text-xs)" }}>
+                          {formatWipWarningText(w)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {openWorkOrders.length === 0 ? (
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                      No open work orders currently reference {eco.part_id}.
+                    </div>
+                  ) : (
+                    <>
+                      {hasDirectWos ? (
+                        <div
+                          style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                          data-testid="eco-direct-build-wos"
+                        >
+                          {parentAssemblyWorkOrders.length > 0 && (
+                            <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
+                              Direct-Build Work Orders ({directBuildWorkOrders.length})
+                            </div>
+                          )}
+                          {directBuildWorkOrders.map((wo) => {
+                            const checked = selectedWoIds.includes(wo.id);
+                            return (
+                              <label
+                                key={wo.id}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  padding: "6px 8px",
+                                  borderRadius: "var(--radius-sm)",
+                                  border: "1px solid var(--border-hairline)",
+                                  fontSize: "var(--text-xs)",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) =>
+                                      setSelectedWoIds((prev) =>
+                                        e.target.checked
+                                          ? [...prev, wo.id]
+                                          : prev.filter((id) => id !== wo.id),
+                                      )
+                                    }
+                                  />
+                                  <strong className="mono">{wo.id}</strong>
+                                  <span className="mono">
+                                    {wo.item_id} ({formatRevDisplay(wo.revision)})
+                                  </span>
+                                  <span>Qty {wo.qty_ordered}</span>
+                                </span>
+                                <span className="badge badge-neutral">
+                                  {formatStatusLabel(wo.status || "open")}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          No open direct-build work orders for <span className="mono">{eco.part_id}</span>.
+                        </div>
+                      )}
+
+                      {parentAssemblyWorkOrders.length > 0 && (
+                        <div
+                          style={{
+                            border: "1px solid var(--border-hairline)",
+                            borderRadius: "var(--radius-sm)",
+                            padding: "8px 10px",
+                            background: "var(--bg-panel)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                          data-testid="eco-parent-assembly-wos"
+                        >
+                          <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
+                            Impacted Parent Assembly WOs ({parentAssemblyWorkOrders.length})
+                          </div>
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                            Informational only — these open work orders consume{" "}
+                            <span className="mono">{eco.part_id}</span> as a component and do not receive direct BOM redline pushes.
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {parentAssemblyWorkOrders.map((wo) => (
+                              <div
+                                key={wo.id}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  padding: "5px 8px",
+                                  borderRadius: "var(--radius-sm)",
+                                  border: "1px solid var(--border-hairline)",
+                                  background: "var(--bg-card)",
+                                  fontSize: "var(--text-xs)",
+                                }}
+                              >
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                                  <strong className="mono">{wo.id}</strong>
+                                  <span className="mono">
+                                    {wo.item_id} ({formatRevDisplay(wo.revision)})
+                                  </span>
+                                  <span>Qty {wo.qty_ordered}</span>
+                                </span>
+                                <span className="badge badge-neutral">
+                                  {formatStatusLabel(wo.status || "open")}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Open Purchase Order Exposure */}
           <div className="card" data-testid="eco-open-po-exposure-section">

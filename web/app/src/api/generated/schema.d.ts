@@ -1413,6 +1413,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/ecm/special-order-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit a sales special-order engineering change request into the Engineering draft ECO queue */
+        post: operations["create_ecm_special_order_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/ecm/workflows": {
         parameters: {
             query?: never;
@@ -5820,6 +5837,20 @@ export type components = {
             title: string;
             valid_until?: string;
         };
+        CreateSpecialOrderRequest: {
+            before_file_id?: string;
+            company?: string;
+            customer_id?: string;
+            from_rev?: string;
+            lane?: string;
+            notes?: string;
+            part_id: string;
+            priority?: string;
+            reason?: string;
+            sales_order_id?: string;
+            title: string;
+            to_rev?: string;
+        };
         CreateSprintRequest: {
             end_date?: string | null;
             goal?: string;
@@ -5840,6 +5871,7 @@ export type components = {
             slug: string;
         };
         CreateWorkOrderBody: {
+            allow_missing_parts_override?: boolean;
             auto_release?: boolean;
             bom_id?: string;
             cad_commit?: string;
@@ -5848,6 +5880,7 @@ export type components = {
             id?: string;
             is_rush?: boolean;
             item_id: string;
+            override_reason?: string;
             plant_id?: string;
             priority?: string;
             qty_ordered: unknown;
@@ -11028,6 +11061,43 @@ export interface operations {
         responses: {
             /** @description Success */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_ecm_special_order_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSpecialOrderRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };

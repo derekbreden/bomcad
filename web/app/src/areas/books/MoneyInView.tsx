@@ -78,11 +78,14 @@ interface LiveEstimateRow {
   estimate_id: string;
   date: string;
   valid_until: string;
+  expiry_date?: string;
   customer_id: string;
   customer_name: string;
   total: string;
   estimated_tax: string;
   status: string;
+  converted_so_id?: string;
+  converted_sales_order_id?: string;
   lines: Array<{
     part_id?: string;
     description: string;
@@ -90,6 +93,75 @@ interface LiveEstimateRow {
     unit_price: string;
     is_service?: boolean;
   }>;
+}
+
+export interface EstimateConvertCheckInput {
+  status?: string | null;
+  lifecycle_status?: string | null;
+  valid_until?: string | null;
+  expiry_date?: string | null;
+  converted_so_id?: string | null;
+  converted_sales_order_id?: string | null;
+}
+
+const TERMINAL_ESTIMATE_STATUSES = new Set(["converted", "declined", "rejected", "superseded", "expired"]);
+const pickText = (...vals: unknown[]) =>
+  vals.find((v): v is string => typeof v === "string" && v.trim().length > 0)?.trim();
+const isIsoDateBefore = (dateStr: string | null | undefined, todayIso: string) =>
+  /^\d{4}-\d{2}-\d{2}/.test((dateStr ?? "").trim()) && (dateStr ?? "").trim().slice(0, 10) < todayIso;
+
+export function getEstimateConvertBlockReason(
+  est: EstimateConvertCheckInput,
+  todayIso = new Date().toISOString().slice(0, 10),
+): string | null {
+  const statusLower = String(est.lifecycle_status || est.status || "").trim().toLowerCase();
+  if (statusLower === "converted" || Boolean(pickText(est.converted_so_id, est.converted_sales_order_id))) {
+    return "Already converted to a sales order";
+  }
+  if (statusLower === "declined" || statusLower === "rejected") return "Declined estimate cannot be converted";
+  if (statusLower === "superseded") return "Superseded estimate cannot be converted";
+  if (statusLower === "expired" || isIsoDateBefore(est.valid_until, todayIso) || isIsoDateBefore(est.expiry_date, todayIso)) {
+    return "Expired estimate cannot be converted";
+  }
+  return null;
+}
+
+function resolveEstimateConversionState(
+  est: LiveEstimateRow,
+  masterQuoteData: Record<string, unknown> | undefined,
+  localConvertedSoId: string | undefined,
+  todayIso = new Date().toISOString().slice(0, 10),
+) {
+  const convertedSoId = pickText(
+    localConvertedSoId, est.converted_so_id, est.converted_sales_order_id,
+    masterQuoteData?.converted_so_id, masterQuoteData?.converted_sales_order_id,
+  );
+  const estLower = est.status.trim().toLowerCase();
+  const masterLower = (pickText(masterQuoteData?.lifecycle_status, masterQuoteData?.status) ?? "").toLowerCase();
+  const effectiveStatus = convertedSoId || estLower === "converted" || masterLower === "converted"
+    ? "converted"
+    : TERMINAL_ESTIMATE_STATUSES.has(estLower) ? estLower
+      : TERMINAL_ESTIMATE_STATUSES.has(masterLower) ? masterLower : est.status.trim() || "open";
+  const validUntil = pickText(est.valid_until, masterQuoteData?.valid_until);
+  const expiryDate = pickText(est.expiry_date, masterQuoteData?.expiry_date);
+  const blockReason = getEstimateConvertBlockReason(
+    { status: effectiveStatus, valid_until: validUntil, expiry_date: expiryDate, converted_so_id: convertedSoId },
+    todayIso,
+  );
+  const statusLower = effectiveStatus.toLowerCase();
+  const isConverted = statusLower === "converted" || Boolean(convertedSoId);
+  const isDeclined = statusLower === "declined" || statusLower === "rejected";
+  const isExpired = blockReason === "Expired estimate cannot be converted";
+  const statusLabel = isConverted
+    ? (convertedSoId ? `Converted (${convertedSoId})` : "Converted")
+    : isExpired ? "Expired" : formatStatusLabel(effectiveStatus);
+  const badgeClass = isConverted || statusLower === "accepted" || statusLower === "approved"
+    ? "badge-green"
+    : isDeclined ? "badge-red" : isExpired ? "badge-amber" : "badge-neutral";
+  const displayValidUntil = validUntil || expiryDate || "";
+  const validUntilIso = /^\d{4}-\d{2}-\d{2}/.test(displayValidUntil) ? displayValidUntil.slice(0, 10) : "";
+  const requestedShipDate = validUntilIso && validUntilIso >= todayIso ? validUntilIso : todayIso;
+  return { validUntil: displayValidUntil, requestedShipDate, blockReason, isConverted, statusLabel, badgeClass };
 }
 
 interface DraftAddOn {
@@ -164,11 +236,14 @@ function extractLiveEstimates(raw: unknown): LiveEstimateRow[] {
     estimate_id: String(e.estimate_id ?? e.id ?? `EST-${idx + 1}`),
     date: String(e.date ?? ""),
     valid_until: String(e.valid_until ?? ""),
+    expiry_date: pickText(e.expiry_date),
     customer_id: String(e.customer_id ?? "CUST-001"),
     customer_name: String(e.customer_name ?? e.customer_id ?? "Customer"),
     total: String(e.total ?? e.subtotal ?? "0.00"),
     estimated_tax: String(e.estimated_tax ?? "0.00"),
     status: String(e.status ?? "open"),
+    converted_so_id: pickText(e.converted_so_id),
+    converted_sales_order_id: pickText(e.converted_sales_order_id),
     lines: Array.isArray(e.lines)
       ? (e.lines as Array<Record<string, unknown>>).map((l) => ({
           part_id: typeof l.part_id === "string" ? l.part_id : "",
@@ -667,11 +742,18 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   };
 
   const handleConvertEstimateToSalesOrder = async (est: LiveEstimateRow) => {
+    const { blockReason, requestedShipDate } = resolveEstimateConversionState(
+      est, masterQuoteById.get(est.estimate_id)?.data, convertedSoByEstimateId[est.estimate_id],
+    );
+    if (blockReason) {
+      pushToast({ tone: "warn", title: `Cannot convert ${est.estimate_id}`, detail: blockReason });
+      return;
+    }
+    if (!canWriteEstimates) return;
     const fallbackSoId = `SO-${est.estimate_id.replace(/^EST-?/i, "") || Date.now().toString().slice(-5)}`;
     const companyCode = resolvedCompanyMeta.code;
     const currency = resolvedCompanyMeta.currency;
     const plantId = resolvedDefaultPlant;
-    const orderDate = todayIsoDate();
     const conversionLines = (
       est.lines.length > 0
         ? est.lines
@@ -711,7 +793,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         customer_id: est.customer_id?.trim() || undefined,
         customer_name: est.customer_name?.trim() || undefined,
         currency,
-        requested_ship_date: est.valid_until || orderDate,
+        requested_ship_date: requestedShipDate,
         customer_po: est.estimate_id,
         lines: conversionLines,
       });
@@ -1354,36 +1436,19 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                   </thead>
                   <tbody>
                     {liveEstimates.map((est) => {
-                      const masterQuote = masterQuoteById.get(est.estimate_id);
-                      const convertedSoId =
-                        convertedSoByEstimateId[est.estimate_id] ??
-                        (typeof masterQuote?.data?.converted_so_id === "string"
-                          ? masterQuote.data.converted_so_id
-                          : undefined);
-                      const isConverted =
-                        est.status.toLowerCase() === "converted" ||
-                        String(masterQuote?.data?.status ?? "").toLowerCase() === "converted" ||
-                        Boolean(convertedSoId);
-                      const statusLabel = isConverted
-                        ? convertedSoId
-                          ? `Converted (${convertedSoId})`
-                          : "Converted"
-                        : formatStatusLabel(est.status);
-
+                      const { validUntil, blockReason, isConverted, statusLabel, badgeClass } =
+                        resolveEstimateConversionState(
+                          est, masterQuoteById.get(est.estimate_id)?.data, convertedSoByEstimateId[est.estimate_id],
+                        );
                       return (
                         <tr key={est.estimate_id}>
-                          <td className="mono" style={{ fontWeight: 700 }}>
-                            {est.estimate_id}
-                          </td>
+                          <td className="mono" style={{ fontWeight: 700 }}>{est.estimate_id}</td>
                           <td>{est.customer_name}</td>
                           <td className="mono date-cell">{est.date}</td>
-                          <td className="mono date-cell">{est.valid_until}</td>
+                          <td className="mono date-cell">{validUntil}</td>
                           <td className="align-right money">{formatMoney(est.total)}</td>
                           <td>
-                            <span
-                              className={`badge ${isConverted ? "badge-green" : "badge-neutral"}`}
-                              data-testid={`estimate-status-${est.estimate_id}`}
-                            >
+                            <span className={`badge ${badgeClass}`} data-testid={`estimate-status-${est.estimate_id}`}>
                               {statusLabel}
                             </span>
                           </td>
@@ -1391,17 +1456,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                             <RowActionMenu
                               menuLabel={`Actions for estimate ${est.estimate_id}`}
                               primary={{
-                                label:
-                                  convertingEstId === est.estimate_id
-                                    ? "Creating…"
-                                    : isConverted
-                                      ? "Converted"
-                                      : "Convert → Sales Order",
-                                disabled:
-                                  convertingEstId === est.estimate_id ||
-                                  isConverted ||
-                                  !canWriteEstimates,
-                                onClick: () => void handleConvertEstimateToSalesOrder(est),
+                                label: convertingEstId === est.estimate_id ? "Creating…" : isConverted ? "Converted" : "Convert → Sales Order",
+                                disabled: convertingEstId === est.estimate_id || Boolean(blockReason) || !canWriteEstimates,
+                                title: blockReason ?? (!canWriteEstimates ? "Sales or AR write permission required to convert estimates" : undefined),
+                                onClick: () => { if (!blockReason && canWriteEstimates) void handleConvertEstimateToSalesOrder(est); },
                                 testId: `convert-est-so-${est.estimate_id}`,
                               }}
                               secondary={{

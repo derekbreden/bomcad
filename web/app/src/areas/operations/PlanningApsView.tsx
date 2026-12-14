@@ -121,6 +121,14 @@ interface LiveMrpExceptionRow {
   message: string;
 }
 
+interface PlannedOrderSummary {
+  id: string;
+  kind?: PlannedOrderKindNorm;
+  qty?: number;
+  firmed?: boolean;
+  sourcePlant?: string;
+}
+
 interface Cm25Bar {
   id: string;
   label: string;
@@ -292,32 +300,7 @@ function formatPlannerGroup(code: string | null | undefined): string {
   return PLANNER_GROUP_NAMES[trimmed.toUpperCase()] ?? trimmed;
 }
 
-function extractPlannedOrderPlantCode(
-  refId: string,
-  dateIndex: number,
-  plantHint?: string,
-): string {
-  const afterPrefix = dateIndex > 4 ? refId.slice(4, dateIndex).replace(/-+$/, "") : "";
-  const trimmedHint = (plantHint ?? "").trim();
-  if (trimmedHint && afterPrefix) {
-    const upperAfter = afterPrefix.toUpperCase();
-    const upperHint = trimmedHint.toUpperCase();
-    if (upperAfter === upperHint || upperAfter.startsWith(`${upperHint}-`)) {
-      return trimmedHint;
-    }
-  }
-  const segments = afterPrefix.split("-").filter(Boolean);
-  if (segments.length >= 2 && segments[0].toUpperCase() !== "EXC") {
-    return segments[0];
-  }
-  return trimmedHint;
-}
-
-function formatPlanningDocumentLabel(
-  refId: string,
-  fallbackDate?: string,
-  plant?: string,
-): {
+function formatPlanningDocumentLabel(refId: string): {
   label: string;
   isCode: boolean;
 } {
@@ -326,31 +309,16 @@ function formatPlanningDocumentLabel(
   if (bucketMatch) {
     return { label: `Projected stock · ${formatShortDate(bucketMatch[1])}`, isCode: false };
   }
-  if (/^PLO-/i.test(trimmed)) {
-    const dateSeqMatch = /-(\d{4}-\d{2}-\d{2})(?:-([A-Za-z0-9-]+))?$/.exec(trimmed);
-    const anyDateMatch = /(\d{4}-\d{2}-\d{2})/.exec(trimmed);
-    const d = dateSeqMatch?.[1] || anyDateMatch?.[1] || fallbackDate;
-    let shortId = trimmed;
-    if (dateSeqMatch) {
-      const plantCode = extractPlannedOrderPlantCode(trimmed, dateSeqMatch.index, plant);
-      if (dateSeqMatch[2]) {
-        const seq = dateSeqMatch[2];
-        const hasPlantInSeq =
-          plantCode.length > 0 && seq.toUpperCase().startsWith(`${plantCode.toUpperCase()}-`);
-        shortId = plantCode && !hasPlantInSeq ? `PLO-${plantCode}-${seq}` : `PLO-${seq}`;
-      } else if (plantCode) {
-        shortId = `PLO-${plantCode}`;
-      } else {
-        const prefix = trimmed.slice(0, dateSeqMatch.index);
-        shortId = prefix.length <= 16 ? prefix : "";
-      }
-    } else if (trimmed.length > 20) {
-      shortId = `${trimmed.slice(0, 14)}…${trimmed.slice(-4)}`;
-    }
-    const parts = ["Planned order", shortId, d ? formatShortDate(d) : ""].filter(Boolean);
-    return { label: parts.join(" · "), isCode: false };
-  }
   return { label: trimmed || "—", isCode: true };
+}
+
+function formatInlineExceptionDates(text: string): string {
+  return text
+    .replace(/['"]?BUCKET-(\d{4}-\d{2}-\d{2})['"]?/g, (_, d: string) => formatShortDate(d))
+    .replace(
+      /(^|[^A-Za-z0-9_:-])(\d{4}-\d{2}-\d{2})(?=$|[^A-Za-z0-9_-])/g,
+      (_, prefix: string, d: string) => `${prefix}${formatShortDate(d)}`,
+    );
 }
 
 function extractProjectedStockFromMessage(message: string): number | null {
@@ -383,7 +351,7 @@ function formatPeggedDemandLabel(rawPeg: string): string {
 function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
   const raw = exc.message.trim();
   const safetyMatch =
-    /^Projected stock\s*\((-?\d+(?:\.\d+)?)\)\s*breaches safety stock\s*\((\d+(?:\.\d+)?)\)\s*on\s*(\d{4}-\d{2}-\d{2})/i.exec(
+    /^Projected stock\s*\((-?\d+(?:\.\d+)?)\)\s*breaches safety stock\s*\((\d+(?:\.\d+)?)\)\s*on\s*(\d{4}-\d{2}-\d{2})(.*)$/i.exec(
       raw,
     );
   if (safetyMatch) {
@@ -391,30 +359,35 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
     const safety = Number(safetyMatch[2]);
     const dateStr = formatShortDate(safetyMatch[3]);
     const shortfall = Math.max(0, Math.round((safety - proj) * 100) / 100);
+    const trailing = safetyMatch[4] ? formatInlineExceptionDates(safetyMatch[4]) : "";
     if (proj < 0) {
-      return `Short ${Math.abs(proj)} on ${dateStr} (${shortfall} below safety stock of ${safety})`;
+      return `Short ${Math.abs(proj)} on ${dateStr} (${shortfall} below safety stock of ${safety})${trailing}`;
     }
-    return `Stock falls to ${proj} on ${dateStr} (${shortfall} below safety stock)`;
+    return `Stock falls to ${proj} on ${dateStr} (${shortfall} below safety stock)${trailing}`;
   }
   const deferMatch =
     /^Defer\s+['"]?([^'"]+)['"]?\s+from\s+(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})(.*)$/i.exec(raw);
   if (deferMatch) {
-    const doc = formatPlanningDocumentLabel(deferMatch[1], deferMatch[2], exc.plant).label;
+    const doc = formatPlanningDocumentLabel(deferMatch[1]).label;
+    const extra = deferMatch[4].trim();
+    const hasCustomExtra = extra.length > 0 && !/^\(supply not needed earlier\)$/i.test(extra);
+    if (hasCustomExtra) {
+      const sep = extra.startsWith(";") || extra.startsWith(",") ? "" : " ";
+      return `Push ${doc} from ${formatShortDate(deferMatch[2])} to ${formatShortDate(deferMatch[3])}${sep}${formatInlineExceptionDates(extra)}`;
+    }
     return `Push ${doc} from ${formatShortDate(deferMatch[2])} to ${formatShortDate(deferMatch[3])} — not needed earlier`;
   }
   const cancelMatch = /^Cancel\s+['"]?([^'"]+)['"]?(.*)$/i.exec(raw);
   if (cancelMatch) {
-    const doc = formatPlanningDocumentLabel(cancelMatch[1], exc.date, exc.plant).label;
+    const doc = formatPlanningDocumentLabel(cancelMatch[1]).label;
+    const extra = cancelMatch[2].trim();
+    if (extra) {
+      const sep = extra.startsWith(";") || extra.startsWith(",") ? "" : " ";
+      return `Cancel ${doc}${sep}${formatInlineExceptionDates(extra)}`;
+    }
     return `Cancel ${doc} — no remaining demand`;
   }
-  return raw
-    .replace(/\bPlanned order\s+['"]?PLO-[A-Za-z0-9_-]+['"]?/gi, "Planned order")
-    .replace(/['"]PLO-[A-Za-z0-9_-]+['"]/g, "planned order")
-    .replace(/\bPLO-[A-Za-z0-9_-]+\b/g, "planned order")
-    .replace(/['"]BUCKET-(\d{4}-\d{2}-\d{2})['"]/g, (_, d: string) => formatShortDate(d))
-    .replace(/\bBUCKET-(\d{4}-\d{2}-\d{2})\b/g, (_, d: string) => formatShortDate(d))
-    .replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (_, d: string) => formatShortDate(d))
-    .replace(/^\s*planned order/i, "Planned order");
+  return formatInlineExceptionDates(raw);
 }
 
 type OmduActionVerb = "expedite" | "defer" | "cancel" | "create_order";
@@ -424,23 +397,52 @@ function extractIsoDate(value?: string): string | undefined {
   return match ? match[1] : undefined;
 }
 
-function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
+function formatPlannedOrderConvertLabel(
+  plannedOrder?: PlannedOrderSummary,
+  isTransferPartPlant = false,
+): string {
+  const kind = plannedOrder?.kind ?? (isTransferPartPlant ? "transfer" : undefined);
+  const target =
+    kind === "transfer"
+      ? "STO"
+      : kind === "buy" || kind === "subcontract"
+        ? "PO"
+        : kind === "make"
+          ? "WO"
+          : "planned order";
+  const qty =
+    plannedOrder?.qty !== undefined && plannedOrder.qty > 0
+      ? Number(plannedOrder.qty.toFixed(3))
+      : undefined;
+  return qty !== undefined ? `Convert ${target} (${qty} ea)` : `Convert ${target}`;
+}
+
+function resolveExceptionTriageMeta(
+  exc: LiveMrpExceptionRow,
+  plannedOrder?: PlannedOrderSummary,
+  isTransferPartPlant = false,
+): {
   badgeClass: string;
   badgeLabel: string;
   primaryLabel: string;
   primaryVerb: OmduActionVerb;
 } {
   const k = exc.kind.toLowerCase();
-  const isBucketRef = /^BUCKET-/i.test(exc.referenceId.trim());
+  const trimmedRef = exc.referenceId.trim();
+  const isBucketRef = /^BUCKET-/i.test(trimmedRef);
+  const isPloRef = /^PLO-/i.test(trimmedRef) || Boolean(plannedOrder);
   const excDate = extractIsoDate(exc.date);
   const recDate = extractIsoDate(exc.recommendedDate);
   const isPushOut = Boolean(recDate && excDate && recDate > excDate);
   const isPullIn = Boolean(recDate && excDate && recDate < excDate);
+  const createOrConvertLabel = isPloRef
+    ? formatPlannedOrderConvertLabel(plannedOrder, isTransferPartPlant)
+    : "Create order";
   if (isNegativeProjectedStockException(exc)) {
     return {
       badgeClass: "badge-red",
       badgeLabel: "Shortage",
-      primaryLabel: "Create order",
+      primaryLabel: createOrConvertLabel,
       primaryVerb: "create_order",
     };
   }
@@ -448,7 +450,7 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
     return {
       badgeClass: "badge-amber",
       badgeLabel: formatEnumLabel(exc.kind),
-      primaryLabel: "Create order",
+      primaryLabel: createOrConvertLabel,
       primaryVerb: "create_order",
     };
   }
@@ -716,6 +718,7 @@ function formatSubcontractSummary(raw: unknown, fallbackCurrency: string): strin
 function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
   rows: PlanningMd04Row[];
   exceptions: LiveMrpExceptionRow[];
+  plannedOrderById: Map<string, PlannedOrderSummary>;
 } | null {
   if (!raw || typeof raw !== "object") return null;
   const mrp = (raw.mrp && typeof raw.mrp === "object" ? raw.mrp : raw) as Record<string, unknown>;
@@ -744,11 +747,34 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
     if (id) subconById.set(id, String(sc.vendor_id ?? "SUBCON"));
   }
 
-  const ploById = new Map<string, Record<string, unknown>>();
+  const plannedOrderById = new Map<string, PlannedOrderSummary>();
   for (const plo of plannedOrders) {
-    const id = String(plo.id ?? "");
-    if (id) ploById.set(id, plo);
+    const id = String(plo.id ?? "").trim();
+    if (!id) continue;
+    const parsedKind = parsePlannedOrderKind(plo.kind, subconById.has(id));
+    const parsedQty = Math.abs(parseDecimal(String(plo.qty ?? "0")));
+    plannedOrderById.set(id, {
+      id,
+      kind: parsedKind.kind,
+      qty: parsedQty > 0 ? parsedQty : undefined,
+      firmed: firmedSet.has(id) || Boolean(plo.firmed),
+      sourcePlant: parsedKind.sourcePlant ?? (plo.source_plant ? String(plo.source_plant) : undefined),
+    });
   }
+
+  const recordPlannedOrderRow = (row: PlanningMd04Row) => {
+    const id = row.docRef.trim();
+    if (!id || row.mrpElement !== "PlannedOrder") return;
+    const existing = plannedOrderById.get(id);
+    const rowQty = Math.abs(row.deltaQty);
+    plannedOrderById.set(id, {
+      id,
+      kind: existing?.kind ?? row.plannedOrderKind,
+      qty: existing?.qty ?? (rowQty > 0 ? rowQty : undefined),
+      firmed: Boolean(existing?.firmed || row.firmed),
+      sourcePlant: existing?.sourcePlant ?? row.sourcePlant,
+    });
+  };
 
   // Build pegging lookup supporting all canonical keys (`planned_order_id`, `supply_doc_id`, `supply_ref`, `supply_id`)
   const pegBySupply = new Map<string, { target: string; qty: string }>();
@@ -816,7 +842,8 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
         ? parsePlannedOrderKind(r.planned_order_kind).kind
         : undefined,
     }));
-    return { rows, exceptions: normalizedExceptions };
+    for (const row of rows) recordPlannedOrderRow(row);
+    return { rows, exceptions: normalizedExceptions, plannedOrderById };
   }
 
   // Case 2: Real Rust `mrp.md04_by_key` (serialized as `Array<{ key, value }>` or Record) or `mrp.md04`
@@ -888,7 +915,8 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
         });
       });
     }
-    return { rows, exceptions: normalizedExceptions };
+    for (const row of rows) recordPlannedOrderRow(row);
+    return { rows, exceptions: normalizedExceptions, plannedOrderById };
   }
 
   // Case 3: Fallback from `planned_orders` + `exceptions` if `md04_by_key` absent
@@ -932,12 +960,12 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
         recommendedDate: exc.recommendedDate,
       });
     }
-    return { rows, exceptions: normalizedExceptions };
+    return { rows, exceptions: normalizedExceptions, plannedOrderById };
   }
 
   // Live API returned `{}` or empty MRP run
   if ("mrp" in raw || "planning_date" in raw || "planned_orders" in mrp) {
-    return { rows: [], exceptions: [] };
+    return { rows: [], exceptions: [], plannedOrderById };
   }
   return null;
 }
@@ -1961,6 +1989,47 @@ export function PlanningApsView() {
     };
   }, [md07Query.data, isLiveServerConnected, negativeStockPartPlants, transferPartPlants, transferPloIdsByPartPlant]);
 
+  const plannedOrderById = useMemo(() => {
+    const map = new Map<string, PlannedOrderSummary>(md04Extracted?.plannedOrderById);
+    for (const r of allMd04Rows) {
+      const id = r.docRef.trim();
+      if (!id || r.mrpElement !== "PlannedOrder") continue;
+      const existing = map.get(id);
+      const rowQty = Math.abs(r.deltaQty);
+      map.set(id, {
+        id,
+        kind: existing?.kind ?? r.plannedOrderKind,
+        qty: existing?.qty ?? (rowQty > 0 ? rowQty : undefined),
+        firmed: Boolean(existing?.firmed || r.firmed),
+        sourcePlant: existing?.sourcePlant ?? r.sourcePlant,
+      });
+    }
+    for (const row of liveMd07Cockpit?.rows ?? []) {
+      const singleQty =
+        row.plannedOrdersCount === 1 && row.totalPlannedOrderQty > 0
+          ? row.totalPlannedOrderQty
+          : undefined;
+      const applyKind = (ids: string[], kind: PlannedOrderKindNorm, overrideExisting: boolean) => {
+        for (const rawId of ids) {
+          const id = rawId.trim();
+          if (!id) continue;
+          const existing = map.get(id);
+          map.set(id, {
+            id,
+            kind: overrideExisting ? kind : (existing?.kind ?? kind),
+            qty: existing?.qty ?? (ids.length === 1 ? singleQty : undefined),
+            firmed: existing?.firmed ?? (row.firmedOrdersCount > 0 && row.plannedOrdersCount === 1),
+            sourcePlant: existing?.sourcePlant,
+          });
+        }
+      };
+      applyKind(row.convertibleStoOrderIds, "transfer", true);
+      applyKind(row.convertibleWoOrderIds, "make", false);
+      applyKind(row.convertiblePrOrderIds, "buy", false);
+    }
+    return map;
+  }, [md04Extracted, allMd04Rows, liveMd07Cockpit]);
+
   const triageByKey = useMemo(() => {
     const map = new Map<string, { status: string; updatedAt: string }>();
     for (const rec of triageQuery.data?.triage ?? []) {
@@ -2694,11 +2763,21 @@ export function PlanningApsView() {
       const updatedDue = String(docObj?.due_date ?? targetDate ?? "").trim();
       await invalidatePlanningQueries();
       if (action === "create_order") {
+        const isPloRef = /^PLO-/i.test(exc.referenceId.trim());
         const createdId = String(res.created_order_id ?? res.created_id ?? res.order_id ?? docObj?.id ?? "");
-        setOmduStatusByRef((prev) => ({ ...prev, [exc.triageKey]: "order_created" }));
+        setOmduStatusByRef((prev) => ({
+          ...prev,
+          [exc.triageKey]: isPloRef ? "converted" : "order_created",
+        }));
         pushToast({
           tone: "ok",
-          title: createdId ? `Created order ${createdId}` : `Created replenishment order for ${exc.partId}`,
+          title: isPloRef
+            ? createdId && createdId !== exc.referenceId
+              ? `Converted ${exc.referenceId} → ${createdId}`
+              : `Converted ${exc.referenceId}`
+            : createdId
+              ? `Created order ${createdId}`
+              : `Created replenishment order for ${exc.partId}`,
           detail: `${exc.partId}${resolvedPlant ? ` (${resolvedPlant})` : ""} scheduled for ${targetDate ?? effectivePlanDate}.`,
         });
       } else if (action === "expedite" && (vendorAck === "expedite_requested" || exc.referenceId.toUpperCase().startsWith("PO-"))) {
@@ -4720,7 +4799,7 @@ export function PlanningApsView() {
                         <col style={{ width: 118 }} />
                         <col style={{ width: 48 }} />
                         <col style={{ width: 106 }} />
-                        <col style={{ width: 144 }} />
+                        <col style={{ width: 184 }} />
                       </colgroup>
                       <thead>
                         <tr>
@@ -4737,12 +4816,19 @@ export function PlanningApsView() {
                         {liveExceptions.map((exc) => {
                           const triageStatus = resolveTriageStatus(exc);
                           const omduState = omduStatusByRef[exc.triageKey] ?? omduStatusByRef[exc.referenceId];
-                          const docDisplay = formatPlanningDocumentLabel(exc.referenceId, exc.date, exc.plant);
-                          const triageMeta = resolveExceptionTriageMeta(exc);
+                          const trimmedRef = exc.referenceId.trim();
+                          const docDisplay = formatPlanningDocumentLabel(trimmedRef);
+                          const matchedPlo = plannedOrderById.get(trimmedRef);
+                          const isTransferPartPlant = transferPartPlants.has(`${exc.plant}::${exc.partId}`);
+                          const triageMeta = resolveExceptionTriageMeta(
+                            exc,
+                            matchedPlo,
+                            isTransferPartPlant,
+                          );
                           const humanMessage = formatPlanningExceptionMessage(exc);
                           const partName = partNameById.get(exc.partId);
                           const docPeg = peggedByDocRef.get(exc.referenceId);
-                          const trimmedRef = exc.referenceId.trim();
+                          const isPloRef = /^PLO-/i.test(trimmedRef) || Boolean(matchedPlo);
                           const isPoRef = /^PO-/i.test(trimmedRef);
                           const basePoRef = trimmedRef.replace(/-L\d+$/i, "").toUpperCase();
                           const isDraftPoRef = isPoRef && poStatusById.get(basePoRef) === "draft";
@@ -4844,9 +4930,15 @@ export function PlanningApsView() {
                                 <div
                                   className={docDisplay.isCode ? "mono" : "num"}
                                   style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
+                                    fontSize: docDisplay.isCode ? "var(--text-xs)" : undefined,
+                                    lineHeight: docDisplay.isCode ? 1.35 : undefined,
+                                    ...(docDisplay.isCode
+                                      ? { overflowWrap: "anywhere" as const }
+                                      : {
+                                          overflow: "hidden",
+                                          textOverflow: "ellipsis",
+                                          whiteSpace: "nowrap" as const,
+                                        }),
                                     color: "var(--ink-primary)",
                                   }}
                                   title={exc.referenceId}
@@ -4919,6 +5011,14 @@ export function PlanningApsView() {
                                     canPrimaryVerb
                                       ? {
                                           label: triageMeta.primaryLabel,
+                                          title:
+                                            isPloRef && triageMeta.primaryVerb === "create_order"
+                                              ? `Convert ${trimmedRef}${
+                                                  matchedPlo?.qty !== undefined && matchedPlo.qty > 0
+                                                    ? ` (${Number(matchedPlo.qty.toFixed(3))} ea)`
+                                                    : ""
+                                                }`
+                                              : undefined,
                                           testId: `omdu-expedite-${exc.referenceId}`,
                                           onClick: () =>
                                             void handleExecuteOmdu(exc, triageMeta.primaryVerb),
