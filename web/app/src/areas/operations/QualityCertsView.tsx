@@ -543,7 +543,9 @@ export function QualityCertsView() {
       }
       if (ncrStatusFilter === "open" && !isOpen) return false;
       if (ncrStatusFilter === "closed" && isOpen) return false;
-      if (ncrStatusFilter === "quarantined" && !ncr.quarantined_in_stock_ledger) return false;
+      const activelyQuarantined =
+        Boolean(ncr.quarantined_in_stock_ledger) && !Boolean(ncr.quarantine_released);
+      if (ncrStatusFilter === "quarantined" && !activelyQuarantined) return false;
       if (ncrPartFilter !== "all" && (ncr.part_id ?? "").trim() !== ncrPartFilter) return false;
       if (ncrLotFilter !== "all" && (ncr.lot_id ?? "").trim() !== ncrLotFilter) return false;
       if (q) {
@@ -2346,9 +2348,12 @@ export function QualityCertsView() {
                       (typeof ncr.linked_eco_id === "string" ? ncr.linked_eco_id.trim() : "");
                     const isBusy = busyNcrId === ncrId;
                     const isPdfBusy = downloadingNcrPdfId === ncrId;
-                    const quarantined = Boolean(ncr.quarantined_in_stock_ledger);
+                    const quarantineReleased = Boolean(ncr.quarantine_released);
+                    const quarantined =
+                      Boolean(ncr.quarantined_in_stock_ledger) && !quarantineReleased;
                     const notInShelfStock =
                       !quarantined &&
+                      !quarantineReleased &&
                       (String(ncr.quarantine_status ?? "").toLowerCase() === "not_in_stock" ||
                         ncr.quarantined_in_stock_ledger === false);
                     const quarantinedVal =
@@ -2454,6 +2459,14 @@ export function QualityCertsView() {
                               >
                                 SAP 322 · GL 1340
                                 {quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, ncr.currency)})` : ""}
+                              </span>
+                            ) : quarantineReleased ? (
+                              <span
+                                className="badge badge-neutral"
+                                data-testid={`ncr-quarantine-released-badge-${ncrId}`}
+                                style={{ fontSize: 10 }}
+                              >
+                                Quarantine Released · Dispositioned
                               </span>
                             ) : notInShelfStock ? (
                               <span
@@ -4405,9 +4418,12 @@ export function QualityCertsView() {
             (c) => c.ncr_id === ncrId || (Array.isArray(c.ncr_ids) && c.ncr_ids.includes(ncrId)),
           );
           const defectCodes = Array.isArray(detailNcr.defect_codes) ? detailNcr.defect_codes : [];
-          const quarantined = Boolean(detailNcr.quarantined_in_stock_ledger);
+          const quarantineReleased = Boolean(detailNcr.quarantine_released);
+          const quarantined =
+            Boolean(detailNcr.quarantined_in_stock_ledger) && !quarantineReleased;
           const notInShelfStock =
             !quarantined &&
+            !quarantineReleased &&
             (String(detailNcr.quarantine_status ?? "").toLowerCase() === "not_in_stock" ||
               detailNcr.quarantined_in_stock_ledger === false);
           const quarantinedVal =
@@ -4441,6 +4457,13 @@ export function QualityCertsView() {
                 {quarantined ? (
                   <span className="badge badge-red mono">
                     Quarantined · GL 1340{quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, detailNcr.currency)})` : ""}
+                  </span>
+                ) : quarantineReleased ? (
+                  <span
+                    className="badge badge-neutral"
+                    data-testid="ncr-detail-quarantine-released-badge"
+                  >
+                    Quarantine Released · Dispositioned
                   </span>
                 ) : notInShelfStock ? (
                   <span className="badge badge-amber" data-testid="ncr-detail-not-in-stock-badge">

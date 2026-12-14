@@ -1886,6 +1886,7 @@ export interface QualityNcrDto {
   status?: string;
   quarantine_status?: string | null;
   quarantined_in_stock_ledger?: boolean;
+  quarantine_released?: boolean;
   opened_by?: string;
   opened_by_name?: string | null;
   opened_at?: string;
@@ -1947,6 +1948,7 @@ export interface QualityCapaDto {
   status?: string;
   quarantine_status?: string | null;
   quarantined_in_stock_ledger?: boolean;
+  quarantine_released?: boolean;
   opened_by?: string;
   opened_by_name?: string | null;
   opened_at?: string;

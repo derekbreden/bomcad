@@ -826,13 +826,19 @@ export function BankingReconView() {
   }, [isLiveServerConnected, statementsQuery.data, activeAccountCode, selectedAccount, previewLines]);
 
   const selectedAccountMeta = reconcilableAccounts.find((a) => a.code === activeAccountCode);
-  const registerAccountMeta = reconcilableAccounts.find((a) => a.code === registerAccountCode);
+  const registerAccountMeta =
+    reconcilableAccounts.find((a) => a.code === registerAccountCode) ??
+    allCoaAccounts.find((a) => a.code === registerAccountCode);
+  const registerAcctType = registerAccountMeta?.accountType.toLowerCase() ?? "";
   const isLiabilityRegister = Boolean(
     registerAccountCode.startsWith("2") ||
       registerAccountCode === "2050" ||
       registerAccountCode === "2310" ||
+      registerAccountCode === "2500" ||
       registerAccountCode === "2510" ||
-      registerAccountMeta?.accountType.toLowerCase().includes("liability") ||
+      registerAcctType.includes("liability") ||
+      registerAcctType === "credit_card" ||
+      registerAcctType.includes("credit card") ||
       registerAccountMeta?.role === "credit_card" ||
       registerAccountMeta?.role === "operating_loc" ||
       registerAccountMeta?.role === "loc" ||
@@ -1423,7 +1429,12 @@ export function BankingReconView() {
     const payAmt = Math.max(0, parseDecimal(qePayment));
     const depAmt = Math.max(0, parseDecimal(qeDeposit));
     if (payAmt <= 0 && depAmt <= 0) {
-      pushToast({ tone: "warn", title: "Enter a payment or deposit amount" });
+      pushToast({
+        tone: "warn",
+        title: isLiabilityRegister
+          ? "Enter a charge or payment amount"
+          : "Enter a payment or deposit amount",
+      });
       return;
     }
     const payee = qePayee.trim();
@@ -2820,13 +2831,18 @@ export function BankingReconView() {
                             fontSize: 12,
                             textAlign: "right",
                           }}
-                          placeholder={isLiabilityRegister ? "− Charge" : "− Payment"}
+                          placeholder={isLiabilityRegister ? "+ Charge" : "− Payment"}
                           value={qePayment}
                           onChange={(e) => {
                             setQePayment(e.target.value);
                             if (e.target.value) setQeDeposit("");
                           }}
                           aria-label={isLiabilityRegister ? "Quick entry charge" : "Quick entry payment"}
+                          title={
+                            isLiabilityRegister
+                              ? "Charge (increases card or line-of-credit balance)"
+                              : "Payment (reduces bank balance)"
+                          }
                           data-testid="quick-entry-payment"
                           disabled={!caps.can_post_journal}
                         />
@@ -2839,7 +2855,7 @@ export function BankingReconView() {
                             fontSize: 11.5,
                             textAlign: "right",
                           }}
-                          placeholder={isLiabilityRegister ? "+ Payment" : "+ Deposit"}
+                          placeholder={isLiabilityRegister ? "− Payment" : "+ Deposit"}
                           value={qeDeposit}
                           onChange={(e) => {
                             const nextVal = e.target.value;
@@ -2858,6 +2874,11 @@ export function BankingReconView() {
                             }
                           }}
                           aria-label={isLiabilityRegister ? "Quick entry payment" : "Quick entry deposit"}
+                          title={
+                            isLiabilityRegister
+                              ? "Payment (reduces card or line-of-credit balance)"
+                              : "Deposit (increases bank balance)"
+                          }
                           data-testid="quick-entry-deposit"
                           disabled={!caps.can_post_journal}
                         />

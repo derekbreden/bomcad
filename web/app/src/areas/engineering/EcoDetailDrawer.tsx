@@ -28,6 +28,7 @@ import {
   ShieldCheck,
   ShoppingCart,
   Trash2,
+  Upload,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -336,12 +337,16 @@ interface EcoDrawingRedlineItem {
   author_name?: string;
 }
 
-function normalizeCcbRoleKey(raw: string): string {
-  const snake = raw
+function normalizeRoleSnake(raw: string): string {
+  return raw
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[\s-]+/g, "_")
     .toLowerCase();
+}
+
+function normalizeCcbRoleKey(raw: string): string {
+  const snake = normalizeRoleSnake(raw);
   switch (snake) {
     case "admin":
     case "administrator":
@@ -381,6 +386,13 @@ function normalizeCcbRoleKey(raw: string): string {
   }
 }
 
+function stageRoleDisplayKey(raw: string): string {
+  const snake = normalizeRoleSnake(raw);
+  if (snake === "manufacturing" || snake === "mfg") return "manufacturing";
+  if (snake === "planner") return "planner";
+  return normalizeCcbRoleKey(raw);
+}
+
 function extractStageRoles(stage: ExtendedStageDto): string[] {
   const raw: string[] = [];
   if (Array.isArray(stage.roles)) raw.push(...stage.roles);
@@ -395,7 +407,7 @@ function extractStageRoles(stage: ExtendedStageDto): string[] {
   const out: string[] = [];
   for (const r of raw) {
     const trimmed = String(r ?? "").trim();
-    const key = normalizeCcbRoleKey(trimmed);
+    const key = stageRoleDisplayKey(trimmed);
     if (key && !seen.has(key)) {
       seen.add(key);
       out.push(trimmed);
@@ -577,6 +589,7 @@ export function EcoDetailDrawer({
     liveAuthenticated,
     theme,
     navigate,
+    setSelectedPartId,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -1161,7 +1174,6 @@ export function EcoDetailDrawer({
         res.webhook_error ? `Error: ${res.webhook_error}` : "",
         res.message?.trim() || "",
         linkedKey ? `Linked key ${linkedKey}` : "",
-        res.export_status ? `status: ${res.export_status}` : "",
       ].filter(Boolean);
       if (webhookFailed) {
         pushToast({
@@ -1445,8 +1457,22 @@ export function EcoDetailDrawer({
     : [];
   const statusLower = String(eco?.status ?? "draft").toLowerCase();
   const canEditDraft = canEditEng && (statusLower === "draft" || statusLower === "changes_requested");
+  const canLinkJira = canEditDraft || canEditEng || caps.can_write_draft;
   const canPushToWorkOrders =
     canPushWoCap && (statusLower === "approved" || statusLower === "implemented");
+
+  const handleJumpToPdmUpload = () => {
+    if (!eco) return;
+    setSelectedPartId(eco.part_id);
+    emitNavHints({
+      "bomcad.parts.focusPdm": "1",
+      "bomcad.pdm.openUpload": "1",
+      "bomcad.pdm.uploadPartId": eco.part_id,
+      "bomcad.pdm.uploadRev": eco.to_rev || "B",
+    });
+    onClose();
+    navigate("eng.parts");
+  };
 
   const matchesAnyWorkflowStage = useMemo(() => {
     const stages = detail?.workflow?.stages;
@@ -1674,6 +1700,7 @@ export function EcoDetailDrawer({
       "eco-drawer-3d-diff",
       activeTenant,
       eco?.eco_id,
+      eco?.process_kind ?? "subtractive_cnc",
       selectedBeforeCad?.file_id,
       selectedAfterCad?.file_id,
     ],
@@ -1684,7 +1711,7 @@ export function EcoDetailDrawer({
         part_id: eco!.part_id,
         from_rev: eco!.from_rev || "A",
         to_rev: eco!.to_rev || "B",
-        process_kind: "subtractive_cnc",
+        process_kind: eco!.process_kind || "subtractive_cnc",
         before_file_id: selectedBeforeCad!.file_id,
         after_file_id: selectedAfterCad!.file_id,
       });
@@ -2174,23 +2201,25 @@ export function EcoDetailDrawer({
               <FileText size={12} />
               <span>{busyAction === "packet-pdf" ? "Generating PDF…" : "ECO Packet PDF"}</span>
             </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setShowJiraPanel((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    setJiraExternalIssueKey(eco.external_issue_key || "");
-                  }
-                  return next;
-                });
-              }}
-              data-testid="eco-detail-export-jira-btn"
-            >
-              <ExternalLink size={12} />
-              <span>Link Jira / Webhook</span>
-            </button>
+            {canLinkJira && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setShowJiraPanel((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setJiraExternalIssueKey(eco.external_issue_key || "");
+                    }
+                    return next;
+                  });
+                }}
+                data-testid="eco-detail-export-jira-btn"
+              >
+                <ExternalLink size={12} />
+                <span>Link Jira / Webhook</span>
+              </button>
+            )}
           </div>
 
           {/* Explicit Single-Owner Admin Override Callout (triggered on separation-of-duties 403) */}
@@ -2313,7 +2342,7 @@ export function EcoDetailDrawer({
           )}
 
           {/* Inline External Jira Link & Webhook Delivery Panel */}
-          {showJiraPanel && (
+          {showJiraPanel && canLinkJira && (
             <div className="card" data-testid="eco-jira-export-panel">
               <div className="card-header">
                 <h3 className="card-title">
@@ -2432,24 +2461,24 @@ export function EcoDetailDrawer({
                   </div>
                 </div>
                 {jiraResult && (() => {
-                  const resMode = (jiraResult.mode ?? "").trim().toLowerCase();
+                  const resMode = (jiraResult.mode ?? jiraResult.export_status ?? "")
+                    .trim()
+                    .toLowerCase();
                   const isFailed =
-                    resMode === "webhook_failed" ||
-                    jiraResult.webhook_delivered === false ||
-                    Boolean(jiraResult.webhook_error);
+                    resMode === "webhook_failed" || Boolean(jiraResult.webhook_error);
                   const isSent = resMode === "webhook_sent" || jiraResult.webhook_delivered === true;
                   const modeLabel =
                     resMode === "linked"
                       ? "Linked"
                       : resMode === "webhook_sent"
-                        ? "Webhook Sent"
+                        ? "Webhook sent"
                         : resMode === "webhook_failed"
-                          ? "Webhook Failed"
+                          ? "Webhook failed"
                           : isFailed
-                            ? "Webhook Failed"
+                            ? "Webhook failed"
                             : isSent
-                              ? "Webhook Sent"
-                              : formatStatusLabel(jiraResult.export_status);
+                              ? "Webhook sent"
+                              : formatEnumLabel(jiraResult.export_status || "linked");
                   return (
                     <div
                       className={`banner ${isFailed ? "banner-error" : "banner-ok"}`}
@@ -2471,11 +2500,6 @@ export function EcoDetailDrawer({
                               HTTP {jiraResult.webhook_http_status}
                             </span>
                           )}
-                        {jiraResult.export_status && (
-                          <span className="badge badge-neutral mono">
-                            {jiraResult.export_status}
-                          </span>
-                        )}
                       </div>
                       {jiraResult.webhook_error && (
                         <div style={{ fontSize: "var(--text-xs)" }}>
@@ -3370,6 +3394,18 @@ export function EcoDetailDrawer({
                 <span className="badge badge-neutral mono">
                   {ecoDrawingFiles.length} 2D drawing{ecoDrawingFiles.length === 1 ? "" : "s"}
                 </span>
+                {canEditDraft && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                    onClick={handleJumpToPdmUpload}
+                    data-testid="eco-upload-revise-file-btn"
+                  >
+                    <Upload size={12} />
+                    <span>Upload / Revise File</span>
+                  </button>
+                )}
                 {ecoDrawingFiles.length > 0 && (
                   <button
                     type="button"
@@ -3720,9 +3756,32 @@ export function EcoDetailDrawer({
                   LINKED 2D DRAWINGS &amp; REDLINES ({ecoDrawingFiles.length})
                 </div>
                 {ecoDrawingFiles.length === 0 ? (
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                    No 2D drawing PDFs linked to {eco.part_id} or affected parts yet.
-                    {canEditDraft && ` Upload revised 2D PDF for Rev ${eco.to_rev} in Drawings & Vault.`}
+                  <div
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--text-secondary)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>
+                      No 2D drawing PDFs linked to {eco.part_id} or affected parts yet.
+                    </span>
+                    {canEditDraft && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                        onClick={handleJumpToPdmUpload}
+                        data-testid="eco-drawing-upload-revise-btn"
+                      >
+                        <Upload size={11} />
+                        <span>Upload / Revise File</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -3837,9 +3896,29 @@ export function EcoDetailDrawer({
                           {canEditDraft && !hasLinkedRevDrawing && (
                             <div
                               data-testid="eco-drawing-revise-hint"
-                              style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}
+                              style={{
+                                fontSize: "var(--text-xs)",
+                                color: "var(--text-secondary)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                flexWrap: "wrap",
+                              }}
                             >
-                              Upload revised 2D PDF for Rev {eco.to_rev} in Drawings &amp; Vault (2D drawings attach independently of the 3D CAD After File).
+                              <span>
+                                Upload revised 2D PDF for Rev {eco.to_rev} in Drawings &amp; Vault (2D drawings attach independently of the 3D CAD After File).
+                              </span>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                                onClick={handleJumpToPdmUpload}
+                                data-testid="eco-drawing-upload-revise-btn"
+                              >
+                                <Upload size={11} />
+                                <span>Upload / Revise File</span>
+                              </button>
                             </div>
                           )}
                         </>

@@ -68,6 +68,7 @@ export interface SalesOrderPrefill {
     unit?: string;
     unit_price: string;
     requested_date?: string;
+    wbs_id?: string;
     configuration_json?: Record<string, unknown> | null;
     configured_sku?: string | null;
     configured_file_id?: string | null;
@@ -103,6 +104,7 @@ interface DraftLine {
   unit: string;
   unit_price: string;
   requested_date: string;
+  wbs_id?: string;
   customMode: boolean;
   configuration_json?: Record<string, unknown> | null;
   configured_sku?: string | null;
@@ -155,6 +157,12 @@ const BILLING_BLOCK_PRESETS = [
   "Awaiting Customer PO Amendment",
   "Pending Tax Exemption Certificate",
 ] as const;
+
+function isEngineeringBlockText(text?: string | null): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) return false;
+  return /(?:^|[\s_:-])(?:02(?:$|[\s_:-])|eng|eco|cad|design|drawing|spec|technical)/i.test(trimmed);
+}
 
 function addDaysIso(isoDate: string, days: number): string {
   const d = /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? new Date(`${isoDate}T00:00:00Z`) : new Date();
@@ -502,6 +510,7 @@ export function SalesOrderModal({
                 unit: normalizeOrderUnit(l.unit),
                 unit_price: String(l.unit_price ?? "0.00"),
                 requested_date: l.requested_date ?? "",
+                wbs_id: l.wbs_id ?? undefined,
                 customMode: !catalogMatch,
                 configuration_json: l.configuration_json ?? null,
                 configured_sku: l.configured_sku ?? null,
@@ -570,6 +579,7 @@ export function SalesOrderModal({
           unit: normalizeOrderUnit(l.unit),
           unit_price: l.unit_price,
           requested_date: l.requested_date ?? "",
+          wbs_id: l.wbs_id ?? undefined,
           customMode:
             Boolean(l.is_configured_mto) ||
             !items.some((it) => it.id === l.item_id || it.data.sku === l.item_id),
@@ -620,6 +630,9 @@ export function SalesOrderModal({
 
   const handleSelectCatalogItem = (lineKey: string, selectedVal: string) => {
     const targetLine = lines.find((l) => l.key === lineKey);
+    if (targetLine && parseDecimal(targetLine.qty_shipped) > 0) {
+      return;
+    }
     const qtyForLookup = targetLine?.qty_ordered ?? "1";
     let nextPartId = selectedVal;
 
@@ -655,16 +668,24 @@ export function SalesOrderModal({
 
   const handleUpdateLine = (lineKey: string, patch: Partial<DraftLine>) => {
     const current = lines.find((l) => l.key === lineKey);
-    setLines((prev) => prev.map((l) => (l.key === lineKey ? { ...l, ...patch } : l)));
+    const isShipped = Boolean(current && parseDecimal(current.qty_shipped) > 0);
+    const safePatch: Partial<DraftLine> = isShipped
+      ? (() => {
+          const { item_id: _ignoredItem, customMode: _ignoredMode, ...rest } = patch;
+          return rest;
+        })()
+      : patch;
+    if (Object.keys(safePatch).length === 0) return;
+    setLines((prev) => prev.map((l) => (l.key === lineKey ? { ...l, ...safePatch } : l)));
 
     if (!current || !isLiveServerConnected || current.is_configured_mto) return;
-    const nextItemId = (patch.item_id ?? current.item_id).trim();
-    const nextQty = patch.qty_ordered ?? current.qty_ordered;
-    const nextPrice = patch.unit_price ?? current.unit_price;
+    const nextItemId = (safePatch.item_id ?? current.item_id).trim();
+    const nextQty = safePatch.qty_ordered ?? current.qty_ordered;
+    const nextPrice = safePatch.unit_price ?? current.unit_price;
 
-    if (patch.qty_ordered !== undefined && nextItemId) {
+    if (safePatch.qty_ordered !== undefined && nextItemId) {
       void lookupLinePrice(lineKey, nextItemId, nextQty, customerId, nextPrice, !isEdit);
-    } else if (patch.unit_price !== undefined && nextItemId) {
+    } else if (safePatch.unit_price !== undefined && nextItemId) {
       void lookupLinePrice(lineKey, nextItemId, nextQty, customerId, nextPrice, false);
     }
   };
@@ -676,7 +697,12 @@ export function SalesOrderModal({
   };
 
   const handleRemoveLine = (lineKey: string) => {
-    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== lineKey) : prev));
+    setLines((prev) => {
+      if (prev.length <= 1) return prev;
+      const target = prev.find((l) => l.key === lineKey);
+      if (target && parseDecimal(target.qty_shipped) > 0) return prev;
+      return prev.filter((l) => l.key !== lineKey);
+    });
   };
 
   const handleCustomerChanged = (val: string) => {
@@ -718,6 +744,7 @@ export function SalesOrderModal({
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       const qtyNum = parseDecimal(l.qty_ordered);
+      const shippedNum = Math.max(0, parseDecimal(l.qty_shipped));
       const priceNum = parseDecimal(l.unit_price);
       const desc = l.description.trim();
       const partCode = l.item_id.trim() || `CUSTOM-${(i + 1) * 10}`;
@@ -727,6 +754,12 @@ export function SalesOrderModal({
       }
       if (qtyNum <= 0) {
         setValidationError(`Line ${i + 1} quantity must be greater than zero.`);
+        return;
+      }
+      if (shippedNum > 0 && qtyNum < shippedNum) {
+        setValidationError(
+          `Line ${i + 1} quantity (${qtyNum}) cannot be less than already-shipped quantity (${shippedNum}).`,
+        );
         return;
       }
       if (priceNum < 0) {
@@ -742,6 +775,7 @@ export function SalesOrderModal({
         unit: normalizeOrderUnit(l.unit),
         unit_price: priceNum.toFixed(2),
         requested_date: l.requested_date.trim() || requestedDate || undefined,
+        ...(l.wbs_id?.trim() ? { wbs_id: l.wbs_id.trim() } : {}),
         ...(l.configuration_json ? { configuration_json: l.configuration_json } : {}),
         ...(l.configured_sku ? { configured_sku: l.configured_sku } : {}),
         ...(l.configured_file_id ? { configured_file_id: l.configured_file_id } : {}),
@@ -1149,6 +1183,10 @@ export function SalesOrderModal({
               <tbody>
                 {lines.map((line, idx) => {
                   const ext = Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_price));
+                  const shippedQty = Math.max(0, parseDecimal(line.qty_shipped));
+                  const hasShippedQty = shippedQty > 0;
+                  const shippedLockTitle =
+                    "Cannot change part after shipment — split remaining qty instead";
                   const itemObj = line.item_id.trim() ? itemByKey.get(line.item_id.trim()) : undefined;
                   const mmsta = resolveItemMmstaStatus(itemObj, plantId);
                   const lookup = linePriceLookups[line.key];
@@ -1172,6 +1210,8 @@ export function SalesOrderModal({
                             aria-label={`Line ${idx + 1} part`}
                             data-testid={`so-line-item-select-${idx}`}
                             value={line.item_id}
+                            disabled={hasShippedQty}
+                            title={hasShippedQty ? shippedLockTitle : undefined}
                             onChange={(e) => handleSelectCatalogItem(line.key, e.target.value)}
                           >
                             <option value="">Pick a part…</option>
@@ -1189,10 +1229,12 @@ export function SalesOrderModal({
                               aria-label={`Line ${idx + 1} part number`}
                               data-testid={`so-line-item-input-${idx}`}
                               value={line.item_id}
+                              disabled={hasShippedQty}
+                              title={hasShippedQty ? shippedLockTitle : undefined}
                               onChange={(e) => handleUpdateLine(line.key, { item_id: e.target.value })}
                               placeholder="Part / SKU"
                             />
-                            {items.length > 0 && !line.is_configured_mto && (
+                            {items.length > 0 && !line.is_configured_mto && !hasShippedQty && (
                               <button
                                 type="button"
                                 className="btn btn-ghost"
@@ -1206,8 +1248,17 @@ export function SalesOrderModal({
                           </div>
                         )}
 
-                        {/* Inline MARC.MMSTA Status & 3D Configured MTO Badges */}
+                        {/* Inline MARC.MMSTA Status, Shipped Lock & 3D Configured MTO Badges */}
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                          {hasShippedQty && (
+                            <span
+                              className="badge badge-neutral mono"
+                              data-testid={`so-line-shipped-badge-${idx}`}
+                              title={shippedLockTitle}
+                            >
+                              {line.qty_shipped} shipped · Part locked
+                            </span>
+                          )}
                           {line.is_configured_mto && (
                             <span className="badge badge-blue" data-testid={`so-line-mto-badge-${idx}`}>
                               <Box size={10} />
@@ -1240,12 +1291,17 @@ export function SalesOrderModal({
                       <td className="align-right">
                         <input
                           type="number"
-                          min={0.01}
+                          min={hasShippedQty ? shippedQty : 0.01}
                           step="any"
                           className="input mono num"
                           aria-label={`Line ${idx + 1} quantity`}
                           data-testid={`so-line-qty-${idx}`}
                           value={line.qty_ordered}
+                          title={
+                            hasShippedQty
+                              ? `Minimum ${shippedQty} (already shipped)`
+                              : undefined
+                          }
                           onChange={(e) => handleUpdateLine(line.key, { qty_ordered: e.target.value })}
                         />
                       </td>
@@ -1347,9 +1403,9 @@ export function SalesOrderModal({
                         <button
                           type="button"
                           className="btn btn-icon btn-ghost"
-                          disabled={lines.length <= 1}
+                          disabled={lines.length <= 1 || hasShippedQty}
                           onClick={() => handleRemoveLine(line.key)}
-                          title="Remove line"
+                          title={hasShippedQty ? "Cannot remove line after shipment" : "Remove line"}
                           aria-label={`Remove line ${idx + 1}`}
                         >
                           <Trash2 size={13} />
@@ -1705,20 +1761,43 @@ export function SalesOrderModal({
               </datalist>
             </div>
           </div>
-        ) : (deliveryBlock.trim() || billingBlock.trim()) ? (
-          <div className="issue-row warn" data-testid="so-modal-holds-readonly">
-            <div className="issue-head">
-              <span>Active Order Holds (Read-Only)</span>
-              <span className="issue-tag">Managed by Finance / Operations</span>
+        ) : (deliveryBlock.trim() || billingBlock.trim()) ? (() => {
+          const engDel = isEngineeringBlockText(deliveryBlock);
+          const creditBlocked =
+            (editingOrder?.data.credit_status ?? "").toLowerCase() === "blocked" ||
+            (Boolean(selectedPayerObj?.credit_hold) &&
+              (editingOrder?.data.credit_status ?? "").toLowerCase() !== "released");
+          const hasFinHold =
+            Boolean(billingBlock.trim()) ||
+            creditBlocked ||
+            (Boolean(deliveryBlock.trim()) && !engDel);
+          const releaseLabel =
+            engDel && hasFinHold
+              ? "Request Hold Release"
+              : engDel
+                ? "Request Engineering Release"
+                : "Request Finance Release";
+          const ownerTag =
+            engDel && hasFinHold
+              ? "Managed by Finance & Engineering"
+              : engDel
+                ? "Managed by Engineering"
+                : "Managed by Finance / Operations";
+          return (
+            <div className="issue-row warn" data-testid="so-modal-holds-readonly">
+              <div className="issue-head">
+                <span>Active Order Holds (Read-Only)</span>
+                <span className="issue-tag">{ownerTag}</span>
+              </div>
+              <div className="issue-desc">
+                {deliveryBlock.trim() ? `Delivery block: ${deliveryBlock.trim()}` : "Delivery block: None"}
+                {" · "}
+                {billingBlock.trim() ? `Billing block: ${billingBlock.trim()}` : "Billing block: None"}
+                {` — Use ${releaseLabel} on the order drawer to escalate hold changes.`}
+              </div>
             </div>
-            <div className="issue-desc">
-              {deliveryBlock.trim() ? `Delivery block: ${deliveryBlock.trim()}` : "Delivery block: None"}
-              {" · "}
-              {billingBlock.trim() ? `Billing block: ${billingBlock.trim()}` : "Billing block: None"}
-              {" — Use Request Finance Release on the order drawer to escalate hold changes."}
-            </div>
-          </div>
-        ) : null}
+          );
+        })() : null}
       </form>
     </DrawerModal>
   );

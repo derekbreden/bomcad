@@ -22,6 +22,14 @@ import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
 import { getHumanEntryDescription, type JournalEntryWithHumanDesc } from "./booksExportUtils";
 
+export interface ApprovedReceiptSplit {
+  category_account: string;
+  account_name?: string;
+  amount: string;
+  job_or_wbs?: string | null;
+  memo?: string;
+}
+
 export interface LiveReceiptRecord {
   receipt_id: string;
   attachment_id: string;
@@ -35,6 +43,7 @@ export interface LiveReceiptRecord {
   approved_total?: string | null;
   approved_vendor?: string | null;
   approved_date?: string | null;
+  approved_splits?: ApprovedReceiptSplit[];
   ocr_raw_text?: string | null;
   extracted: {
     extractor_mode?: string;
@@ -149,6 +158,68 @@ function computePostedReceiptTotal(entry: JournalEntryView): string | null {
   return normalizeZero(debitTotal) > 0 ? debitTotal.toFixed(2) : null;
 }
 
+function extractPostedSplitLines(entry: JournalEntryView): ApprovedReceiptSplit[] {
+  if (!entry.lines || entry.lines.length === 0) return [];
+  const splits: ApprovedReceiptSplit[] = [];
+  for (const line of entry.lines) {
+    const debit = parseDecimal(line.debit);
+    const credit = parseDecimal(line.credit);
+    if (normalizeZero(debit) === 0 && normalizeZero(credit) === 0) continue;
+    if (credit > 0 && debit === 0 && isSettlementCreditAccount(line.account, line.memo || "")) {
+      continue;
+    }
+    const signedAmount = debit > 0 ? debit : -credit;
+    splits.push({
+      category_account: line.account,
+      account_name: line.account_name || undefined,
+      amount: signedAmount.toFixed(2),
+      memo: line.memo || undefined,
+    });
+  }
+  return splits;
+}
+
+function extractVendorFromPostedEntry(entry: JournalEntryView): string | null {
+  for (const line of entry.lines) {
+    const memo = (line.memo || "").trim();
+    const creditMatch =
+      /^(?:Paid receipt|Operating LOC draw for receipt|Owner contribution for receipt)\s+\S+\s+\((.+)\)$/i.exec(
+        memo,
+      );
+    const creditVendor = creditMatch?.[1]?.trim();
+    if (creditVendor && creditVendor.toLowerCase() !== "vendor") {
+      return creditVendor;
+    }
+  }
+  const descMatch = /^Receipt\s+\S+\s+[—–-]\s+(.+)$/i.exec((entry.description || "").trim());
+  const descVendor = descMatch?.[1]?.trim();
+  if (descVendor && descVendor.toLowerCase() !== "vendor") {
+    return descVendor;
+  }
+  return null;
+}
+
+function extractApprovedSplits(r: Record<string, unknown>): ApprovedReceiptSplit[] {
+  if (!Array.isArray(r.approved_splits)) return [];
+  const out: ApprovedReceiptSplit[] = [];
+  for (const rawSplit of r.approved_splits) {
+    if (!rawSplit || typeof rawSplit !== "object") continue;
+    const sp = rawSplit as Record<string, unknown>;
+    const rawAccount = sp.category_account ?? sp.account_code ?? sp.account;
+    const categoryAccount = typeof rawAccount === "string" ? rawAccount.trim() : "";
+    if (!categoryAccount) continue;
+    const rawAmount = sp.amount != null && String(sp.amount).trim() !== "" ? String(sp.amount).trim() : "0.00";
+    out.push({
+      category_account: categoryAccount,
+      account_name: typeof sp.account_name === "string" && sp.account_name.trim() ? sp.account_name.trim() : undefined,
+      amount: rawAmount,
+      job_or_wbs: typeof sp.job_or_wbs === "string" ? sp.job_or_wbs : null,
+      memo: typeof sp.memo === "string" ? sp.memo : undefined,
+    });
+  }
+  return out;
+}
+
 function extractApprovedTotal(r: Record<string, unknown>): string | null {
   for (const key of ["approved_total", "posted_total", "net_total", "split_total"]) {
     const raw = r[key];
@@ -203,8 +274,15 @@ function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
         linked_statement_line_id:
           typeof r.linked_statement_line_id === "string" ? r.linked_statement_line_id : null,
         approved_total: extractApprovedTotal(r),
-        approved_vendor: typeof r.approved_vendor === "string" ? r.approved_vendor : null,
-        approved_date: typeof r.approved_date === "string" ? r.approved_date : null,
+        approved_vendor:
+          typeof r.approved_vendor === "string" && r.approved_vendor.trim().length > 0
+            ? r.approved_vendor.trim()
+            : null,
+        approved_date:
+          typeof r.approved_date === "string" && r.approved_date.trim().length > 0
+            ? r.approved_date.trim()
+            : null,
+        approved_splits: extractApprovedSplits(r),
         ocr_raw_text: ocrRawText,
         extracted: {
           extractor_mode: typeof ext.extractor_mode === "string" ? ext.extractor_mode : undefined,
@@ -327,7 +405,16 @@ export function ReceiptInboxPanel({
   }, [approvedJournalsQuery.data]);
 
   const [approvedMetaById, setApprovedMetaById] = useState<
-    Record<string, { total: string; vendor: string; date: string; journalId?: string }>
+    Record<
+      string,
+      {
+        total?: string;
+        vendor?: string;
+        date?: string;
+        journalId?: string;
+        splits?: ApprovedReceiptSplit[];
+      }
+    >
   >({});
   const [loadingEntryId, setLoadingEntryId] = useState<string | null>(null);
 
@@ -548,6 +635,22 @@ export function ReceiptInboxPanel({
               typeof approvalRes?.journal_entry_id === "string"
                 ? approvalRes.journal_entry_id
                 : undefined,
+            splits: cleanedSplits.map((s) => ({
+              category_account: s.category_account,
+              account_name: coaNameByCode.get(s.category_account),
+              amount: s.amount,
+              job_or_wbs: s.job_or_wbs ?? null,
+              memo: s.memo,
+            })),
+          },
+        }));
+      } else {
+        setApprovedMetaById((prev) => ({
+          ...prev,
+          [reviewReceipt.receipt_id]: {
+            vendor: approveVendor.trim() || undefined,
+            date: approveDate || undefined,
+            journalId: attachOnlyJournalId.trim(),
           },
         }));
       }
@@ -613,7 +716,12 @@ export function ReceiptInboxPanel({
         id: entry.id,
         kind: "Posted Receipt Entry",
         area: "books",
-        title: getHumanEntryDescription(entry) || rec.approved_vendor || rec.extracted.vendor || rec.filename,
+        title:
+          rec.approved_vendor ||
+          localMeta?.vendor ||
+          getHumanEntryDescription(entry) ||
+          rec.extracted.vendor ||
+          rec.filename,
         subtitle: rec.receipt_id,
         status: entry.is_reversed
           ? { label: "Reversed", tone: "orange" }
@@ -793,8 +901,8 @@ export function ReceiptInboxPanel({
                 <tr>
                   <th>Receipt ID</th>
                   <th>File</th>
-                  <th>Extracted Vendor & Date</th>
-                  <th>Suggested GL</th>
+                  <th>Vendor & Date</th>
+                  <th>Category / GL</th>
                   <th className="align-right">Total</th>
                   <th>Status</th>
                   <th className="align-right">Action</th>
@@ -815,22 +923,40 @@ export function ReceiptInboxPanel({
                 ) : (
                   liveReceipts.map((rec) => {
                     const localMeta = approvedMetaById[rec.receipt_id];
+                    const isApproved = rec.status === "approved" || Boolean(localMeta);
                     const postedEntry = rec.linked_journal_id
                       ? postedJournalById.get(rec.linked_journal_id)
-                      : undefined;
-                    const postedTotal =
-                      rec.status === "approved"
-                        ? (rec.approved_total ??
-                            localMeta?.total ??
-                            (postedEntry ? computePostedReceiptTotal(postedEntry) : null))
-                        : null;
+                      : localMeta?.journalId
+                        ? postedJournalById.get(localMeta.journalId)
+                        : undefined;
+                    const postedTotal = isApproved
+                      ? (rec.approved_total ??
+                          localMeta?.total ??
+                          (postedEntry ? computePostedReceiptTotal(postedEntry) : null))
+                      : null;
                     const displayTotal = postedTotal ?? rec.extracted.total;
+                    const approvedVendor = isApproved
+                      ? (rec.approved_vendor?.trim() ||
+                          localMeta?.vendor?.trim() ||
+                          (postedEntry ? extractVendorFromPostedEntry(postedEntry) : null) ||
+                          null)
+                      : null;
                     const displayVendor =
-                      (rec.status === "approved" ? (rec.approved_vendor || localMeta?.vendor) : null) ||
-                      rec.extracted.vendor ||
-                      "Ready for coding";
+                      approvedVendor || rec.extracted.vendor || "Ready for coding";
+                    const vendorDiffersFromOcr =
+                      Boolean(approvedVendor && rec.extracted.vendor) &&
+                      approvedVendor!.toLowerCase() !== rec.extracted.vendor!.trim().toLowerCase();
+                    const approvedSplits: ApprovedReceiptSplit[] = isApproved
+                      ? rec.approved_splits && rec.approved_splits.length > 0
+                        ? rec.approved_splits
+                        : localMeta?.splits && localMeta.splits.length > 0
+                          ? localMeta.splits
+                          : postedEntry
+                            ? extractPostedSplitLines(postedEntry)
+                            : []
+                      : [];
                     const displayDate =
-                      (rec.status === "approved"
+                      (isApproved
                         ? (rec.approved_date || localMeta?.date || postedEntry?.date)
                         : null) ||
                       rec.extracted.date ||
@@ -861,26 +987,101 @@ export function ReceiptInboxPanel({
                           {rec.mime_type}
                         </div>
                       </td>
-                      <td>
+                      <td
+                        data-testid={`receipt-vendor-${rec.receipt_id}`}
+                        title={
+                          vendorDiffersFromOcr && rec.extracted.vendor
+                            ? `Approved vendor (OCR read "${rec.extracted.vendor}")`
+                            : undefined
+                        }
+                      >
                         <div>{displayVendor}</div>
                         <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                           {displayDate}
                         </div>
                       </td>
-                      <td data-testid={`receipt-suggested-gl-${rec.receipt_id}`}>
-                        {(() => {
-                          const code = rec.extracted.suggested_category || defaultExpenseAccount;
-                          const name = coaNameByCode.get(code);
-                          return name ? (
-                            <>
-                              <span className="mono">{code}</span>
-                              <span> — {name}</span>
-                            </>
-                          ) : (
-                            <span className="mono">{code}</span>
+                      {(() => {
+                        if (approvedSplits.length > 1) {
+                          const breakdownTooltip = approvedSplits
+                            .map((s) => {
+                              const acctName = coaNameByCode.get(s.category_account) || s.account_name;
+                              const label = acctName
+                                ? `${s.category_account} ${acctName}`
+                                : s.category_account;
+                              return `${label} (${formatMoney(s.amount)})`;
+                            })
+                            .join(", ");
+                          const subtext =
+                            approvedSplits
+                              .map((s) => {
+                                const acctName = coaNameByCode.get(s.category_account) || s.account_name;
+                                return acctName
+                                  ? `${s.category_account} ${acctName}`
+                                  : s.category_account;
+                              })
+                              .slice(0, 3)
+                              .join(", ") +
+                            (approvedSplits.length > 3 ? ` +${approvedSplits.length - 3} more` : "");
+                          return (
+                            <td
+                              data-testid={`receipt-suggested-gl-${rec.receipt_id}`}
+                              title={breakdownTooltip}
+                            >
+                              <div style={{ fontWeight: 600 }}>Split ({approvedSplits.length})</div>
+                              <div
+                                style={{
+                                  fontSize: "var(--text-xs)",
+                                  color: "var(--text-secondary)",
+                                  maxWidth: 260,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {subtext}
+                              </div>
+                            </td>
                           );
-                        })()}
-                      </td>
+                        }
+                        if (approvedSplits.length === 1) {
+                          const code = approvedSplits[0].category_account;
+                          const name = coaNameByCode.get(code) || approvedSplits[0].account_name;
+                          const ocrCode = rec.extracted.suggested_category;
+                          const recodedHint =
+                            ocrCode && ocrCode !== code
+                              ? `Approved GL (OCR suggested ${formatGlLabel(ocrCode)})`
+                              : undefined;
+                          return (
+                            <td
+                              data-testid={`receipt-suggested-gl-${rec.receipt_id}`}
+                              title={recodedHint}
+                            >
+                              {name ? (
+                                <>
+                                  <span className="mono">{code}</span>
+                                  <span> — {name}</span>
+                                </>
+                              ) : (
+                                <span className="mono">{code}</span>
+                              )}
+                            </td>
+                          );
+                        }
+                        const code = rec.extracted.suggested_category || defaultExpenseAccount;
+                        const name = coaNameByCode.get(code);
+                        return (
+                          <td data-testid={`receipt-suggested-gl-${rec.receipt_id}`}>
+                            {name ? (
+                              <>
+                                <span className="mono">{code}</span>
+                                <span> — {name}</span>
+                              </>
+                            ) : (
+                              <span className="mono">{code}</span>
+                            )}
+                          </td>
+                        );
+                      })()}
                       <td
                         className="align-right money"
                         data-testid={`receipt-total-${rec.receipt_id}`}

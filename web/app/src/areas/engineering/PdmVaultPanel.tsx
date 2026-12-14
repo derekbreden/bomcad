@@ -17,6 +17,7 @@ import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { formatPdmState } from "../../lib/enumLabels";
 import { arrayBufferToBase64, formatShortDate } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { PdmLifecycleState, TenantFileMeta } from "../../types/domain";
 import { DrawingViewerModal } from "./DrawingViewerModal";
@@ -138,6 +139,18 @@ export function PdmVaultPanel({
   const [uploadEntityKind, setUploadEntityKind] = useState("drawing");
   const [uploadLinkedId, setUploadLinkedId] = useState("");
   const [uploading, setUploading] = useState(false);
+
+  useNavHintListener(() => {
+    if (consumeNavHint("bomcad.pdm.openUpload") !== "1") return;
+    const hintedPartId = consumeNavHint("bomcad.pdm.uploadPartId")?.trim() || selectedPartId;
+    const hintedRev = consumeNavHint("bomcad.pdm.uploadRev")?.trim() || "B";
+    if (!canEditEng) return;
+    setUploadLinkedId(hintedPartId);
+    setUploadDocNumber(hintedPartId ? `DRW-${hintedPartId}` : "");
+    setUploadRevision(hintedRev);
+    setUploadPdmState("in_work");
+    setUploadOpen(true);
+  });
 
   // Check-In modal
   const [checkinTarget, setCheckinTarget] = useState<TenantFileMeta | null>(null);
@@ -677,8 +690,18 @@ export function PdmVaultPanel({
                                 { label: "Lifecycle", value: st.label },
                                 {
                                   label: "Check-Out Lock",
-                                  value: checkedOutLabel || "Available",
-                                  tone: isCheckedOut ? "orange" : "green",
+                                  value: isCheckedOut
+                                    ? checkedOutLabel || "Checked out"
+                                    : st.norm === "released"
+                                      ? "Locked (Released)"
+                                      : st.norm === "obsolete"
+                                        ? "Locked (Obsolete)"
+                                        : "Available",
+                                  tone: isCheckedOut
+                                    ? "orange"
+                                    : st.norm === "released" || st.norm === "obsolete"
+                                      ? undefined
+                                      : "green",
                                 },
                                 { label: "Linked Part", value: f.linked_entity_id || "—", mono: true },
                                 { label: "Size", value: `${(f.size_bytes / 1024).toFixed(1)} KB`, mono: true },
@@ -725,6 +748,16 @@ export function PdmVaultPanel({
                           <span className="status-signal warn" data-testid={`pdm-checked-out-${f.file_id}`}>
                             <Lock size={12} />
                             <span>{checkedOutLabel || "Checked out"}</span>
+                          </span>
+                        ) : st.norm === "released" ? (
+                          <span className="status-signal neutral" data-testid={`pdm-locked-released-${f.file_id}`}>
+                            <Lock size={12} />
+                            <span>Locked (Released)</span>
+                          </span>
+                        ) : st.norm === "obsolete" ? (
+                          <span className="status-signal neutral" data-testid={`pdm-locked-obsolete-${f.file_id}`}>
+                            <Lock size={12} />
+                            <span>Locked (Obsolete)</span>
                           </span>
                         ) : (
                           <span className="cell-muted">Available</span>

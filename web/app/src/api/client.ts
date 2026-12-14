@@ -2512,15 +2512,6 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/integrations/nexus/evaluate`,
       { method: "POST", body: payload },
     ),
-  export1099Iris: (
-    tenant: string,
-    payload: Record<string, unknown>,
-    query?: { company?: string; format?: "csv" | "xml"; download?: boolean },
-  ) =>
-    apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/integrations/1099/iris`,
-      { method: "POST", body: payload, query },
-    ),
   createPaymentLink: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/integrations/payments/link`,

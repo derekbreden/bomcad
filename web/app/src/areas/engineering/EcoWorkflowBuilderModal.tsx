@@ -58,11 +58,17 @@ const ROLE_OPTIONS = [
   "quality_inspector",
   "planner",
   "shop_floor_operator",
+  "warehouse_operator",
   "buyer",
   "sales_rep",
   "accountant",
   "admin",
 ];
+
+function isReadOnlyRole(role: string): boolean {
+  const lower = role.trim().toLowerCase();
+  return lower === "auditor" || lower === "viewer" || lower === "read_only";
+}
 
 function canonicalRoleKey(role: string): string {
   switch (role.trim().toLowerCase()) {
@@ -112,8 +118,9 @@ function normalizeRoleList(roles: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const r of roles) {
+    if (isReadOnlyRole(r)) continue;
     const canon = canonicalRoleKey(r);
-    if (canon && !seen.has(canon)) {
+    if (canon && !isReadOnlyRole(canon) && !seen.has(canon)) {
       seen.add(canon);
       out.push(canon);
     }
@@ -140,7 +147,7 @@ function formatRoleLabel(role: string): string {
     case "shop_floor_operator":
       return "Shop Operator";
     case "warehouse_operator":
-      return "Warehouse";
+      return "Warehouse Operator";
     case "auditor":
       return "Auditor / Read-Only";
     default:
@@ -245,7 +252,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
       membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
         ? membersQuery.data.available_roles
         : ROLE_OPTIONS;
-    return normalizeRoleList(raw);
+    return normalizeRoleList(raw).filter((role) => !isReadOnlyRole(role));
   }, [membersQuery.data?.available_roles]);
 
   const memberDisplayById = useMemo(() => {
@@ -510,7 +517,9 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             roles: normalizedRoles.length > 0 ? normalizedRoles : ["engineer"],
             min_approvals: Math.max(1, Number(s.min_approvals ?? 1) || 1),
             sla_hours: stSla,
-            ...(s.escalation_role ? { escalation_role: canonicalRoleKey(s.escalation_role) } : {}),
+            ...(s.escalation_role && !isReadOnlyRole(canonicalRoleKey(s.escalation_role))
+              ? { escalation_role: canonicalRoleKey(s.escalation_role) }
+              : {}),
           };
         }),
         required_checklist: checklist

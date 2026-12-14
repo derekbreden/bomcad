@@ -180,7 +180,6 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     await bomcadApi.getIntegrationsStatus("acme");
     await bomcadApi.generateNacha("acme", { batches: [] });
     await bomcadApi.evaluateNexus("acme", { sales: [] });
-    await bomcadApi.export1099Iris("acme", { tax_year: 2026 });
     await bomcadApi.createPaymentLink("acme", { provider: "stripe" });
     await bomcadApi.migrateSap("acme", { tables: { "MARA.csv": "MATNR\nP1\n" }, commit: false });
     await bomcadApi.getOverview("acme", { area: "operations" });
@@ -195,7 +194,6 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
       "GET /api/tenants/acme/integrations/status",
       "POST /api/tenants/acme/integrations/nacha",
       "POST /api/tenants/acme/integrations/nexus/evaluate",
-      "POST /api/tenants/acme/integrations/1099/iris",
       "POST /api/tenants/acme/integrations/payments/link",
       "POST /api/tenants/acme/migrations/sap",
       "GET /api/tenants/acme/overview",
@@ -206,7 +204,7 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
       "POST /api/tenants/acme/proposals/batch-approve",
     ]);
 
-    expect(JSON.parse(calls[11].body!)).toEqual({ proposal_ids: ["PROP-1", "PROP-2"] });
+    expect(JSON.parse(calls[calls.length - 1].body!)).toEqual({ proposal_ids: ["PROP-1", "PROP-2"] });
   });
 
   it("calls all 16 canonical /api/tenants/{tenant}/hana/* sandbox endpoints", async () => {

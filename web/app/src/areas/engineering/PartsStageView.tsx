@@ -196,10 +196,35 @@ function cadFilenameStem(filename: string): string {
   return dotIdx > 0 ? base.slice(0, dotIdx) : base;
 }
 
-function fileMatchesPartStrictly(file: TenantFileMeta, partIdLower: string): boolean {
+function matchesExplicitCadRef(file: TenantFileMeta, cadFileLower: string): boolean {
+  if (!cadFileLower) return false;
+  const fid = file.file_id.trim().toLowerCase();
+  const fname = file.filename.trim().toLowerCase();
+  const url = (file.url ?? "").trim().toLowerCase();
+  return fid === cadFileLower || fname === cadFileLower || (url !== "" && url === cadFileLower);
+}
+
+function isOwnedByDifferentPart(file: TenantFileMeta, partIdLower: string): boolean {
+  const linked = (file.linked_entity_id ?? "").trim().toLowerCase();
+  if (!linked || linked === partIdLower) return false;
+  const kind = (file.linked_entity_kind ?? "").trim().toLowerCase();
+  const ecoLower = (file.eco_id ?? "").trim().toLowerCase();
+  if (kind === "eco" || (ecoLower !== "" && linked === ecoLower)) return false;
+  return true;
+}
+
+function fileMatchesPartStrictly(
+  file: TenantFileMeta,
+  partIdLower: string,
+  cadFileLower = "",
+): boolean {
   const linked = (file.linked_entity_id ?? "").trim().toLowerCase();
   if (linked) {
-    return linked === partIdLower;
+    if (linked === partIdLower) return true;
+    if (!isOwnedByDifferentPart(file, partIdLower) && matchesExplicitCadRef(file, cadFileLower)) {
+      return true;
+    }
+    return false;
   }
   const cadPartId = (
     (file as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? ""
@@ -208,6 +233,9 @@ function fileMatchesPartStrictly(file: TenantFileMeta, partIdLower: string): boo
     .toLowerCase();
   if (cadPartId) {
     return cadPartId === partIdLower;
+  }
+  if (matchesExplicitCadRef(file, cadFileLower)) {
+    return true;
   }
   return cadFilenameStem(file.filename).toLowerCase() === partIdLower;
 }
@@ -262,19 +290,44 @@ function findCadFileForPart(
   const partLower = part.id.trim().toLowerCase();
   if (!partLower) return null;
 
-  const preferReleased = (list: TenantFileMeta[]): TenantFileMeta =>
-    list.find((f) => (f.pdm_state ?? "").trim().toLowerCase() === "released") ?? list[0];
+  const activeCadFiles = cadFiles.filter(
+    (f) => (f.pdm_state ?? "").trim().toLowerCase() !== "obsolete",
+  );
+  if (activeCadFiles.length === 0) return null;
 
-  // 1. Direct linked_entity_id match
-  const linkedMatches = cadFiles.filter(
+  const partRevLower = (part.revision ?? "").trim().toLowerCase();
+  const preferBest = (list: TenantFileMeta[]): TenantFileMeta => {
+    const isReleased = (f: TenantFileMeta) =>
+      (f.pdm_state ?? "").trim().toLowerCase() === "released";
+    const matchesRev = (f: TenantFileMeta) =>
+      partRevLower !== "" && (f.revision ?? "").trim().toLowerCase() === partRevLower;
+    return (
+      list.find((f) => matchesRev(f) && isReleased(f)) ??
+      list.find(isReleased) ??
+      list.find(matchesRev) ??
+      list[0]
+    );
+  };
+
+  // 1. Exact match on item cad_file (file_id, filename, or url) when not owned by another part
+  const cadFileLower = (part.cadFileName ?? "").trim().toLowerCase();
+  if (cadFileLower) {
+    const explicitMatches = activeCadFiles.filter(
+      (f) =>
+        matchesExplicitCadRef(f, cadFileLower) && !isOwnedByDifferentPart(f, partLower),
+    );
+    if (explicitMatches.length > 0) return preferBest(explicitMatches);
+  }
+
+  // 2. Direct linked_entity_id match (non-obsolete, preferring current revision and released state)
+  const linkedMatches = activeCadFiles.filter(
     (f) => (f.linked_entity_id ?? "").trim().toLowerCase() === partLower,
   );
-  if (linkedMatches.length > 0) return preferReleased(linkedMatches);
+  if (linkedMatches.length > 0) return preferBest(linkedMatches);
 
-  // 2. Direct cad_part_id match on file metadata when not owned by another part
-  const cadPartMatches = cadFiles.filter((f) => {
-    const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
-    if (linked && linked !== partLower) return false;
+  // 3. Direct cad_part_id match on file metadata when not owned by another part
+  const cadPartMatches = activeCadFiles.filter((f) => {
+    if (isOwnedByDifferentPart(f, partLower)) return false;
     const cadPartId = (
       (f as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? ""
     )
@@ -282,19 +335,15 @@ function findCadFileForPart(
       .toLowerCase();
     return cadPartId === partLower;
   });
-  if (cadPartMatches.length > 0) return preferReleased(cadPartMatches);
+  if (cadPartMatches.length > 0) return preferBest(cadPartMatches);
 
-  // 3. Exact filename stem or explicit cad_file match only when linked_entity_id is absent
-  const cadFileLower = (part.cadFileName ?? "").trim().toLowerCase();
-  const stemMatches = cadFiles.filter(
+  // 4. Exact filename stem match when linked_entity_id is absent
+  const stemMatches = activeCadFiles.filter(
     (f) =>
       !(f.linked_entity_id ?? "").trim() &&
-      (cadFilenameStem(f.filename).toLowerCase() === partLower ||
-        (cadFileLower !== "" &&
-          (f.file_id.trim().toLowerCase() === cadFileLower ||
-            f.filename.trim().toLowerCase() === cadFileLower))),
+      cadFilenameStem(f.filename).toLowerCase() === partLower,
   );
-  if (stemMatches.length > 0) return preferReleased(stemMatches);
+  if (stemMatches.length > 0) return preferBest(stemMatches);
 
   return null;
 }
@@ -1230,7 +1279,8 @@ export function PartsStageView() {
   const selectedPartFiles = useMemo(() => {
     if (!selectedPart) return [];
     const lower = selectedPart.id.trim().toLowerCase();
-    return engineeringFiles.filter((f) => fileMatchesPartStrictly(f, lower));
+    const cadFileLower = (selectedPart.cadFileName ?? "").trim().toLowerCase();
+    return engineeringFiles.filter((f) => fileMatchesPartStrictly(f, lower, cadFileLower));
   }, [engineeringFiles, selectedPart]);
 
   const vaultTabCount = selectedPart ? selectedPartFiles.length : engineeringFiles.length;

@@ -102,6 +102,95 @@ function addDaysIso(isoDate: string, days: number): string {
   return base.toISOString().slice(0, 10);
 }
 
+function extractStockBucketKind(bucketRaw: unknown): string {
+  if (typeof bucketRaw === "string") return bucketRaw.trim().toLowerCase();
+  if (bucketRaw && typeof bucketRaw === "object") {
+    return String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted")
+      .trim()
+      .toLowerCase();
+  }
+  return "unrestricted";
+}
+
+function resolvePlantWarehousesForJob(
+  positions: Array<Record<string, unknown>>,
+  job: MesJob,
+): { warehouses: string[]; defaultLocation: string } {
+  const targetPlant = job.plantId.trim().toLowerCase();
+  if (!targetPlant || positions.length === 0) {
+    return { warehouses: [], defaultLocation: "" };
+  }
+
+  const unissuedParts = new Set(
+    job.components
+      .filter((c) => parseDecimal(c.qty_required) - parseDecimal(c.qty_issued ?? "0") > 0)
+      .map((c) => c.part_id.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const stats = new Map<
+    string,
+    {
+      isUnrestricted: boolean;
+      hasPositiveStock: boolean;
+      matchedComponents: Set<string>;
+      stockedCount: number;
+      nonTransit: boolean;
+    }
+  >();
+
+  for (const pos of positions) {
+    const plant = String(pos.plant ?? pos.plant_id ?? "").trim().toLowerCase();
+    if (plant !== targetPlant) continue;
+    const sloc = String(pos.storage_location ?? pos.sloc ?? "").trim();
+    if (!sloc) continue;
+    const bucket = extractStockBucketKind(pos.bucket);
+    const isInTransit = bucket === "in_transit" || bucket === "intransit";
+    const isUnrestricted = bucket === "unrestricted";
+    const onHand = parseDecimal(String(pos.on_hand ?? "0"));
+    const reserved = parseDecimal(String(pos.reserved ?? "0"));
+    const avail =
+      pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, onHand - reserved);
+    const hasPositive = isUnrestricted && (avail > 0 || onHand > 0);
+    const partKey = String(pos.part_id ?? "").trim().toLowerCase();
+
+    const entry = stats.get(sloc) ?? {
+      isUnrestricted: false,
+      hasPositiveStock: false,
+      matchedComponents: new Set<string>(),
+      stockedCount: 0,
+      nonTransit: false,
+    };
+    if (!isInTransit) entry.nonTransit = true;
+    if (isUnrestricted) entry.isUnrestricted = true;
+    if (hasPositive) {
+      entry.hasPositiveStock = true;
+      entry.stockedCount += 1;
+      if (partKey && unissuedParts.has(partKey)) {
+        entry.matchedComponents.add(partKey);
+      }
+    }
+    stats.set(sloc, entry);
+  }
+
+  const ranked = Array.from(stats.entries())
+    .filter(([, meta]) => meta.nonTransit)
+    .sort(([locA, a], [locB, b]) => {
+      if (a.hasPositiveStock !== b.hasPositiveStock) return a.hasPositiveStock ? -1 : 1;
+      if (a.matchedComponents.size !== b.matchedComponents.size) {
+        return b.matchedComponents.size - a.matchedComponents.size;
+      }
+      if (a.stockedCount !== b.stockedCount) return b.stockedCount - a.stockedCount;
+      if (a.isUnrestricted !== b.isUnrestricted) return a.isUnrestricted ? -1 : 1;
+      return locA.localeCompare(locB);
+    });
+
+  const warehouses = ranked.map(([loc]) => loc);
+  const preferredUnrestricted = ranked.find(([, meta]) => meta.isUnrestricted);
+  const defaultLocation = preferredUnrestricted?.[0] ?? warehouses[0] ?? "";
+  return { warehouses, defaultLocation };
+}
+
 function resolveItemRevision(item: ItemRecord | undefined | null): string {
   const rec = item as (ItemRecord & { current_revision?: string; revision?: string }) | undefined | null;
   const rev = (rec?.current_revision ?? rec?.revision ?? "").trim();
@@ -451,6 +540,11 @@ export function ShopFloorMesView() {
   const [newWoIsRush, setNewWoIsRush] = useState(false);
   const [submittingNewWo, setSubmittingNewWo] = useState(false);
 
+  // Modal: Kit / Issue Material (`POST /ops/work-orders/{id}/kit`)
+  const [kittingJob, setKittingJob] = useState<MesJob | null>(null);
+  const [kitWarehouse, setKitWarehouse] = useState("");
+  const [kitWarehouseTouched, setKitWarehouseTouched] = useState(false);
+
   // Modal: Edit Components & Rush (`PUT /ops/work-orders/{id}/components` - CO02)
   const [editingCompJob, setEditingCompJob] = useState<MesJob | null>(null);
   const [compDrafts, setCompDrafts] = useState<ComponentDraftRow[]>([]);
@@ -687,30 +781,40 @@ export function ShopFloorMesView() {
     return map;
   }, [editCompAvailabilityQuery.data]);
 
+  const stockLedgerPositions = useMemo<Array<Record<string, unknown>>>(() => {
+    const raw = stockLedgerQuery.data;
+    return raw && Array.isArray(raw.positions) ? (raw.positions as Array<Record<string, unknown>>) : [];
+  }, [stockLedgerQuery.data]);
+
+  const kitWarehouseMeta = useMemo(
+    () =>
+      kittingJob
+        ? resolvePlantWarehousesForJob(stockLedgerPositions, kittingJob)
+        : { warehouses: [], defaultLocation: "" },
+    [kittingJob, stockLedgerPositions],
+  );
+
+  useEffect(() => {
+    if (!kittingJob || kitWarehouseTouched) return;
+    if (!kitWarehouse && kitWarehouseMeta.defaultLocation) {
+      setKitWarehouse(kitWarehouseMeta.defaultLocation);
+    }
+  }, [kittingJob, kitWarehouse, kitWarehouseTouched, kitWarehouseMeta.defaultLocation]);
+
   const stockFallbackByPart = useMemo(() => {
     const map = new Map<string, { onHand: number; available: number }>();
-    const raw = stockLedgerQuery.data;
-    if (raw && Array.isArray(raw.positions)) {
-      for (const pos of raw.positions as Array<Record<string, unknown>>) {
-        const pid = String(pos.part_id ?? "").trim();
-        if (!pid) continue;
-        const bucketRaw = pos.bucket;
-        const bucketStr =
-          typeof bucketRaw === "string"
-            ? bucketRaw.toLowerCase()
-            : bucketRaw && typeof bucketRaw === "object"
-              ? String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted").toLowerCase()
-              : "unrestricted";
-        if (bucketStr !== "unrestricted") continue;
-        const oh = parseDecimal(String(pos.on_hand ?? "0"));
-        const res = parseDecimal(String(pos.reserved ?? "0"));
-        const av = pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, oh - res);
-        const prev = map.get(pid) ?? { onHand: 0, available: 0 };
-        map.set(pid, { onHand: prev.onHand + oh, available: prev.available + Math.max(0, av) });
-      }
+    for (const pos of stockLedgerPositions) {
+      const pid = String(pos.part_id ?? "").trim();
+      if (!pid) continue;
+      if (extractStockBucketKind(pos.bucket) !== "unrestricted") continue;
+      const oh = parseDecimal(String(pos.on_hand ?? "0"));
+      const res = parseDecimal(String(pos.reserved ?? "0"));
+      const av = pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, oh - res);
+      const prev = map.get(pid) ?? { onHand: 0, available: 0 };
+      map.set(pid, { onHand: prev.onHand + oh, available: prev.available + Math.max(0, av) });
     }
     return map;
-  }, [stockLedgerQuery.data]);
+  }, [stockLedgerPositions]);
 
   const todayIso = todayIsoDate();
 
@@ -1332,7 +1436,14 @@ export function ShopFloorMesView() {
     }
   };
 
-  const handleKitWorkOrder = async (job: MesJob) => {
+  const openKitWoModal = (job: MesJob) => {
+    const resolved = resolvePlantWarehousesForJob(stockLedgerPositions, job);
+    setKittingJob(job);
+    setKitWarehouse(resolved.defaultLocation);
+    setKitWarehouseTouched(false);
+  };
+
+  const handleKitWorkOrder = async (job: MesJob, selectedWarehouse?: string) => {
     setBusyActionWoId(job.workOrderId);
     try {
       const unissuedLines = job.components
@@ -1343,11 +1454,16 @@ export function ShopFloorMesView() {
         .filter((l) => l.rem > 0)
         .map((l) => ({ item_id: l.item_id, qty: String(l.rem) }));
 
+      const resolvedSloc =
+        selectedWarehouse !== undefined
+          ? selectedWarehouse.trim()
+          : resolvePlantWarehousesForJob(stockLedgerPositions, job).defaultLocation;
+
       if (isLiveServerConnected) {
         await bomcadApi.kitWorkOrder(activeTenant, job.workOrderId, {
           company: activeCompany,
           posting_date: todayIsoDate(),
-          storage_location: "MAIN",
+          ...(resolvedSloc ? { storage_location: resolvedSloc } : {}),
           ...(unissuedLines.length > 0 ? { lines: unissuedLines } : {}),
         });
         await invalidateLiveMes(job.workOrderId);
@@ -1364,13 +1480,15 @@ export function ShopFloorMesView() {
           ),
         );
       }
+      setKittingJob(null);
+      const fromLabel = resolvedSloc ? `from ${resolvedSloc}` : "from plant stock";
       pushToast({
         tone: "ok",
         title: `Issued material kit to ${job.workOrderId}`,
         detail:
           unissuedLines.length > 0
-            ? `${unissuedLines.length} component line(s) issued from stock to WIP.`
-            : "BOM reservations issued from stock to WIP.",
+            ? `${unissuedLines.length} component line(s) issued ${fromLabel} to WIP.`
+            : `BOM reservations issued ${fromLabel} to WIP.`,
       });
     } catch (err) {
       reportApiError(`Kit ${job.workOrderId}`, err);
@@ -1504,10 +1622,11 @@ export function ShopFloorMesView() {
   };
 
   const openCompleteWoModal = (job: MesJob) => {
+    const resolved = resolvePlantWarehousesForJob(stockLedgerPositions, job);
     setCompletingWoJob(job);
     setWoCompleteGoodQty(String(Math.max(1, job.targetQty - job.goodQty)));
     setWoCompleteScrapQty("0");
-    setWoCompleteSloc("MAIN");
+    setWoCompleteSloc(resolved.defaultLocation || "MAIN");
     setWoCompleteClose(true);
   };
 
@@ -2059,7 +2178,7 @@ export function ShopFloorMesView() {
           label: isBusy ? "Kitting…" : "Kit",
           disabled: isBusy,
           testId: `wo-kit-btn-${job.workOrderId}`,
-          onClick: () => void handleKitWorkOrder(job),
+          onClick: () => openKitWoModal(job),
         };
       } else {
         secondary = {
@@ -2092,7 +2211,7 @@ export function ShopFloorMesView() {
           label: isBusy ? "Kitting…" : fullyKitted ? "Kitted ✓" : "Kit / Issue",
           disabled: isBusy || fullyKitted,
           testId: `wo-kit-btn-${job.workOrderId}`,
-          onClick: () => void handleKitWorkOrder(job),
+          onClick: () => openKitWoModal(job),
         });
       } else if (!fullyKitted) {
         overflow.push({
@@ -3053,6 +3172,129 @@ export function ShopFloorMesView() {
             </label>
           </div>
         </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Issue Material Kit (`POST /ops/work-orders/{id}/kit`)          */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(kittingJob)}
+        onClose={() => setKittingJob(null)}
+        title={kittingJob ? `Issue Material Kit · ${kittingJob.workOrderId}` : "Issue Material Kit"}
+        subtitle={
+          kittingJob
+            ? `Issue open BOM components for ${kittingJob.partId} from plant ${kittingJob.plantId} warehouse stock.`
+            : undefined
+        }
+        variant="modal"
+        width="sm"
+        testId="wo-kit-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setKittingJob(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="wo-kit-form"
+              className="btn btn-primary"
+              data-testid="wo-kit-confirm-btn"
+              disabled={Boolean(kittingJob && busyActionWoId === kittingJob.workOrderId)}
+            >
+              <PackageCheck size={13} />
+              <span>
+                {kittingJob && busyActionWoId === kittingJob.workOrderId ? "Kitting…" : "Issue Kit"}
+              </span>
+            </button>
+          </>
+        }
+      >
+        {kittingJob && (() => {
+          const pendingComponents = kittingJob.components
+            .map((c) => ({
+              partId: c.part_id,
+              description: c.description || c.part_id,
+              remaining: Math.max(0, parseDecimal(c.qty_required) - parseDecimal(c.qty_issued ?? "0")),
+              unit: c.unit || "ea",
+            }))
+            .filter((c) => c.remaining > 0);
+
+          return (
+            <form
+              id="wo-kit-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleKitWorkOrder(kittingJob, kitWarehouse);
+              }}
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              <div className="field">
+                <label htmlFor="wo-kit-warehouse">Warehouse ({kittingJob.plantId})</label>
+                <select
+                  id="wo-kit-warehouse"
+                  className="select mono"
+                  data-testid="wo-kit-warehouse-select"
+                  value={kitWarehouse}
+                  onChange={(e) => {
+                    setKitWarehouseTouched(true);
+                    setKitWarehouse(e.target.value);
+                  }}
+                >
+                  {kitWarehouseMeta.warehouses.map((loc) => (
+                    <option key={loc} value={loc}>
+                      {loc}
+                    </option>
+                  ))}
+                  <option value="">Auto-resolve plant warehouse</option>
+                </select>
+              </div>
+              {pendingComponents.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 600 }}>
+                    Components to issue ({pendingComponents.length})
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      maxHeight: 180,
+                      overflowY: "auto",
+                      padding: 8,
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-panel)",
+                    }}
+                  >
+                    {pendingComponents.map((comp) => (
+                      <div
+                        key={comp.partId}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: "var(--text-xs)",
+                        }}
+                      >
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {comp.partId}
+                        </span>
+                        <span className="mono num" style={{ color: "var(--text-secondary)" }}>
+                          {comp.remaining} {comp.unit}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                  Open BOM reservations will be issued to WIP from the selected warehouse.
+                </div>
+              )}
+            </form>
+          );
+        })()}
       </DrawerModal>
 
       {/* ===================================================================== */}

@@ -278,6 +278,7 @@ export function FitChecksView() {
   const [runningClashScan, setRunningClashScan] = useState(false);
   const [runningFitRules, setRunningFitRules] = useState(false);
   const [uploadingModel, setUploadingModel] = useState(false);
+  const [runnerOpen, setRunnerOpen] = useState(false);
   const [liveResults, setLiveResults] = useState<FitCheckPair[]>([]);
   const [clashScanResult, setClashScanResult] = useState<CadClashScanResponse | null>(null);
   const [rulesRunResult, setRulesRunResult] = useState<RunCadFitRulesResponse | null>(null);
@@ -856,6 +857,28 @@ export function FitChecksView() {
           <h1 className="view-title">Fit &amp; Verification Checks</h1>
         </div>
         <div className="view-actions">
+          {isLiveServerConnected && canRunChecks && (
+            <button
+              type="button"
+              className={`btn${runnerOpen ? " btn-primary" : ""}`}
+              data-testid="toggle-fit-runner-btn"
+              onClick={() => setRunnerOpen((v) => !v)}
+            >
+              <Ruler size={13} />
+              <span>{runnerOpen ? "Hide Runner" : "Run Clearance Check"}</span>
+            </button>
+          )}
+          {isLiveServerConnected && canEditEng && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="header-new-fit-rule-btn"
+              onClick={() => openSaveRuleDrawer()}
+            >
+              <Plus size={13} />
+              <span>New Fit Rule</span>
+            </button>
+          )}
           <div className="segmented" role="group" aria-label="Assembly pose">
             <button type="button" className={pose === "seated" ? "active" : ""} onClick={() => setPose("seated")}>
               Seated
@@ -867,8 +890,57 @@ export function FitChecksView() {
         </div>
       </div>
 
-      {/* Live Clearance Fit Check Runner */}
+      {/* Live Clearance Fit Check Runner (collapsed by default to keep tables above the fold) */}
       {isLiveServerConnected && (
+        !runnerOpen ? (
+          <div
+            className="card"
+            data-testid="live-cad-fit-runner"
+            style={{
+              padding: "7px 12px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
+              <Ruler size={14} style={{ color: "var(--text-muted)" }} />
+              <strong style={{ color: "var(--text-primary)" }}>Clearance &amp; Clash Runner</strong>
+              <span className="badge badge-teal mono">
+                {solidsQuery.isLoading
+                  ? "Reading solids…"
+                  : solidNames.length > 0
+                    ? `${solidNames.length} ${solidNames.length === 1 ? "solid" : "solids"}`
+                    : `${liveCadFiles.length} ${liveCadFiles.length === 1 ? "model" : "models"}`}
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                data-testid="run-clash-scan-btn"
+                disabled={!canRunChecks || runningClashScan || !selectedFileId}
+                onClick={() => void handleRunClashScan()}
+              >
+                <ScanSearch size={12} />
+                <span>{runningClashScan ? "Scanning…" : "Scan All Pairs"}</span>
+              </button>
+              {canRunChecks && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                  onClick={() => setRunnerOpen(true)}
+                >
+                  <span>Configure</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
         <div className="card" data-testid="live-cad-fit-runner">
           <div className="card-header">
             <h2 className="card-title">
@@ -899,6 +971,9 @@ export function FitChecksView() {
                   />
                 </label>
               )}
+              <button type="button" className="btn" onClick={() => setRunnerOpen(false)}>
+                Collapse
+              </button>
             </div>
           </div>
           <div
@@ -1061,6 +1136,7 @@ export function FitChecksView() {
             ))}
           </datalist>
         </div>
+        )
       )}
 
       {/* All-Pairs Clash Scan Results Table */}
@@ -1213,55 +1289,8 @@ export function FitChecksView() {
         </div>
       )}
 
-      {/* Persisted Saved Fit Rules & ECO Gate Controls */}
-      {isLiveServerConnected && (
-        savedFitRules.length === 0 && !rulesRunResult ? (
-          <div
-            className="card"
-            data-testid="saved-fit-rules-card"
-            style={{
-              padding: "7px 12px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
-              <ShieldCheck size={14} style={{ color: "var(--text-muted)" }} />
-              <strong style={{ color: "var(--text-primary)" }}>Saved Fit Rules (0)</strong>
-              <span style={{ color: "var(--text-secondary)" }}>
-                No clearance rules saved yet.
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {canEditEng && (
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                  data-testid="add-fit-rule-btn"
-                  onClick={() => openSaveRuleDrawer()}
-                >
-                  <Plus size={12} />
-                  <span>Save Fit Rule</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                data-testid="run-all-fit-rules-btn"
-                disabled
-                onClick={() => void handleRunAllFitRules()}
-              >
-                <Play size={12} />
-                <span>Run All Rules</span>
-              </button>
-            </div>
-          </div>
-        ) : (
+      {/* Populated Saved Fit Rules Table */}
+      {isLiveServerConnected && (savedFitRules.length > 0 || rulesRunResult) && (
         <div className="card" data-testid="saved-fit-rules-card">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">
@@ -1424,33 +1453,10 @@ export function FitChecksView() {
             </div>
           )}
         </div>
-        )
       )}
 
-      {/* Fit Check Results Table */}
-      {displayedPairs.length === 0 ? (
-        <div
-          className="card"
-          data-testid="fit-results-card"
-          style={{
-            padding: "7px 12px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
-            <Ruler size={14} style={{ color: "var(--text-muted)" }} />
-            <strong style={{ color: "var(--text-primary)" }}>Clearance Results (0)</strong>
-            <span style={{ color: "var(--text-secondary)" }}>
-              Run a clearance check above to measure solid-to-solid gaps.
-            </span>
-          </div>
-          <span className="badge badge-neutral mono">Pose: {pose === "seated" ? "Seated" : "Apart"}</span>
-        </div>
-      ) : (
+      {/* Fit Check Results Table (shown above registry when populated) */}
+      {displayedPairs.length > 0 && (
       <div className="card" data-testid="fit-results-card">
         <div className="card-header">
           <h2 className="card-title">
@@ -1692,6 +1698,78 @@ export function FitChecksView() {
           </div>
         )}
       </div>
+
+      {/* Empty Saved Fit Rules & Clearance Results summaries (kept below primary table) */}
+      {isLiveServerConnected && savedFitRules.length === 0 && !rulesRunResult && (
+        <div
+          className="card"
+          data-testid="saved-fit-rules-card"
+          style={{
+            padding: "7px 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
+            <ShieldCheck size={14} style={{ color: "var(--text-muted)" }} />
+            <strong style={{ color: "var(--text-primary)" }}>Saved Fit Rules (0)</strong>
+            <span style={{ color: "var(--text-secondary)" }}>
+              No clearance rules saved yet.
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {canEditEng && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                data-testid="add-fit-rule-btn"
+                onClick={() => openSaveRuleDrawer()}
+              >
+                <Plus size={12} />
+                <span>Save Fit Rule</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+              data-testid="run-all-fit-rules-btn"
+              disabled
+              onClick={() => void handleRunAllFitRules()}
+            >
+              <Play size={12} />
+              <span>Run All Rules</span>
+            </button>
+          </div>
+        </div>
+      )}
+      {displayedPairs.length === 0 && (
+        <div
+          className="card"
+          data-testid="fit-results-card"
+          style={{
+            padding: "7px 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
+            <Ruler size={14} style={{ color: "var(--text-muted)" }} />
+            <strong style={{ color: "var(--text-primary)" }}>Clearance Results (0)</strong>
+            <span style={{ color: "var(--text-secondary)" }}>
+              Run a clearance check above to measure solid-to-solid gaps.
+            </span>
+          </div>
+          <span className="badge badge-neutral mono">Pose: {pose === "seated" ? "Seated" : "Apart"}</span>
+        </div>
+      )}
 
       {/* Persisted Fit Run History */}
       {isLiveServerConnected && (

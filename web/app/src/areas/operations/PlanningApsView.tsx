@@ -508,7 +508,7 @@ function resolveOmduTargetDate(
     return recDate && recDate >= planDate ? recDate : planDate;
   }
 
-  if (recDate && (!needDate || recDate <= needDate)) {
+  if (recDate) {
     return recDate < planDate ? planDate : recDate;
   }
   return planDate;
@@ -747,7 +747,8 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
     const plant = String(exc.plant ?? "");
     const kind = String(exc.kind ?? "exception");
     const date = String(exc.date ?? exc.due_date ?? "");
-    const triageKey = kind.trim() ? `${kind.trim()}:${ref.trim()}` : ref.trim();
+    const codeRef = kind.trim() ? `${kind.trim()}:${ref.trim()}` : ref.trim();
+    const triageKey = plant.trim() ? `${plant.trim()}:${codeRef}` : codeRef;
     return {
       key: `${partId}|${plant}|${kind}|${ref}|${date}`,
       triageKey,
@@ -765,6 +766,9 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
 
   const excByRefAndPart = new Map<string, LiveMrpExceptionRow>();
   for (const exc of normalizedExceptions) {
+    if (exc.plant) {
+      excByRefAndPart.set(`${exc.plant}::${exc.partId}::${exc.referenceId}`, exc);
+    }
     excByRefAndPart.set(`${exc.partId}::${exc.referenceId}`, exc);
   }
 
@@ -818,7 +822,9 @@ function extractLiveMd04Rows(raw: Record<string, unknown> | undefined): {
         const isSubcon = subconById.has(refId);
         const decoded = decodeMd04ElementKind(r.kind, isSubcon);
         const peg = pegBySupply.get(refId);
-        const matchedExc = excByRefAndPart.get(`${partId}::${refId}`);
+        const matchedExc =
+          (plant ? excByRefAndPart.get(`${plant}::${partId}::${refId}`) : undefined) ??
+          excByRefAndPart.get(`${partId}::${refId}`);
         const excKinds = Array.isArray(r.exception_kinds)
           ? (r.exception_kinds as unknown[]).map((k) => String(k).toUpperCase())
           : [];
@@ -1393,6 +1399,7 @@ export function PlanningApsView() {
   const [plantFilter, setPlantFilter] = useState<string>("");
   const [controllerFilter, setControllerFilter] = useState<string>("");
   const [partFilter, setPartFilter] = useState<string>("");
+  const [showAllMd07PlannedOrders, setShowAllMd07PlannedOrders] = useState(false);
   const [planningDate, setPlanningDate] = useState<string>(todayIsoDate);
   const effectivePlanDate = /^\d{4}-\d{2}-\d{2}$/.test(planningDate) ? planningDate : todayIsoDate();
   const [mrpRunMode, setMrpRunMode] = useState<"regenerative" | "netch">("regenerative");
@@ -1485,6 +1492,7 @@ export function PlanningApsView() {
     setPlantFilter("");
     setControllerFilter("");
     setPartFilter("");
+    setShowAllMd07PlannedOrders(false);
     setHanaPlant("");
     setHanaAsOf(hanaMeta.asOfDate || "");
     setSelectedPloIds(new Set());
@@ -1570,6 +1578,28 @@ export function PlanningApsView() {
     enabled: liveAuthenticated && subtab === "md07",
     retry: false,
   });
+
+  const purchaseOrdersQuery = useQuery({
+    queryKey: ["master", activeTenant, "purchase-orders"],
+    queryFn: () =>
+      bomcadApi.listMaster(activeTenant, "purchase-orders", { include_archived: false }),
+    enabled: liveAuthenticated && subtab === "md07",
+    retry: false,
+  });
+
+  const poStatusById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of purchaseOrdersQuery.data?.items ?? []) {
+      if (entry.archived) continue;
+      const data = (entry.data ?? {}) as Record<string, unknown>;
+      const id = String(data.id ?? entry.id ?? "").trim();
+      const status = String(data.status ?? "").trim().toLowerCase();
+      if (id && status) {
+        map.set(id.toUpperCase(), status);
+      }
+    }
+    return map;
+  }, [purchaseOrdersQuery.data]);
 
   const peggingQuery = useQuery({
     queryKey: ["mrp-pegging", activeTenant, peggingDocId],
@@ -1918,22 +1948,36 @@ export function PlanningApsView() {
   }, [triageQuery.data]);
 
   const resolveTriageStatus = (exc: LiveMrpExceptionRow): string => {
-    const candidates = [
+    const pickLatest = (candidates: string[]) => {
+      let best: { status: string; updatedAt: string } | undefined;
+      for (const candidate of candidates) {
+        if (!candidate) continue;
+        const hit = triageByKey.get(candidate);
+        if (!hit) continue;
+        if (!best || (hit.updatedAt && (!best.updatedAt || hit.updatedAt > best.updatedAt))) {
+          best = hit;
+        }
+      }
+      return best;
+    };
+
+    const scopedMatch = pickLatest([
       exc.triageKey,
       exc.triageKey.toLowerCase(),
       exc.key,
       exc.key.toLowerCase(),
+    ]);
+    if (scopedMatch) return scopedMatch.status;
+
+    const codeRef = exc.kind.trim()
+      ? `${exc.kind.trim()}:${exc.referenceId.trim()}`
+      : exc.referenceId.trim();
+    const fallbackMatch = pickLatest([
+      codeRef,
+      codeRef.toLowerCase(),
       exc.referenceId,
-    ];
-    let best: { status: string; updatedAt: string } | undefined;
-    for (const candidate of candidates) {
-      const hit = triageByKey.get(candidate);
-      if (!hit) continue;
-      if (!best || (hit.updatedAt && (!best.updatedAt || hit.updatedAt > best.updatedAt))) {
-        best = hit;
-      }
-    }
-    return best?.status ?? "open";
+    ]);
+    return fallbackMatch?.status ?? "open";
   };
 
   const offlineMd07Rows = useMemo<PlanningMd04Row[]>(
@@ -2156,6 +2200,7 @@ export function PlanningApsView() {
       queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "planned-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
@@ -2623,7 +2668,7 @@ export function PlanningApsView() {
       await invalidatePlanningQueries();
       if (action === "create_order") {
         const createdId = String(res.created_order_id ?? res.created_id ?? res.order_id ?? docObj?.id ?? "");
-        setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: "order_created" }));
+        setOmduStatusByRef((prev) => ({ ...prev, [exc.triageKey]: "order_created" }));
         pushToast({
           tone: "ok",
           title: createdId ? `Created order ${createdId}` : `Created replenishment order for ${exc.partId}`,
@@ -2631,14 +2676,14 @@ export function PlanningApsView() {
         });
       } else if (action === "expedite" && (vendorAck === "expedite_requested" || exc.referenceId.toUpperCase().startsWith("PO-"))) {
         const statusKey = vendorAck || "expedite_requested";
-        setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: statusKey }));
+        setOmduStatusByRef((prev) => ({ ...prev, [exc.triageKey]: statusKey }));
         pushToast({
           tone: "info",
           title: `${formatStatusLabel(statusKey)} · ${exc.referenceId}`,
           detail: `Expedite request logged for ${exc.partId} — awaiting vendor confirmation.`,
         });
       } else {
-        setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: action === "cancel" ? "cancelled" : "rescheduled" }));
+        setOmduStatusByRef((prev) => ({ ...prev, [exc.triageKey]: action === "cancel" ? "cancelled" : "rescheduled" }));
         const scheduleDetail =
           action !== "cancel" && updatedStart && updatedDue
             ? `${exc.partId} moved to ${formatShortDate(updatedStart)} – ${formatShortDate(updatedDue)}.`
@@ -2947,9 +2992,28 @@ export function PlanningApsView() {
     });
   };
 
+  const rowHasPlannedOrders = (r: Md07CockpitRow) =>
+    r.plannedOrdersCount > 0 ||
+    r.convertibleWoOrderIds.length > 0 ||
+    r.convertiblePrOrderIds.length > 0 ||
+    r.convertibleStoOrderIds.length > 0;
+
+  const hiddenPlannedRowsCount = useMemo(() => {
+    const rows = liveMd07Cockpit?.rows ?? [];
+    return rows.filter(
+      (r) =>
+        r.actionPriority === "healthy" &&
+        Object.keys(r.exceptionGroupCounts).length === 0 &&
+        rowHasPlannedOrders(r),
+    ).length;
+  }, [liveMd07Cockpit]);
+
   const filteredSortedMd07Rows = useMemo<Md07CockpitRow[]>(() => {
     const base = (liveMd07Cockpit?.rows ?? []).filter(
-      (r) => r.actionPriority !== "healthy" || Object.keys(r.exceptionGroupCounts).length > 0,
+      (r) =>
+        r.actionPriority !== "healthy" ||
+        Object.keys(r.exceptionGroupCounts).length > 0 ||
+        (showAllMd07PlannedOrders && rowHasPlannedOrders(r)),
     );
     const needle = partFilter.trim().toLowerCase();
     const filtered = needle
@@ -2988,7 +3052,7 @@ export function PlanningApsView() {
           return (a.plannedOrdersCount - b.plannedOrdersCount) * factor;
       }
     });
-  }, [liveMd07Cockpit, partFilter, md07Sort]);
+  }, [liveMd07Cockpit, partFilter, md07Sort, showAllMd07PlannedOrders]);
 
   const sortMd04Rows = (input: PlanningMd04Row[]): PlanningMd04Row[] => {
     if (!md04Sort) return input;
@@ -3619,6 +3683,21 @@ export function PlanningApsView() {
               }}
             />
           </label>
+          {subtab === "md07" && (
+            <button
+              type="button"
+              className={`filter-chip${showAllMd07PlannedOrders ? " active" : ""}`}
+              data-testid="md07-show-all-planned-toggle"
+              aria-pressed={showAllMd07PlannedOrders}
+              style={{ height: 30 }}
+              onClick={() => setShowAllMd07PlannedOrders((prev) => !prev)}
+            >
+              <span>Show all planned orders</span>
+              {hiddenPlannedRowsCount > 0 && (
+                <span className="num cell-muted">+{hiddenPlannedRowsCount}</span>
+              )}
+            </button>
+          )}
           {(plantFilter || controllerFilter || partFilter) && (
             <button
               type="button"
@@ -4330,7 +4409,9 @@ export function PlanningApsView() {
                           colSpan={9}
                           style={{ textAlign: "center", padding: "24px 12px", color: "var(--text-muted)", cursor: "default" }}
                         >
-                          No matching planning exceptions.
+                          {showAllMd07PlannedOrders
+                            ? "No matching parts with exceptions or planned orders."
+                            : "No matching planning exceptions."}
                         </td>
                       </tr>
                     ) : (
@@ -4628,19 +4709,29 @@ export function PlanningApsView() {
                       <tbody>
                         {liveExceptions.map((exc) => {
                           const triageStatus = resolveTriageStatus(exc);
-                          const omduState = omduStatusByRef[exc.referenceId];
+                          const omduState = omduStatusByRef[exc.triageKey] ?? omduStatusByRef[exc.referenceId];
                           const docDisplay = formatPlanningDocumentLabel(exc.referenceId, exc.date, exc.plant);
                           const triageMeta = resolveExceptionTriageMeta(exc);
                           const humanMessage = formatPlanningExceptionMessage(exc);
                           const partName = partNameById.get(exc.partId);
                           const docPeg = peggedByDocRef.get(exc.referenceId);
-                          const isPoRef = /^PO-/i.test(exc.referenceId.trim());
-                          const isBucketRef = /^BUCKET-/i.test(exc.referenceId.trim());
+                          const trimmedRef = exc.referenceId.trim();
+                          const isPoRef = /^PO-/i.test(trimmedRef);
+                          const basePoRef = trimmedRef.replace(/-L\d+$/i, "").toUpperCase();
+                          const isDraftPoRef = isPoRef && poStatusById.get(basePoRef) === "draft";
+                          const isBucketRef = /^BUCKET-/i.test(trimmedRef);
                           const canRescheduleExc = isPoRef
                             ? canPlan || canApprovePo || canCreatePo
                             : canPlan || canReleaseProd;
+                          const canCancelDraftPo =
+                            canApprovePo ||
+                            canCreatePo ||
+                            canCreateDraftPo ||
+                            (canPlan && (!isLiveServerConnected || caps.can_write_draft || caps.can_edit_planning_params));
                           const canCancelExc = isPoRef
-                            ? canApprovePo || canCreatePo
+                            ? isDraftPoRef
+                              ? canCancelDraftPo
+                              : canApprovePo || canCreatePo
                             : canPlan || canReleaseProd;
                           const canPrimaryVerb =
                             triageMeta.primaryVerb === "cancel" ? canCancelExc : canRescheduleExc;

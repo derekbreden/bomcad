@@ -323,6 +323,7 @@ interface ShelfPartRow {
   available: number;
   onOrder: number;
   reorderPoint: number;
+  reorderPlantBreakdown: Array<{ plant: string; qty: number }>;
   unitCost: string;
   totalValue: number;
   status: "in_stock" | "low_stock" | "out_of_stock";
@@ -1433,8 +1434,24 @@ export function InventoryRemnantsView() {
     for (const item of itemsList) {
       const mrpMap = item.plant_mrp ?? {};
       const scopedMrp = activePlant ? mrpMap[activePlant] : Object.values(mrpMap)[0];
-      const reorderRaw = scopedMrp?.reorder_point ?? scopedMrp?.safety_stock ?? "0";
-      const reorderPoint = Math.max(0, parseDecimal(String(reorderRaw)));
+      const mrpEntries = activePlant
+        ? mrpMap[activePlant]
+          ? [[activePlant, mrpMap[activePlant]] as const]
+          : []
+        : Object.entries(mrpMap).sort(([a], [b]) =>
+            a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+          );
+      const reorderPlantBreakdown: Array<{ plant: string; qty: number }> = [];
+      let reorderPoint = 0;
+      for (const [plantId, cfg] of mrpEntries) {
+        const rp = parseDecimal(String(cfg?.reorder_point ?? "0"));
+        const ss = parseDecimal(String(cfg?.safety_stock ?? "0"));
+        const threshold = Math.max(0, rp > 0 ? rp : ss);
+        if (threshold > 0) {
+          reorderPoint += threshold;
+          reorderPlantBreakdown.push({ plant: plantId, qty: threshold });
+        }
+      }
       const itemKind = String(item.kind ?? "purchased").toLowerCase();
       const procType = String(scopedMrp?.procurement_type ?? "").toUpperCase();
       const isManufactured = itemKind === "manufactured" || itemKind === "make" || procType === "E";
@@ -1451,6 +1468,7 @@ export function InventoryRemnantsView() {
         available: 0,
         onOrder: 0,
         reorderPoint,
+        reorderPlantBreakdown,
         unitCost: item.standard_unit_cost_6dp || "0.00",
         totalValue: 0,
         status: "out_of_stock",
@@ -1479,6 +1497,7 @@ export function InventoryRemnantsView() {
           available: 0,
           onOrder: 0,
           reorderPoint: 0,
+          reorderPlantBreakdown: [],
           unitCost: pos.unitCost || "0.00",
           totalValue: 0,
           status: "out_of_stock",
@@ -1532,6 +1551,7 @@ export function InventoryRemnantsView() {
             available: 0,
             onOrder: 0,
             reorderPoint: 0,
+            reorderPlantBreakdown: [],
             unitCost: line.unit_cost || "0.00",
             totalValue: 0,
             status: "out_of_stock",
@@ -3033,8 +3053,18 @@ export function InventoryRemnantsView() {
             { label: "Available to Use", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
             { label: "On Order", value: `${formatQty(row.onOrder)} ${row.unit}`, mono: true },
             {
-              label: "Reorder Point",
-              value: row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "Not set",
+              label:
+                !shelfPlantFilter && row.reorderPlantBreakdown.length > 1
+                  ? "Combined Reorder / Safety"
+                  : "Reorder Point",
+              value:
+                row.reorderPoint > 0
+                  ? !shelfPlantFilter && row.reorderPlantBreakdown.length > 1
+                    ? `${formatQty(row.reorderPoint)} ${row.unit} (${row.reorderPlantBreakdown
+                        .map((pb) => `${pb.plant}: ${formatQty(pb.qty)}`)
+                        .join(" · ")})`
+                    : `${formatQty(row.reorderPoint)} ${row.unit}`
+                  : "Not set",
               mono: row.reorderPoint > 0,
             },
             { label: "Unit Cost", value: formatMoney(row.unitCost), mono: true },
@@ -3767,7 +3797,18 @@ export function InventoryRemnantsView() {
                           >
                             {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "0"}
                           </td>
-                          <td className="align-right mono num" style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                          <td
+                            className="align-right mono num"
+                            data-testid={`shelf-reorder-${row.partId}`}
+                            title={
+                              !shelfPlantFilter && row.reorderPlantBreakdown.length > 1
+                                ? `Combined across plants: ${row.reorderPlantBreakdown
+                                    .map((pb) => `${pb.plant}: ${formatQty(pb.qty)}`)
+                                    .join(" · ")}`
+                                : undefined
+                            }
+                            style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}
+                          >
                             {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
                           </td>
                           <td style={{ minWidth: 0, overflow: "hidden" }}>

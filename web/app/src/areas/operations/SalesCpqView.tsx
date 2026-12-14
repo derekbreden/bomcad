@@ -499,8 +499,92 @@ function computeOpenOrderValue(order: ExtendedSalesOrderRecord): number {
 }
 
 function isOrderClosedStatus(status?: string): boolean {
-  const s = (status ?? "").toLowerCase();
+  const s = (status ?? "").trim().toLowerCase();
   return s === "shipped" || s === "invoiced" || s === "closed" || s === "cancelled";
+}
+
+function isEngineeringBlockText(text?: string | null): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) return false;
+  return /(?:^|[\s_:-])(?:02(?:$|[\s_:-])|eng|eco|cad|design|drawing|spec|technical)/i.test(trimmed);
+}
+
+type HoldReleaseScope = "finance" | "engineering" | "mixed";
+
+function classifyOrderHoldReleaseScope(
+  order?: ExtendedSalesOrderRecord | null,
+  customer?: ExtendedCustomerRecord | null,
+  blockers: ExtendedSalesOrderBlocker[] = [],
+): HoldReleaseScope {
+  if (!order) return "finance";
+
+  const creditLower = (order.credit_status ?? "").trim().toLowerCase();
+  const hasCreditHold =
+    creditLower === "blocked" ||
+    Boolean(customer?.credit_hold && creditLower !== "released") ||
+    blockers.some((b) =>
+      ["CREDIT_BLOCKED", "CUSTOMER_CREDIT_HOLD", "CREDIT_LIMIT_EXCEEDED"].includes(
+        b.code.toUpperCase(),
+      ),
+    );
+
+  const hasBillingHold =
+    Boolean(order.billing_block?.trim()) ||
+    blockers.some((b) => b.code.toUpperCase() === "ORDER_BILLING_BLOCK");
+
+  const deliveryBlockText = order.delivery_block?.trim() ?? "";
+  const deliveryBlockers = blockers.filter(
+    (b) => b.code.toUpperCase() === "ORDER_DELIVERY_BLOCK",
+  );
+  const hasDeliveryHold = Boolean(deliveryBlockText) || deliveryBlockers.length > 0;
+  const deliveryBlockIsEngineering =
+    isEngineeringBlockText(deliveryBlockText) ||
+    deliveryBlockers.some((b) => (b.department ?? "").trim().toLowerCase() === "engineering");
+
+  const hasEngDeliveryHold = hasDeliveryHold && deliveryBlockIsEngineering;
+  const hasFinanceDeliveryHold = hasDeliveryHold && !deliveryBlockIsEngineering;
+  const hasFinanceHold = hasCreditHold || hasBillingHold || hasFinanceDeliveryHold;
+
+  if (hasEngDeliveryHold && hasFinanceHold) return "mixed";
+  if (hasEngDeliveryHold) return "engineering";
+  return "finance";
+}
+
+function holdReleaseCopy(scope: HoldReleaseScope): {
+  buttonLabel: string;
+  modalTitlePrefix: string;
+  modalSubtitle: string;
+  readonlyTag: string;
+  placeholder: string;
+} {
+  if (scope === "engineering") {
+    return {
+      buttonLabel: "Request Engineering Release",
+      modalTitlePrefix: "Request Engineering Release",
+      modalSubtitle:
+        "Engineering delivery holds require Engineering sign-off. Submit a release request to Approvals for review.",
+      readonlyTag: "Engineering Approval Required",
+      placeholder: "e.g. Drawing sign-off complete; requesting Engineering hold release",
+    };
+  }
+  if (scope === "mixed") {
+    return {
+      buttonLabel: "Request Hold Release",
+      modalTitlePrefix: "Request Hold Release",
+      modalSubtitle:
+        "This order has both Finance and Engineering holds. Submit a release request to Approvals for sign-off.",
+      readonlyTag: "Finance & Engineering Approval Required",
+      placeholder: "e.g. Deposit received and drawing approved; requesting hold release",
+    };
+  }
+  return {
+    buttonLabel: "Request Finance Release",
+    modalTitlePrefix: "Request Finance Release",
+    modalSubtitle:
+      "Credit limits and order holds are managed by Finance. Submit a release request to Approvals for sign-off.",
+    readonlyTag: "Finance Approval Required",
+    placeholder: "e.g. Wire deposit received; requesting Finance credit release",
+  };
 }
 
 function orderHasHeaderBlock(
@@ -789,13 +873,14 @@ function synthesizePreviewDiagnostics(
     });
   }
   if (order.delivery_block?.trim()) {
+    const delDept = isEngineeringBlockText(order.delivery_block) ? "Engineering" : "Operations";
     blockers.push({
       code: "ORDER_DELIVERY_BLOCK",
       severity: "error",
-      department: "Operations",
+      department: delDept,
       title: "Delivery block set on sales order",
       detail: `Order ${order.id} has an active delivery block: "${order.delivery_block}".`,
-      suggested_action: "Confirm fulfillment readiness and clear the delivery block before shipping.",
+      suggested_action: `Confirm readiness with ${delDept} and clear the delivery block before shipping.`,
     });
   }
   if (order.billing_block?.trim()) {
@@ -3043,7 +3128,13 @@ export function SalesCpqView() {
     setBlockCreditStatus(
       cs === "ok" || cs === "blocked" || cs === "released" ? cs : "",
     );
-    setBlockDepartment("Finance");
+    const diagForSo = activeDiagnostics?.order?.id === so.id ? activeDiagnostics : null;
+    const holdScope = classifyOrderHoldReleaseScope(
+      so,
+      customerMap.get(so.customer_id),
+      (diagForSo?.blockers ?? []) as ExtendedSalesOrderBlocker[],
+    );
+    setBlockDepartment(holdScope === "engineering" ? "Engineering" : "Finance");
     setBlockReason("");
   };
 
@@ -3195,9 +3286,10 @@ export function SalesCpqView() {
     if (!isLiveServerConnected) {
       if (requestApproval) {
         const fakeProp = `PROP-${Date.now().toString().slice(-4)}`;
+        const targetQueueLabel = blockDepartment === "Engineering" ? "Engineering" : "Finance";
         const previewMsg = isFinanceApprover
           ? "Approval request staged in preview."
-          : "Submitted to Finance in Pending Review.";
+          : `Submitted to ${targetQueueLabel} in Pending Review.`;
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
           proposalId: fakeProp,
@@ -3208,7 +3300,7 @@ export function SalesCpqView() {
           title: `Staged Approval Request ${fakeProp}`,
           detail: isFinanceApprover
             ? "Routed to Pending Review for Finance / Engineering sign-off."
-            : "Submitted to Finance in Pending Review.",
+            : `Submitted to ${targetQueueLabel} in Pending Review.`,
         });
         setBlocksTarget(null);
         return;
@@ -3701,10 +3793,26 @@ export function SalesCpqView() {
     order: ExtendedSalesOrderRecord,
     line: SalesOrderLineRecord,
   ) => {
+    if (isOrderClosedStatus(order.status)) {
+      pushToast({
+        tone: "warn",
+        title: `Order ${order.id} is closed`,
+        detail: "Line edits are unavailable on shipped, invoiced, closed, or cancelled orders.",
+      });
+      return;
+    }
+    const shipped = Math.max(0, parseDecimal(line.qty_shipped ?? "0"));
+    if ((mode === "swap" || mode === "reconfigure") && shipped > 0) {
+      pushToast({
+        tone: "warn",
+        title: "Split remaining qty first",
+        detail: `Line ${line.line_no} already has ${line.qty_shipped} shipped. Split off the unshipped remainder before changing the item or variant.`,
+      });
+      return;
+    }
     setRescueModal({ mode, order, line });
     setRescueReason("");
     const ordered = Math.max(1, parseDecimal(line.qty_ordered));
-    const shipped = Math.max(0, parseDecimal(line.qty_shipped ?? "0"));
     const openQty = Math.max(1, ordered - shipped);
     const linePlantOverride = resolveLineFulfillmentPlant(line, order.plant_id);
     const diagAvail =
@@ -3719,9 +3827,11 @@ export function SalesCpqView() {
     const maxShipNow =
       openQty > 1 ? (Number.isInteger(openQty) ? openQty - 1 : Math.floor(openQty)) : 1;
     const defaultShipNow =
-      availQty > 0
-        ? Math.max(1, Math.min(availQty, maxShipNow))
-        : Math.max(1, Math.floor(openQty / 2) || 1);
+      shipped > 0
+        ? shipped
+        : availQty > 0
+          ? Math.max(1, Math.min(availQty, maxShipNow))
+          : Math.max(1, Math.floor(openQty / 2) || 1);
     setRescueShipNowQty(String(defaultShipNow));
     setRescueBackorderDate(addDaysIso(line.requested_date || order.requested_date || todayIsoDate(), 14));
     setRescueSplitNewOrder(false);
@@ -3771,6 +3881,25 @@ export function SalesCpqView() {
     e.preventDefault();
     if (!rescueModal || !isLiveServerConnected) return;
     const { mode, order, line } = rescueModal;
+    if (isOrderClosedStatus(order.status)) {
+      pushToast({
+        tone: "warn",
+        title: `Order ${order.id} is closed`,
+        detail: "Line edits are unavailable on shipped, invoiced, closed, or cancelled orders.",
+      });
+      setRescueModal(null);
+      return;
+    }
+    const shipped = Math.max(0, parseDecimal(line.qty_shipped ?? "0"));
+    if ((mode === "swap" || mode === "reconfigure") && shipped > 0) {
+      pushToast({
+        tone: "warn",
+        title: "Split remaining qty first",
+        detail: `Line ${line.line_no} already has ${line.qty_shipped} shipped.`,
+      });
+      setRescueModal(null);
+      return;
+    }
     setSubmittingRescue(true);
     try {
       if (mode === "split") {
@@ -6417,6 +6546,12 @@ export function SalesCpqView() {
               blockers.some((b) =>
                 ["ORDER_DELIVERY_BLOCK", "ORDER_BILLING_BLOCK"].includes(b.code.toUpperCase()),
               );
+            const orderHoldReleaseScope = classifyOrderHoldReleaseScope(
+              activeSelectedOrder,
+              custObj,
+              blockers,
+            );
+            const orderHoldReleaseCopy = holdReleaseCopy(orderHoldReleaseScope);
 
             const shipTooltip = shipBlocked
               ? `Shipment blocked by ${detailErrCount} active blocker${detailErrCount === 1 ? "" : "s"}: ${
@@ -6505,7 +6640,7 @@ export function SalesCpqView() {
                   kind: "blocks",
                   label: caps.can_manage_credit_and_blocks
                     ? "Manage holds"
-                    : "Request Finance Release",
+                    : orderHoldReleaseCopy.buttonLabel,
                   testId: "so-action-blocks",
                   onClick: () => openBlocksDrawerFor(activeSelectedOrder),
                 };
@@ -6582,12 +6717,25 @@ export function SalesCpqView() {
                       Boolean(l.is_configured_mto || l.configuration_json),
                   ) ?? activeSelectedOrder.lines?.[0];
                 if (clashLine) {
-                  return {
-                    kind: "reconfigure",
-                    label: "Reconfigure variant",
-                    testId: "so-action-next-step",
-                    onClick: () => openOrderRescue("reconfigure", activeSelectedOrder, clashLine),
-                  };
+                  const clashShipped = parseDecimal(clashLine.qty_shipped ?? "0");
+                  const clashOpen = Math.max(0, parseDecimal(clashLine.qty_ordered) - clashShipped);
+                  if (clashShipped > 0) {
+                    if (clashOpen > 0 && canEditOrders && isLiveServerConnected) {
+                      return {
+                        kind: "reconfigure",
+                        label: "Split remaining qty",
+                        testId: "so-action-next-step",
+                        onClick: () => openOrderRescue("split", activeSelectedOrder, clashLine),
+                      };
+                    }
+                  } else {
+                    return {
+                      kind: "reconfigure",
+                      label: "Reconfigure variant",
+                      testId: "so-action-next-step",
+                      onClick: () => openOrderRescue("reconfigure", activeSelectedOrder, clashLine),
+                    };
+                  }
                 }
               }
               if (caps.can_write_sales) {
@@ -6769,7 +6917,7 @@ export function SalesCpqView() {
                             onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
                           >
                             <Send size={13} />
-                            <span>Request Finance Release</span>
+                            <span>{orderHoldReleaseCopy.buttonLabel}</span>
                           </button>
                         )}
 
@@ -6824,7 +6972,7 @@ export function SalesCpqView() {
                           !hasOrderLevelHoldOrCreditIssue
                             ? [
                                 {
-                                  label: "Request Finance Release",
+                                  label: orderHoldReleaseCopy.buttonLabel,
                                   onClick: () => openBlocksDrawerFor(activeSelectedOrder),
                                   testId: "so-action-blocks",
                                 },
@@ -7103,31 +7251,46 @@ export function SalesCpqView() {
                                             l.item_id === blocker.target_id ||
                                             Boolean(l.is_configured_mto || l.configuration_json),
                                         ) ?? activeSelectedOrder.lines?.[0];
+                                        if (
+                                          clashLine &&
+                                          !caps.is_agent &&
+                                          (caps.can_write_sales || caps.can_configure_quote || caps.is_admin) &&
+                                          !shipClosed
+                                        ) {
+                                          const clashShipped = parseDecimal(clashLine.qty_shipped ?? "0");
+                                          const clashOpen = Math.max(
+                                            0,
+                                            parseDecimal(clashLine.qty_ordered) - clashShipped,
+                                          );
+                                          if (clashShipped > 0) {
+                                            if (clashOpen > 0 && canEditOrders && isLiveServerConnected) {
+                                              return {
+                                                label: "Split remaining qty first →",
+                                                run: () =>
+                                                  openOrderRescue("split", activeSelectedOrder, clashLine),
+                                              };
+                                            }
+                                            return null;
+                                          }
+                                          return {
+                                            label: "Reconfigure variant →",
+                                            run: () =>
+                                              openOrderRescue("reconfigure", activeSelectedOrder, clashLine),
+                                          };
+                                        }
+                                      }
+                                      if (code === "INVALID_REQUESTED_DATE") {
+                                        if (!caps.is_agent && caps.can_write_sales && !shipClosed) {
+                                          return {
+                                            label: "Reschedule ship date →",
+                                            run: () => openRescheduleDrawerFor(activeSelectedOrder),
+                                          };
+                                        }
+                                      }
                                       if (
-                                        clashLine &&
-                                        !caps.is_agent &&
-                                        (caps.can_write_sales || caps.can_configure_quote || caps.is_admin) &&
-                                        !shipClosed
+                                        code === "ENGINEERING_ECO_HOLD" ||
+                                        (blocker.target_route === "eng.eco" && code !== "ORDER_DELIVERY_BLOCK")
                                       ) {
-                                        return {
-                                          label: "Reconfigure variant →",
-                                          run: () =>
-                                            openOrderRescue("reconfigure", activeSelectedOrder, clashLine),
-                                        };
-                                      }
-                                    }
-                                    if (code === "INVALID_REQUESTED_DATE") {
-                                      if (!caps.is_agent && caps.can_write_sales && !shipClosed) {
-                                        return {
-                                          label: "Reschedule ship date →",
-                                          run: () => openRescheduleDrawerFor(activeSelectedOrder),
-                                        };
-                                      }
-                                    }
-                                    if (
-                                      code === "ENGINEERING_ECO_HOLD" ||
-                                      blocker.target_route === "eng.eco"
-                                    ) {
                                       return {
                                         label: "Open ECO →",
                                         run: () => {
@@ -7185,7 +7348,7 @@ export function SalesCpqView() {
                                       return {
                                         label: caps.can_manage_credit_and_blocks
                                           ? "Release Credit →"
-                                          : "Request Finance Release →",
+                                          : `${orderHoldReleaseCopy.buttonLabel} →`,
                                         run: () => openBlocksDrawerFor(activeSelectedOrder),
                                       };
                                     }
@@ -7197,7 +7360,7 @@ export function SalesCpqView() {
                                       return {
                                         label: caps.can_manage_credit_and_blocks
                                           ? "Manage Holds →"
-                                          : "Request Finance Release →",
+                                          : `${orderHoldReleaseCopy.buttonLabel} →`,
                                         run: () => openBlocksDrawerFor(activeSelectedOrder),
                                       };
                                     }
@@ -7374,9 +7537,14 @@ export function SalesCpqView() {
                                               : ""}
                                           </>
                                         )}
-                                        {blocker.owner_name && blocker.owner_contact
-                                          ? ` (${blocker.owner_name}, ${blocker.owner_contact})`
-                                          : ""}
+                                        {(() => {
+                                          const ownerName = blocker.owner_name?.trim();
+                                          const ownerContact = blocker.owner_contact?.trim();
+                                          if (!ownerName) return "";
+                                          return ownerContact
+                                            ? ` (${ownerName}, ${ownerContact})`
+                                            : ` (${ownerName})`;
+                                        })()}
                                       </div>
                                       <div className="issue-acts" style={{ flexWrap: "wrap", rowGap: 6 }}>
                                         {code === "BELOW_MARGIN_FLOOR" && canRequestMarginApproval && (
@@ -7503,6 +7671,11 @@ export function SalesCpqView() {
                               const firstWoDue = woSupply.orders[0]?.dueDate
                                 ? formatShortDate(woSupply.orders[0].dueDate)
                                 : "";
+                              const lineShippedQty = parseDecimal(line.qty_shipped ?? "0");
+                              const lineOrderedQty = parseDecimal(line.qty_ordered ?? "0");
+                              const isPartiallyShippedLine = lineShippedQty > 0;
+                              const lineOpenQty = Math.max(0, lineOrderedQty - lineShippedQty);
+                              const partialShipRewriteHint = "Split remaining qty first";
 
                               return (
                                 <tr
@@ -7539,7 +7712,18 @@ export function SalesCpqView() {
                                     </div>
                                   </td>
                                   <td className="r mono num nowrap" style={{ fontSize: "12px" }}>
-                                    {line.qty_ordered} {line.unit.toLowerCase()}
+                                    <div>
+                                      {line.qty_ordered} {line.unit.toLowerCase()}
+                                    </div>
+                                    {isPartiallyShippedLine && (
+                                      <div
+                                        className="cell-muted num"
+                                        style={{ fontSize: 11, marginTop: 1 }}
+                                        data-testid={`so-line-shipped-${line.line_no}`}
+                                      >
+                                        {line.qty_shipped} shipped
+                                      </div>
+                                    )}
                                   </td>
                                   <td>
                                     <span
@@ -7600,12 +7784,21 @@ export function SalesCpqView() {
                                               {
                                                 label: "Split Line",
                                                 testId: `so-line-split-${line.line_no}`,
+                                                disabled: lineOpenQty <= 0,
+                                                title:
+                                                  lineOpenQty <= 0
+                                                    ? "No remaining quantity to split"
+                                                    : undefined,
                                                 onClick: () =>
                                                   openOrderRescue("split", activeSelectedOrder, line),
                                               },
                                               {
                                                 label: "Swap SKU",
                                                 testId: `so-line-swap-${line.line_no}`,
+                                                disabled: isPartiallyShippedLine,
+                                                title: isPartiallyShippedLine
+                                                  ? partialShipRewriteHint
+                                                  : undefined,
                                                 onClick: () =>
                                                   openOrderRescue("swap", activeSelectedOrder, line),
                                               },
@@ -7629,6 +7822,10 @@ export function SalesCpqView() {
                                               {
                                                 label: "Reconfigure Variant",
                                                 testId: `so-line-reconfigure-${line.line_no}`,
+                                                disabled: isPartiallyShippedLine,
+                                                title: isPartiallyShippedLine
+                                                  ? partialShipRewriteHint
+                                                  : undefined,
                                                 onClick: () =>
                                                   openOrderRescue(
                                                     "reconfigure",
@@ -11384,244 +11581,252 @@ export function SalesCpqView() {
       />
 
       {/* Manage Blocks & Credit Hold Drawer — Server-Truth RBAC via useCapabilities() */}
-      <DrawerModal
-        open={Boolean(blocksTarget)}
-        onClose={() => setBlocksTarget(null)}
-        title={
-          caps.can_manage_credit_and_blocks
-            ? `Release Credit & Manage Holds — ${blocksTarget?.id ?? ""}`
-            : `Request Finance Release — ${blocksTarget?.id ?? ""}`
-        }
-        subtitle={
-          caps.can_manage_credit_and_blocks
-            ? "Update delivery block, billing block, or credit release status. Every change is logged automatically in the order's notes."
-            : "Credit limits and order holds are managed by Finance. Submit a release request to Approvals for sign-off."
-        }
-        width="sm"
-        testId="so-blocks-drawer"
-        footer={
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
-            <button type="button" className="btn" onClick={() => setBlocksTarget(null)}>
-              Cancel
-            </button>
-            {canRequestRelease && (
-              <button
-                type="button"
-                className={caps.can_manage_credit_and_blocks ? "btn" : "btn btn-primary"}
-                data-testid="so-blocks-request-approval-btn"
-                disabled={submittingBlocks}
-                onClick={() => void submitBlocksUpdate(true)}
-              >
-                <Send size={13} />
-                <span>
-                  {submittingBlocks
-                    ? "Submitting…"
-                    : caps.can_manage_credit_and_blocks
-                      ? "Request Approval (Finance / Engineering)"
-                      : "Request Finance Release"}
-                </span>
-              </button>
-            )}
-            {caps.can_manage_credit_and_blocks && (
-              <button
-                type="submit"
-                form="so-blocks-form"
-                className="btn btn-primary"
-                data-testid="so-blocks-save-btn"
-                disabled={submittingBlocks}
-              >
-                <Unlock size={13} />
-                <span>{submittingBlocks ? "Saving…" : "Save Hold Changes"}</span>
-              </button>
-            )}
-          </div>
-        }
-      >
-        <form
-          id="so-blocks-form"
-          onSubmit={(e) => void handleSaveBlocks(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 12 }}
-        >
-          {caps.can_manage_credit_and_blocks ? (
-            <>
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="so-blocks-clear-all-btn"
-                  onClick={() => {
-                    setBlockDeliveryInput("");
-                    setBlockBillingInput("");
-                    setBlockCreditStatus("released");
-                    setBlockDepartment("Finance");
-                    if (!blockReason.trim()) {
-                      setBlockReason("Cleared delivery/billing blocks and approved credit release.");
-                    }
-                  }}
-                >
-                  <ShieldCheck size={13} />
-                  <span>Clear All Holds &amp; Release Credit</span>
+      {(() => {
+        const blocksCust = blocksTarget ? customerMap.get(blocksTarget.customer_id) : undefined;
+        const blocksDiag =
+          blocksTarget && activeDiagnostics?.order?.id === blocksTarget.id
+            ? activeDiagnostics
+            : null;
+        const blocksHoldScope = classifyOrderHoldReleaseScope(
+          blocksTarget,
+          blocksCust,
+          (blocksDiag?.blockers ?? []) as ExtendedSalesOrderBlocker[],
+        );
+        const blocksHoldCopy = holdReleaseCopy(blocksHoldScope);
+        const blocksCreditLower = (blocksTarget?.credit_status ?? "").trim().toLowerCase();
+        const liveHoldsGovernRouting = Boolean(
+          blocksTarget &&
+            (Boolean(blocksTarget.delivery_block?.trim()) ||
+              Boolean(blocksTarget.billing_block?.trim()) ||
+              blocksCreditLower === "blocked" ||
+              Boolean(blocksCust?.credit_hold && blocksCreditLower !== "released") ||
+              Boolean(blocksCust?.delivery_block?.trim()) ||
+              Boolean(blocksCust?.billing_block?.trim()) ||
+              (blocksDiag?.blockers ?? []).some((b) =>
+                [
+                  "CREDIT_BLOCKED",
+                  "CUSTOMER_CREDIT_HOLD",
+                  "CREDIT_LIMIT_EXCEEDED",
+                  "ORDER_DELIVERY_BLOCK",
+                  "ORDER_BILLING_BLOCK",
+                  "CUSTOMER_DELIVERY_BLOCK",
+                  "CUSTOMER_BILLING_BLOCK",
+                ].includes(b.code.toUpperCase()),
+              )),
+        );
+
+        return (
+          <DrawerModal
+            open={Boolean(blocksTarget)}
+            onClose={() => setBlocksTarget(null)}
+            title={
+              caps.can_manage_credit_and_blocks
+                ? `Release Credit & Manage Holds — ${blocksTarget?.id ?? ""}`
+                : `${blocksHoldCopy.modalTitlePrefix} — ${blocksTarget?.id ?? ""}`
+            }
+            subtitle={
+              caps.can_manage_credit_and_blocks
+                ? "Update delivery block, billing block, or credit release status. Every change is logged automatically in the order's notes."
+                : blocksHoldCopy.modalSubtitle
+            }
+            width="sm"
+            testId="so-blocks-drawer"
+            footer={
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                <button type="button" className="btn" onClick={() => setBlocksTarget(null)}>
+                  Cancel
                 </button>
+                {canRequestRelease && (
+                  <button
+                    type="button"
+                    className={caps.can_manage_credit_and_blocks ? "btn" : "btn btn-primary"}
+                    data-testid="so-blocks-request-approval-btn"
+                    disabled={submittingBlocks}
+                    onClick={() => void submitBlocksUpdate(true)}
+                  >
+                    <Send size={13} />
+                    <span>
+                      {submittingBlocks
+                        ? "Submitting…"
+                        : caps.can_manage_credit_and_blocks
+                          ? "Request Approval (Finance / Engineering)"
+                          : blocksHoldCopy.buttonLabel}
+                    </span>
+                  </button>
+                )}
+                {caps.can_manage_credit_and_blocks && (
+                  <button
+                    type="submit"
+                    form="so-blocks-form"
+                    className="btn btn-primary"
+                    data-testid="so-blocks-save-btn"
+                    disabled={submittingBlocks}
+                  >
+                    <Unlock size={13} />
+                    <span>{submittingBlocks ? "Saving…" : "Save Hold Changes"}</span>
+                  </button>
+                )}
               </div>
-              <div className="field">
-                <label htmlFor="so-block-credit-select">Credit Status</label>
-                <select
-                  id="so-block-credit-select"
-                  data-testid="so-block-credit-select"
-                  className="select"
-                  value={blockCreditStatus}
-                  onChange={(e) =>
-                    setBlockCreditStatus(e.target.value as "" | "ok" | "blocked" | "released")
-                  }
-                >
-                  <option value="">Default (Check customer credit limit)</option>
-                  <option value="ok">OK — Clear order credit hold</option>
-                  <option value="released">Released — Finance approved override</option>
-                  <option value="blocked">Blocked — Hold order for credit review</option>
-                </select>
-              </div>
+            }
+          >
+            <form
+              id="so-blocks-form"
+              onSubmit={(e) => void handleSaveBlocks(e)}
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              {caps.can_manage_credit_and_blocks ? (
+                <>
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      data-testid="so-blocks-clear-all-btn"
+                      onClick={() => {
+                        setBlockDeliveryInput("");
+                        setBlockBillingInput("");
+                        setBlockCreditStatus("released");
+                        setBlockDepartment("Finance");
+                        if (!blockReason.trim()) {
+                          setBlockReason("Cleared delivery/billing blocks and approved credit release.");
+                        }
+                      }}
+                    >
+                      <ShieldCheck size={13} />
+                      <span>Clear All Holds &amp; Release Credit</span>
+                    </button>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="so-block-credit-select">Credit Status</label>
+                    <select
+                      id="so-block-credit-select"
+                      data-testid="so-block-credit-select"
+                      className="select"
+                      value={blockCreditStatus}
+                      onChange={(e) =>
+                        setBlockCreditStatus(e.target.value as "" | "ok" | "blocked" | "released")
+                      }
+                    >
+                      <option value="">Default (Check customer credit limit)</option>
+                      <option value="ok">OK — Clear order credit hold</option>
+                      <option value="released">Released — Finance approved override</option>
+                      <option value="blocked">Blocked — Hold order for credit review</option>
+                    </select>
+                  </div>
 
-              <div className="field">
-                <label htmlFor="so-block-delivery-input">Delivery Block</label>
-                <input
-                  id="so-block-delivery-input"
-                  data-testid="so-block-delivery-input"
-                  className="input"
-                  value={blockDeliveryInput}
-                  onChange={(e) => setBlockDeliveryInput(e.target.value)}
-                  placeholder="Leave blank to clear delivery block"
-                />
-                <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
-                    onClick={() => setBlockDeliveryInput("")}
-                  >
-                    Clear block
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
-                    onClick={() => setBlockDeliveryInput("Engineering Sign-Off Required")}
-                  >
-                    Engineering Sign-Off
-                  </button>
+                  <div className="field">
+                    <label htmlFor="so-block-delivery-input">Delivery Block</label>
+                    <input
+                      id="so-block-delivery-input"
+                      data-testid="so-block-delivery-input"
+                      className="input"
+                      value={blockDeliveryInput}
+                      onChange={(e) => setBlockDeliveryInput(e.target.value)}
+                      placeholder="Leave blank to clear delivery block"
+                    />
+                    <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
+                        onClick={() => setBlockDeliveryInput("")}
+                      >
+                        Clear block
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
+                        onClick={() => setBlockDeliveryInput("Engineering Sign-Off Required")}
+                      >
+                        Engineering Sign-Off
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="so-block-billing-input">Billing Block</label>
+                    <input
+                      id="so-block-billing-input"
+                      data-testid="so-block-billing-input"
+                      className="input"
+                      value={blockBillingInput}
+                      onChange={(e) => setBlockBillingInput(e.target.value)}
+                      placeholder="Leave blank to clear billing block"
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="issue-row warn" data-testid="so-blocks-readonly-summary">
+                  <div className="issue-head">
+                    <span>Current Order Holds (Read-Only)</span>
+                    <span className="issue-tag">{blocksHoldCopy.readonlyTag}</span>
+                  </div>
+                  <div className="kv-list" style={{ marginTop: 6 }}>
+                    <span className="kv-k">Credit Status</span>
+                    <span className="kv-v">
+                      {blocksTarget?.credit_status
+                        ? formatStatusLabel(blocksTarget.credit_status)
+                        : "Subject to credit check"}
+                    </span>
+                    <span className="kv-k">Delivery Block</span>
+                    <span className="kv-v">{blocksTarget?.delivery_block?.trim() || "None"}</span>
+                    <span className="kv-k">Billing Block</span>
+                    <span className="kv-v">{blocksTarget?.billing_block?.trim() || "None"}</span>
+                    {blocksTarget && blocksCust?.delivery_block?.trim() && (
+                      <>
+                        <span className="kv-k">Account Delivery Block</span>
+                        <span className="kv-v">
+                          {blocksCust.delivery_block.trim()} (Customer 360)
+                        </span>
+                      </>
+                    )}
+                    {blocksTarget && blocksCust?.billing_block?.trim() && (
+                      <>
+                        <span className="kv-k">Account Billing Block</span>
+                        <span className="kv-v">
+                          {blocksCust.billing_block.trim()} (Customer 360)
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
+
+              {!liveHoldsGovernRouting && (
+                <div className="field">
+                  <label htmlFor="so-block-dept">Route To Department</label>
+                  <select
+                    id="so-block-dept"
+                    className="select"
+                    value={blockDepartment}
+                    onChange={(e) => setBlockDepartment(e.target.value)}
+                  >
+                    <option value="Finance">Finance</option>
+                    <option value="Operations">Operations</option>
+                    <option value="Sales">Sales</option>
+                    <option value="Engineering">Engineering</option>
+                    <option value="Master Data">Master Data</option>
+                    <option value="Pricing">Pricing</option>
+                  </select>
+                </div>
+              )}
 
               <div className="field">
-                <label htmlFor="so-block-billing-input">Billing Block</label>
-                <input
-                  id="so-block-billing-input"
-                  data-testid="so-block-billing-input"
-                  className="input"
-                  value={blockBillingInput}
-                  onChange={(e) => setBlockBillingInput(e.target.value)}
-                  placeholder="Leave blank to clear billing block"
+                <label htmlFor="so-block-reason">Reason / Supporting Notes</label>
+                <textarea
+                  id="so-block-reason"
+                  data-testid="so-block-reason-input"
+                  className="textarea"
+                  rows={3}
+                  value={blockReason}
+                  onChange={(e) => setBlockReason(e.target.value)}
+                  placeholder={blocksHoldCopy.placeholder}
                 />
               </div>
-            </>
-          ) : (
-            <div className="issue-row warn" data-testid="so-blocks-readonly-summary">
-              <div className="issue-head">
-                <span>Current Order Holds (Read-Only)</span>
-                <span className="issue-tag">Finance Approval Required</span>
-              </div>
-              <div className="kv-list" style={{ marginTop: 6 }}>
-                <span className="kv-k">Credit Status</span>
-                <span className="kv-v">
-                  {blocksTarget?.credit_status
-                    ? formatStatusLabel(blocksTarget.credit_status)
-                    : "Subject to credit check"}
-                </span>
-                <span className="kv-k">Delivery Block</span>
-                <span className="kv-v">{blocksTarget?.delivery_block?.trim() || "None"}</span>
-                <span className="kv-k">Billing Block</span>
-                <span className="kv-v">{blocksTarget?.billing_block?.trim() || "None"}</span>
-                {blocksTarget && customerMap.get(blocksTarget.customer_id)?.delivery_block?.trim() && (
-                  <>
-                    <span className="kv-k">Account Delivery Block</span>
-                    <span className="kv-v">
-                      {customerMap.get(blocksTarget.customer_id)?.delivery_block?.trim()} (Customer 360)
-                    </span>
-                  </>
-                )}
-                {blocksTarget && customerMap.get(blocksTarget.customer_id)?.billing_block?.trim() && (
-                  <>
-                    <span className="kv-k">Account Billing Block</span>
-                    <span className="kv-v">
-                      {customerMap.get(blocksTarget.customer_id)?.billing_block?.trim()} (Customer 360)
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-          )}
-
-          {(() => {
-            const blocksCust = blocksTarget ? customerMap.get(blocksTarget.customer_id) : undefined;
-            const blocksCreditLower = (blocksTarget?.credit_status ?? "").trim().toLowerCase();
-            const blocksDiag =
-              blocksTarget && activeDiagnostics?.order?.id === blocksTarget.id
-                ? activeDiagnostics
-                : null;
-            const liveHoldsGovernRouting = Boolean(
-              blocksTarget &&
-                (Boolean(blocksTarget.delivery_block?.trim()) ||
-                  Boolean(blocksTarget.billing_block?.trim()) ||
-                  blocksCreditLower === "blocked" ||
-                  Boolean(blocksCust?.credit_hold && blocksCreditLower !== "released") ||
-                  Boolean(blocksCust?.delivery_block?.trim()) ||
-                  Boolean(blocksCust?.billing_block?.trim()) ||
-                  (blocksDiag?.blockers ?? []).some((b) =>
-                    [
-                      "CREDIT_BLOCKED",
-                      "CUSTOMER_CREDIT_HOLD",
-                      "CREDIT_LIMIT_EXCEEDED",
-                      "ORDER_DELIVERY_BLOCK",
-                      "ORDER_BILLING_BLOCK",
-                      "CUSTOMER_DELIVERY_BLOCK",
-                      "CUSTOMER_BILLING_BLOCK",
-                    ].includes(b.code.toUpperCase()),
-                  )),
-            );
-            if (liveHoldsGovernRouting) return null;
-            return (
-              <div className="field">
-                <label htmlFor="so-block-dept">Route To Department</label>
-                <select
-                  id="so-block-dept"
-                  className="select"
-                  value={blockDepartment}
-                  onChange={(e) => setBlockDepartment(e.target.value)}
-                >
-                  <option value="Finance">Finance</option>
-                  <option value="Operations">Operations</option>
-                  <option value="Sales">Sales</option>
-                  <option value="Engineering">Engineering</option>
-                  <option value="Master Data">Master Data</option>
-                  <option value="Pricing">Pricing</option>
-                </select>
-              </div>
-            );
-          })()}
-
-          <div className="field">
-            <label htmlFor="so-block-reason">Reason / Supporting Notes</label>
-            <textarea
-              id="so-block-reason"
-              data-testid="so-block-reason-input"
-              className="textarea"
-              rows={3}
-              value={blockReason}
-              onChange={(e) => setBlockReason(e.target.value)}
-              placeholder="e.g. Wire deposit received; requesting Finance credit release"
-            />
-          </div>
-        </form>
-      </DrawerModal>
+            </form>
+          </DrawerModal>
+        );
+      })()}
 
       {/* Reschedule Sales Order Drawer */}
       <DrawerModal
@@ -12266,7 +12471,7 @@ export function SalesCpqView() {
             {rescueModal.mode === "split" && (() => {
               const splitOrdered = Math.max(1, parseDecimal(rescueModal.line.qty_ordered));
               const splitShipped = Math.max(0, parseDecimal(rescueModal.line.qty_shipped ?? "0"));
-              const splitOpenQty = Math.max(1, splitOrdered - splitShipped);
+              const splitOpenQty = Math.max(0, splitOrdered - splitShipped);
               const splitPlant = resolveLineFulfillmentPlant(
                 rescueModal.line,
                 rescueModal.order.plant_id,
@@ -12284,7 +12489,7 @@ export function SalesCpqView() {
                   0);
               const splitUnit = (rescueModal.line.unit || "ea").toLowerCase();
               const shipNowNum = Math.max(0, parseDecimal(rescueShipNowQty));
-              const backorderRem = Math.max(0, splitOpenQty - shipNowNum);
+              const backorderRem = Math.max(0, splitOrdered - shipNowNum);
               return (
                 <>
                   <div className="form-grid">
@@ -12294,7 +12499,7 @@ export function SalesCpqView() {
                         id="rescue-ship-now"
                         data-testid="rescue-ship-now-input"
                         type="number"
-                        min={1}
+                        min={splitShipped > 0 ? splitShipped : 1}
                         step="any"
                         className="input mono num"
                         value={rescueShipNowQty}
@@ -12302,9 +12507,11 @@ export function SalesCpqView() {
                         required
                       />
                       <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
-                        {splitAvailQty > 0
-                          ? `${splitAvailQty} ${splitUnit} available now of ${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`
-                          : `${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`}
+                        {splitShipped > 0
+                          ? `${splitShipped} ${splitUnit} already shipped of ${splitOrdered} ${splitUnit} ordered (${backorderRem} ${splitUnit} moved to new line)`
+                          : splitAvailQty > 0
+                            ? `${splitAvailQty} ${splitUnit} available now of ${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`
+                            : `${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`}
                       </span>
                     </div>
                     <div className="field">
