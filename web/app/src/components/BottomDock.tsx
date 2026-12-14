@@ -1,10 +1,9 @@
 /**
- * Collapsed 30px Full-Width Bottom Dock (Exact Stripe `>_ Developers` bar pattern).
- * - On calm Books-only workspaces (`ag_farm`, `local_service`) or non-admin roles:
- *   shows honest local save/sync state + Backup download (gated by `can_download_backup`) + Shortcuts.
- * - On technical/admin workspaces (`can_manage_agents`):
- *   houses `>_ Developers`, `Agents (MCP)`, `HANA Lineage` (only when active), and Canonical Deep-Link
- *   in a collapsible drawer so technical chrome costs ZERO vertical space above the fold.
+ * Collapsed bottom status bar.
+ * On calm Books-first workspaces (`ag_farm`, `local_service`) or non-admin roles,
+ * displays local save status, backup download (when permitted), and shortcuts.
+ * On technical/admin workspaces (`can_manage_agents`), houses the collapsible Developers
+ * drawer, agent connection trigger, active HANA status, and workspace link.
  */
 import { useState } from "react";
 import { Check, ChevronDown, ChevronUp, CloudOff, Copy, Download, Terminal } from "lucide-react";
@@ -62,7 +61,7 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 1600);
     } catch {
-      pushToast({ tone: "info", title: "Deep link", detail: deepLink });
+      pushToast({ tone: "info", title: "Workspace link", detail: deepLink });
     }
   };
 
@@ -95,7 +94,7 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
       {devExpanded && showDevelopers && (
         <div className="bottom-dock-drawer" data-testid="developers-drawer">
           <div className="dock-drawer-row">
-            <span className="dock-drawer-label">Canonical deep-link</span>
+            <span className="dock-drawer-label">Workspace link</span>
             <code className="dock-drawer-code mono">{deepLink}</code>
             <button type="button" className="btn btn-xs" onClick={handleCopyDeepLink}>
               {copiedLink ? <Check size={12} /> : <Copy size={12} />}
@@ -103,9 +102,9 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
             </button>
           </div>
           <div className="dock-drawer-row">
-            <span className="dock-drawer-label">Workspace & stream</span>
+            <span className="dock-drawer-label">Workspace & connection</span>
             <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-              {activeTenant} · {streamStatus === "live" ? "SSE live" : isLiveServerConnected ? "HTTP live" : "Local preview"}
+              {activeTenant} · {streamStatus === "live" ? "Live updates" : isLiveServerConnected ? "Connected" : "Local preview"}
               {hanaMeta.active ? ` · ${hanaMeta.sourceSystem} MANDT ${hanaMeta.mandt}` : ""}
             </span>
           </div>
@@ -177,7 +176,7 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
                 data-testid="dock-agents-btn"
                 onClick={() => setAgentConnectOpen(true)}
               >
-                <span>Agents (MCP)</span>
+                <span>Connect Agent</span>
               </button>
               {hanaMeta.active && (
                 <span className="dock-status mono" data-testid="dock-hana-status">

@@ -127,7 +127,7 @@ export function NewVendorBillModal({
       pushToast({
         tone: "ok",
         title: `Recorded Vendor Bill ${billId} (${formatMoney(totalAmount)})`,
-        detail: "Cr 2100 Accounts Payable — Local Studio Preview.",
+        detail: "Cr 2100 Accounts Payable — Preview mode.",
       });
       onClose();
       return;
@@ -462,7 +462,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
       pushToast({
         tone: "ok",
         title: `Paid Vendor Bill ${bill.id} (${formatMoney(amtNum)})`,
-        detail: `Dr 2100 AP / Cr ${payFromAccount} — Local Studio Preview.`,
+        detail: `Dr 2100 AP / Cr ${payFromAccount} — Preview mode.`,
       });
       onClose();
       return;
@@ -628,7 +628,7 @@ export function PurchaseOrderModal({
       pushToast({
         tone: "ok",
         title: mode === "create" ? `Created PO ${poId}` : `Received PO ${poId} (${receiptId})`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;
@@ -887,7 +887,7 @@ export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalPr
       pushToast({
         tone: "ok",
         title: `Saved W-9 / 1099 Profile for ${legalName || vendorId}`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;
@@ -1072,8 +1072,8 @@ export function NachaAchModal({ open, onClose }: NachaAchModalProps) {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: "NACHA ACH batch file prepared",
-        detail: "Connect live server to generate checksum-verified 94-column NACHA .ach file.",
+        title: "NACHA ACH payment file prepared",
+        detail: "Connect to your workspace to generate a NACHA ACH payment file.",
       });
       onClose();
       return;
@@ -1116,7 +1116,7 @@ export function NachaAchModal({ open, onClose }: NachaAchModalProps) {
       pushToast({
         tone: "ok",
         title: `Downloaded NACHA ACH file ${file.filename}`,
-        detail: file.sha256 ? `SHA-256: ${file.sha256.slice(0, 16)}…` : "94-char fixed-width ACH.",
+        detail: "Ready to upload to your bank's ACH portal.",
       });
       onClose();
     } catch (err) {
@@ -1131,7 +1131,7 @@ export function NachaAchModal({ open, onClose }: NachaAchModalProps) {
       open={open}
       onClose={onClose}
       title="Download NACHA ACH Vendor Payment File"
-      subtitle="Human-only 94-character fixed-width ACH CCD file with Mod-10 ABA routing validation"
+      subtitle="Standard NACHA ACH payment file with ABA routing validation"
       width="md"
       testId="nacha-ach-drawer"
       footer={

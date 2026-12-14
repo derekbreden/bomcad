@@ -507,7 +507,7 @@ export function BankingReconView() {
   const [selectedReceiptIds, setSelectedReceiptIds] = useState<string[]>([]);
   const [manualReceiptIds, setManualReceiptIds] = useState("");
 
-  // Wave 2: Create & Match (Categorize) drawer state
+  // Create & Match (Categorize) drawer state
   const [createMatchLine, setCreateMatchLine] = useState<BankFeedLine | null>(null);
   const [createMatchCategory, setCreateMatchCategory] = useState(() =>
     activeTenantProfile === "ag_farm" ? "6280" : "6300",
@@ -515,7 +515,7 @@ export function BankingReconView() {
   const [createMatchMemo, setCreateMatchMemo] = useState("");
   const [saveAsPayeeRule, setSaveAsPayeeRule] = useState(false);
 
-  // Wave 2: Payee Auto-Rules drawer state
+  // Payee Auto-Rules drawer state
   const [rulesDrawerOpen, setRulesDrawerOpen] = useState(false);
   const [rulePattern, setRulePattern] = useState("");
   const [ruleMatchKind, setRuleMatchKind] = useState<"contains" | "regex">("contains");
@@ -524,14 +524,14 @@ export function BankingReconView() {
   );
   const [ruleMemoTemplate, setRuleMemoTemplate] = useState("");
 
-  // Wave 2: Statement Reconciliation Close / Lock state
+  // Statement Reconciliation Close / Lock state
   const [reconcileDrawerOpen, setReconcileDrawerOpen] = useState(false);
   const [reconCutoffDate, setReconCutoffDate] = useState(todayIsoDate);
   const [reconOpeningBal, setReconOpeningBal] = useState("0.00");
   const [reconEndingBal, setReconEndingBal] = useState("0.00");
   const [syncingPlaid, setSyncingPlaid] = useState(false);
 
-  // Keep account selector valid when switching between offline preview and live server
+  // Keep account selector valid when switching between preview and connected workspace
   useEffect(() => {
     if (isLiveServerConnected && selectedAccount === "ALL") {
       setSelectedAccount("1100");
@@ -1050,7 +1050,7 @@ export function BankingReconView() {
       pushToast({
         tone: "info",
         title: `Preview check PDF (${stock === "preprinted" ? "Pre-Printed Stock" : "Blank Stock"})`,
-        detail: `Check ${checkId} — sign in to a live workspace to download print-ready PDF checks.`,
+        detail: `Check ${checkId} — connect to your workspace to download print-ready check PDFs.`,
       });
       return;
     }
@@ -1086,7 +1086,7 @@ export function BankingReconView() {
       pushToast({
         tone: "info",
         title: `Preview alignment test (X ${parsedCheckOffsetX}mm, Y ${parsedCheckOffsetY}mm)`,
-        detail: "Sign in to a live workspace to download the calibration PDF.",
+        detail: "Connect to your workspace to download the alignment test PDF.",
       });
       return;
     }
@@ -1232,7 +1232,7 @@ export function BankingReconView() {
       pushToast({
         tone: "warn",
         title: matchedCheckId ? `Voided ${entry.reference || entry.id}` : `Reversed ${entry.id}`,
-        detail: "Preview mode — sign in to post reversing entries to your ledger.",
+        detail: "Preview mode — connect to your workspace to post reversing entries.",
       });
       return true;
     }
@@ -1260,7 +1260,7 @@ export function BankingReconView() {
         pushToast({
           tone: "warn",
           title: `Reversed Entry ${entry.id}`,
-          detail: `Posted balanced reversing entry on ${reversalDate} while preserving audit history.`,
+          detail: `Posted reversing entry on ${reversalDate}.`,
         });
       }
       return true;
@@ -1933,7 +1933,7 @@ export function BankingReconView() {
       return;
     }
 
-    // Preserve 1-click offline Studio Preview reconciliation for existing E2E checks
+    // Update local preview state immediately when disconnected
     setPreviewLines((prev) =>
       prev.map((l) =>
         l.id === line.id ? { ...l, status: mode === "split" ? "Split" : "Matched" } : l,
@@ -2504,8 +2504,8 @@ export function BankingReconView() {
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
             <div>
-              <strong>Sign in required for live checkbook and bank feeds</strong> — sign in to load transactions and
-              reconciliation state for <span className="mono">{activeTenant}</span>.
+              <strong>Sign in to view your checkbook and bank feeds</strong> — connect your session to load transactions for{" "}
+              <span className="mono">{activeTenant}</span>.
             </div>
           </div>
           <button type="button" className="btn btn-primary" onClick={() => setAuthModalOpen(true)}>
@@ -3218,7 +3218,7 @@ export function BankingReconView() {
       )}
 
       {/* ===================================================================
-       * SCREEN 2: PAPER STATEMENT RECONCILE (Zero CSV/OFX upload required!)
+       * SCREEN 2: PAPER STATEMENT RECONCILE
        * =================================================================== */}
       {activeTab === "paper" && (
         <PaperReconcilePanel
@@ -3499,7 +3499,7 @@ export function BankingReconView() {
       )}
 
       {/* ===================================================================
-       * SCREEN 2: BANK FEED & RECONCILIATION (All existing flows preserved!)
+       * SCREEN 4: BANK FEED & RECONCILIATION
        * =================================================================== */}
       {activeTab === "feed" && (
         <>
@@ -4015,7 +4015,7 @@ export function BankingReconView() {
         )}
       </DrawerModal>
 
-      {/* Wave 2: Create & Match (Categorize) Drawer -> books.statements.create_and_match */}
+      {/* Create & Match (Categorize) Drawer -> books.statements.create_and_match */}
       <DrawerModal
         open={Boolean(createMatchLine)}
         onClose={() => setCreateMatchLine(null)}
@@ -4086,18 +4086,18 @@ export function BankingReconView() {
                 checked={saveAsPayeeRule}
                 onChange={(e) => setSaveAsPayeeRule(e.target.checked)}
               />
-              <span>Save deterministic Payee Auto-Rule for &quot;{createMatchLine.payee}&quot;</span>
+              <span>Save Payee Auto-Rule for &quot;{createMatchLine.payee}&quot;</span>
             </label>
           </form>
         )}
       </DrawerModal>
 
-      {/* Wave 2: Payee Auto-Rules Drawer */}
+      {/* Payee Auto-Rules Drawer */}
       <DrawerModal
         open={rulesDrawerOpen}
         onClose={() => setRulesDrawerOpen(false)}
-        title="Deterministic Payee Auto-Categorization Rules"
-        subtitle="Maps recurring statement payees to GL accounts automatically (never hallucinates)"
+        title="Payee Auto-Categorization Rules"
+        subtitle="Automatically assigns recurring statement payees to your chart of accounts."
         width="lg"
         testId="banking-rules-drawer"
       >
@@ -4194,7 +4194,7 @@ export function BankingReconView() {
         </div>
       </DrawerModal>
 
-      {/* Wave 2: Statement Reconciliation Close & Lock Drawer */}
+      {/* Statement Reconciliation Close & Lock Drawer */}
       <DrawerModal
         open={reconcileDrawerOpen}
         onClose={() => setReconcileDrawerOpen(false)}

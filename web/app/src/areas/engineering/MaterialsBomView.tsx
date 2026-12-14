@@ -753,7 +753,11 @@ export function MaterialsBomView() {
         tone: "ok",
         title: effectiveDraft ? `Saved Draft Shortage PO ${poId}` : `Issued Shortage PO ${poId}`,
         detail: `${buyShortageLines.length} purchased component line(s) for vendor ${vendorId}${
-          effectiveDraft ? " (saved as Draft)." : " — immediately included in MD04 planning."
+          effectiveDraft
+            ? " (saved as Draft)."
+            : showSapCodes
+              ? " — immediately included in MD04 planning."
+              : " — immediately included in supply planning."
         }${
           makeShortageLines.length > 0
             ? ` (${makeShortageLines.length} Make part(s) skipped — schedule a Work Order.)`
@@ -1018,7 +1022,7 @@ export function MaterialsBomView() {
     ? "ASM-PUMP-400 Rev C"
     : activeBom
       ? `${activeBom.parent_item_id} Rev ${activeBom.revision} (${activeBom.id})`
-      : `${activeTenant} live catalog`;
+      : `${activeTenant} catalog`;
 
   return (
     <>
@@ -1212,7 +1216,7 @@ export function MaterialsBomView() {
       {isLiveServerConnected && !bomsQuery.isLoading && liveBoms.length === 0 && lines.length > 0 && (
         <div className="banner banner-info">
           <span>
-            No multi-level BOM record found yet — displaying live Master Data items with stock overlay. Create a BOM in Master Data to model parent/child assembly quantities and scrap rates.
+            No multi-level BOM record found yet — displaying Master Data items with stock overlay. Create a BOM in Master Data to model parent/child assembly quantities and scrap rates.
           </span>
         </div>
       )}
@@ -1275,7 +1279,7 @@ export function MaterialsBomView() {
             {isLiveServerConnected && (
               <span className="badge badge-teal mono">
                 {bomsQuery.isLoading || itemsQuery.isLoading
-                  ? "Loading live BOM…"
+                  ? "Loading BOM…"
                   : `${lines.length} component ${lines.length === 1 ? "line" : "lines"}`}
               </span>
             )}
@@ -1463,7 +1467,7 @@ export function MaterialsBomView() {
         subtitle={
           poSaveAsDraft
             ? `Stage ${buyShortageLines.length} purchased (Buy) shortage line(s) for Build Qty ${buildQty.toLocaleString()} as a Draft PO.`
-            : `Issue ${buyShortageLines.length} purchased (Buy) shortage line(s) for Build Qty ${buildQty.toLocaleString()} directly so supply enters MD04 immediately.`
+            : `Issue ${buyShortageLines.length} purchased (Buy) shortage line(s) for Build Qty ${buildQty.toLocaleString()} directly so supply enters ${showSapCodes ? "MD04" : "planning"} immediately.`
         }
         variant="drawer"
         width="md"
@@ -1553,7 +1557,7 @@ export function MaterialsBomView() {
               onChange={(e) => setPoSaveAsDraft(e.target.checked)}
             />
             <span>
-              <strong>Save as Draft</strong> — hold PO in Draft instead of issuing immediately into MD04 supply
+              <strong>Save as Draft</strong> — hold PO in Draft instead of issuing immediately into {showSapCodes ? "MD04" : "active"} supply
             </span>
           </label>
 

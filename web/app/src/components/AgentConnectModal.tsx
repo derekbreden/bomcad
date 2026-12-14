@@ -141,7 +141,7 @@ export function AgentConnectModal() {
       : "http://127.0.0.1:3480";
   const tenantSlug = activeTenant || "your-company";
   const companyDisplay = activeTenantObj?.legal_name || tenantSlug;
-  const displayToken = mintedToken?.rawToken || "<CREATE_AGENT_TOKEN_ABOVE>";
+  const displayToken = mintedToken?.rawToken || "<YOUR_AGENT_TOKEN>";
   const activeSnippet = buildSnippet(harness, origin, tenantSlug, displayToken);
 
   if (!agentConnectOpen) return null;
@@ -171,7 +171,7 @@ export function AgentConnectModal() {
   const handleMintAgentToken = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!liveAuthenticated) {
-      setError("Sign in and open a company workspace first to create a live draft-only token.");
+      setError("Sign in and open a company workspace first to create a draft-only token.");
       return;
     }
     const cleanLabel = label.trim();
@@ -246,7 +246,7 @@ export function AgentConnectModal() {
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Connect Your AI Agent"
+      aria-label="Connect an AI Agent"
       data-testid="agent-connect-modal"
       onClick={() => setAgentConnectOpen(false)}
     >
@@ -258,7 +258,7 @@ export function AgentConnectModal() {
         <div className="modal-header">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 650 }}>
             <Terminal size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span>Connect Your AI Agent</span>
+            <span>Connect an AI Agent</span>
           </div>
           <button
             type="button"
@@ -272,10 +272,10 @@ export function AgentConnectModal() {
 
         <div className="modal-body" style={{ gap: 14 }}>
           <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            Use Bomcad alongside your own AI harness — Claude Code, Codex, Antigravity, or OpenCode — with zero built-in chat boxes or LLM API keys.
+            Work with Bomcad from Claude Code, Codex, Antigravity, or OpenCode. Connect read-and-draft access to your workspace without leaving your preferred tool.
           </p>
 
-          {/* Option 1 — Screenshot + Inspector (Zero Setup) */}
+          {/* Option 1 — Screenshot + Inspector */}
           <section
             aria-label="Option 1: Screenshot and Inspector"
             style={{
@@ -294,7 +294,7 @@ export function AgentConnectModal() {
                 <strong style={{ fontSize: "var(--text-sm)" }}>
                   Option 1 — Screenshot + Inspector
                 </strong>
-                <span className="badge badge-neutral">Zero setup</span>
+                <span className="badge badge-neutral">No setup needed</span>
               </div>
               <p
                 style={{
@@ -303,14 +303,14 @@ export function AgentConnectModal() {
                   color: "var(--text-secondary)",
                 }}
               >
-                Click any 3D part, face, invoice, or order so its exact IDs, coordinates, and balances appear in the right-hand Properties Inspector, then drop a screenshot straight into your agent chat.
+                Select any 3D part, face, invoice, or order to inspect its IDs, coordinates, and balances in the right-hand panel, then paste a screenshot into your tool.
               </p>
             </div>
           </section>
 
-          {/* Option 2 — Live MCP Tools + Human-Gated Approvals */}
+          {/* Option 2 — Direct MCP Connection */}
           <section
-            aria-label="Option 2: Live MCP Tools and Human-Gated Approvals"
+            aria-label="Option 2: Direct MCP Connection"
             style={{
               padding: "12px",
               borderRadius: "var(--radius-md)",
@@ -331,7 +331,7 @@ export function AgentConnectModal() {
               }}
             >
               <strong style={{ fontSize: "var(--text-sm)" }}>
-                Option 2 — Live MCP Tools + Human-Gated Approvals
+                Option 2 — Direct MCP Connection
               </strong>
               <span className="badge badge-teal">{companyDisplay}</span>
             </div>
@@ -339,7 +339,7 @@ export function AgentConnectModal() {
             <div className="banner banner-info" style={{ padding: "8px 10px" }}>
               <ShieldCheck size={15} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }} />
               <span style={{ fontSize: "var(--text-xs)" }}>
-                Agents get a draft-only token (<code className="mono">bca_</code>). They can inspect live data and stage drafts in Approvals, and can never post money or modify closed periods without your click.
+                Connected tools receive a draft-only token (<code className="mono">bca_</code>). They can read workspace records and stage drafts in Pending Review, while posting transactions and closing periods always require your approval.
               </span>
             </div>
 
@@ -400,8 +400,8 @@ export function AgentConnectModal() {
               >
                 <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                   {liveAuthenticated
-                    ? `Scoped exclusively to ${companyDisplay}.`
-                    : "Preview mode — sign in to a local workspace to mint a live token."}
+                    ? `Limited to ${companyDisplay}.`
+                    : "Preview mode — sign in to a local workspace to create a token."}
                 </span>
                 <button
                   type="submit"
@@ -422,7 +422,7 @@ export function AgentConnectModal() {
                 style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
               >
                 <div style={{ fontSize: "var(--text-xs)", fontWeight: 650 }}>
-                  Draft-only token created for {mintedToken.label} (shown once — already filled into the commands below):
+                  Draft-only token for {mintedToken.label} (shown once and pre-filled in the command below):
                 </div>
                 <div className="deeplink-box">
                   <code style={{ userSelect: "all" }}>{mintedToken.rawToken}</code>
@@ -451,7 +451,7 @@ export function AgentConnectModal() {
                   flexWrap: "wrap",
                 }}
               >
-                <div className="segmented" role="tablist" aria-label="Agent harness">
+                <div className="segmented" role="tablist" aria-label="Connected tool">
                   {HARNESS_TABS.map((tab) => (
                     <button
                       key={tab.id}

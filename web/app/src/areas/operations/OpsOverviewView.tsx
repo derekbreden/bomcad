@@ -36,12 +36,18 @@ const NON_MFG_PROFILES = new Set(["ag_farm", "local_service", "smb_general"]);
 
 function stripSapTcodes(text: string): string {
   return text
-    .replace(/\s*\((?:MD04|MD07|CM25|COHV|CO01|CO02|CO27|ME51N|ME21N|VA01|MM01|MM02|CS02|CA02|MIGO)(?:\s*\/\s*(?:MD04|MD07|CM25|COHV|CO01|CO02|CO27|ME51N|ME21N|VA01|MM01|MM02|CS02|CA02|MIGO))*\)/gi, "")
+    .replace(
+      /\s*\((?:MD04|MD07|CM25|COHV|CO01|CO02|CO27|ME51N|ME21N|VA01|MM01|MM02|CS02|CA02|MIGO|MMSTA|EKBE|EORD|AENR|DATUV|541\/543)(?:\s*\/\s*(?:MD04|MD07|CM25|COHV|CO01|CO02|CO27|ME51N|ME21N|VA01|MM01|MM02|CS02|CA02|MIGO|MMSTA|EKBE|EORD|AENR|DATUV|541\/543))*\)/gi,
+      "",
+    )
     .replace(/\b(?:MD07|MD04)\b/g, "Planning")
     .replace(/\bCM25\b/g, "Capacity Schedule")
     .replace(/\bCOHV\b/g, "Work Orders")
     .replace(/\bME51N\b/g, "Purchase Requisition")
     .replace(/\bVA01\b/g, "Sales Order")
+    .replace(/\bEKBE\b/g, "Procurement History")
+    .replace(/\bEORD\b/g, "Source List")
+    .replace(/\bMMSTA\b/g, "Material Status")
     .replace(/\s{2,}/g, " ")
     .trim();
 }
@@ -130,7 +136,7 @@ export function OpsOverviewView() {
     | undefined;
   const liveFlat = live as { active_breakdowns?: number } | undefined;
 
-  // C11: Read canonical nested v2 objects first, falling back to flat compat keys.
+  // Read nested overview counts first, falling back to flat response fields.
   const readyProposals = isLiveServerConnected
     ? Number(live?.proposals?.pending_count ?? live?.verified_proposals ?? live?.pending_proposals ?? 0)
     : DEMO_PROPOSALS.filter((p) => p.status === "verified").length;
@@ -157,7 +163,21 @@ export function OpsOverviewView() {
   const overviewErr = overviewQuery.isError ? formatApiError(overviewQuery.error) : null;
   const companyCount = activeTenantObj?.companies?.length ?? 1;
 
-  // Build deterministic exception-first attention queue (critical errors first, then warnings)
+  const masterCounts =
+    live && typeof live.master_counts === "object" && live.master_counts !== null
+      ? (live.master_counts as Record<string, unknown>)
+      : {};
+  const opsRecordCount =
+    Number(masterCounts.item ?? 0) +
+    Number(masterCounts.bom ?? 0) +
+    Number(masterCounts.work_order ?? 0) +
+    Number(masterCounts.sales_order ?? 0) +
+    Number(masterCounts.quote_estimate ?? 0) +
+    Number(masterCounts.purchase_order ?? 0) +
+    Number(masterCounts.purchase_requisition ?? 0) +
+    Number(masterCounts.planned_order ?? 0);
+
+  // Order exceptions with critical holds first, followed by warnings.
   const attentionRows: AttentionRow[] = [];
   if (isLiveServerConnected) {
     if (liveAlerts.length > 0) {
@@ -221,10 +241,10 @@ export function OpsOverviewView() {
         severity: "warn",
         severityLabel: "Pending review",
         area: "Approvals",
-        title: `${readyProposals} verified draft${readyProposals === 1 ? "" : "s"} awaiting sign-off`,
+        title: `${readyProposals} staged proposal${readyProposals === 1 ? "" : "s"} awaiting sign-off`,
         detail: caps.is_agent
           ? "Human reviewer sign-off required before posting."
-          : "Review diffs and approve or execute staged drafts.",
+          : "Review changes and approve or apply staged proposals.",
         destination: "ops.review",
         actionLabel: "Review",
       });
@@ -256,8 +276,8 @@ export function OpsOverviewView() {
         severity: "warn",
         severityLabel: "Pending review",
         area: "Approvals",
-        title: `${readyProposals} verified drafts ready in Approvals`,
-        detail: "Staged proposals verified against local ledger.",
+        title: `${readyProposals} staged proposals ready in Approvals`,
+        detail: "Staged proposals awaiting review and sign-off.",
         destination: "ops.review",
         actionLabel: "Review",
       },
@@ -268,6 +288,17 @@ export function OpsOverviewView() {
     const rank = { err: 0, warn: 1, ok: 2 };
     return rank[a.severity] - rank[b.severity];
   });
+
+  const isBlankMfgWorkspace =
+    isLiveServerConnected &&
+    liveAuthenticated &&
+    !overviewQuery.isLoading &&
+    !overviewErr &&
+    !isNonMfg &&
+    attentionRows.length === 0 &&
+    opsRecordCount === 0 &&
+    remnantCount === 0 &&
+    ecosInReviewCount === 0;
 
   const destinations: Array<{
     id: DestinationId;
@@ -323,8 +354,10 @@ export function OpsOverviewView() {
         {
           id: "ops.planning",
           label: "Planning & MRP",
-          metric: `${shortages} exceptions · ${pmOutages} outages`,
-          detail: "Pegged supply/demand, exceptions, and finite capacity",
+          metric: isBlankMfgWorkspace
+            ? "Ready"
+            : `${shortages} exceptions · ${pmOutages} outages`,
+          detail: "Supply and demand pegging, planning exceptions, and work center capacity",
           icon: Activity,
           visible: true,
         },
@@ -339,16 +372,16 @@ export function OpsOverviewView() {
         {
           id: "ops.inventory",
           label: "Parts & Inventory",
-          metric: `${remnantCount} bar remnants`,
-          detail: "On-hand stock, Purchasing & POs, Non-Stock PRs, STO Transfers, lot traceability, and remnants",
+          metric: isBlankMfgWorkspace ? "No stock yet" : `${remnantCount} bar remnants`,
+          detail: "On-hand stock, purchase orders, requisitions, plant transfers, lot traceability, and bar remnants",
           icon: Boxes,
           visible: true,
         },
         {
           id: "ops.review",
           label: "Approvals",
-          metric: `${readyProposals} ready`,
-          detail: "Verified proposals awaiting review and execution",
+          metric: isBlankMfgWorkspace ? "None pending" : `${readyProposals} ready`,
+          detail: "Staged proposals awaiting review and sign-off",
           icon: Inbox,
           visible: true,
         },
@@ -363,17 +396,19 @@ export function OpsOverviewView() {
           <h1 className="page-title">Operations Overview</h1>
         </div>
         <div className="page-actions">
-          <div className="inline-metric">
-            {isNonMfg ? (
-              <span>
-                {readyProposals} approvals · {liveAlerts.length} alerts
-              </span>
-            ) : (
-              <span>
-                {shortages} exceptions · {blockedCoc} CoC holds · {readyProposals} approvals
-              </span>
-            )}
-          </div>
+          {!isBlankMfgWorkspace && (
+            <div className="inline-metric">
+              {isNonMfg ? (
+                <span>
+                  {readyProposals} approvals · {liveAlerts.length} alerts
+                </span>
+              ) : (
+                <span>
+                  {shortages} exceptions · {blockedCoc} CoC holds · {readyProposals} approvals
+                </span>
+              )}
+            </div>
+          )}
           <OpenEscalationsChip />
           {ecosInReviewCount > 0 && (
             <button
@@ -391,7 +426,7 @@ export function OpsOverviewView() {
                 borderColor: "color-mix(in srgb, var(--run-dot, #2563eb) 28%, var(--line-default))",
                 background: "color-mix(in srgb, var(--run-dot, #2563eb) 8%, var(--bg-ground))",
               }}
-              title="Open Engineering Changes awaiting CCB review"
+              title="Engineering changes awaiting review"
             >
               <span
                 aria-hidden="true"
@@ -464,108 +499,297 @@ export function OpsOverviewView() {
         </div>
       </div>
 
-      {/* Hairline Exception-First Attention Table */}
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <span>{isNonMfg ? "Workspace Attention" : "Active Exceptions & Holds"}</span>
-          </h2>
-          <span className="cell-muted num">
-            {attentionRows.length === 0 ? "All clear" : `${attentionRows.length} open`}
-          </span>
-        </div>
+      {/* Blank-slate setup guide or exception-first attention queue */}
+      {isBlankMfgWorkspace ? (
+        <div className="card" data-testid="ops-overview-empty">
+          <div className="card-header">
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 20 20"
+                aria-hidden="true"
+                style={{ flexShrink: 0 }}
+              >
+                <circle
+                  cx="10"
+                  cy="10"
+                  r="8"
+                  fill="none"
+                  stroke="var(--line-control)"
+                  strokeWidth="2"
+                  strokeDasharray="3 3"
+                />
+              </svg>
+              <h2 className="card-title">Setup guide</h2>
+            </div>
+            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+              {workspaceName} is ready · 0 of 3 complete
+            </span>
+          </div>
 
-        {isLiveServerConnected && !liveAuthenticated ? (
-          <div className="card-body cell-secondary">
-            Sign in and select a workspace to view live operational status.
-          </div>
-        ) : isLiveServerConnected && overviewQuery.isLoading ? (
-          <div className="card-body cell-muted">
-            Loading live operations status for {workspaceName}…
-          </div>
-        ) : overviewErr ? (
-          <div className="card-body">
-            <div className="issue-row">
-              <div className="issue-head">
-                <span>Failed to load live overview ({overviewErr.title})</span>
-                <span className="issue-tag">Error</span>
+          <div style={{ display: "flex", flexDirection: "column" }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 16,
+                padding: "14px var(--card-pad)",
+                borderBottom: "1px solid var(--line-subtle)",
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                <span
+                  className="num"
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: "50%",
+                    background: "var(--accent-tint)",
+                    border: "1px solid var(--accent-border)",
+                    color: "var(--accent-ink)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    display: "grid",
+                    placeItems: "center",
+                    flexShrink: 0,
+                    marginTop: 1,
+                  }}
+                >
+                  1
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
+                    Add your parts, BOMs, and opening stock
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                    Define parts and work centers in Master Data, or receive opening inventory onto the shelf.
+                  </div>
+                </div>
               </div>
-              <div className="issue-desc">{overviewErr.message}</div>
-              <div className="issue-acts">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <button
                   type="button"
-                  className="btn-link"
-                  onClick={() => void overviewQuery.refetch()}
+                  className="btn btn-primary"
+                  data-testid="ops-setup-parts-btn"
+                  onClick={() => navigate("ops.master")}
                 >
-                  Retry →
+                  Add parts &amp; BOMs
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="ops-setup-stock-btn"
+                  onClick={() => navigate("ops.inventory")}
+                >
+                  Receive opening stock
                 </button>
               </div>
             </div>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 16,
+                padding: "14px var(--card-pad)",
+                borderBottom: "1px solid var(--line-subtle)",
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                <span
+                  className="num"
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: "50%",
+                    border: "1px solid var(--line-control)",
+                    color: "var(--ink-secondary)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    display: "grid",
+                    placeItems: "center",
+                    flexShrink: 0,
+                    marginTop: 1,
+                  }}
+                >
+                  2
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
+                    Create your first quote or sales order
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                    Quote a customer job, confirm an order, and check part availability before committing a ship date.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                data-testid="ops-setup-sales-btn"
+                onClick={() => navigate("ops.sales")}
+              >
+                Open Sales &amp; Orders
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 16,
+                padding: "14px var(--card-pad)",
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                <span
+                  className="num"
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: "50%",
+                    border: "1px solid var(--line-control)",
+                    color: "var(--ink-secondary)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    display: "grid",
+                    placeItems: "center",
+                    flexShrink: 0,
+                    marginTop: 1,
+                  }}
+                >
+                  3
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
+                    Release a work order to the shop floor
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                    Kit components from stock, clock setup and run time, and track actual job costs as parts ship.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                data-testid="ops-setup-mes-btn"
+                onClick={() => navigate("ops.mes")}
+              >
+                Open Work Orders
+              </button>
+            </div>
           </div>
-        ) : attentionRows.length === 0 ? (
-          <div
-            className="card-body"
-            style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-secondary)" }}
-          >
-            <CheckCircle2 size={15} style={{ color: "var(--ok-dot)", flexShrink: 0 }} />
-            <span>
-              {isNonMfg
-                ? `All clear — no active operational alerts in ${workspaceNameSentenceEnd}.`
-                : `No active CoC holds, planning exceptions, or work-center outages in ${workspaceNameSentenceEnd}.`}
+        </div>
+      ) : (
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">
+              <span>{isNonMfg ? "Workspace Attention" : "Active Exceptions & Holds"}</span>
+            </h2>
+            <span className="cell-muted num">
+              {attentionRows.length === 0 ? "All clear" : `${attentionRows.length} open`}
             </span>
           </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th style={{ width: 132 }}>Status</th>
-                  <th style={{ width: 140 }}>Area</th>
-                  <th>Issue</th>
-                  <th className="r" style={{ width: 120 }} />
-                </tr>
-              </thead>
-              <tbody>
-                {attentionRows.map((row) => (
-                  <tr
-                    key={row.id}
-                    onClick={() => {
-                      if (row.destination) navigate(row.destination);
-                    }}
-                  >
-                    <td>
-                      <span className={`status-signal ${row.severity}`}>
-                        <span className="dot" />
-                        <span>{row.severityLabel}</span>
-                      </span>
-                    </td>
-                    <td className="cell-muted">{row.area}</td>
-                    <td>
-                      <div className="payee-cell">
-                        <span className="payee-name">{row.title}</span>
-                        {row.detail && <span className="payee-memo">{row.detail}</span>}
-                      </div>
-                    </td>
-                    <td className="r">
-                      {row.destination && (
-                        <RowActionMenu
-                          primary={{
-                            label: row.actionLabel,
-                            onClick: () => navigate(row.destination!),
-                          }}
-                          menuLabel={`Actions for ${row.title}`}
-                        />
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
 
-      {/* Hairline Workspaces / Destinations Table */}
+          {isLiveServerConnected && !liveAuthenticated ? (
+            <div className="card-body cell-secondary">
+              Sign in and select a workspace to view your operations status.
+            </div>
+          ) : isLiveServerConnected && overviewQuery.isLoading ? (
+            <div className="card-body cell-muted">
+              Loading operations status for {workspaceName}…
+            </div>
+          ) : overviewErr ? (
+            <div className="card-body">
+              <div className="issue-row">
+                <div className="issue-head">
+                  <span>Failed to load operations overview ({overviewErr.title})</span>
+                  <span className="issue-tag">Error</span>
+                </div>
+                <div className="issue-desc">{overviewErr.message}</div>
+                <div className="issue-acts">
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => void overviewQuery.refetch()}
+                  >
+                    Retry →
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : attentionRows.length === 0 ? (
+            <div
+              className="card-body"
+              style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-secondary)" }}
+            >
+              <CheckCircle2 size={15} style={{ color: "var(--ok-dot)", flexShrink: 0 }} />
+              <span>
+                {isNonMfg
+                  ? `All clear — no active operational alerts in ${workspaceNameSentenceEnd}.`
+                  : `No active CoC holds, planning exceptions, or work-center outages in ${workspaceNameSentenceEnd}.`}
+              </span>
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 132 }}>Status</th>
+                    <th style={{ width: 140 }}>Area</th>
+                    <th>Issue</th>
+                    <th className="r" style={{ width: 120 }} />
+                  </tr>
+                </thead>
+                <tbody>
+                  {attentionRows.map((row) => (
+                    <tr
+                      key={row.id}
+                      onClick={() => {
+                        if (row.destination) navigate(row.destination);
+                      }}
+                    >
+                      <td>
+                        <span className={`status-signal ${row.severity}`}>
+                          <span className="dot" />
+                          <span>{row.severityLabel}</span>
+                        </span>
+                      </td>
+                      <td className="cell-muted">{row.area}</td>
+                      <td>
+                        <div className="payee-cell">
+                          <span className="payee-name">{row.title}</span>
+                          {row.detail && <span className="payee-memo">{row.detail}</span>}
+                        </div>
+                      </td>
+                      <td className="r">
+                        {row.destination && (
+                          <RowActionMenu
+                            primary={{
+                              label: row.actionLabel,
+                              onClick: () => navigate(row.destination!),
+                            }}
+                            menuLabel={`Actions for ${row.title}`}
+                          />
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Operations workbenches */}
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">Workbenches</h2>

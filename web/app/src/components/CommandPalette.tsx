@@ -1,8 +1,8 @@
 /**
- * ⌘K Command Palette
- * Searches real implemented destinations, verified SAP T-code shortcuts, live tenant records
- * (Items, Customers, Quotes, Sales Orders, Work Orders, Purchase Orders, ECOs, Invoices, Proposals),
- * and workspace actions. Zero ghost links, zero demo fallbacks when live.
+ * Command Palette (⌘K)
+ * Searches workspace views, shortcut aliases, workspace records (items, customers, quotes,
+ * sales orders, work orders, purchase orders, ECOs, invoices, and pending reviews),
+ * and quick actions.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -48,7 +48,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     aliases: ["VA02", "VA03", "V.02"],
     group: "SALES",
     label: "Sales Orders & Readiness Checks",
-    detail: "Create, edit, display, and clear incomplete sales orders (VA01 / VA02 / VA03 / V.02)",
+    detail: "Create, edit, and clear incomplete sales orders",
     destination: "ops.sales",
     sessionHints: { "bomcad.sales.tab": "orders" },
     extraKeywords: "sales order incomplete va01 va02 va03 v.02 v02 backlog ship",
@@ -58,7 +58,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "VKM3",
     group: "APPROVALS",
     label: "Credit Release & Approvals",
-    detail: "Review and release held sales orders and staged approval proposals",
+    detail: "Review and release held sales orders and pending approvals",
     destination: "ops.review",
     extraKeywords: "vkm3 credit hold release approval review block",
   },
@@ -67,7 +67,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "CU50",
     group: "SALES",
     label: "3D Variant Configurator",
-    detail: "Configure custom product variants with live constraint checks and 3D preview",
+    detail: "Configure custom product variants with constraint checks and 3D preview",
     destination: "ops.sales",
     sessionHints: { "bomcad.sales.tab": "configurator" },
     extraKeywords: "cu50 variant configurator cpq 3d options",
@@ -76,18 +76,18 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     id: "tcode-co09",
     code: "CO09",
     group: "SALES",
-    label: "Multi-Plant Availability (ATP)",
-    detail: "Check available-to-promise stock across plants and stage rescue transfers",
+    label: "Multi-Plant Availability",
+    detail: "Check available stock across plants and arrange transfers",
     destination: "ops.sales",
     sessionHints: { "bomcad.sales.tab": "atp" },
-    extraKeywords: "co09 atp ctp multi-plant promise rescue transfer sto",
+    extraKeywords: "co09 atp ctp multi-plant promise rescue transfer sto availability",
   },
   {
     id: "tcode-xd03",
     code: "XD03",
     group: "SALES",
-    label: "Customer 360 Account View",
-    detail: "Inspect customer credit exposure, contacts, quotes, orders, and open AR",
+    label: "Customer Account Overview",
+    detail: "Inspect customer credit limits, contacts, quotes, orders, and open balances",
     destination: "ops.sales",
     sessionHints: { "bomcad.sales.tab": "customer360" },
     extraKeywords: "xd03 customer 360 profile contacts credit limit exposure",
@@ -106,19 +106,19 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     id: "tcode-fbl5n",
     code: "FBL5N",
     group: "BOOKS",
-    label: "Open Customer Receivables (Open AR)",
+    label: "Open Customer Receivables",
     detail: "View open customer invoices, balances due, and incoming payments",
     destination: "books.money-in",
     extraKeywords: "fbl5n open ar accounts receivable invoices customer balances",
   },
-  // MRP / Ops / Purchasing / Engineering
+  // Planning, Operations, Purchasing & Engineering
   {
     id: "tcode-mm02",
     code: "MM02",
     aliases: ["MM03"],
     group: "MASTER DATA",
-    label: "Material Master Catalog",
-    detail: "View and maintain part definitions, costs, units, and plant MRP settings",
+    label: "Item & Part Catalog",
+    detail: "View and maintain part definitions, costs, units, and plant planning settings",
     destination: "ops.master",
     sessionHints: { "bomcad.master.kind": "items" },
     extraKeywords: "mm02 mm03 material master items parts catalog sku",
@@ -128,18 +128,18 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "MD04",
     aliases: ["MD01N"],
     group: "PLANNING",
-    label: "MRP Supply & Demand (MD04 / MD01N)",
-    detail: "Inspect pegged stock/requirements lists and trigger live MRP runs",
+    label: "MRP Supply & Demand",
+    detail: "Review supply and demand schedules and run material planning",
     destination: "ops.planning",
     sessionHints: { "bomcad.planning.tab": "md04" },
-    extraKeywords: "md04 md01n mrp planning stock requirements shortage",
+    extraKeywords: "md04 md01n mrp planning stock requirements shortage pegged",
   },
   {
     id: "tcode-md07",
     code: "MD07",
     group: "PLANNING",
-    label: "MRP Controller Exceptions",
-    detail: "Triage expedite, defer, and cancel rescheduling alerts by planner",
+    label: "Planning Exceptions",
+    detail: "Review expedite, defer, and cancel rescheduling alerts",
     destination: "ops.planning",
     sessionHints: { "bomcad.planning.tab": "md07" },
     extraKeywords: "md07 mrp exceptions expedite defer alerts controller",
@@ -148,18 +148,18 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     id: "tcode-cm25",
     code: "CM25",
     group: "PLANNING",
-    label: "Capacity Dispatch Gantt",
+    label: "Capacity Schedule",
     detail: "Schedule operations across work centers and review equipment outages",
     destination: "ops.planning",
     sessionHints: { "bomcad.planning.tab": "cm25" },
-    extraKeywords: "cm25 capacity dispatch gantt finite aps work center",
+    extraKeywords: "cm25 capacity dispatch gantt finite aps work center schedule",
   },
   {
     id: "tcode-ms01",
     code: "MS01",
     group: "PLANNING",
     label: "What-If Planning Simulation",
-    detail: "Run non-destructive supply/demand simulations before committing orders",
+    detail: "Run supply and demand simulations before committing orders",
     destination: "ops.planning",
     sessionHints: { "bomcad.planning.tab": "what-if" },
     extraKeywords: "ms01 what-if simulation scenario planning ltp",
@@ -170,7 +170,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     aliases: ["CO02"],
     group: "OPERATIONS",
     label: "Work Orders & Shop Floor",
-    detail: "Create, release, kit, clock, and monitor production work orders (CO01 / CO02)",
+    detail: "Create, release, kit, track time on, and monitor production work orders",
     destination: "ops.mes",
     extraKeywords: "co01 co02 work orders production shop floor release mes",
   },
@@ -178,8 +178,8 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     id: "tcode-cohv",
     code: "COHV",
     group: "OPERATIONS",
-    label: "Work Order Control Table (COHV)",
-    detail: "Mass-process, filter missing parts, prioritize rush jobs, and release work orders (COHV)",
+    label: "Work Order Control Table",
+    detail: "Filter missing parts, prioritize rush jobs, and release work orders in bulk",
     destination: "ops.mes",
     sessionHints: { "bomcad.mes.viewMode": "table" },
     extraKeywords: "cohv mass processing work order control table missing parts rush mes",
@@ -200,7 +200,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "MIGO",
     group: "INVENTORY",
     label: "Stock Movements & Goods Receipts",
-    detail: "Post goods receipts, issues, transfers, and review stock movement history",
+    detail: "Record goods receipts, issues, transfers, and review stock movement history",
     destination: "ops.inventory",
     sessionHints: { "bomcad.inventory.tab": "stock" },
     extraKeywords: "migo goods receipt stock movement inventory transfer ledger",
@@ -211,7 +211,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     aliases: ["CS03"],
     group: "MASTER DATA",
     label: "Bill of Materials (BOM) Editor",
-    detail: "Edit parent/component BOM structures, quantities, and scrap factors",
+    detail: "Edit parent and component bills of materials, quantities, and scrap factors",
     destination: "ops.master",
     sessionHints: { "bomcad.master.kind": "boms" },
     extraKeywords: "cs02 cs03 bom bill of materials components editor",
@@ -231,7 +231,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "CC01",
     group: "ENGINEERING",
     label: "Engineering Change Orders (ECO)",
-    detail: "Draft, route for CCB sign-off, and implement controlled engineering changes",
+    detail: "Draft, route for review, and release controlled engineering changes",
     destination: "eng.eco",
     extraKeywords: "cc01 eco ecm engineering change order revision ccb workflow",
   },
@@ -240,7 +240,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "VA21",
     group: "SALES",
     label: "Sales Quotations & Proposals",
-    detail: "Create and convert customer quotes directly into sales orders (VA21)",
+    detail: "Create customer quotes and convert them into sales orders",
     destination: "ops.sales",
     sessionHints: { "bomcad.sales.tab": "quotes" },
     extraKeywords: "va21 quote quotation proposal sales estimate",
@@ -250,7 +250,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "CA02",
     group: "MASTER DATA",
     label: "Work-Center Routings Editor",
-    detail: "Maintain operation sequences, setup/run minutes, and work centers (CA02)",
+    detail: "Maintain operation sequences, setup and run times, and work centers",
     destination: "ops.master",
     sessionHints: { "bomcad.master.kind": "routings" },
     extraKeywords: "ca02 routing operations setup run work center",
@@ -260,7 +260,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "MMBE",
     group: "INVENTORY",
     label: "Parts & Stock on Shelf Overview",
-    detail: "Inspect on-hand stock by warehouse, lot, and reorder level (MMBE)",
+    detail: "Inspect on-hand stock by warehouse, lot, and reorder level",
     destination: "ops.inventory",
     sessionHints: { "bomcad.inventory.tab": "shelf" },
     extraKeywords: "mmbe stock overview shelf inventory warehouse on hand",
@@ -270,8 +270,8 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "QA32",
     aliases: ["QM01"],
     group: "QUALITY",
-    label: "Quality Inspections, NCRs & CAPA",
-    detail: "Inspect lots, log NCR dispositions, CAPAs, and generate cert packets (QA32 / QM01)",
+    label: "Quality Inspections & Non-Conformances",
+    detail: "Inspect lots, log quality issues, corrective actions, and certificate packets",
     destination: "ops.quality",
     extraKeywords: "qa32 qm01 quality inspection ncr capa mtr cert packet",
   },
@@ -279,8 +279,8 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     id: "tcode-cj20n",
     code: "CJ20N",
     group: "ENGINEERING",
-    label: "ETO Projects & WBS Milestones",
-    detail: "Manage Engineer-to-Order projects, WBS trees, and milestone phases (CJ20N)",
+    label: "Engineer-to-Order Projects",
+    detail: "Manage custom engineering projects, work breakdown structures, and milestones",
     destination: "eng.eco",
     sessionHints: { "bomcad.eco.tab": "eto" },
     extraKeywords: "cj20n eto project wbs milestone engineering",
@@ -289,8 +289,8 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     id: "tcode-cv03n",
     code: "CV03N",
     group: "ENGINEERING",
-    label: "PDM Controlled Drawings & Vault",
-    detail: "Browse controlled revisions, check-out/check-in CAD & drawings, and inspect file history (CV03N)",
+    label: "Controlled Drawings & CAD Vault",
+    detail: "Browse controlled revisions, check CAD files and drawings in or out, and inspect history",
     destination: "eng.parts",
     sessionHints: { "bomcad.parts.focusPdm": "1" },
     extraKeywords: "cv03n cv01n cv02n pdm vault controlled drawings document management revision dms",
@@ -299,8 +299,8 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     id: "tcode-fbl1n",
     code: "FBL1N",
     group: "BOOKS",
-    label: "Vendor Bills & Open AP Payables",
-    detail: "Review unpaid vendor bills, 1099 payees, and outgoing payments (FBL1N)",
+    label: "Vendor Bills & Open Payables",
+    detail: "Review unpaid vendor bills, 1099 payees, and outgoing payments",
     destination: "books.money-out",
     extraKeywords: "fbl1n ap vendor bills payables money out 1099",
   },
@@ -309,7 +309,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "FS00",
     group: "BOOKS",
     label: "Chart of Accounts & General Ledger",
-    detail: "Browse accounts, live balances, Schedule F lines, and account registers (FS00)",
+    detail: "Browse accounts, balances, Schedule F lines, and account registers",
     destination: "books.reports",
     sessionHints: { "bomcad.books.reportsTab": "coa" },
     extraKeywords: "fs00 coa chart of accounts general ledger schedule f",
@@ -320,7 +320,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     aliases: ["OB52"],
     group: "BOOKS",
     label: "Financial Reports, Journals & Close",
-    detail: "Post manual journal entries, review P&L/Balance Sheet, and close periods (FB50 / OB52)",
+    detail: "Post journal entries, review Profit & Loss or Balance Sheet, and close periods",
     destination: "books.reports",
     extraKeywords: "fb50 ob52 journal entry period close financial statements trial balance",
   },
@@ -346,6 +346,7 @@ export function CommandPalette() {
     setAgentConnectOpen,
     inspect,
     activeTenant,
+    activeTenantObj,
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
@@ -493,6 +494,8 @@ export function CommandPalette() {
     ],
   );
 
+  const showSapCodes = profileConfig.showHanaTabs;
+
   const entries = useMemo<CommandEntry[]>(() => {
     const allowedRouteSet = new Set<DestinationId>(profileConfig.recommendedRoutes);
 
@@ -532,7 +535,11 @@ export function CommandPalette() {
         group: sc.group,
         label: sc.label,
         detail: sc.detail,
-        tcode: sc.aliases && sc.aliases.length > 0 ? allCodes.join(" · ") : sc.code,
+        tcode: showSapCodes
+          ? sc.aliases && sc.aliases.length > 0
+            ? allCodes.join(" · ")
+            : sc.code
+          : undefined,
         tcodeAliases: allCodes.map((c) => c.toLowerCase()),
         keywords: `${allCodes.join(" ")} ${sc.label} ${sc.detail} ${sc.extraKeywords ?? ""}`.toLowerCase(),
         showWhenEmpty: false,
@@ -551,7 +558,7 @@ export function CommandPalette() {
     let proposalEntries: CommandEntry[] = [];
 
     if (isLiveServerConnected) {
-      // Strictly live records — NEVER merge DEMO_* arrays when connected to a live server.
+      // Use live workspace records when connected to the backend.
       const rawItems = Array.isArray(liveItemsQuery.data?.items) ? liveItemsQuery.data.items : [];
       const jumpToMm02 =
         activeTenantProfile === "hardware_d2c" ||
@@ -1028,7 +1035,7 @@ export function CommandPalette() {
         };
       });
     } else {
-      // Offline Studio Preview fallback ONLY when no live backend is connected.
+      // Preview records when running offline.
       itemEntries = DEMO_ENGINEERING_PARTS.map((p) => ({
         id: `part-${p.id}`,
         group: "PARTS",
@@ -1043,7 +1050,12 @@ export function CommandPalette() {
             area: "engineering",
             title: `${p.name} (Rev ${p.revision})`,
             status: {
-              label: p.fitStatus === "in_range" ? "Fit Verified" : p.fitStatus.toUpperCase(),
+              label:
+                p.fitStatus === "in_range"
+                  ? "In Range"
+                  : p.fitStatus === "tight"
+                    ? "Tight"
+                    : "Interference",
               tone: p.fitStatus === "in_range" ? "green" : p.fitStatus === "tight" ? "orange" : "red",
             },
             deepLink: `bomcad://${activeTenant}/engineering/parts/${p.id}`,
@@ -1122,8 +1134,8 @@ export function CommandPalette() {
       {
         id: "act-connect-agent",
         group: "ACTIONS",
-        label: "Connect AI Agent (MCP)",
-        detail: "Create a draft-only agent token and copy MCP commands for Claude Code, Codex, Antigravity, or OpenCode",
+        label: "Connect Agent",
+        detail: "Create a draft-only token and copy setup commands for Claude Code, Codex, Antigravity, or OpenCode",
         keywords: "connect ai agent mcp claude codex antigravity opencode token approvals",
         showWhenEmpty: true,
         run: () => {
@@ -1139,7 +1151,7 @@ export function CommandPalette() {
               label: showAllWorkspaces ? "Hide Extra Modules" : "Show All Modules",
               detail: showAllWorkspaces
                 ? `Return to modules tailored for ${profileConfig.shortLabel}`
-                : "Reveal CAD, CNC, MRP planning, shop floor, and quality modules",
+                : "Reveal CAD, CNC, material planning, shop floor, and quality modules",
               keywords: "more modules show all workspaces hide extra advanced manufacturing cad cnc",
               showWhenEmpty: true,
               run: () => {
@@ -1176,8 +1188,8 @@ export function CommandPalette() {
       {
         id: "act-inspector",
         group: "ACTIONS",
-        label: "Toggle Right-Side Properties Inspector (⌥⌘I)",
-        detail: "Show or hide structured metadata panel",
+        label: "Toggle Properties Inspector (⌥⌘I)",
+        detail: "Show or hide the details panel for the selected record",
         keywords: "inspector properties details panel",
         showWhenEmpty: true,
         run: () => {
@@ -1231,6 +1243,7 @@ export function CommandPalette() {
     setShowAllWorkspaces,
     setTheme,
     showAllWorkspaces,
+    showSapCodes,
     theme,
   ]);
 
@@ -1313,9 +1326,11 @@ export function CommandPalette() {
               }
             }}
             placeholder={
-              isLiveServerConnected
-                ? `Search ${activeTenant} views, shortcuts (VA01, MD04, CC01), orders, customers, POs, or ECOs…`
-                : "Search views, shortcuts (VA01, MD04, CC01), parts, invoices, or actions…"
+              showSapCodes
+                ? `Search ${activeTenantObj?.legal_name || activeTenant} views, SAP codes (VA01, MD04, CC01), orders, or records…`
+                : isLiveServerConnected
+                  ? `Search ${activeTenantObj?.legal_name || activeTenant} views, orders, customers, parts, or invoices…`
+                  : "Search views, parts, invoices, customers, or actions…"
             }
             style={{
               border: "none",

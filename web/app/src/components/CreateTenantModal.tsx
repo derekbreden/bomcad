@@ -18,17 +18,17 @@ const PROFILE_ORDER: BusinessProfile[] = [
 
 const PROFILE_WORKFLOW_SUMMARY: Record<BusinessProfile, string> = {
   ag_farm:
-    "Configures Schedule F farm COA, Form 943 ag payroll, Form 4136 off-road fuel tax credits, MACRS & Form 4797 livestock/equipment tracking. Opens in Books.",
+    "Sets up a Schedule F chart of accounts, Form 943 farm payroll, Form 4136 off-road fuel tax credits, and equipment or livestock depreciation. Opens in Books.",
   local_service:
-    "Configures service revenue & tips COA, recurring crew routes, 1-click Friday batch invoicing, and offline mobile visit logs. Opens in Books.",
+    "Sets up a service-business chart of accounts, recurring crew routes, batch Friday invoicing, and offline mobile visit logs. Opens in Books.",
   smb_general:
-    "Configures clean double-entry COA, AR/AP, bank/card reconciliation, voucher checks, 1099s, and CPA year-end export pack. Opens in Books.",
+    "Sets up a double-entry chart of accounts, customer invoices, vendor bills, bank reconciliation, checks, 1099 tracking, and year-end CPA exports. Opens in Books.",
   hardware_d2c:
-    "Configures inventory & Form 1125-A COGS COA, 3D CAD & BOM explosion, 3D print + CNC prep, and landed-cost POs. Opens in Engineering.",
+    "Sets up an inventory and Form 1125-A cost-of-goods chart of accounts, 3D CAD parts, bills of materials, 3D print and CNC prep, and landed-cost purchase orders. Opens in Engineering.",
   cnc_job_shop:
-    "Configures bar-stock & outside-process COA, 6-dp heat/MTR remnants, Haas/Fanuc NC analysis, MES job costing, AS9102 FAI, and qty-break CPQ. Opens in Operations.",
+    "Sets up a machine-shop chart of accounts, heat-tracked bar stock and remnants, Haas and Fanuc toolpath analysis, shop-floor job costing, AS9102 inspections, and quantity-break quoting. Opens in Operations.",
   enterprise_mfg:
-    "Configures multi-entity GAAP/IFRS COA, multi-plant MRP II (MD04/MD07/CM25 APS), Q-stock/subcontracting, consolidation, and SAP HANA sandbox tools. Opens in Operations.",
+    "Sets up a multi-entity GAAP and IFRS chart of accounts, multi-plant material planning and capacity scheduling, subcontracted stock, and group consolidation. Opens in Operations.",
 };
 
 export function CreateTenantModal() {
@@ -143,7 +143,7 @@ export function CreateTenantModal() {
         setError(`${formatted.title}: ${formatted.message}`);
         reportApiError("Create tenant", err);
       } else if (tenants.some((t) => t.slug === cleanSlug)) {
-        setError(`Tenant '${cleanSlug}' already exists.`);
+        setError(`Company '${cleanSlug}' already exists.`);
       } else {
         setTenants((prev) => [
           ...prev,
@@ -164,7 +164,7 @@ export function CreateTenantModal() {
         pushToast({
           tone: "warn",
           title: `Created preview company ${cleanName}`,
-          detail: "Preview mode — start your local Bomcad server to save changes to disk.",
+          detail: "Preview mode — start Bomcad locally to save changes to disk.",
         });
         resetFormAndClose();
       }
@@ -234,7 +234,7 @@ export function CreateTenantModal() {
             </div>
 
             <div className="field">
-              <label>Business Profile (seeds Chart of Accounts, tax schedules & workflows)</label>
+              <label>Business Type (sets up your chart of accounts, tax forms, and workflows)</label>
               <div
                 style={{
                   display: "grid",
@@ -345,7 +345,7 @@ export function CreateTenantModal() {
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="tenant-currency">Functional Currency</label>
+                  <label htmlFor="tenant-currency">Currency</label>
                   <select
                     id="tenant-currency"
                     className="select"
@@ -374,7 +374,7 @@ export function CreateTenantModal() {
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="tenant-country">Country (ISO-2)</label>
+                  <label htmlFor="tenant-country">Country</label>
                   <input
                     id="tenant-country"
                     className="input mono"
@@ -398,7 +398,7 @@ export function CreateTenantModal() {
               }}
             >
               <span>
-                Tax Pack: <strong>{selectedConfig.copy.taxScheduleLabel}</strong>
+                Tax Schedule: <strong>{selectedConfig.copy.taxScheduleLabel}</strong>
               </span>
               <span>
                 Starting Workspace:{" "}

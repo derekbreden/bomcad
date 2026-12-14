@@ -539,17 +539,26 @@ function isOpenTransferStatus(status?: string): boolean {
   );
 }
 
-function formatMovementLabel(typeOrCode: string): string {
+function formatMovementLabel(typeOrCode: string, showHanaCodes = false): string {
   const key = typeOrCode.trim().toUpperCase();
-  if (key === "101" || key.includes("GOODSRECEIPTPO")) return "Receive Stock (101)";
-  if (key === "101-WO" || key.includes("GOODSRECEIPTFROMORDER")) return "Finished Goods Receipt (101-WO)";
-  if (key === "101-SUB") return "Receive from Vendor (101-SUB)";
-  if (key === "261" || key.includes("GOODSISSUETOORDER")) return "Issue to Work Order (261)";
-  if (key === "311" || key.includes("TRANSFER")) return "Location Transfer (311)";
-  if (key === "541" || key.includes("SUBCONTRACT")) return "Ship to Subcontractor (541)";
-  if (key === "601" || key.includes("DELIVERY")) return "Customer Shipment (601)";
-  if (key === "701" || key.includes("CYCLE") || key.includes("ADJUST")) return "Cycle Count Adjustment (701)";
-  if (key === "551" || key.includes("SCRAP")) return "Scrap Write-Off (551)";
+  if (key === "101" || key.includes("GOODSRECEIPTPO"))
+    return showHanaCodes ? "Receive Stock (101)" : "Receive Stock";
+  if (key === "101-WO" || key.includes("GOODSRECEIPTFROMORDER"))
+    return showHanaCodes ? "Finished Goods Receipt (101-WO)" : "Finished Goods Receipt";
+  if (key === "101-SUB")
+    return showHanaCodes ? "Receive from Vendor (101-SUB)" : "Receive from Vendor";
+  if (key === "261" || key.includes("GOODSISSUETOORDER"))
+    return showHanaCodes ? "Issue to Work Order (261)" : "Issue to Work Order";
+  if (key === "311" || key.includes("TRANSFER"))
+    return showHanaCodes ? "Location Transfer (311)" : "Location Transfer";
+  if (key === "541" || key.includes("SUBCONTRACT"))
+    return showHanaCodes ? "Ship to Subcontractor (541)" : "Ship to Subcontractor";
+  if (key === "601" || key.includes("DELIVERY"))
+    return showHanaCodes ? "Customer Shipment (601)" : "Customer Shipment";
+  if (key === "701" || key.includes("CYCLE") || key.includes("ADJUST"))
+    return showHanaCodes ? "Cycle Count Adjustment (701)" : "Cycle Count Adjustment";
+  if (key === "551" || key.includes("SCRAP"))
+    return showHanaCodes ? "Scrap Write-Off (551)" : "Scrap Write-Off";
   return typeOrCode;
 }
 
@@ -907,7 +916,7 @@ export function InventoryRemnantsView() {
   const [issuingPoId, setIssuingPoId] = useState<string | null>(null);
   const [downloadingPdfPoId, setDownloadingPdfPoId] = useState<string | null>(null);
 
-  // Modal: + New Purchase Requisition (Stock & Non-Stock ME51N)
+  // Modal: + New Purchase Requisition (Stock & Non-Stock)
   const [newReqOpen, setNewReqOpen] = useState(false);
   const [newReqInitialMode, setNewReqInitialMode] = useState<"stock" | "non_stock">("stock");
 
@@ -961,7 +970,7 @@ export function InventoryRemnantsView() {
   const [cancelPoReason, setCancelPoReason] = useState("Order no longer needed");
   const [submittingPoCancel, setSubmittingPoCancel] = useState(false);
 
-  // Requisition vendor override for 1-click Convert to PO
+  // Requisition vendor override for converting to a purchase order
   const [reqVendorOverride, setReqVendorOverride] = useState<Record<string, string>>({});
   const [convertingReqId, setConvertingReqId] = useState<string | null>(null);
 
@@ -1907,7 +1916,7 @@ export function InventoryRemnantsView() {
     ];
   }, [movementsQuery.data, isLiveServerConnected]);
 
-  // 100% Live HANA MMBE rows when live (never falling back to BKQ preview)
+  // Live HANA special stock rows when connected; sample data offline
   const mmbeRows = useMemo<HanaSpecialStockRow[]>(() => {
     if (!isLiveServerConnected) return BKQ_SPECIAL_STOCK_ROWS;
     const live = hanaSpecialStockQuery.data;
@@ -2228,8 +2237,8 @@ export function InventoryRemnantsView() {
         tone: "ok",
         title: wasDispatched ? `Dispatched Transfer ${transferId}` : `Queued Expedite Transfer ${transferId}`,
         detail: wasDispatched
-          ? `${qtyNum} of ${params.partId} shipped (SAP 641) from ${params.fromPlantId} to ${params.toPlantId}${destSloc ? ` (${destSloc})` : ""}.`
-          : `Expedited STO created and queued for Warehouse Ship Transfer (${qtyNum} of ${params.partId}, ${params.fromPlantId} → ${params.toPlantId}${destSloc ? `, ${destSloc}` : ""}).`,
+          ? `${qtyNum} of ${params.partId} shipped${profileConfig.showHanaTabs ? " (SAP 641)" : ""} from ${params.fromPlantId} to ${params.toPlantId}${destSloc ? ` (${destSloc})` : ""}.`
+          : `Expedited transfer created and queued for warehouse shipment (${qtyNum} of ${params.partId}, ${params.fromPlantId} → ${params.toPlantId}${destSloc ? `, ${destSloc}` : ""}).`,
       });
     } catch (err) {
       reportApiError(`Expedite transfer ${params.partId}`, err);
@@ -2277,7 +2286,7 @@ export function InventoryRemnantsView() {
       pushToast({
         tone: "ok",
         title: `Shipped Transfer ${transferId}`,
-        detail: `${shippedQty} of ${transfer.part_id} shipped (SAP 641) from ${transfer.from_plant_id}${srcSloc ? ` (${srcSloc})` : ""} to ${transfer.to_plant_id}${resolvedDest ? ` (${resolvedDest})` : ""}${mvtId}.`,
+        detail: `${shippedQty} of ${transfer.part_id} shipped${profileConfig.showHanaTabs ? " (SAP 641)" : ""} from ${transfer.from_plant_id}${srcSloc ? ` (${srcSloc})` : ""} to ${transfer.to_plant_id}${resolvedDest ? ` (${resolvedDest})` : ""}${mvtId}.`,
       });
     } catch (err) {
       reportApiError(`Ship transfer ${transferId}`, err);
@@ -2458,8 +2467,8 @@ export function InventoryRemnantsView() {
         ]);
         pushToast({
           tone: "ok",
-          title: `Saved Material Master (MM02) for ${target.id}`,
-          detail: "MRP 1–4 and purchasing settings updated across planning & inventory.",
+          title: `Saved Material Master${profileConfig.showHanaTabs ? " (MM02)" : ""} for ${target.id}`,
+          detail: "MRP and purchasing settings updated across planning and inventory.",
         });
         setMm02Modal({ open: false, row: null });
       } catch (err) {
@@ -2470,8 +2479,8 @@ export function InventoryRemnantsView() {
     }
     pushToast({
       tone: "ok",
-      title: `Saved Material Master (MM02) for ${target.id}`,
-      detail: "Preview material master updated.",
+      title: `Saved Material Master${profileConfig.showHanaTabs ? " (MM02)" : ""} for ${target.id}`,
+      detail: "Material master settings updated.",
     });
     setMm02Modal({ open: false, row: null });
   };
@@ -2712,7 +2721,7 @@ export function InventoryRemnantsView() {
       } else {
         pushToast({
           tone: "ok",
-          title: `Staged preview ${buildWoAutoRelease ? "Released" : "Planned"} Work Order for ${buildWoPart.partId}`,
+          title: `Created ${buildWoAutoRelease ? "Released" : "Planned"} Work Order for ${buildWoPart.partId}`,
           detail: `${qtyNum} ${buildWoPart.unit} due ${buildWoDueDate}.`,
         });
       }
@@ -2893,7 +2902,7 @@ export function InventoryRemnantsView() {
       pushToast({
         tone: "ok",
         title: `Issued Purchase Order ${po.id}`,
-        detail: "Order is now open and included in live planning supply schedules.",
+        detail: "Order is now open and included in planning supply schedules.",
       });
     } catch (err) {
       reportApiError(`Issue ${po.id}`, err);
@@ -2907,7 +2916,7 @@ export function InventoryRemnantsView() {
       pushToast({
         tone: "info",
         title: `Purchase Order PDF preview for ${po.id}`,
-        detail: "Connect to your Bomcad workspace to download a branded supplier PO PDF.",
+        detail: "Connect to your workspace to download a branded supplier PO PDF.",
       });
       return;
     }
@@ -3578,17 +3587,17 @@ export function InventoryRemnantsView() {
     shelf: {
       title: "Parts & Stock on Shelf",
       subtitle:
-        "Manage on-hand stock, Purchasing & POs, Non-Stock PRs, and multi-plant STO Transfers from one workbench.",
+        "Track on-hand stock, purchase orders, requisitions, and inter-plant transfers from one workbench.",
     },
     purchasing: {
       title: "Purchasing & Purchase Orders",
       subtitle:
-        "Order stock parts, Non-Stock PRs, shop supplies, or outside services from suppliers and receive deliveries.",
+        "Order stock parts, shop supplies, or outside services from suppliers and receive deliveries.",
     },
     "buyer-queue": {
       title: "Buyer Queue & One-Time Vendors",
       subtitle:
-        "Approve one-time vendors, convert Non-Stock PRs, and inspect end-to-end procurement traces.",
+        "Approve one-time vendors, convert requisitions, and review full procurement history.",
     },
     remnants: {
       title: "Bar Stock & 6-dp Remnants",
@@ -3597,7 +3606,7 @@ export function InventoryRemnantsView() {
     movements: {
       title: "Stock Movements",
       subtitle:
-        "Audit trail of goods receipts, work-order issues, STO Transfers, subcontract shipments, and adjustments.",
+        "Audit trail of goods receipts, work-order issues, plant transfers, subcontract shipments, and adjustments.",
     },
     reconcile: {
       title: "Inventory GL Proof",
@@ -3605,7 +3614,7 @@ export function InventoryRemnantsView() {
     },
     "hana-mmbe": {
       title: "SAP HANA 5-Way Special Stock (MMBE)",
-      subtitle: "Strict isolation across plant stock, subcontracting (O), sales orders (E), consignment (K), and batch shelf life.",
+      subtitle: "Isolation across plant stock, subcontracting (O), sales orders (E), consignment (K), and batch shelf life.",
     },
   };
 
@@ -3831,7 +3840,10 @@ export function InventoryRemnantsView() {
         >
           <History size={13} />
           <span>
-            Stock Movements <span style={{ opacity: 0.65, fontWeight: 500 }}>(MIGO)</span>
+            Stock Movements
+            {profileConfig.showHanaTabs && (
+              <span style={{ opacity: 0.65, fontWeight: 500 }}> (MIGO)</span>
+            )}
           </span>
         </button>
         <button
@@ -3959,10 +3971,43 @@ export function InventoryRemnantsView() {
             </div>
 
             {filteredShelfRows.length === 0 ? (
-              <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                {isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading)
-                  ? "Loading parts and shelf balances…"
-                  : "No matching parts found. Receive stock or add a new purchase order to get started."}
+              <div
+                className="card-body"
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  color: "var(--text-secondary)",
+                  fontSize: "var(--text-sm)",
+                }}
+              >
+                <div>
+                  {isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading)
+                    ? "Loading parts and shelf balances…"
+                    : shelfSearch.trim() || shelfFilter !== "all" || shelfPlantFilter
+                      ? "No parts match the current filter."
+                      : "No parts or shelf stock tracked yet. Receive opening stock, create a purchase order, or add parts in Master Data to begin."}
+                </div>
+                {!(isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading)) &&
+                  !(shelfSearch.trim() || shelfFilter !== "all" || shelfPlantFilter) && (
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {canPostStock && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => openQuickMovementModal("receive")}
+                        >
+                          <PackagePlus size={13} />
+                          <span>Receive Stock</span>
+                        </button>
+                      )}
+                      <button type="button" className="btn" onClick={() => navigate("ops.master")}>
+                        <span>Open Master Data</span>
+                      </button>
+                    </div>
+                  )}
               </div>
             ) : (
               <div className="table-wrap">
@@ -4051,7 +4096,7 @@ export function InventoryRemnantsView() {
                       }
                       if (canEditMaterial) {
                         overflow.push({
-                          label: "MRP / MM02",
+                          label: profileConfig.showHanaTabs ? "MRP / MM02" : "Material & MRP",
                           testId: `shelf-mm02-btn-${row.partId}`,
                           onClick: () => openShelfMm02(row),
                         });
@@ -4250,7 +4295,7 @@ export function InventoryRemnantsView() {
             )}
           </div>
 
-          {/* Multi-Plant Stock Visibility & 1-Click Expedite Transfers */}
+          {/* Multi-Plant Stock Visibility & Expedite Transfers */}
           {isLiveServerConnected &&
             (multiPlantPlants.length > 1 ||
               filteredMultiPlantParts.some((p) => p.transfer_recommendations.length > 0) ||
@@ -4401,7 +4446,7 @@ export function InventoryRemnantsView() {
                         background: "var(--bg-panel)",
                       }}
                     >
-                      ACTIVE INTER-PLANT TRANSFERS (SAP 641)
+                      ACTIVE INTER-PLANT TRANSFERS{profileConfig.showHanaTabs ? " (SAP 641)" : ""}
                     </div>
                     <div className="table-wrap">
                       <table className="data-table">
@@ -4545,7 +4590,7 @@ export function InventoryRemnantsView() {
               </span>
               <span className="kpi-sub">
                 {!isLiveServerConnected || caps.can_approve_po
-                  ? "Ready to convert to PO in 1 click"
+                  ? "Ready to convert to a purchase order"
                   : "Awaiting Buyer approval"}
               </span>
             </div>
@@ -4564,7 +4609,7 @@ export function InventoryRemnantsView() {
               <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
                 {isLiveServerConnected && posQuery.isLoading
                   ? "Loading purchase orders…"
-                  : "No purchase orders yet. Click + New Purchase Order above to order parts, shop supplies, or services."}
+                  : "No purchase orders yet. Create a purchase order to buy parts, shop supplies, or outside services from suppliers."}
               </div>
             ) : (
               <div className="table-wrap">
@@ -4690,7 +4735,11 @@ export function InventoryRemnantsView() {
                               </span>
                               {hasNonStock && <span className="badge badge-amber">Non-Stock</span>}
                               {hasService && <span className="badge badge-blue">Service</span>}
-                              {linkedWo && <span className="badge badge-teal mono">F · {linkedWo}</span>}
+                              {linkedWo && (
+                                <span className="badge badge-teal mono">
+                                  {profileConfig.showHanaTabs ? `F · ${linkedWo}` : `WO ${linkedWo}`}
+                                </span>
+                              )}
                               {linkedCc && <span className="badge badge-neutral mono">CC {linkedCc}</span>}
                             </div>
                           </td>
@@ -4840,7 +4889,7 @@ export function InventoryRemnantsView() {
             </div>
             {openRequisitions.length === 0 ? (
               <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                No open purchase requisitions waiting to be converted into POs. Click New Requisition to request stock, non-stock supplies, or services.
+                No open purchase requisitions. Create a requisition to request stock parts, shop supplies, or services for buyer conversion.
               </div>
             ) : (
               <div className="table-wrap">
@@ -4879,13 +4928,19 @@ export function InventoryRemnantsView() {
                               <span className="mono" style={{ fontWeight: 600 }}>
                                 {req.item_id}
                               </span>
-                              {reqCat === "non_stock" && <span className="badge badge-amber">Non-Stock (N)</span>}
+                              {reqCat === "non_stock" && (
+                                <span className="badge badge-amber">
+                                  Non-Stock{profileConfig.showHanaTabs ? " (N)" : ""}
+                                </span>
+                              )}
                               {reqCat === "service" && <span className="badge badge-blue">Service</span>}
                               {pendingOtvId && (
                                 <span className="badge badge-orange mono">Pending {pendingOtvId}</span>
                               )}
                               {req.work_order_id && (
-                                <span className="badge badge-teal mono">F · {req.work_order_id}</span>
+                                <span className="badge badge-teal mono">
+                                  {profileConfig.showHanaTabs ? `F · ${req.work_order_id}` : `WO ${req.work_order_id}`}
+                                </span>
                               )}
                               {req.cost_center && (
                                 <span className="badge badge-neutral mono">CC {req.cost_center}</span>
@@ -4992,7 +5047,9 @@ export function InventoryRemnantsView() {
             <div className="kpi-card">
               <span className="kpi-label">Open Requisitions</span>
               <span className="kpi-value mono num">{buyerQueueSummary.openPrCount}</span>
-              <span className="kpi-sub">{buyerQueueSummary.nonStockPrCount} non-stock (ME51N)</span>
+              <span className="kpi-sub">
+                {buyerQueueSummary.nonStockPrCount} non-stock{profileConfig.showHanaTabs ? " (ME51N)" : ""}
+              </span>
             </div>
             <div className="kpi-card">
               <span className="kpi-label">Pending One-Time Vendors</span>
@@ -5040,7 +5097,7 @@ export function InventoryRemnantsView() {
             </div>
             {filteredOtvRequests.length === 0 ? (
               <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                No one-time vendor requests in this filter. Submit a non-stock PR (ME51N) with an inline one-time vendor to route onboarding here.
+                No one-time vendor requests in this filter. Submit a non-stock requisition with a new supplier to route onboarding approval here.
               </div>
             ) : (
               <div className="table-wrap">
@@ -5172,7 +5229,7 @@ export function InventoryRemnantsView() {
                       <th>PR #</th>
                       <th>Description &amp; Accounting</th>
                       <th className="align-right">Qty / Est Total</th>
-                      <th>Supplier / Gate</th>
+                      <th>Supplier / Status</th>
                       <th>Needed</th>
                       <th className="align-right">Actions</th>
                     </tr>
@@ -5435,6 +5492,7 @@ export function InventoryRemnantsView() {
             columns={remnantColumns}
             getRowId={(r) => r.id}
             selectedId={selectedId}
+            emptyMessage="No bar stock or remnants tracked yet. Receive bar stock with heat lots and MTR certificates to cut blanks and restock usable drops."
             onSelectRow={(rem) => {
               setSelectedId(rem.id);
               const statusMeta = REMNANT_STATUS_META[rem.status];
@@ -5502,7 +5560,7 @@ export function InventoryRemnantsView() {
             <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
               {isLiveServerConnected && movementsQuery.isLoading
                 ? "Loading stock movement history…"
-                : "No stock movements posted yet. Click Post Movement to record a receipt, issue, transfer, or adjustment."}
+                : "No stock movements recorded yet. Post a movement, receive a purchase order, or issue materials to a work order to build the audit trail."}
             </div>
           ) : (
             <div className="table-wrap">
@@ -5533,7 +5591,9 @@ export function InventoryRemnantsView() {
                             area: "operations",
                             title: `${m.part_id} (${m.qty} ${m.unit})`,
                             status: {
-                              label: m.reversed ? "Reversed" : formatMovementLabel(m.sap_code || m.movement_type),
+                              label: m.reversed
+                                ? "Reversed"
+                                : formatMovementLabel(m.sap_code || m.movement_type, profileConfig.showHanaTabs),
                               tone: m.reversed ? "red" : qtyNum >= 0 ? "green" : "orange",
                             },
                             deepLink: `bomcad://${activeTenant}/operations/inventory/movements/${m.id}`,
@@ -5560,7 +5620,7 @@ export function InventoryRemnantsView() {
                         <td className="mono date-cell">{m.date}</td>
                         <td>
                           <span className={`badge ${qtyNum >= 0 ? "badge-green" : "badge-orange"}`}>
-                            {formatMovementLabel(m.sap_code || m.movement_type)}
+                            {formatMovementLabel(m.sap_code || m.movement_type, profileConfig.showHanaTabs)}
                           </span>
                         </td>
                         <td className="mono" style={{ fontWeight: 700 }}>
@@ -5688,7 +5748,7 @@ export function InventoryRemnantsView() {
                   </div>
                   {displayBuckets.length === 0 ? (
                     <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                      No inventory subledger or GL balances recorded yet.
+                      No inventory balances recorded yet. Receive stock or complete work orders to see your subledger-to-GL tie-out here.
                     </div>
                   ) : (
                     <div className="table-wrap">
@@ -6387,7 +6447,9 @@ export function InventoryRemnantsView() {
                           />
                         </div>
                         <div className="field">
-                          <label>Work Order / Job (Account F)</label>
+                          <label>
+                            Work Order / Job{profileConfig.showHanaTabs ? " (Account F)" : ""}
+                          </label>
                           {openWorkOrders.length > 0 ? (
                             <select
                               className="select mono"
@@ -6644,7 +6706,11 @@ export function InventoryRemnantsView() {
         open={Boolean(tracePrId)}
         onClose={() => setTracePrId(null)}
         title={tracePrId ? `Non-Stock Audit Trace · ${tracePrId}` : "Non-Stock Trace"}
-        subtitle="End-to-end chain from ME51N requisition through vendor onboarding, PO, goods receipt, balanced GL, and work order."
+        subtitle={
+          profileConfig.showHanaTabs
+            ? "End-to-end chain from ME51N requisition through vendor onboarding, PO, goods receipt, balanced GL, and work order."
+            : "End-to-end chain from requisition through vendor approval, purchase order, receipt, accounting entry, and work order."
+        }
         variant="modal"
         width="lg"
         testId="non-stock-trace-modal"
@@ -6876,15 +6942,17 @@ export function InventoryRemnantsView() {
         )}
       </DrawerModal>
 
-      {/* MODAL: Manual Inter-Plant Expedite Transfer (SAP 641) */}
+      {/* Modal: Manual inter-plant expedite transfer */}
       <DrawerModal
         open={manualTransferOpen}
         onClose={() => setManualTransferOpen(false)}
         title="Expedite Inter-Plant Stock Transfer"
         subtitle={
           caps.can_post_stock
-            ? "Dispatch an expedited Stock Transfer Order (SAP 641) between sibling plants."
-            : "Create an expedited Stock Transfer Order queued for Warehouse Ship Transfer."
+            ? profileConfig.showHanaTabs
+              ? "Dispatch an expedited Stock Transfer Order (SAP 641) between sibling plants."
+              : "Dispatch an expedited stock transfer order between plants."
+            : "Create an expedited stock transfer order queued for warehouse shipment."
         }
         variant="modal"
         width="sm"
@@ -6908,7 +6976,9 @@ export function InventoryRemnantsView() {
                     ? "Dispatching…"
                     : "Queueing…"
                   : caps.can_post_stock
-                    ? "Dispatch Transfer (641)"
+                    ? profileConfig.showHanaTabs
+                      ? "Dispatch Transfer (641)"
+                      : "Dispatch Transfer"
                     : "Queue Expedite Transfer"}
               </span>
             </button>
@@ -7110,7 +7180,9 @@ export function InventoryRemnantsView() {
                       />
                     </div>
                     <div className="field">
-                      <label htmlFor={`po-edit-wo-${line.line_no}`}>Work Order (Account F)</label>
+                      <label htmlFor={`po-edit-wo-${line.line_no}`}>
+                        Work Order{profileConfig.showHanaTabs ? " (Account F)" : ""}
+                      </label>
                       <input
                         id={`po-edit-wo-${line.line_no}`}
                         className="input mono"
@@ -7197,7 +7269,7 @@ export function InventoryRemnantsView() {
         open={receiveDrawerOpen}
         onClose={() => setReceiveDrawerOpen(false)}
         title="Receive Bar Stock & Attach MTR"
-        subtitle="Posts 6-dp bar stock receipt with heat traceability and optional binary MTR PDF."
+        subtitle="Records a bar stock receipt with mill heat traceability and optional MTR certificate PDF."
         width="lg"
         testId="receive-bar-stock-drawer"
         footer={
@@ -7385,7 +7457,7 @@ export function InventoryRemnantsView() {
             />
           </div>
           <div className="field">
-            <label htmlFor="rcv-mtr-file">Upload Binary MTR PDF</label>
+            <label htmlFor="rcv-mtr-file">Upload MTR PDF</label>
             <label className="btn" style={{ cursor: "pointer", justifyContent: "center" }}>
               <Upload size={13} />
               <span>{rcvMtrFile ? rcvMtrFile.name : "Choose MTR PDF…"}</span>
@@ -7498,7 +7570,9 @@ export function InventoryRemnantsView() {
             ? "Adds incoming stock directly onto the shelf and updates inventory value."
             : movementQuickMode === "adjust"
               ? "Posts a cycle-count adjustment to keep shelf balances accurate."
-              : "Records a balanced stock movement (Receive 101, Issue 261, Transfer 311, Subcontract 541, Adjust 701)."
+              : profileConfig.showHanaTabs
+                ? "Records a balanced stock movement (Receive 101, Issue 261, Transfer 311, Subcontract 541, Adjust 701)."
+                : "Records a stock receipt, work-order issue, transfer, subcontract shipment, or cycle-count adjustment."
         }
         width="md"
         testId="post-stock-movement-drawer"
@@ -7538,17 +7612,39 @@ export function InventoryRemnantsView() {
                 value={mvtType}
                 onChange={(e) => setMvtType(e.target.value)}
               >
-                <option value="101">Receive 101 — Add Stock onto Shelf</option>
-                <option value="261">Issue 261 — Issue Parts to Work Order</option>
-                <option value="311">Transfer 311 — Move Between Storage Locations</option>
-                <option value="541">Subcontract 541 — Ship Material to Vendor</option>
-                <option value="101-SUB">Receive 101-SUB — Return Finished Goods from Vendor</option>
-                <option value="701">Adjust 701 — Cycle Count Adjustment</option>
-                <option value="531">By-Product 531 — Regrind / Drop Receipt</option>
-                <option value="322">Quality Hold 322 — Move to Inspection / Quarantine</option>
-                <option value="321">Release 321 — Release from Inspection</option>
-                <option value="551">Scrap 551 — Write Off Damaged Stock</option>
-                <option value="601">Ship 601 — Customer Delivery Issue</option>
+                <option value="101">
+                  {profileConfig.showHanaTabs ? "Receive 101 — Add Stock onto Shelf" : "Receive Stock — Add Stock onto Shelf"}
+                </option>
+                <option value="261">
+                  {profileConfig.showHanaTabs ? "Issue 261 — Issue Parts to Work Order" : "Issue to Work Order — Consume Parts"}
+                </option>
+                <option value="311">
+                  {profileConfig.showHanaTabs ? "Transfer 311 — Move Between Storage Locations" : "Location Transfer — Move Between Locations"}
+                </option>
+                <option value="541">
+                  {profileConfig.showHanaTabs ? "Subcontract 541 — Ship Material to Vendor" : "Subcontract Shipment — Ship Material to Vendor"}
+                </option>
+                <option value="101-SUB">
+                  {profileConfig.showHanaTabs ? "Receive 101-SUB — Return Finished Goods from Vendor" : "Subcontract Receipt — Return Finished Goods from Vendor"}
+                </option>
+                <option value="701">
+                  {profileConfig.showHanaTabs ? "Adjust 701 — Cycle Count Adjustment" : "Cycle Count Adjustment — Update Shelf Count"}
+                </option>
+                <option value="531">
+                  {profileConfig.showHanaTabs ? "By-Product 531 — Regrind / Drop Receipt" : "By-Product Receipt — Regrind / Drop"}
+                </option>
+                <option value="322">
+                  {profileConfig.showHanaTabs ? "Quality Hold 322 — Move to Inspection / Quarantine" : "Quality Hold — Move to Inspection / Quarantine"}
+                </option>
+                <option value="321">
+                  {profileConfig.showHanaTabs ? "Release 321 — Release from Inspection" : "Quality Release — Release from Inspection"}
+                </option>
+                <option value="551">
+                  {profileConfig.showHanaTabs ? "Scrap 551 — Write Off Damaged Stock" : "Scrap Write-Off — Remove Damaged Stock"}
+                </option>
+                <option value="601">
+                  {profileConfig.showHanaTabs ? "Ship 601 — Customer Delivery Issue" : "Customer Shipment — Ship to Customer"}
+                </option>
               </select>
             </div>
           )}

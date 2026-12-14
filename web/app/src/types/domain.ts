@@ -134,37 +134,37 @@ export const BUSINESS_PROFILE_META: Record<
   ag_farm: {
     label: "Farm / Agriculture (Schedule F)",
     short: "Ag / Schedule F",
-    description: "Crop/livestock enterprises, Schedule F accounts, fuel tax credits, field tracts.",
+    description: "Crop and livestock enterprises, Schedule F accounts, fuel tax credits, and field tracts.",
     coaHighlight: "4100 Crop Sales · 5110 Seed & Fertilizer · 6120 Off-Road Diesel",
   },
   local_service: {
     label: "Local Service",
     short: "Local Service",
-    description: "Recurring routes, Friday batch invoicing, mobile offline visit logs, tips & payroll.",
+    description: "Recurring routes, batch Friday invoicing, offline visit logs, tips, and payroll.",
     coaHighlight: "4000 Service Revenue · 2250 Tips Payable · 2230 Employer Payroll Tax",
   },
   smb_general: {
     label: "General SMB",
     short: "General SMB",
-    description: "Clean double-entry books, AR/AP, banking recon, checks, 1099s, CPA package.",
+    description: "Double-entry books, invoices, bills, bank reconciliation, checks, 1099s, and CPA exports.",
     coaHighlight: "1100 Checking · 1200 AR · 2000 AP · 2050 Credit Card · 3300 Owner's Draw",
   },
   hardware_d2c: {
     label: "Hardware / D2C Maker",
     short: "Hardware / D2C",
-    description: "CAD-to-BOM sync, build assemblies, landed cost, FIFO/lot traceability, D2C payouts.",
+    description: "3D CAD to BOM sync, assembly builds, landed cost, lot traceability, and direct-to-consumer payouts.",
     coaHighlight: "1300 Raw Stock · 1320 WIP · 1350 Finished Goods · 5000 Hardware COGS",
   },
   cnc_job_shop: {
     label: "CNC Job Shop",
     short: "CNC Job Shop",
-    description: "6-dp bar remnants, Haas/Fanuc NC analysis, AS9102 FAI, honest CoC, qty-break CPQ.",
+    description: "Bar-stock remnants, Haas and Fanuc toolpath analysis, AS9102 inspections, quality certificates, and quantity-break quoting.",
     coaHighlight: "1310 Bar Stock & Remnants · 5200 Outside Process · 5410 Direct Labor",
   },
   enterprise_mfg: {
     label: "Enterprise Multi-Plant Manufacturing",
     short: "Enterprise Mfg",
-    description: "Multi-plant MRP II (MD04/MD07/CM25), Q-stock, multi-entity consolidation, OData v4.",
+    description: "Multi-plant material planning and capacity scheduling, project stock, multi-entity consolidation, and ERP integrations.",
     coaHighlight: "Intercompany Clearing · Multi-Plant WIP · Variance Accounts · IFRS/GAAP",
   },
 };
@@ -213,7 +213,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Parts & 3D",
     shortLabel: "Parts & 3D",
     route: "/engineering/parts",
-    description: "Interactive 3D solid & bounding-box stage with cad-bridge live stock overlay",
+    description: "Interactive 3D model viewer with dimensions and current stock levels",
     shortcut: "⌥⌘1",
   },
   {
@@ -222,7 +222,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "CNC & G-Code",
     shortLabel: "CNC & G-Code",
     route: "/engineering/cnc",
-    description: "OBB/MRR/hole analysis, bar stock billet sizing, and Haas/Fanuc .nc toolpaths",
+    description: "Machining feature analysis, stock billet sizing, and Haas or Fanuc toolpaths",
     shortcut: "⌥⌘2",
   },
   {
@@ -231,7 +231,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Materials & BOM",
     shortLabel: "Materials & BOM",
     route: "/engineering/materials",
-    description: "Multi-level assembly BOM explosion, make/buy costing, and live stock coverage",
+    description: "Multi-level bills of materials, make-or-buy costing, and stock coverage",
     shortcut: "⌥⌘3",
   },
   {
@@ -240,7 +240,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Fit & Checks",
     shortLabel: "Fit & Checks",
     route: "/engineering/fit",
-    description: "Interference, tight/in-range clearance checks, and CAM-vs-CAD SHA-256 verification",
+    description: "Assembly clearance and interference checks, plus toolpath-to-CAD revision checks",
     shortcut: "⌥⌘4",
   },
   {
@@ -249,17 +249,17 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Changes & ECO",
     shortLabel: "Changes & ECO",
     route: "/engineering/eco",
-    description: "3D revision comparison and subtractive ECO blast-radius impact across WIP & stock",
+    description: "3D revision comparison and engineering change impact across work in progress and stock",
     shortcut: "⌥⌘5",
   },
-  // Operations (9)
+  // Operations (10)
   {
     id: "ops.overview",
     area: "operations",
     label: "Overview",
     shortLabel: "Overview",
     route: "/operations/overview",
-    description: "Plant health, open shortages, shop-floor status, and pending review counts",
+    description: "Operations summary, material shortages, shop-floor status, and items awaiting review",
   },
   {
     id: "ops.review",
@@ -267,7 +267,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Pending Review",
     shortLabel: "Pending Review",
     route: "/operations/review",
-    description: "Unified ProposalBus inbox with deterministic verification and 1-click Batch Approve",
+    description: "Review, verify, and approve staged changes before they post to your workspace",
   },
   {
     id: "ops.planning",
@@ -275,7 +275,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Planning & MRP",
     shortLabel: "Planning",
     route: "/operations/planning",
-    description: "Pegged supply/demand (MD04), controller exceptions (MD07), CM25 Gantt, and What-If",
+    description: "Material supply and demand schedules, planning alerts, work-center capacity, and what-if scenarios",
   },
   {
     id: "ops.inventory",
@@ -283,7 +283,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Parts & Inventory",
     shortLabel: "Parts & Inventory",
     route: "/operations/inventory",
-    description: "Stock buckets (Unrestricted, Q-Stock, Subcontract) and 6-dp heat-tracked bar remnants",
+    description: "On-hand, project, and subcontracted stock plus heat-tracked bar-stock remnants",
   },
   {
     id: "ops.mes",
@@ -291,7 +291,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Work Orders & Shop",
     shortLabel: "Work Orders & Shop",
     route: "/operations/mes",
-    description: "Work center clocking, scrap & remake, live job costing, and serial genealogy",
+    description: "Work-center time tracking, scrap and rework, job costing, and serial traceability",
   },
   {
     id: "ops.quality",
@@ -299,7 +299,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Quality & Certs",
     shortLabel: "Quality & Certs",
     route: "/operations/quality",
-    description: "Fail-closed CoC verification, gauge calibration, AS9102 FAI, and merged Cert Packets",
+    description: "Certificate of Conformance checks, gauge calibration, AS9102 inspections, and cert packets",
   },
   {
     id: "ops.sales",
@@ -307,7 +307,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Sales & Orders",
     shortLabel: "Sales & Orders",
     route: "/operations/sales",
-    description: "CNC quantity-break quoting, white-label PDF quotes, sales orders, and ATP",
+    description: "Quantity-break quoting, branded PDF quotes, sales orders, and delivery availability",
   },
   {
     id: "ops.issues",
@@ -315,7 +315,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Issues",
     shortLabel: "Issues",
     route: "/operations/issues",
-    description: "Projects, Kanban and Scrum boards, sprint planning, backlog, and cross-domain issue tracking",
+    description: "Projects, boards, sprint planning, backlog, and workspace issue tracking",
   },
   {
     id: "ops.master",
@@ -323,7 +323,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Master Data",
     shortLabel: "Master Data",
     route: "/operations/master",
-    description: "Full CRUD across all 21 transactional master entities and Chart of Accounts",
+    description: "Manage companies, plants, items, customers, vendors, and chart of accounts",
   },
   {
     id: "ops.integrations",
@@ -331,7 +331,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Integrations & Import",
     shortLabel: "Integrations",
     route: "/operations/integrations",
-    description: "External connectors, webhooks, QuickBooks migration, and SAP LTMC import",
+    description: "External integrations, webhooks, QuickBooks import, and ERP data migration",
   },
   // Books (6)
   {
@@ -340,7 +340,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Overview",
     shortLabel: "Overview",
     route: "/books/overview",
-    description: "Cash position, AR/AP summary, net income, and offline field visit capture",
+    description: "Cash position, receivables and payables summary, net income, and field visit logs",
   },
   {
     id: "books.money-in",
@@ -348,7 +348,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Money In",
     shortLabel: "Money In",
     route: "/books/money-in",
-    description: "Estimates, invoices, 1-click Friday batch billing, credit memos, and route visits",
+    description: "Estimates, invoices, batch Friday billing, credit memos, and recurring route visits",
   },
   {
     id: "books.money-out",
@@ -356,7 +356,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Money Out",
     shortLabel: "Money Out",
     route: "/books/money-out",
-    description: "Bills, binary receipt upload, laser voucher checks, POs, landed cost, and 1099s",
+    description: "Vendor bills, receipt uploads, printable voucher checks, purchase orders, landed cost, and 1099s",
   },
   {
     id: "books.banking",
@@ -364,7 +364,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Checkbook & Bank",
     shortLabel: "Checkbook & Bank",
     route: "/books/banking",
-    description: "OFX/CSV upload, undeposited funds batches, payee rules, splits, unmatch, and recon",
+    description: "Bank statement import, deposit batches, payee rules, split transactions, and reconciliation",
   },
   {
     id: "books.reports",
@@ -372,7 +372,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Reports & CPA",
     shortLabel: "Reports & CPA",
     route: "/books/reports",
-    description: "Line-by-line Cash/Accrual P&L, full Balance Sheet, Dimension P&L, CPA .zip & CSV",
+    description: "Cash and accrual Profit & Loss, Balance Sheet, departmental P&L, and CPA export packs",
   },
   {
     id: "books.assets-tax",
@@ -380,7 +380,7 @@ export const DESTINATIONS: DestinationDef[] = [
     label: "Assets, Loans & Tax",
     shortLabel: "Assets & Tax",
     route: "/books/assets-tax",
-    description: "Fixed assets (MACRS/4797), loans/LOC, payroll (2230), and 50-state sales tax nexus",
+    description: "Fixed assets and depreciation, loans and credit lines, payroll liabilities, and US sales tax",
   },
 ];
 
@@ -507,7 +507,7 @@ export const MASTER_ENTITY_KINDS = [
 export type MasterEntitySlug = (typeof MASTER_ENTITY_KINDS)[number]["slug"];
 
 // ============================================================================
-// Canonical 21 Master Entity Types (pinned 1:1 to `crates/master/src/types.rs` - C5)
+// Canonical 21 Master Entity Types (mirrors `crates/master/src/types.rs`)
 // ============================================================================
 
 export type EntityKind =
@@ -1584,7 +1584,7 @@ export interface ImportStatementOptionsRequest {
   csv_column_map?: Record<string, unknown>;
 }
 
-/** C10: Exact HANA import source kinds (STRICTLY NO `"hdb"`!). */
+/** Supported HANA import source kinds. */
 export type HanaSourceKind =
   | "postgres"
   | "http_sql"
@@ -2336,7 +2336,7 @@ export interface HanaWmPmQmResponse {
 }
 
 // ============================================================================
-// Wave 1/Wave 2 Workbench DTOs: Journal, Backup, Configurator, SO Diagnostics,
+// Workbench DTOs: Journal, Backup, Configurator, SO Diagnostics,
 // Work Order Components & Stock Ledger Audit
 // ============================================================================
 
@@ -2627,7 +2627,7 @@ export interface LedgerReconcileResponse {
 }
 
 // ============================================================================
-// Round 2 Domain DTOs: Books/Ag, Operations/Procurement, Sales Workbench,
+// Domain DTOs: Books/Ag, Operations/Procurement, Sales Workbench,
 // Engineering ECM/PDM/Fit/ETO, Quality MRB/CAPA, Team Members & JIRA Export
 // ============================================================================
 
@@ -4270,7 +4270,7 @@ export interface ExportEcoToJiraResponse {
 }
 
 // ============================================================================
-// Round 3 Domain DTOs: Paper Recon History/PDF, Enterprise Acres, Year Lock,
+// Domain DTOs: Paper Recon History/PDF, Enterprise Acres, Year Lock,
 // 1099-IRIS Finance, Backup Restore, PO Line Patch, WO Split, MTO Release & Pricing Override
 // ============================================================================
 

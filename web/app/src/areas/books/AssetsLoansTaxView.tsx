@@ -352,7 +352,7 @@ export function AssetsLoansTaxView() {
   const [expandedAssetIds, setExpandedAssetIds] = useState<Set<string>>(() => new Set());
   const [expandedLoanId, setExpandedLoanId] = useState<string | null>(null);
 
-  // Phase 2 transactional drawer state
+  // Transactional drawer state
   const [registerAssetOpen, setRegisterAssetOpen] = useState(false);
   const [runDeprOpen, setRunDeprOpen] = useState(false);
   const [disposeTarget, setDisposeTarget] = useState<DemoFixedAsset | null>(null);
@@ -736,7 +736,7 @@ export function AssetsLoansTaxView() {
   const handleEvaluateNexus = async () => {
     if (!isLiveServerConnected) {
       setNexusSummary(
-        `${stateInfo.code} (${stateInfo.name}) economic nexus threshold: ${nexusThresholdLabel} (Local Studio Preview).`,
+        `${stateInfo.code} (${stateInfo.name}) economic nexus threshold: ${nexusThresholdLabel} (Preview mode).`,
       );
       return;
     }
@@ -784,7 +784,7 @@ export function AssetsLoansTaxView() {
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
             <div>
-              <strong>Sign in required for live fixed assets & loan registers</strong> — sign in to load live
+              <strong>Sign in to view assets and loans</strong> — connect your session to load
               depreciation and debt schedules for <span className="mono">{activeTenant}</span>.
             </div>
           </div>
@@ -803,7 +803,7 @@ export function AssetsLoansTaxView() {
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
             <div>
-              <strong>Failed to load live assets/loans ({formatApiError(liveError).title})</strong> —{" "}
+              <strong>Unable to load assets and loans ({formatApiError(liveError).title})</strong> —{" "}
               {formatApiError(liveError).message}
             </div>
           </div>

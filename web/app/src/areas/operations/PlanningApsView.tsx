@@ -654,7 +654,7 @@ function decodeMd04ElementKind(rawKind: unknown, isSubcontract = false): {
   return { label: "Stock" };
 }
 
-function formatEkbeStep(step: unknown, fallbackCurrency: string): string {
+function formatEkbeStep(step: unknown, fallbackCurrency: string, showHanaCodes = false): string {
   if (typeof step === "string") return step;
   if (!step || typeof step !== "object") return String(step ?? "");
   const obj = step as Record<string, unknown>;
@@ -679,15 +679,19 @@ function formatEkbeStep(step: unknown, fallbackCurrency: string): string {
   const amtStr = rawAmount !== undefined && rawAmount !== null ? formatMoneyValue(rawAmount, amtCcy) : "";
   const parts = [
     postingDate,
-    bwart ? `BWART ${bwart}` : kindPretty,
+    bwart ? (showHanaCodes ? `BWART ${bwart}` : kindPretty || `Movement ${bwart}`) : kindPretty,
     docNumber ? `#${docNumber}` : "",
     qtyStr,
     amtStr,
   ].filter((p) => p.length > 0);
-  return parts.length > 0 ? parts.join(" · ") : "EKBE Event";
+  return parts.length > 0 ? parts.join(" · ") : showHanaCodes ? "EKBE Event" : "Purchase Order Event";
 }
 
-function formatSubcontractSummary(raw: unknown, fallbackCurrency: string): string | undefined {
+function formatSubcontractSummary(
+  raw: unknown,
+  fallbackCurrency: string,
+  showHanaCodes = false,
+): string | undefined {
   if (raw === null || raw === undefined) return undefined;
   if (typeof raw === "string") {
     const trimmed = raw.trim();
@@ -704,10 +708,10 @@ function formatSubcontractSummary(raw: unknown, fallbackCurrency: string): strin
     const comp = obj.component_matnr ? String(obj.component_matnr) : "";
     const parts: string[] = [];
     if (comp) parts.push(`Comp ${comp}`);
-    if (issued !== undefined) parts.push(`541 Issued ${String(issued)}`);
-    if (consumed !== undefined) parts.push(`543 Consumed ${String(consumed)}`);
-    if (finished !== undefined) parts.push(`101 Finished ${String(finished)}`);
-    if (remMslb !== undefined) parts.push(`MSLB Rem ${String(remMslb)}`);
+    if (issued !== undefined) parts.push(`${showHanaCodes ? "541 Issued" : "Issued"} ${String(issued)}`);
+    if (consumed !== undefined) parts.push(`${showHanaCodes ? "543 Consumed" : "Consumed"} ${String(consumed)}`);
+    if (finished !== undefined) parts.push(`${showHanaCodes ? "101 Finished" : "Finished"} ${String(finished)}`);
+    if (remMslb !== undefined) parts.push(`${showHanaCodes ? "MSLB Rem" : "Subcon Rem"} ${String(remMslb)}`);
     if (delta !== undefined) parts.push(`GL 1315 Δ ${formatMoneyValue(delta, fallbackCurrency)}`);
     if (typeof reconciled === "boolean") parts.push(reconciled ? "Reconciled" : "Variance");
     return parts.length > 0 ? parts.join(" · ") : "Subcontract PO Active";
@@ -1460,7 +1464,7 @@ export function PlanningApsView() {
   const [mrpRunMode, setMrpRunMode] = useState<"regenerative" | "netch">("regenerative");
   const [runningMrp, setRunningMrp] = useState(false);
 
-  // HANA dynamic selectors (never hardcoded `"2010"` or `"2026-06-15"` in live mode)
+  // HANA plant and as-of date selectors
   const [hanaPlant, setHanaPlant] = useState<string>("");
   const [hanaAsOf, setHanaAsOf] = useState<string>("");
 
@@ -1504,7 +1508,7 @@ export function PlanningApsView() {
   // Shortage Analyzer modal state (`POST /analyzers/shortage`)
   const [shortageAnalyzerOpen, setShortageAnalyzerOpen] = useState(false);
 
-  // Forked What-If simulator parameters
+  // What-If simulator parameters
   const [demandDeltaPct, setDemandDeltaPct] = useState(25);
   const [extraOutageHrs, setExtraOutageHrs] = useState(6);
   const [leadTimeSpikeDays, setLeadTimeSpikeDays] = useState(0);
@@ -1663,7 +1667,7 @@ export function PlanningApsView() {
     retry: false,
   });
 
-  // Live HANA Queries (zero hardcoded "2010" or "2026-06-15"!)
+  // Live HANA queries
   const hanaMrpQuery = useQuery({
     queryKey: ["hana-mrp-plan", activeTenant, hanaPlant, hanaAsOf],
     queryFn: () =>
@@ -1692,8 +1696,8 @@ export function PlanningApsView() {
     retry: false,
   });
 
-  useQueryErrorToast("MD04 MRP query", md04Query.error, liveAuthenticated && subtab === "md04");
-  useQueryErrorToast("MD07 cockpit query", md07Query.error, liveAuthenticated && subtab === "md07");
+  useQueryErrorToast("Supply & demand", md04Query.error, liveAuthenticated && subtab === "md04");
+  useQueryErrorToast("Planning exceptions", md07Query.error, liveAuthenticated && subtab === "md07");
   useQueryErrorToast("HANA MRP explosion query", hanaMrpQuery.error, liveAuthenticated && subtab === "hana-mrp");
   useQueryErrorToast("HANA procurement orders query", hanaProcureQuery.error, liveAuthenticated && subtab === "hana-mrp");
 
@@ -2136,7 +2140,7 @@ export function PlanningApsView() {
     }
   }, [liveWorkCenterIds, whatIfWorkCenterId, bdWorkCenter]);
 
-  // HANA dynamic plants & live rows (zero BKQ fallback when live!)
+  // HANA plant list and live explosion rows
   const hanaAvailablePlants = useMemo<string[]>(() => {
     const set = new Set<string>(hanaMeta.plants);
     const liveMrp = hanaMrpQuery.data;
@@ -2210,16 +2214,16 @@ export function PlanningApsView() {
           fixedAlternativeVendor: o.fixed_alternative_vendor
             ? String(o.fixed_alternative_vendor)
             : undefined,
-          ekbeTimeline: rawTimeline.map((step) => formatEkbeStep(step, ccy)),
-          subcontractSummary: formatSubcontractSummary(o.subcontract_summary, ccy),
+          ekbeTimeline: rawTimeline.map((step) => formatEkbeStep(step, ccy, profileConfig.showHanaTabs)),
+          subcontractSummary: formatSubcontractSummary(o.subcontract_summary, ccy, profileConfig.showHanaTabs),
           scalingNote: String(o.scaling_note ?? `${ccy} verified`),
         };
       });
     }
     return [];
-  }, [hanaProcureQuery.data, isLiveServerConnected]);
+  }, [hanaProcureQuery.data, isLiveServerConnected, profileConfig.showHanaTabs]);
 
-  // Dynamic HANA MRP KPI summaries for live mode (zero BKQ constants)
+  // Dynamic HANA MRP KPI summaries
   const liveHanaMrpStats = useMemo(() => {
     const live = (hanaMrpQuery.data ?? {}) as Record<string, unknown>;
     const phantomCount = Number(live.phantom_planned_order_count ?? 0);
@@ -2328,7 +2332,7 @@ export function PlanningApsView() {
         required_date: planningDate || todayIsoDate(),
         priority: "expedite",
         dispatch_now: dispatchNow,
-        notes: `MD04 rescue transfer from ${row.plant_id} to ${row.active_plant_id}`,
+        notes: `Planning rescue transfer from ${row.plant_id} to ${row.active_plant_id}`,
       });
       await invalidatePlanningQueries();
       const stoId = String(res.transfer_id ?? res.sto_id ?? "STO-EXP");
@@ -2339,8 +2343,8 @@ export function PlanningApsView() {
           ? `Dispatched Expedite Transfer ${stoId}`
           : `Queued Expedite Transfer ${stoId}`,
         detail: wasDispatched
-          ? `${transferQty} of ${row.part_id} shipped (SAP 641) from ${row.plant_id} to ${row.active_plant_id}.`
-          : `Expedited STO created and queued for Warehouse Ship Transfer (${transferQty} of ${row.part_id}, ${row.plant_id} → ${row.active_plant_id}).`,
+          ? `${transferQty} of ${row.part_id} shipped${profileConfig.showHanaTabs ? " (SAP 641)" : ""} from ${row.plant_id} to ${row.active_plant_id}.`
+          : `Expedited transfer created and queued for warehouse shipment (${transferQty} of ${row.part_id}, ${row.plant_id} → ${row.active_plant_id}).`,
       });
     } catch (err) {
       reportApiError(`Expedite transfer ${row.part_id}`, err);
@@ -2362,10 +2366,10 @@ export function PlanningApsView() {
       setPreviewRushOverrides((prev) => ({ ...prev, [woId]: nextRush }));
       pushToast({
         tone: "ok",
-        title: nextRush ? `Promoted ${woId} to RUSH (P0)` : `Cleared RUSH priority on ${woId}`,
+        title: nextRush ? `Promoted ${woId} to Rush` : `Cleared Rush priority on ${woId}`,
         detail: nextRush
-          ? "Pinned to top of CM25 dispatch queue (preview mode)."
-          : "Returned to normal schedule sequence (preview mode).",
+          ? "Pinned to the top of the dispatch queue."
+          : "Returned to normal schedule sequence.",
       });
       return;
     }
@@ -2398,9 +2402,11 @@ export function PlanningApsView() {
       await invalidatePlanningQueries();
       pushToast({
         tone: "ok",
-        title: nextRush ? `Promoted ${woId} to RUSH (P0)` : `Cleared RUSH priority on ${woId}`,
+        title: nextRush ? `Promoted ${woId} to Rush` : `Cleared Rush priority on ${woId}`,
         detail: nextRush
-          ? "Work order moved to top of CM25 dispatch queue and MRP schedules refreshed."
+          ? profileConfig.showHanaTabs
+            ? "Work order moved to top of CM25 dispatch queue and MRP schedules refreshed."
+            : "Work order moved to the top of the dispatch queue and planning schedules refreshed."
           : "Work order returned to normal priority.",
       });
     } catch (err) {
@@ -2420,7 +2426,7 @@ export function PlanningApsView() {
       pushToast({
         tone: "info",
         title: `Preview MRP (${runMode}) refreshed`,
-        detail: "Connect live server to execute full persistent MRP II run.",
+        detail: "Connect to your workspace to run MRP.",
       });
       return;
     }
@@ -2447,11 +2453,11 @@ export function PlanningApsView() {
       );
       pushToast({
         tone: "ok",
-        title: `MRP II (${runMode.toUpperCase()}) completed`,
+        title: `MRP (${runMode === "netch" ? "net-change" : "regenerative"}) completed`,
         detail: `${plannedCount} planned order(s) · ${excCount} exception(s) evaluated.`,
       });
     } catch (err) {
-      reportApiError("Run MRP II", err);
+      reportApiError("Run MRP", err);
     } finally {
       setRunningMrp(false);
     }
@@ -2539,7 +2545,7 @@ export function PlanningApsView() {
 
   const handleToggleFirm = async (row: PlanningMd04Row) => {
     if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `${row.docRef} firming requires live server` });
+      pushToast({ tone: "info", title: `Firming ${row.docRef} requires an active workspace connection` });
       return;
     }
     try {
@@ -2672,7 +2678,9 @@ export function PlanningApsView() {
       pushToast({
         tone: "ok",
         title: `Collective conversion completed (${conversions.length} orders)`,
-        detail: "MD14 / CO41 planned orders converted atomically.",
+        detail: profileConfig.showHanaTabs
+          ? "MD14 / CO41 planned orders converted."
+          : "Planned orders converted.",
       });
     } catch (err) {
       reportApiError("Batch convert planned orders", err);
@@ -2798,12 +2806,12 @@ export function PlanningApsView() {
               : `${exc.partId} updated cleanly.`;
         pushToast({
           tone: "ok",
-          title: `OMDU ${formatEnumLabel(action)} executed on ${exc.referenceId}`,
+          title: `${formatEnumLabel(action)} applied to ${exc.referenceId}`,
           detail: scheduleDetail,
         });
       }
     } catch (err) {
-      reportApiError(`OMDU ${action} on ${exc.referenceId}`, err);
+      reportApiError(`${formatEnumLabel(action)} ${exc.referenceId}`, err);
     }
   };
 
@@ -2816,7 +2824,7 @@ export function PlanningApsView() {
       return;
     }
     if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `Preview PM breakdown staged on ${wcId}` });
+      pushToast({ tone: "info", title: `Maintenance breakdown staged on ${wcId}` });
       setBreakdownDrawerOpen(false);
       return;
     }
@@ -2839,11 +2847,11 @@ export function PlanningApsView() {
       setBdDescription("");
       pushToast({
         tone: "ok",
-        title: `PM Breakdown logged (${String(res.order_id ?? wcId)})`,
-        detail: `${wcId} capacity zeroed in live CM25 APS schedule.`,
+        title: `Maintenance breakdown logged (${String(res.order_id ?? wcId)})`,
+        detail: `${wcId} capacity updated in the ${profileConfig.showHanaTabs ? "CM25 " : ""}capacity schedule.`,
       });
     } catch (err) {
-      reportApiError("Log PM breakdown", err);
+      reportApiError("Log maintenance breakdown", err);
     } finally {
       setSubmittingBreakdown(false);
     }
@@ -2859,8 +2867,8 @@ export function PlanningApsView() {
       await invalidatePlanningQueries();
       pushToast({
         tone: "ok",
-        title: `PM Breakdown ${outageId} resolved`,
-        detail: "Work center capacity restored in live CM25 schedule.",
+        title: `Maintenance breakdown ${outageId} resolved`,
+        detail: `Work center capacity restored in the ${profileConfig.showHanaTabs ? "CM25 " : ""}capacity schedule.`,
       });
     } catch (err) {
       reportApiError(`Resolve breakdown ${outageId}`, err);
@@ -2888,7 +2896,7 @@ export function PlanningApsView() {
       return;
     }
     if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `Preview dispatch to ${chosenWc}` });
+      pushToast({ tone: "info", title: `Dispatched to ${chosenWc}` });
       setDispatchTarget(null);
       return;
     }
@@ -2913,7 +2921,7 @@ export function PlanningApsView() {
       });
       setDispatchTarget(null);
     } catch (err) {
-      reportApiError("CM25 dispatch", err);
+      reportApiError("Dispatch operation", err);
     } finally {
       setSubmittingDispatch(false);
     }
@@ -2928,7 +2936,7 @@ export function PlanningApsView() {
         const targetWc = whatIfWorkCenterId.trim() || liveWorkCenterIds[0] || `WC-${targetPlant}-01`;
         const baseDate = planningDate || todayIsoDate();
 
-        // Build REAL serialized `WhatIfDelta[]` matching Rust `crates/mrp/src/what_if.rs:44-82`
+        // Build WhatIfDelta payloads matching crates/mrp/src/what_if.rs
         const deltas: Array<Record<string, unknown>> = [];
         if (demandDeltaPct > 0) {
           const baselineDemandQty =
@@ -3001,7 +3009,7 @@ export function PlanningApsView() {
         const spendDeltaStr =
           spendDeltaRaw !== undefined ? formatMoneyValue(spendDeltaRaw, "USD") : undefined;
 
-        // Extract REAL APS peak utilization (NEVER client-side fabricated!)
+        // Extract APS peak utilization from scenario results
         let peakUtil: number | null = null;
         if (scenarioAps) {
           const loads =
@@ -3027,11 +3035,11 @@ export function PlanningApsView() {
             : Math.max(0, plannedOrdersDelta);
 
         const recParts = [
-          `Evaluated ${deltas.length} scenario delta(s) on isolated forked store (0 DB writes).`,
+          `Evaluated ${deltas.length} scenario change${deltas.length === 1 ? "" : "s"} without modifying workspace records.`,
           `Planned orders: ${baselineOrders} → ${scenarioOrders} (${plannedOrdersDelta >= 0 ? `+${plannedOrdersDelta}` : plannedOrdersDelta}).`,
           `Exceptions: ${baselineExceptions} → ${scenarioExceptions}.`,
           spendDeltaStr ? `Estimated spend delta: ${spendDeltaStr}.` : "",
-          peakUtil !== null ? `APS peak work-center load: ${peakUtil}%.` : "",
+          peakUtil !== null ? `Peak work-center load: ${peakUtil}%.` : "",
         ].filter(Boolean);
 
         setWhatIfResult({
@@ -3051,7 +3059,7 @@ export function PlanningApsView() {
           detail: `Evaluated ${deltas.length} scenario change(s) in an isolated planning copy.`,
         });
       } catch (err) {
-        reportApiError("Forked What-If simulation", err);
+        reportApiError("What-if simulation", err);
       } finally {
         setSimRunning(false);
       }
@@ -3072,13 +3080,13 @@ export function PlanningApsView() {
       recommendation:
         capacityUtilPct > 95
           ? "Haas VF-4SS saturates — authorize weekend shift or subcontract Op10 roughing."
-          : "Forked schedule remains feasible by expediting PO-4418 by 3 days.",
+          : "Simulated schedule remains feasible by expediting PO-4418 by 3 days.",
     });
     setSimRunning(false);
     pushToast({
       tone: "info",
       title: "What-If simulation completed",
-      detail: "Zero production writes — evaluated in an isolated planning scenario.",
+      detail: "Evaluated in an isolated scenario without changing active plans.",
     });
   };
 
@@ -3379,7 +3387,9 @@ export function PlanningApsView() {
             {sorted.length === 0 ? (
               <tr>
                 <td colSpan={10} style={{ textAlign: "center", padding: "24px 12px", color: "var(--text-muted)", cursor: "default" }}>
-                  No matching supply or demand records.
+                  {plantFilter || partFilter
+                    ? "No matching supply or demand records."
+                    : "No supply or demand entries yet. Add parts, opening stock, or customer orders, then run MRP to build a schedule."}
                 </td>
               </tr>
             ) : (
@@ -3615,7 +3625,7 @@ export function PlanningApsView() {
                 onClick={() => setBreakdownDrawerOpen(true)}
               >
                 <Plus size={13} />
-                <span>Log PM breakdown</span>
+                <span>Log breakdown</span>
               </button>
             )}
             {isLiveServerConnected && canPlan && (
@@ -3658,7 +3668,7 @@ export function PlanningApsView() {
           aria-selected={subtab === "md07"}
           className={`subtab${subtab === "md07" ? " active" : ""}`}
           data-testid="planning-tab-md07"
-          title="MD07 MRP exceptions"
+          title={profileConfig.showHanaTabs ? "MD07 MRP exceptions" : "Planning exceptions"}
           onClick={() => setSubtab("md07")}
         >
           <AlertTriangle size={13} />
@@ -3671,11 +3681,11 @@ export function PlanningApsView() {
           aria-selected={subtab === "md04"}
           className={`subtab${subtab === "md04" ? " active" : ""}`}
           data-testid="planning-tab-md04"
-          title="MD04 stock and requirements pegging"
+          title={profileConfig.showHanaTabs ? "MD04 stock and requirements pegging" : "Supply & Demand pegging"}
           onClick={() => setSubtab("md04")}
         >
           <Activity size={13} />
-          <span>Supply &amp; demand</span>
+          <span>Supply &amp; Demand</span>
         </button>
         <button
           type="button"
@@ -3683,7 +3693,7 @@ export function PlanningApsView() {
           aria-selected={subtab === "cm25"}
           className={`subtab${subtab === "cm25" ? " active" : ""}`}
           data-testid="planning-tab-cm25"
-          title="CM25 work center capacity schedule"
+          title={profileConfig.showHanaTabs ? "CM25 work center capacity schedule" : "Work center capacity schedule"}
           onClick={() => setSubtab("cm25")}
         >
           <Wrench size={13} />
@@ -3850,7 +3860,7 @@ export function PlanningApsView() {
           <div>
             {ganttRows.length === 0 ? (
               <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                No active work-center outages or finite-capacity dispatches recorded in this tenant yet. Create work centers &amp; work orders or log a PM breakdown to level capacity.
+                No work centers or scheduled operations yet. Add work centers in Master Data and create a work order to level shop capacity.
               </div>
             ) : (
               <>
@@ -4488,7 +4498,11 @@ export function PlanningApsView() {
                       </th>
                       <th
                         className="sortable align-right"
-                        title="Stock days of supply / Receipt days of supply (RDS1 / RDS2)"
+                        title={
+                          profileConfig.showHanaTabs
+                            ? "Stock days of supply / Receipt days of supply (RDS1 / RDS2)"
+                            : "Stock days of supply / Receipt days of supply"
+                        }
                         onClick={() => toggleMd07Sort("daysOfSupply")}
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
@@ -4515,9 +4529,13 @@ export function PlanningApsView() {
                           colSpan={9}
                           style={{ textAlign: "center", padding: "24px 12px", color: "var(--text-muted)", cursor: "default" }}
                         >
-                          {showAllMd07PlannedOrders
-                            ? "No matching parts with exceptions or planned orders."
-                            : "No matching planning exceptions."}
+                          {plantFilter || controllerFilter || partFilter
+                            ? showAllMd07PlannedOrders
+                              ? "No matching parts with exceptions or planned orders."
+                              : "No matching planning exceptions."
+                            : showAllMd07PlannedOrders
+                              ? "No parts with exceptions or planned orders yet. Run MRP after adding parts, stock, or customer orders."
+                              : "No planning exceptions right now. Run MRP after adding parts, stock, or customer orders to flag shortages and schedule conflicts."}
                         </td>
                       </tr>
                     ) : (
@@ -4539,7 +4557,9 @@ export function PlanningApsView() {
                               row.convertibleWoOrderIds.length > 1
                                 ? `Convert to WO (${row.convertibleWoOrderIds.length})`
                                 : "Convert to WO",
-                            title: "Convert planned orders to work orders (CO41)",
+                            title: profileConfig.showHanaTabs
+                              ? "Convert planned orders to work orders (CO41)"
+                              : "Convert planned orders to work orders",
                             onClick: () => void handleCollectiveMd07Convert(row.convertibleWoOrderIds, "wo"),
                           });
                         }
@@ -4549,7 +4569,9 @@ export function PlanningApsView() {
                               row.convertiblePrOrderIds.length > 1
                                 ? `Convert to PR (${row.convertiblePrOrderIds.length})`
                                 : "Convert to PR",
-                            title: "Convert planned orders to purchase requisitions (MD14)",
+                            title: profileConfig.showHanaTabs
+                              ? "Convert planned orders to purchase requisitions (MD14)"
+                              : "Convert planned orders to purchase requisitions",
                             onClick: () => void handleCollectiveMd07Convert(row.convertiblePrOrderIds, "pr"),
                           });
                         }
@@ -4764,7 +4786,9 @@ export function PlanningApsView() {
                               <RowActionMenu
                                 primary={{
                                   label: "Inspect",
-                                  title: "Open supply & demand pegging (MD04)",
+                                  title: profileConfig.showHanaTabs
+                                    ? "Open supply & demand pegging (MD04)"
+                                    : "Open supply & demand pegging",
                                   onClick: () => {
                                     setPlantFilter(row.plantId);
                                     setPartFilter(row.partId);
@@ -5147,7 +5171,7 @@ export function PlanningApsView() {
                 disabled={simRunning}
               >
                 <Play size={13} />
-                <span>{simRunning ? "Simulating Fork…" : "Run Forked What-If"}</span>
+                <span>{simRunning ? "Simulating…" : "Run What-If"}</span>
               </button>
             </div>
             {whatIfResult && (
@@ -5190,7 +5214,7 @@ export function PlanningApsView() {
         </div>
       )}
 
-      {subtab === "hana-mrp" && (
+      {subtab === "hana-mrp" && profileConfig.showHanaTabs && (
         <div data-testid="hana-mrp-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
           {/* Dynamic HANA Plant & As-Of Selector in Live Mode */}
           {isLiveServerConnected && (
@@ -5232,7 +5256,7 @@ export function PlanningApsView() {
             </div>
           )}
 
-          {/* KPI Strip: 100% Dynamic in Live Mode, Preserved BKQ Preview Offline */}
+          {/* KPI strip: live HANA stats when connected, sample snapshot offline */}
           {isLiveServerConnected ? (
             <div className="kpi-grid">
               <div className="kpi-card">
@@ -5296,7 +5320,7 @@ export function PlanningApsView() {
               <div className="kpi-card">
                 <span className="kpi-label">ALPGR G1 Encoder Split</span>
                 <span className="kpi-value mono num">14 + 6 = 20 EA</span>
-                <span className="kpi-sub">70% Heidenhain / 30% Renishaw (never 40!)</span>
+                <span className="kpi-sub">70% Heidenhain / 30% Renishaw</span>
               </div>
               <div className="kpi-card">
                 <span className="kpi-label">EQUK / EQUP Quota Split</span>
@@ -5430,7 +5454,10 @@ export function PlanningApsView() {
             <div className="card-header">
               <h2 className="card-title">
                 <PackageCheck size={14} />
-                <span>Procurement Execution (EKBE History · EORD Source List · 541/543 Subcontracting)</span>
+                <span>
+                  Procurement History
+                  {profileConfig.showHanaTabs ? " (EKBE · EORD · 541/543)" : ""}
+                </span>
               </h2>
               {isLiveServerConnected ? (
                 overBilledPos.length > 0 ? (
@@ -5775,7 +5802,7 @@ export function PlanningApsView() {
         {isLiveServerConnected ? (
           peggingQuery.isLoading ? (
             <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-              Tracing pegging chain from live MRP engine…
+              Loading supply and demand pegging…
             </div>
           ) : peggingQuery.error ? (
             <div className="banner banner-error">
@@ -5861,7 +5888,7 @@ export function PlanningApsView() {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className="banner banner-info">
-              Preview pegging trace for <strong className="mono">{peggingDocId}</strong>. Connect live server to query full recursive MRP pegging chains.
+              Preview pegging trace for <strong className="mono">{peggingDocId}</strong>. Connect to your workspace to view full supply and demand pegging.
             </div>
             {md04Rows
               .filter((r) => r.docRef === peggingDocId || r.peggedTo === peggingDocId)
@@ -5882,8 +5909,12 @@ export function PlanningApsView() {
       <DrawerModal
         open={breakdownDrawerOpen}
         onClose={() => setBreakdownDrawerOpen(false)}
-        title="Log Plant Maintenance Breakdown"
-        subtitle="Records a machine maintenance outage and immediately recalculates CM25 finite capacity."
+        title="Log Maintenance Breakdown"
+        subtitle={
+          profileConfig.showHanaTabs
+            ? "Records a machine maintenance outage and recalculates CM25 finite capacity."
+            : "Records a machine outage and recalculates work center capacity."
+        }
         width="md"
         testId="pm-breakdown-drawer"
         footer={
@@ -5898,7 +5929,7 @@ export function PlanningApsView() {
               disabled={submittingBreakdown}
             >
               <CheckCircle2 size={13} />
-              <span>{submittingBreakdown ? "Logging…" : "Log PM Breakdown"}</span>
+              <span>{submittingBreakdown ? "Logging…" : "Log Breakdown"}</span>
             </button>
           </div>
         }

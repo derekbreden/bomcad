@@ -267,7 +267,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
       open={open}
       onClose={onClose}
       title="Team & CCB Approval Roles"
-      subtitle="Assign Engineering, Quality, Manufacturing, and Admin sign-off roles for change reviews and separation of duties."
+      subtitle="Assign Engineering, Quality, Manufacturing, and Admin sign-off roles for change reviews and multi-person approvals."
       variant="modal"
       width="lg"
       testId="team-members-modal"

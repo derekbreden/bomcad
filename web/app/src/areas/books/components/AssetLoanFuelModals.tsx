@@ -267,7 +267,7 @@ export function RegisterFixedAssetModal({
       pushToast({
         tone: "ok",
         title: `Registered Fixed Asset ${assetId} (${formatMoney(basisNum)})`,
-        detail: `${methodLabel} · Local Studio Preview.`,
+        detail: `${methodLabel} · Recorded in preview mode.`,
       });
       onClose();
       return;
@@ -663,7 +663,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
       pushToast({
         tone: "ok",
         title: `Posted ${yr} MACRS Depreciation Run (${runId})`,
-        detail: `${taxRegime === "obbba_2025" ? "OBBBA 2025 (100% Bonus)" : "TCJA Phase-Down"} · Local Studio Preview.`,
+        detail: `${taxRegime === "obbba_2025" ? "OBBBA 2025 (100% Bonus)" : "TCJA Phase-Down"} · Recorded in preview mode.`,
       });
       onClose();
       return;
@@ -693,7 +693,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
       pushToast({
         tone: "ok",
         title: `Posted ${yr} Depreciation: ${formatMoney(String(res.total_depreciation ?? "0"))}`,
-        detail: `Journal ${String(res.journal_entry_id ?? "idempotent replay")} · Cr 1590 Accum Depr.${carryforward > 0 ? ` · §179 carryforward ${formatMoney(carryforward)}` : ""}`,
+        detail: `Journal ${String(res.journal_entry_id ?? "already posted")} · Cr 1590 Accum Depr.${carryforward > 0 ? ` · §179 carryforward ${formatMoney(carryforward)}` : ""}`,
       });
       onClose();
     } catch (err) {
@@ -708,7 +708,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
       open={open}
       onClose={onClose}
       title="Run Annual MACRS / §179 Depreciation"
-      subtitle="Posts balanced Dr Depreciation Expense / Cr 1590 Accumulated Depreciation (idempotent by run ID)"
+      subtitle="Posts Depreciation Expense and Accumulated Depreciation (1590) for the selected run"
       width="sm"
       testId="run-depreciation-drawer"
       footer={
@@ -863,7 +863,7 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
       pushToast({
         tone: "ok",
         title: `Disposed ${asset.id} for Form 4797 (${formatMoney(saleProceeds)})`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;
@@ -1163,7 +1163,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
       pushToast({
         tone: "ok",
         title: `Registered ${loanKind === "operating_loc" ? "Operating LOC" : "Term Loan"} ${loanId}`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;
@@ -1423,7 +1423,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
           tab === "pay"
             ? `Posted Loan Payment on ${loan.id} (${formatMoney(totalPayment)})`
             : `Posted LOC Draw on ${loan.id} (${formatMoney(drawAmount)})`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;
@@ -1464,7 +1464,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
         pushToast({
           tone: "ok",
           title: `Posted P+I Loan Payment on ${loan.id}`,
-          detail: "Split principal & interest against bank account cleanly.",
+          detail: "Split principal and interest against your bank account.",
         });
       } else {
         await bomcadApi.booksOp(activeTenant, "books.loans.draw", {
@@ -1478,7 +1478,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
         pushToast({
           tone: "ok",
           title: `Posted LOC Draw ${formatMoney(drawAmount)} on ${loan.id}`,
-          detail: "Tagged as financing activity (never counted as Cash P&L revenue).",
+          detail: "Recorded as financing activity (excluded from Cash P&L revenue).",
         });
       }
       await Promise.all([
@@ -1580,7 +1580,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
                   <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
                     {amortQuery.isLoading
                       ? "Computing level-payment amortization schedule…"
-                      : "Connect live server to inspect full amortization schedule."}
+                      : "Connect to your workspace to view the full amortization schedule."}
                   </td>
                 </tr>
               ) : (
@@ -1759,7 +1759,7 @@ export function RecordFuelPurchaseModal({
       pushToast({
         tone: "ok",
         title: `Logged ${gallons} gal fuel purchase (Est. Form 4136 credit ${formatMoney(estimatedCredit)})`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;

@@ -912,9 +912,9 @@ export function IssuesView() {
         {!isLiveServerConnected ? (
           <div style={S.emptyBox}>
             <div style={S.emptyIcon}><CheckSquare size={22} strokeWidth={1.75} /></div>
-            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: "var(--ink-primary)" }}>Connect to a live server</h2>
+            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: "var(--ink-primary)" }}>Connect to your workspace</h2>
             <p style={{ margin: 0, fontSize: "var(--fs-sm)", color: "var(--ink-muted)", lineHeight: 1.5 }}>
-              Issue projects, Kanban and Scrum boards, and cross-domain links require a live Bomcad server connection.
+              Issue projects, boards, and cross-module links require an active workspace connection.
             </p>
           </div>
         ) : projectsQuery.isLoading ? (

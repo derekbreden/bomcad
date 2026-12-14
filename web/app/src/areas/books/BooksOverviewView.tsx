@@ -168,8 +168,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     0,
   );
 
-  // C11: Read canonical nested `overview.books.*` and `overview.proposals.*` FIRST,
-  // with fallback to flat compat keys and live GL statements (NEVER demo numbers in live mode).
+  // Read nested overview.books and overview.proposals fields first,
+  // falling back to flat compatibility keys and live GL statements.
   const checking = isLiveServerConnected
     ? parseDecimal(
         (liveBooks.checking_balance ??
@@ -282,8 +282,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: "Local backup requires a live workspace",
-        detail: "Sign in to your local Bomcad workspace to download a verified .tar.gz backup.",
+        title: "Connect to your workspace to download a backup",
+        detail: "Sign in to export a complete backup archive of your books.",
       });
       return;
     }
@@ -294,9 +294,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
       pushToast({
         tone: "ok",
         title: `Downloaded Backup (${res.filename})`,
-        detail: res.sha256
-          ? `SHA-256: ${res.sha256.slice(0, 16)}… · Full workspace archive saved locally.`
-          : "Full workspace archive saved locally.",
+        detail: "Complete workspace backup saved locally.",
       });
     } catch (err) {
       reportApiError("Download local backup", err);
@@ -486,7 +484,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
             <div>
-              <strong>Sign in required for live ledger metrics</strong> — connect your session to load real balances for{" "}
+              <strong>Sign in to view your books</strong> — connect your session to load balances for{" "}
               <span className="mono">{activeTenant}</span>.
             </div>
           </div>
@@ -505,7 +503,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
             <div>
-              <strong>Unable to load live Books overview</strong> — {formatApiError(liveError).message}
+              <strong>Unable to load financial overview</strong> — {formatApiError(liveError).message}
             </div>
           </div>
           <button
@@ -524,7 +522,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
 
       {liveLoading && (
         <div className="banner banner-info" data-testid="books-overview-loading">
-          Loading live Books overview and ledger statements for <span className="mono">{activeTenant}</span>…
+          Loading financial overview…
         </div>
       )}
 
@@ -554,8 +552,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               </div>
               <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
                 {isAgFarm
-                  ? "Your farm chart of accounts is ready · 0 of 3 complete"
-                  : "Your chart of accounts is ready · 0 of 3 complete"}
+                  ? "Your farm accounts are ready · 3 steps to get started"
+                  : "Your chart of accounts is ready · 3 steps to get started"}
               </span>
             </div>
 
@@ -597,7 +595,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       Enter opening balances or import prior books
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                      Start from real bank, credit card, and loan balances before writing checks.
+                      {isAgFarm
+                        ? "Start with your bank, operating line, and loan balances, or bring in prior books from PcMars or QuickBooks."
+                        : "Start with your bank, credit card, and loan balances, or bring in prior books from QuickBooks."}
                     </div>
                   </div>
                 </div>
@@ -659,7 +659,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       {isAgFarm ? "Add farm tax details" : "Add company tax details"}
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                      Enter your EIN, entity type, and fiscal year so tax forms and 1099s are ready.
+                      {isAgFarm
+                        ? "Add your EIN, entity type, and tax year so Schedule F and 1099s are ready."
+                        : "Add your EIN, entity type, and fiscal year so tax reports and 1099s are ready."}
                     </div>
                   </div>
                 </div>
@@ -710,7 +712,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       Write your first check or deposit
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                      Record checks, deposits, and transfers in your checkbook register.
+                      {isAgFarm
+                        ? "Record farm checks, grain deposits, and transfers in your checkbook register."
+                        : "Record checks, deposits, and transfers in your checkbook register."}
                     </div>
                   </div>
                 </div>
@@ -976,7 +980,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       marginTop: 2,
                     }}
                   >
-                    Supplier bills, receipt OCR, checks &amp; 1099-NEC / 1099-MISC
+                    Supplier bills, receipt scanning, checks &amp; 1099-NEC / 1099-MISC
                   </div>
                 </div>
               </button>

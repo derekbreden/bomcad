@@ -27,6 +27,7 @@ import {
   type DemoGauge,
   type DemoQualityCert,
 } from "../../data/demoWorkspace";
+import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import {
   fileToBase64,
   formatMoney,
@@ -284,6 +285,7 @@ export function QualityCertsView() {
     activeTenant,
     activeTenantObj,
     authUser,
+    hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -291,6 +293,7 @@ export function QualityCertsView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const showSapCodes = isLiveServerConnected ? hanaMeta.active : isHanaSandboxTenant(activeTenant);
   const caps = useCapabilities();
   const canManageQuality = !isLiveServerConnected || caps.can_manage_quality;
   const canVerifyCloseCapa = useMemo(() => {
@@ -317,7 +320,7 @@ export function QualityCertsView() {
   const queryClient = useQueryClient();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
-  // Live servers open straight into active NCRs; offline studio preview shows CoC/FAI preview certs
+  // Connected workspaces open into active NCRs; offline preview shows sample CoC/FAI certs
   const [subtab, setSubtab] = useState<QualitySubtab>(() =>
     isLiveServerConnected ? "ncrs" : "certs",
   );
@@ -1210,7 +1213,7 @@ export function QualityCertsView() {
       pushToast({
         tone: "ok",
         title: `Logged ${inspMeasurements.length} physical measurement(s) on ${inspWoId.trim()}`,
-        detail: "CoC evidence gate satisfied — signed CoC & Cert Packet PDFs unlocked.",
+        detail: "Inspection recorded — signed CoC and Cert Packet PDFs are ready to download.",
       });
       setInspDrawerOpen(false);
     } catch (err) {
@@ -1289,7 +1292,11 @@ export function QualityCertsView() {
         "";
       const detailParts = [
         `${formatEnumLabel(ncrSeverity)} non-conformance on ${ncrPartId.trim()} (qty ${qtyNum})`,
-        quarantined ? "SAP 322 quarantine posted (GL 1340)" : "",
+        quarantined
+          ? showSapCodes
+            ? "SAP 322 quarantine posted (GL 1340)"
+            : "Affected stock quarantined"
+          : "",
         woHeld ? `WO ${ncrWoId.trim()} placed on Quality hold` : "",
         quarantineWarning,
       ].filter(Boolean);
@@ -1720,7 +1727,7 @@ export function QualityCertsView() {
       pushToast({
         tone: "info",
         title: `AS9102 FAI PDF requested for ${cert.workOrderId}`,
-        detail: "Local Studio Preview — connect live server to stream binary PDF.",
+        detail: "Connect to your workspace to download PDF certificates.",
       });
       return;
     }
@@ -1746,7 +1753,7 @@ export function QualityCertsView() {
       pushToast({
         tone: "info",
         title: `Certificate of Conformance ready for ${cert.workOrderId}`,
-        detail: "Preview mode — connect a live workspace to download the signed PDF.",
+        detail: "Connect to your workspace to download the signed PDF.",
       });
       return;
     }
@@ -1905,7 +1912,7 @@ export function QualityCertsView() {
               style={{ fontSize: 11, padding: "2px 6px", whiteSpace: "nowrap" }}
               data-testid="coc-evidence-missing-badge"
               data-status="COC_EVIDENCE_MISSING"
-              title="COC_EVIDENCE_MISSING — physical QA measurements required"
+              title="Physical QA measurements required before issuing a Certificate of Conformance"
             >
               <ShieldAlert size={10} />
               <span>Inspection Required</span>
@@ -2397,7 +2404,7 @@ export function QualityCertsView() {
                 No open non-conformances
               </div>
               <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
-                Connect to a live workspace to log non-conformances, quarantine affected stock, and record MRB dispositions.
+                Connect to your workspace to log non-conformances, quarantine affected stock, and record MRB dispositions.
               </div>
             </div>
           ) : liveNcrs.length === 0 ? (
@@ -2834,7 +2841,7 @@ export function QualityCertsView() {
                 No open corrective actions.
               </div>
               <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
-                Connect to a live workspace to manage 8D investigations, linked ECOs, and effectiveness verification.
+                Connect to your workspace to manage 8D investigations, linked ECOs, and effectiveness verification.
               </div>
             </div>
           ) : liveCapas.length === 0 ? (
@@ -3044,7 +3051,7 @@ export function QualityCertsView() {
                       </div>
                     )}
 
-                    {/* Inline Corrective Actions with 1-Click Complete */}
+                    {/* Inline Corrective Actions */}
                     {correctiveOnly.length > 0 && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
                         <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
@@ -3105,7 +3112,7 @@ export function QualityCertsView() {
                       </div>
                     )}
 
-                    {/* Distinct Preventive Actions with 1-Click Complete */}
+                    {/* Distinct Preventive Actions */}
                     {(preventiveStructured.length > 0 || preventiveTextOnly.length > 0) && (
                       <div
                         style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}
@@ -3681,7 +3688,7 @@ export function QualityCertsView() {
         open={inspDrawerOpen}
         onClose={() => setInspDrawerOpen(false)}
         title="Record Physical QA Inspection Measurements"
-        subtitle="Logs calibrated physical measurements linked to a Work Order — satisfies the fail-closed CoC evidence gate."
+        subtitle="Logs calibrated physical measurements linked to a Work Order. Required before issuing a Certificate of Conformance."
         width="lg"
         testId="quality-inspection-drawer"
         footer={
@@ -3921,7 +3928,11 @@ export function QualityCertsView() {
         open={ncrDrawerOpen}
         onClose={() => setNcrDrawerOpen(false)}
         title="Log Non-Conformance Report (NCR)"
-        subtitle="Quarantines affected stock (SAP 322 / GL 1340), places linked WO on Quality Hold, and queues MRB review."
+        subtitle={
+          showSapCodes
+            ? "Quarantines affected stock (SAP 322 / GL 1340), places the linked Work Order on Quality Hold, and queues MRB review."
+            : "Quarantines affected stock, places the linked Work Order on Quality Hold, and queues MRB review."
+        }
         width="md"
         testId="quality-ncr-drawer"
         footer={

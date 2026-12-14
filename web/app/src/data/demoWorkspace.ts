@@ -242,7 +242,7 @@ export const DEMO_NC_TOOLS: DemoNcTool[] = [
 ];
 
 // ============================================================================
-// Operations Domain Reference Data (ProposalBus, MRP/APS, Remnants, MES, Quality)
+// Operations Domain Reference Data (Approvals, Planning, Remnants, Shop Floor, Quality)
 // ============================================================================
 
 export interface DemoProposal {
@@ -273,7 +273,7 @@ export const DEMO_PROPOSALS: DemoProposal[] = [
     version: 1,
     checksPassed: 5,
     checksTotal: 5,
-    summary: "Resolves MD07 exception EX-904 on Plant US01-01 before Haas VF-4SS run.",
+    summary: "Resolves shortage alert EX-904 at Plant US01-01 ahead of the Haas VF-4SS run.",
     impactValue: "$937.80",
     deepLink: "bomcad://apex-precision/operations/proposals/PROP-2026-0184",
     createdAt: "2026-05-14 08:12",
@@ -321,8 +321,8 @@ export const DEMO_PROPOSALS: DemoProposal[] = [
     version: 1,
     checksPassed: 2,
     checksTotal: 3,
-    summary: "FAIL-CLOSED: COC_EVIDENCE_MISSING — 0 recorded CMM/QA physical inspections on WO-8824.",
-    impactValue: "Blocked (422)",
+    summary: "Certificate of Conformance held — 0 recorded quality inspections on WO-8824.",
+    impactValue: "Inspection required",
     deepLink: "bomcad://apex-precision/operations/quality/SHP-902",
     createdAt: "2026-05-14 09:17",
     evidenceDigest: "sha256:000000...blocked",
@@ -375,8 +375,8 @@ export const DEMO_CM25_GANTT: DemoCm25WorkCenter[] = [
     utilizationPct: 92,
     bars: [
       { id: "WO-8821-OP10", label: "WO-8821 · Op10 Rough", kind: "job", startPct: 4, widthPct: 26, detail: "PRT-MNT-401 (12 pcs) · 6.5 hrs" },
-      { id: "PM-BD-404", label: "PM BREAKDOWN: Spindle Drawbar", kind: "pm-outage", startPct: 33, widthPct: 22, detail: "Persistent Maintenance Outage PM-404 (Down 5.5 hrs)" },
-      { id: "WO-8829-OP10", label: "WO-8829 · Rescheduled", kind: "job", startPct: 58, widthPct: 34, detail: "Auto-pushed past PM-404 by finite capacity APS" },
+      { id: "PM-BD-404", label: "PM BREAKDOWN: Spindle Drawbar", kind: "pm-outage", startPct: 33, widthPct: 22, detail: "Maintenance outage PM-404 (Down 5.5 hrs)" },
+      { id: "WO-8829-OP10", label: "WO-8829 · Rescheduled", kind: "job", startPct: 58, widthPct: 34, detail: "Rescheduled past PM-404 around work-center capacity" },
     ],
   },
   {
@@ -474,7 +474,7 @@ export const DEMO_GAUGES: DemoGauge[] = [
 ];
 
 // ============================================================================
-// Books & Finance Reference Data (Zero Em-Dash Bug, Full Balance Sheet, 42 Batch Properties)
+// Books & Finance Reference Data
 // ============================================================================
 
 export interface FinancialLineItem {
@@ -496,7 +496,7 @@ export const DEMO_ACCOUNT_LINES: FinancialLineItem[] = [
   { code: "5110", name: "Seed, Fertilizer & Field Consumables", section: "cogs", accrual: "16340.00", cash: "16340.00" },
   { code: "5200", name: "Outside Processing (Anodize / Heat Treat)", section: "cogs", accrual: "12850.00", cash: "11400.00" },
   { code: "5410", name: "Direct Shop & Crew Labor Applied", section: "cogs", accrual: "44200.00", cash: "44200.00" },
-  // Operating Expenses (EVERY line rendered dynamically — zero em-dash!)
+  // Operating Expenses
   { code: "6010", name: "Salaries, Wages & Officer Compensation", section: "opex", accrual: "48500.00", cash: "48500.00" },
   { code: "6020", name: "Employer Payroll Taxes (FICA / FUTA / SUTA)", section: "opex", accrual: "6940.00", cash: "5810.00" },
   { code: "6100", name: "Shop Rent, Utilities & Compressed Air", section: "opex", accrual: "19200.00", cash: "19200.00" },
@@ -517,7 +517,7 @@ export const DEMO_ACCOUNT_LINES: FinancialLineItem[] = [
   { code: "1510", name: "Machinery & Equipment (Haas VF-4SS, Skid Steer)", section: "asset_fixed", accrual: "248000.00", cash: "248000.00" },
   { code: "1520", name: "Service Fleet Trucks & Trailers", section: "asset_fixed", accrual: "94000.00", cash: "94000.00" },
   { code: "1590", name: "Accumulated Depreciation (Contra Asset)", section: "asset_fixed", accrual: "-52450.00", cash: "-52450.00" },
-  // Liabilities — Current (explicitly includes 2050, 2200, 2230, 2250, 2310, 2400!)
+  // Liabilities — Current
   { code: "2000", name: "Accounts Payable (AP)", section: "liability_current", accrual: "18420.00", cash: "0.00" },
   { code: "2050", name: "Chase Ink Business Credit Card", section: "liability_current", accrual: "7842.50", cash: "7842.50" },
   { code: "2200", name: "State & Local Sales Tax Payable", section: "liability_current", accrual: "4128.00", cash: "4128.00" },
@@ -527,7 +527,7 @@ export const DEMO_ACCOUNT_LINES: FinancialLineItem[] = [
   { code: "2400", name: "Customer Deposits / Deferred Revenue", section: "liability_current", accrual: "12500.00", cash: "12500.00" },
   // Liabilities — Long Term
   { code: "2500", name: "Haas Equipment Term Loan (6.25% APR)", section: "liability_long", accrual: "148200.00", cash: "148200.00" },
-  // Equity (explicitly includes 3000, 3300 Owner's Draw, plus dynamic Net Income!)
+  // Equity
   { code: "3000", name: "Owner's Contributed Capital & Retained Earnings", section: "equity", accrual: "315060.00", cash: "323265.00" },
   { code: "3300", name: "Owner's Draw / Distributions", section: "equity", accrual: "-19000.00", cash: "-19000.00" },
 ];
@@ -576,7 +576,7 @@ const PROPERTY_NAMES = [
   "Clearwater Church Campus",
 ];
 
-// Generate all 42 Friday recurring properties so 1-Click Friday Batch Invoicing demonstrates killing 336 modals/mo!
+// Recurring Friday service properties for batch invoicing preview.
 export const DEMO_RECURRING_ROUTES: DemoRecurringRoute[] = Array.from({ length: 42 }, (_, idx) => {
   const baseName = PROPERTY_NAMES[idx % PROPERTY_NAMES.length];
   const lotNum = Math.floor(idx / PROPERTY_NAMES.length) + 1;
@@ -691,7 +691,7 @@ export const DEMO_MASTER_ROWS: Record<MasterEntitySlug, Array<{ id: string; code
     { id: "US01-02", code: "US01-02", name: "Ankeny Turf & Fleet Yard", status: "active", version: 1, meta: "IA, US · Field Dispatch" },
   ],
   bins: [
-    { id: "RACK-B2-04", code: "RACK-B2-04", name: "Aluminum Flat Bar Rack B2", status: "active", version: 1, meta: "Plant US01-01 · 6-dp Remnants" },
+    { id: "RACK-B2-04", code: "RACK-B2-04", name: "Aluminum Flat Bar Rack B2", status: "active", version: 1, meta: "Plant US01-01 · Bar Remnants" },
     { id: "FG-A01", code: "FG-A01", name: "Finished Goods Aisle A1", status: "active", version: 1, meta: "Plant US01-01 · Serialized" },
   ],
   customers: [
@@ -732,7 +732,7 @@ export const DEMO_MASTER_ROWS: Record<MasterEntitySlug, Array<{ id: string; code
   quotes: [{ id: "QTE-2026-088", code: "QTE-088", name: "AeroDynamics Qty Break (10/25/100 pcs)", status: "sent", version: 1, meta: "Mutually exclusive CNC matrix" }],
   "work-orders": [
     { id: "WO-8821", code: "WO-8821", name: "PRT-MNT-401 · 12 pcs (AeroDynamics)", status: "in_progress", version: 4, meta: "WC-HAAS-VF4 · Lot HT-AL6061-8841" },
-    { id: "WO-8824", code: "WO-8824", name: "PRT-SHF-405 · 15 pcs (MedDevice)", status: "qa_hold", version: 2, meta: "0 QA inspections · CoC blocked" },
+    { id: "WO-8824", code: "WO-8824", name: "PRT-SHF-405 · 15 pcs (MedDevice)", status: "qa_hold", version: 2, meta: "0 inspections · Certificate held" },
   ],
   "purchase-orders": [{ id: "PO-4418", code: "PO-4418", name: "OnlineMetals — 40x 304SS Plates + Bar Stock", status: "open", version: 2, meta: "$8,420.00 · ETA 2026-05-21" }],
   requisitions: [{ id: "PR-2026-309", code: "PR-309", name: "Carbide End Mills Restock (12 pcs)", status: "pending", version: 1, meta: "$648.00 · Auto-MRP" }],

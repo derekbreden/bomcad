@@ -5,7 +5,7 @@
  * 2. Full Expanded Balance Sheet, Enterprise / Dimension P&L, Multi-Bank Cash Flow, Trial Balance.
  * 3. Bookkeeper & Controller Close Drawers: Post Manual JE (balanced Dr/Cr + dims + Period 13),
  *    Reverse JE, Close/Reopen Fiscal Period, Multi-Entity Group Consolidation, CPA .zip & CSV import.
- * 4. 100% Live HANA Finance (dynamic BUKRS/WERKS/As-Of/Currency — zero hardcoded BKQ_* in live mode)
+ * 4. HANA Finance views (company/plant/as-of/currency resolved from live HANA data when connected)
  *    including Dual-Ledger TB, Consolidated BS, FBL1N/FBL5N, MRBR/WRX, Controlling P&L, Dual-Book
  *    Assets, Material Ledger CKM3N, Treasury & Fiscal (FEBKO/REGUH/FQM_FLOW/T007A/OB52/T009),
  *    and Sensitive Master-Data Change Audit (CDHDR/CDPOS with PII masking badges).
@@ -1092,7 +1092,7 @@ export function ReportsCpaView() {
   const [submittingConsol, setSubmittingConsol] = useState(false);
   const [consolResult, setConsolResult] = useState<Record<string, unknown> | null>(null);
 
-  // HANA Dynamic Controls (ZERO hardcoded "2000" / "2026-06-15" when live!)
+  // HANA dynamic controls
   const [selectedHanaCompany, setSelectedHanaCompany] = useState<string>("");
   const [hanaAsOfDate, setHanaAsOfDate] = useState<string>("");
   const [hanaLedger, setHanaLedger] = useState<"0L" | "2L" | "compare">("0L");
@@ -1287,7 +1287,7 @@ export function ReportsCpaView() {
     return Array.isArray(raw) ? raw.map(String).sort().reverse() : [];
   }, [closedPeriodsQuery.data]);
 
-  // 100% LIVE HANA Finance Queries (dynamic company/as_of — NEVER hardcoded "2000"!)
+  // HANA Finance queries
   const hanaLedgersQuery = useQuery({
     queryKey: ["hana-finance-ledgers", activeTenant, effectiveHanaCompany, hanaLedger, effectiveHanaAsOf],
     queryFn: () =>
@@ -1373,7 +1373,7 @@ export function ReportsCpaView() {
 
   const hanaMandtLabel = isLiveServerConnected ? ctxHanaMeta?.mandt || "—" : "100";
 
-  // Live HANA Functional & Group Currencies (ZERO hardcoded € / $ when live!)
+  // HANA functional and group currencies
   const hanaFunctionalCurrency = useMemo(() => {
     if (!isLiveServerConnected) return "EUR";
     const live = hanaLedgersQuery.data as Record<string, unknown> | undefined;
@@ -1396,7 +1396,7 @@ export function ReportsCpaView() {
     return `${co} · ${hanaFunctionalCurrency}`;
   }, [effectiveHanaCompany, hanaFunctionalCurrency, hanaLedgersQuery.data, isLiveServerConnected]);
 
-  // 1. Live HANA Dual-Ledger TB Rows (ZERO BKQ fallback when live!)
+  // 1. HANA Dual-Ledger TB rows
   const hanaLedgerRows = useMemo(() => {
     if (!isLiveServerConnected) {
       return BKQ_DE_DUAL_LEDGER_ACCOUNTS;
@@ -1461,7 +1461,7 @@ export function ReportsCpaView() {
     };
   }, [hanaLedger, hanaLedgerRows]);
 
-  // 2. Live HANA Consolidated Balance Sheet (ZERO BKQ fallback when live!)
+  // 2. HANA Consolidated Balance Sheet
   const liveHanaConsolidation = useMemo(() => {
     if (!isLiveServerConnected) return null;
     const live = hanaLedgersQuery.data as Record<string, unknown> | undefined;
@@ -1500,7 +1500,7 @@ export function ReportsCpaView() {
     };
   }, [hanaGroupCurrency, hanaLedgersQuery.data, isLiveServerConnected]);
 
-  // 3. Live HANA FBL1N / FBL5N Open Items (ZERO BKQ fallback when live!)
+  // 3. HANA FBL1N / FBL5N open items
   const liveOpenItemsReport = useMemo(() => {
     if (!isLiveServerConnected) return null;
     const live = hanaLedgersQuery.data as Record<string, unknown> | undefined;
@@ -1549,7 +1549,7 @@ export function ReportsCpaView() {
     };
   }, [effectiveHanaCompany, hanaFunctionalCurrency, hanaGroupCurrency, hanaLedgersQuery.data, isLiveServerConnected, openItemsKind]);
 
-  // 4. Live HANA MRBR & WRX GR/IR (ZERO BKQ fallback when live!)
+  // 4. HANA MRBR & WRX GR/IR
   const liveMrbrAndWrx = useMemo(() => {
     if (!isLiveServerConnected) return null;
     const live = hanaGrIrQuery.data as Record<string, unknown> | undefined;
@@ -1618,7 +1618,7 @@ export function ReportsCpaView() {
     };
   }, [effectiveHanaCompany, hanaFunctionalCurrency, hanaGrIrQuery.data, isLiveServerConnected]);
 
-  // 5. Live HANA Controlling P&L, Dual-Book Assets & CKM3N (ZERO BKQ fallback when live!)
+  // 5. HANA Controlling P&L, Dual-Book Assets & CKM3N
   const controllingRowsAll = useMemo(() => {
     if (!isLiveServerConnected) {
       return BKQ_CONTROLLING_PNL;
@@ -1747,7 +1747,7 @@ export function ReportsCpaView() {
     };
   }, [hanaControllingQuery.data, hanaFunctionalCurrency, isLiveServerConnected]);
 
-  // Core Books Statements (NEVER silently fall back to demo on live server!)
+  // Core Books statements (uses live API data when connected)
   const model = useMemo<StatementsModel | null>(() => {
     if (!isLiveServerConnected) {
       return buildDemoStatements(basis);
@@ -1888,7 +1888,7 @@ export function ReportsCpaView() {
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
               <div>
-                <strong>Sign in required to load live {label}</strong> for{" "}
+                <strong>Sign in to view {label}</strong> for{" "}
                 <span className="mono">{activeTenant}</span>.
               </div>
             </div>
@@ -1913,7 +1913,7 @@ export function ReportsCpaView() {
               <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
               <div>
                 <strong>
-                  Failed to load live {label} ({formatted.title})
+                  Unable to load {label} ({formatted.title})
                 </strong>{" "}
                 — {formatted.message}
               </div>
@@ -1936,13 +1936,13 @@ export function ReportsCpaView() {
     if (query.isLoading) {
       return (
         <div className="card-body" data-testid="reports-loading-state" style={{ color: "var(--text-secondary)" }}>
-          Loading live {label} for <span className="mono">{activeTenant}</span> ({fromDate} → {toDate})…
+          Loading {label} ({fromDate} → {toDate})…
         </div>
       );
     }
     return (
       <div className="card-body" style={{ color: "var(--text-muted)" }}>
-        No live {label} data returned for <span className="mono">{activeTenant}</span> in {fromDate} → {toDate}.
+        No {label} data recorded for {fromDate} → {toDate}.
       </div>
     );
   };
@@ -2060,8 +2060,8 @@ export function ReportsCpaView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Backup restore requires a live workspace`,
-        detail: `Selected ${pendingRestoreFile.name}. Sign in to restore your local backup archive.`,
+        title: "Connect to your workspace to restore a backup",
+        detail: `Selected ${pendingRestoreFile.name}. Sign in to restore your backup archive.`,
       });
       setPendingRestoreFile(null);
       return;
@@ -2411,8 +2411,8 @@ export function ReportsCpaView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: "Local backup requires a live workspace",
-        detail: "Sign in to your local Bomcad workspace to download a verified .tar.gz backup.",
+        title: "Connect to your workspace to download a backup",
+        detail: "Sign in to export a complete backup archive of your books.",
       });
       return;
     }
@@ -2423,9 +2423,7 @@ export function ReportsCpaView() {
       pushToast({
         tone: "ok",
         title: `Downloaded Backup (${res.filename})`,
-        detail: res.sha256
-          ? `SHA-256: ${res.sha256.slice(0, 16)}… · Full workspace archive saved locally.`
-          : "Full workspace archive saved locally.",
+        detail: "Complete workspace backup saved locally.",
       });
     } catch (err) {
       reportApiError("Download local backup", err);
@@ -2448,7 +2446,7 @@ export function ReportsCpaView() {
       pushToast({
         tone: "ok",
         title: `Downloaded CPA Accountant Package (${res.filename})`,
-        detail: `${profileConfig.copy.taxScheduleLabel}${extendedZip ? " · Extended schedules included" : ""}${res.sha256 ? ` · SHA-256: ${res.sha256.slice(0, 16)}…` : ""}`,
+        detail: `${profileConfig.copy.taxScheduleLabel}${extendedZip ? " · Extended schedules included" : ""}`,
       });
     } catch (err) {
       if (isLiveServerConnected) {
@@ -2456,8 +2454,8 @@ export function ReportsCpaView() {
       } else {
         pushToast({
           tone: "info",
-          title: "CPA .zip export requires live server",
-          detail: `Local Studio Preview mode — resolved profile: ${cpaProfileParam} (${profileConfig.copy.taxScheduleLabel}).`,
+          title: "Connect to your workspace to export the CPA package",
+          detail: `Preview mode — ready to export ${profileConfig.copy.taxScheduleLabel} once connected.`,
         });
       }
     } finally {
@@ -2491,8 +2489,8 @@ export function ReportsCpaView() {
         const lineCount = Math.max(1, csvText.trim().split(/\r?\n/).length - 1);
         pushToast({
           tone: "info",
-          title: `Parsed ${lineCount} CPA adjusting lines from ${file.name}${cpaImportPeriod13 ? " (Period 13)" : ""} (Preview)`,
-          detail: "Ready to post adjusting journal entries once connected to a live workspace.",
+          title: `Parsed ${lineCount} CPA adjusting lines from ${file.name}${cpaImportPeriod13 ? " (Period 13)" : ""}`,
+          detail: "Preview mode — connect to your workspace to post adjusting entries.",
         });
       }
     }
@@ -2575,8 +2573,8 @@ export function ReportsCpaView() {
         setManualJeOpen(false);
         pushToast({
           tone: "info",
-          title: `Validated balanced JE (${formatMoney(jeTotals.dr)}) in Preview`,
-          detail: "Connect a live workspace to post this journal entry.",
+          title: `Journal entry validated (${formatMoney(jeTotals.dr)})`,
+          detail: "Preview mode — connect to your workspace to post this journal entry.",
         });
         return;
       }
@@ -2608,7 +2606,11 @@ export function ReportsCpaView() {
     try {
       if (!isLiveServerConnected) {
         setReverseJeOpen(false);
-        pushToast({ tone: "info", title: `Validated reversal of ${reverseEntryId} (Preview)` });
+        pushToast({
+          tone: "info",
+          title: `Reversal validated for ${reverseEntryId}`,
+          detail: "Preview mode — connect to your workspace to post.",
+        });
         return;
       }
       const res = await bomcadApi.reverseJournal(activeTenant, reverseEntryId.trim(), {
@@ -2647,7 +2649,7 @@ export function ReportsCpaView() {
         pushToast({
           tone: "info",
           title: `Period ${periodYm} ${periodAction} previewed`,
-          detail: "Connect live server to commit fiscal period lock.",
+          detail: "Connect to your workspace to lock the fiscal period.",
         });
         return;
       }
@@ -2672,7 +2674,7 @@ export function ReportsCpaView() {
             : `Reopened fiscal period ${String(res.period ?? periodYm)}`,
         detail:
           periodAction === "close"
-            ? `Ledger balanced=${String(res.ledger_balanced ?? true)}`
+            ? "Fiscal period locked and trial balance verified."
             : reopenReason.trim(),
       });
     } catch (err) {
@@ -2706,7 +2708,7 @@ export function ReportsCpaView() {
       setConsolResult(res);
       pushToast({
         tone: "ok",
-        title: `Group Consolidation computed across ${consolSlugs.length} entity vault(s)`,
+        title: `Group Consolidation computed across ${consolSlugs.length} ${consolSlugs.length === 1 ? "company" : "companies"}`,
         detail: `Reporting currency: ${consolCurrency} · As of ${consolAsOf}`,
       });
     } catch (err) {
@@ -2715,8 +2717,8 @@ export function ReportsCpaView() {
       } else {
         pushToast({
           tone: "info",
-          title: "Group Consolidation requires live server",
-          detail: "Attaches authorized SQLite tenant vaults read-only with IC 1250/2300 elimination.",
+          title: "Connect to your workspace to run consolidation",
+          detail: "Preview mode — combines selected companies with intercompany elimination once connected.",
         });
       }
     } finally {
@@ -3134,7 +3136,7 @@ export function ReportsCpaView() {
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  Export a signed, balanced package for your CPA ({profileConfig.copy.taxScheduleLabel}) covering{" "}
+                  Export a balanced tax package for your CPA ({profileConfig.copy.taxScheduleLabel}) covering{" "}
                   <span className="mono">{fromDate}</span> to <span className="mono">{toDate}</span>, or import year-end adjusting entries back from your CPA&apos;s CSV.
                 </p>
                 <label
@@ -3229,13 +3231,13 @@ export function ReportsCpaView() {
                 <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
                   {caps.can_restore_backup ? (
                     <>
-                      Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive
+                      Download a complete <span className="mono">.tar.gz</span> backup archive
                       of your company ledger and attached receipts, or restore a saved backup archive (a
                       safety snapshot is saved automatically before restoring).
                     </>
                   ) : (
                     <>
-                      Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive
+                      Download a complete <span className="mono">.tar.gz</span> backup archive
                       of your company ledger and attached receipts for offline safekeeping.
                     </>
                   )}
@@ -4735,7 +4737,7 @@ export function ReportsCpaView() {
                         Trial Balance Δ = {hanaLedgerTotals.deltaHsl.toFixed(2)} (HSL & KSL)
                       </span>
                     </span>
-                    <span className="badge badge-teal mono">Zero 0L/2L Double-Count</span>
+                    <span className="badge badge-teal mono">Single-Ledger Reconciled</span>
                   </div>
                 </div>
                 {isLiveServerConnected && !hanaLedgersQuery.data ? (
@@ -4853,7 +4855,7 @@ export function ReportsCpaView() {
                                 <td className="align-right money money-pos">
                                   Δ {formatMoney(hanaLedgerTotals.deltaKsl, hanaGroupCurrency)}
                                 </td>
-                                <td className="mono" style={{ fontSize: "var(--text-xs)" }}>Zero 0L/2L Double-Count</td>
+                                <td className="mono" style={{ fontSize: "var(--text-xs)" }}>Single-Ledger Reconciled</td>
                               </tr>
                             )}
                           </>
@@ -4967,8 +4969,8 @@ export function ReportsCpaView() {
                 ) : (
                   <div className="card-body" style={{ color: "var(--text-muted)" }}>
                     {hanaLedgersQuery.isLoading
-                      ? "Computing live group consolidation…"
-                      : "No group consolidation summary returned for this HANA snapshot."}
+                      ? "Computing group consolidation…"
+                      : "No group consolidation summary returned for this snapshot."}
                   </div>
                 )}
               </div>
@@ -5441,7 +5443,11 @@ export function ReportsCpaView() {
                 <div className="card-header">
                   <h2 className="card-title">
                     <FileBarChart2 size={14} />
-                    <span>Controlling P&L (RCNTR · PRCTR · PS_POSID WBS · ZZ_PRODUCT_LINE)</span>
+                    <span>
+                      {profileConfig.showHanaTabs
+                        ? "Controlling P&L (RCNTR · PRCTR · PS_POSID WBS · ZZ_PRODUCT_LINE)"
+                        : "Profitability by Cost Center, Project & Product Line"}
+                    </span>
                   </h2>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     {coSliceChips.map((chip) => (
@@ -5464,10 +5470,10 @@ export function ReportsCpaView() {
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th>Cost Center (RCNTR)</th>
-                          <th>Profit Center (PRCTR)</th>
-                          <th>WBS (PS_POSID)</th>
-                          <th>ZZ_PRODUCT_LINE</th>
+                          <th>{profileConfig.showHanaTabs ? "Cost Center (RCNTR)" : "Cost Center"}</th>
+                          <th>{profileConfig.showHanaTabs ? "Profit Center (PRCTR)" : "Profit Center"}</th>
+                          <th>{profileConfig.showHanaTabs ? "WBS (PS_POSID)" : "Project / WBS"}</th>
+                          <th>{profileConfig.showHanaTabs ? "ZZ_PRODUCT_LINE" : "Product Line"}</th>
                           <th className="align-right">Revenue</th>
                           <th className="align-right">COGS</th>
                           <th className="align-right">Margin</th>
@@ -5852,7 +5858,7 @@ export function ReportsCpaView() {
                   </div>
                   <div className="card-body">
                     <div className="banner banner-info">
-                      Connect to a live Bomcad server with an imported SAP HANA snapshot to inspect live bank statements (FEBKO/FEBEP), payment runs (REGUH), liquidity forecast (FQM_FLOW), VAT codes (T007A), OB52 posting period locks (T001B), and Fiscal Year Variant rules (T009/T009B).
+                      Connect to your workspace with an imported SAP HANA snapshot to inspect bank statements (FEBKO/FEBEP), payment runs (REGUH), liquidity forecast (FQM_FLOW), VAT codes (T007A), OB52 posting period locks (T001B), and Fiscal Year Variant rules (T009/T009B).
                     </div>
                   </div>
                 </div>
@@ -5980,7 +5986,7 @@ export function ReportsCpaView() {
               {!isLiveServerConnected ? (
                 <div className="card-body">
                   <div className="banner banner-info">
-                    Connect to a live Bomcad server with an imported SAP HANA snapshot to inspect live CDHDR/CDPOS sensitive change documents (bank IBAN updates, payment blocks, credit limits) with automatic PII masking verification.
+                    Connect to your workspace with an imported SAP HANA snapshot to inspect CDHDR/CDPOS sensitive change documents (bank IBAN updates, payment blocks, credit limits) with PII masking.
                   </div>
                 </div>
               ) : !hanaChangeAuditQuery.data ? (
@@ -6312,7 +6318,7 @@ export function ReportsCpaView() {
         open={reverseJeOpen}
         onClose={() => setReverseJeOpen(false)}
         title="Reverse Journal Entry"
-        subtitle="Posts an immutable append-only balanced reversal entry referencing the original journal ID."
+        subtitle="Posts a balanced reversing entry referencing the original journal ID while preserving audit history."
         variant="modal"
         width="sm"
         testId="reverse-je-drawer"
@@ -6375,7 +6381,7 @@ export function ReportsCpaView() {
         open={periodCloseOpen}
         onClose={() => setPeriodCloseOpen(false)}
         title="Close / Reopen Fiscal Period"
-        subtitle="Locks posting periods with a verified Trial Balance checkpoint or records an audited reopen event."
+        subtitle="Locks a closed accounting period after verifying the trial balance, or reopens it with an audit note."
         variant="modal"
         width="md"
         testId="period-close-drawer"
@@ -6476,7 +6482,7 @@ export function ReportsCpaView() {
         open={consolidationOpen}
         onClose={() => setConsolidationOpen(false)}
         title="Multi-Entity Group Consolidation"
-        subtitle="Combines authorized entity vaults read-only with FX translation and automatic intercompany AR/AP (1250/2300) elimination."
+        subtitle="Combines selected companies with currency translation and automatic intercompany elimination."
         variant="drawer"
         width="lg"
         testId="consolidation-drawer"
@@ -6500,7 +6506,7 @@ export function ReportsCpaView() {
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="field">
-            <label>Select Entity Vaults to Consolidate</label>
+            <label>Select Companies to Consolidate</label>
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {tenants.map((t) => (
                 <label

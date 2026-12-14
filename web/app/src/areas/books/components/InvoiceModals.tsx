@@ -386,7 +386,7 @@ export function CreateInvoiceModal({
     pushToast({
       tone: "ok",
       title: `Created Invoice ${String(payload.invoice_id)} (${formatMoney(grandTotal)})`,
-      detail: "Recorded in Local Studio Preview.",
+      detail: "Recorded in preview mode.",
     });
     onClose();
   };
@@ -871,7 +871,7 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
     pushToast({
       tone: "ok",
       title: `Prepared Estimate ${payload.estimate_id}`,
-      detail: "Local Studio Preview — connect live server to persist.",
+      detail: "Preview mode — connect to your workspace to save this estimate.",
     });
     onClose();
   };
@@ -1112,7 +1112,7 @@ export function RecordPaymentModal({
     pushToast({
       tone: "ok",
       title: `Recorded Payment ${formatMoney(amtNum)} on ${invoice.id}`,
-      detail: `Credited AR 1200 / Debited GL ${depositAccount} in Local Studio Preview.`,
+      detail: `Credited AR 1200 / Debited GL ${depositAccount} in preview mode.`,
     });
     onClose();
   };
@@ -1122,8 +1122,8 @@ export function RecordPaymentModal({
     if (!isLiveServerConnected) {
       pushToast({
         tone: "warn",
-        title: "Live server & Stripe/Square credentials required",
-        detail: "Bomcad refuses to fabricate placeholder checkout URLs in offline preview.",
+        title: "Connect to your workspace to create payment links",
+        detail: "Payment links require a connected workspace with Stripe or Square configured.",
       });
       return;
     }
@@ -1158,7 +1158,7 @@ export function RecordPaymentModal({
         setGeneratedLink(checkoutUrl);
         pushToast({
           tone: "ok",
-          title: `Generated & persisted ${provider.toUpperCase()} payment link`,
+          title: `Created ${provider.toUpperCase()} payment link`,
           detail: checkoutUrl,
         });
       }
@@ -1316,7 +1316,7 @@ export function RecordPaymentModal({
                 >
                   <CreditCard size={13} />
                   <span>
-                    {generatingLink ? "Generating Link…" : "Generate & Persist Payment Link"}
+                    {generatingLink ? "Creating Link…" : "Create Payment Link"}
                   </span>
                 </button>
                 {generatedLink && (
@@ -1328,7 +1328,7 @@ export function RecordPaymentModal({
                     style={{ fontSize: "var(--text-xs)" }}
                   >
                     <ExternalLink size={12} />
-                    <span>Open Persisted Link</span>
+                    <span>Open Payment Link</span>
                   </a>
                 )}
               </div>
@@ -1375,7 +1375,7 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
           mode === "record"
             ? `Recorded Deposit ${depositId} (${formatMoney(amtNum)} -> Cr 2400)`
             : `Recognized Deposit ${depositId} (${formatMoney(amtNum)} -> Dr 2400 / Cr ${revenueAccount})`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;
@@ -1690,7 +1690,7 @@ export function CreditMemoRmaModal({
         title: isWarrantyExchange
           ? `Logged $0 Warranty RMA ${creditId} -> GL ${rmaDestination === "quarantine" ? "1340 Quarantine" : "1320 FG"}`
           : `Issued Credit Memo ${creditId} (${formatMoney(effectiveAmount)})`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       onClose();
       return;
@@ -1722,7 +1722,7 @@ export function CreditMemoRmaModal({
         detail:
           includeRmaRestock || isWarrantyExchange
             ? `Returned unit to ${rmaDestination === "quarantine" ? "1340 Quarantine" : "1320 Finished Goods"}.`
-            : "Applied cleanly to customer receivable subledger.",
+            : "Applied to the customer's receivable balance.",
       });
       onClose();
     } catch (err) {
@@ -2123,7 +2123,7 @@ export function AgDomainQuickPanel() {
       pushToast({
         tone: "ok",
         title: `Recorded Schedule F ${activeAction.replace("_", " ")} entry`,
-        detail: "Preview mode — connect your live workspace to post to your ledger.",
+        detail: "Preview mode — connect to your workspace to post to your books.",
       });
       setActiveAction(null);
       return;

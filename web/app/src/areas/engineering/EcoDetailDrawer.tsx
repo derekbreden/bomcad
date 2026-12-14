@@ -39,6 +39,7 @@ import {
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney, formatSignedMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
@@ -595,6 +596,8 @@ export function EcoDetailDrawer({
     activeRoles,
     activeTenant,
     activeTenantObj,
+    hanaMeta,
+    isLiveServerConnected,
     liveAuthenticated,
     theme,
     navigate,
@@ -602,6 +605,7 @@ export function EcoDetailDrawer({
     pushToast,
     reportApiError,
   } = useAppState();
+  const showSapCodes = isLiveServerConnected ? hanaMeta.active : isHanaSandboxTenant(activeTenant);
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const canEditEng = caps.can_edit_engineering_master;
   const canReviewEco = caps.can_review_eco || caps.can_approve_eco;
@@ -1066,7 +1070,7 @@ export function EcoDetailDrawer({
         tone: "ok",
         title: `Recorded ${decision.replace(/_/g, " ")} for ${stageName}`,
         detail: res.auto_approved
-          ? `All required CCB stages & checklist items complete — ${eco.eco_id} is now Approved!`
+          ? `All required CCB stages and checklist items complete — ${eco.eco_id} is now approved.`
           : res.remaining_stages.length > 0
             ? `${res.remaining_stages.length} stage(s) remaining.`
             : undefined,
@@ -1099,7 +1103,7 @@ export function EcoDetailDrawer({
       if (res.auto_approved) {
         pushToast({
           tone: "ok",
-          title: `Checklist complete — ${eco.eco_id} Approved!`,
+          title: `Checklist complete — ${eco.eco_id} approved`,
           detail: "All required checklist items and CCB stages are now satisfied.",
         });
       }
@@ -1264,7 +1268,9 @@ export function EcoDetailDrawer({
               `Part: ${eco.part_id} (Rev ${eco.from_rev} -> ${eco.to_rev})`,
               eco.reason ? `Reason: ${eco.reason}` : "",
               eco.sales_order_id ? `Sales Order: ${eco.sales_order_id}` : "",
-              eco.effective_date ? `Effective Date (DATUV): ${eco.effective_date}` : "",
+              eco.effective_date
+                ? `${showSapCodes ? "Effective Date (DATUV)" : "Effective Date"}: ${eco.effective_date}`
+                : "",
               `BOM Redlines: ${(eco.bom_changes ?? []).length} · Routing Changes: ${(eco.routing_changes ?? []).length}`,
               `Deep Link: bomcad://${activeTenant}/engineering/eco/${eco.eco_id}`,
             ]
@@ -2000,7 +2006,9 @@ export function EcoDetailDrawer({
               </span>
             )}
             {eco.effective_date && (
-              <span className="badge badge-blue mono">DATUV {eco.effective_date}</span>
+              <span className="badge badge-blue mono">
+                {showSapCodes ? `DATUV ${eco.effective_date}` : `Effective ${eco.effective_date}`}
+              </span>
             )}
             {eco.external_issue_key && (
               <span className="badge badge-teal mono" data-testid="eco-detail-jira-key">
@@ -2251,7 +2259,7 @@ export function EcoDetailDrawer({
             )}
           </div>
 
-          {/* Explicit Single-Owner Admin Override Callout (triggered on separation-of-duties 403) */}
+          {/* Explicit Single-Owner Admin Override Callout */}
           {sodOverrideContext && (
             <div
               className="banner banner-warn"
@@ -2260,12 +2268,12 @@ export function EcoDetailDrawer({
             >
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
                 <ShieldAlert size={15} style={{ color: "var(--status-orange)" }} />
-                <span>Separation of Duties Blocked Self-Approval</span>
+                <span>Another Reviewer Must Approve</span>
               </div>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                You drafted this ECO, so the active workflow expects an independent reviewer.
+                Because you drafted this ECO, another team member must review and sign off before it can be approved.
                 {caps.is_admin
-                  ? " If you are operating as a sole workspace owner, you can record an audited Single-Owner Admin Override."
+                  ? " If you are the sole admin in this workspace, you can record a Single-Owner Admin Override."
                   : " Ask another reviewer or Workspace Admin to complete approval."}
               </div>
               <div style={{ display: "flex", gap: 8 }}>
@@ -2624,7 +2632,7 @@ export function EcoDetailDrawer({
                     <input type="date" className="input mono" value={editDueDate} onChange={(e) => setEditDueDate(e.target.value)} />
                   </label>
                   <label className="form-field">
-                    <span>Effective Date (DATUV)</span>
+                    <span>{showSapCodes ? "Effective Date (DATUV)" : "Effective Date"}</span>
                     <input type="date" className="input mono" value={editEffectiveDate} onChange={(e) => setEditEffectiveDate(e.target.value)} />
                   </label>
                 </div>
@@ -2991,7 +2999,7 @@ export function EcoDetailDrawer({
             </div>
           )}
 
-          {/* Missing Required Artifacts & Fit Rule Gate Failures */}
+          {/* Missing Required Artifacts & Fit Check Failures */}
           {(missingArtifacts.length > 0 ||
             missingArtifactReasonMap.size > 0 ||
             extraArtifactReasons.length > 0 ||
@@ -3003,7 +3011,7 @@ export function EcoDetailDrawer({
             >
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
                 <ShieldAlert size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-                <span>Release Gates Blocking Approval</span>
+                <span>Requirements Blocking Approval</span>
               </div>
               {(missingArtifacts.length > 0 ||
                 missingArtifactReasonMap.size > 0 ||
@@ -3063,7 +3071,7 @@ export function EcoDetailDrawer({
               )}
               {fitGateFailures.length > 0 && (
                 <div data-testid="eco-fit-gate-failures" style={{ fontSize: "var(--text-xs)", display: "flex", flexDirection: "column", gap: 3 }}>
-                  <strong>3D Clearance Fit Gate Failures ({fitGateFailures.length}):</strong>
+                  <strong>3D Clearance Fit Check Failures ({fitGateFailures.length}):</strong>
                   {fitGateFailures.map((f, idx) => (
                     <div key={`${String(f.rule_id ?? idx)}`}>
                       <span className="mono" style={{ fontWeight: 650 }}>
@@ -4002,7 +4010,9 @@ export function EcoDetailDrawer({
                 <span>BOM Redlines, Current BOM &amp; Routing Changes</span>
               </h3>
               <span className="badge badge-neutral mono">
-                DATUV: {eco.effective_date || "Immediate"}
+                {showSapCodes
+                  ? `DATUV: ${eco.effective_date || "Immediate"}`
+                  : `Effective: ${eco.effective_date || "Immediate"}`}
               </span>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -4519,7 +4529,7 @@ export function EcoDetailDrawer({
             );
           })()}
 
-          {/* Open Work Orders & 1-Click Push BOM Redlines */}
+          {/* Open Work Orders & Push BOM Redlines */}
           {(() => {
             const directIdSet = new Set(directBuildWorkOrders.map((wo) => wo.id));
             const selectedDirectWoIds = selectedWoIds.filter((id) => directIdSet.has(id));
@@ -4767,12 +4777,12 @@ export function EcoDetailDrawer({
             </div>
           </div>
 
-          {/* Where Used (CS15) Summary */}
+          {/* Where Used Summary */}
           <div className="card" data-testid="eco-where-used-section">
             <div className="card-header">
               <h3 className="card-title">
                 <ListTree size={14} />
-                <span>Where Used (CS15) · {eco.part_id}</span>
+                <span>{showSapCodes ? "Where Used (CS15)" : "Where Used"} · {eco.part_id}</span>
               </h3>
               <span className="badge badge-teal mono">
                 {whereUsedQuery.isLoading

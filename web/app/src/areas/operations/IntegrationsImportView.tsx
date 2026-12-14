@@ -96,7 +96,7 @@ const VAULT_PROVIDERS: VaultProviderDef[] = [
   },
 ];
 
-// C10: Strictly supported HANA source kinds (NO "hdb"!)
+// Supported HANA source kinds (native hdb driver is excluded)
 const HANA_SOURCE_KIND_OPTIONS: Array<{ value: HanaSourceKind; label: string }> = [
   { value: "http_sql", label: "SAP HANA Cloud / XSA SQL Gateway (HTTPS)" },
   { value: "postgres", label: "PostgreSQL HANA Mirror" },
@@ -107,9 +107,9 @@ const HANA_SOURCE_KIND_OPTIONS: Array<{ value: HanaSourceKind; label: string }> 
 ];
 
 const PREVIEW_CONNECTORS: ConnectorItem[] = [
-  { id: "conn-plaid", name: "Plaid / Finicity Bank Feeds", category: "Banking", status: "Configured", detail: "Local Studio Preview" },
-  { id: "conn-stripe", name: "Stripe Payments & Payouts", category: "Payments", status: "Configured", detail: "Local Studio Preview" },
-  { id: "conn-sap-odata", name: "SAP S/4HANA OData v4 Bridge", category: "ERP Bridge", status: "Configured", detail: "Live CQRS" },
+  { id: "conn-plaid", name: "Plaid / Finicity Bank Feeds", category: "Banking", status: "Configured", detail: "Preview mode" },
+  { id: "conn-stripe", name: "Stripe Payments & Payouts", category: "Payments", status: "Configured", detail: "Preview mode" },
+  { id: "conn-sap-odata", name: "SAP S/4HANA OData v4 Bridge", category: "ERP Bridge", status: "Configured", detail: "OData sync" },
   { id: "conn-hana-sql", name: "SAP HANA 2.0 Read-Only SQL Sandbox", category: "HANA SQL", status: "Configured", detail: "MANDT 100 · PII Masked" },
   { id: "conn-gusto", name: "Gusto / ADP Payroll Register", category: "Payroll (2230)", status: "Available", detail: "CSV import active" },
 ];
@@ -174,7 +174,7 @@ export function IntegrationsImportView() {
   const [importing, setImporting] = useState(false);
   const [pendingMigration, setPendingMigration] = useState<PendingMigrationState | null>(null);
 
-  // Credential Vault Drawer state (ZERO secret values ever displayed!)
+  // Credential Vault drawer state (write-only; secret values are never displayed)
   const [credDrawerProvider, setCredDrawerProvider] = useState<VaultProviderDef | null>(null);
   const [credApiKey, setCredApiKey] = useState("");
   const [credApiSecret, setCredApiSecret] = useState("");
@@ -183,7 +183,7 @@ export function IntegrationsImportView() {
   const [savingCred, setSavingCred] = useState(false);
   const [syncingProvider, setSyncingProvider] = useState<string | null>(null);
 
-  // HANA Connection & Import Drawer state (C10: NO "hdb"!)
+  // HANA connection and import drawer state
   const [hanaConnectOpen, setHanaConnectOpen] = useState(false);
   const [hanaSourceKind, setHanaSourceKind] = useState<HanaSourceKind>("http_sql");
   const [hanaConnectionUrl, setHanaConnectionUrl] = useState("");
@@ -365,7 +365,7 @@ export function IntegrationsImportView() {
     return map;
   }, [credentialsQuery.data]);
 
-  // 100% LIVE Coverage Summary (ZERO BKQ_COVERAGE_SUMMARY spread when isLiveServerConnected!)
+  // Coverage summary sourced from server when connected, preview fixture otherwise
   const coverageSummary = useMemo(() => {
     if (!isLiveServerConnected) {
       return {
@@ -454,11 +454,11 @@ export function IntegrationsImportView() {
       excludedClients,
       decoyRowsFiltered,
       tcurxNote: tie.jpy_tcurx_verified
-        ? "TCURX currency decimal scaling verified against live HANA snapshot."
+        ? "TCURX currency decimal scaling verified against the HANA snapshot."
         : "TCURX currency decimal scaling active.",
-      tcurrNote: `Live TCURR/TCURF exchange rates loaded as of ${String(live.as_of_date ?? "snapshot date")}.`,
+      tcurrNote: `TCURR/TCURF exchange rates loaded as of ${String(live.as_of_date ?? "snapshot date")}.`,
       bpDualRoleNote: Boolean(live.pii_masked)
-        ? "HMAC-SHA256 deterministic PII masking active across partner bank, tax, and contact columns."
+        ? "PII anonymization active across partner bank, tax, and contact columns."
         : "PII masking disabled for this snapshot.",
       tieOutNotes,
       jpyTcurxVerified: Boolean(tie.jpy_tcurx_verified ?? true),
@@ -468,7 +468,7 @@ export function IntegrationsImportView() {
     };
   }, [hanaCoverageQuery.data, hanaMeta, isLiveServerConnected]);
 
-  // 100% LIVE Table Coverage Explorer (ZERO BKQ_TABLE_COVERAGE merge when live! C13!)
+  // Table coverage explorer rows sourced from server when connected
   const tableCoverageRows = useMemo<HanaTableCoverageItem[]>(() => {
     if (!isLiveServerConnected) {
       return BKQ_TABLE_COVERAGE;
@@ -572,7 +572,7 @@ export function IntegrationsImportView() {
     return tableCoverageRows.filter((row) => row.bucket === coverageFilter);
   }, [coverageFilter, tableCoverageRows]);
 
-  // C13: Live ZZ_* & Custom Table Extension Search (ZERO BKQ fallback when live!)
+  // Custom field and extension table search results sourced from server when connected
   const extensionMatches = useMemo<HanaExtensionSearchMatch[]>(() => {
     if (!isLiveServerConnected) {
       const q = submittedExtQuery.trim().toLowerCase();
@@ -677,7 +677,7 @@ export function IntegrationsImportView() {
     return chips;
   }, [extensionMatches, isLiveServerConnected, tableCoverageRows]);
 
-  // Live Compare vs Source Parity Checksums (C4 — ZERO BKQ fallback when live!)
+  // Compare-vs-source parity checksums sourced from server when connected
   const parityChecksums = useMemo<LiveParityRow[]>(() => {
     if (!isLiveServerConnected) {
       return BKQ_PARITY_CHECKSUMS.map((row: HanaParityChecksumRow) => ({
@@ -855,7 +855,7 @@ export function IntegrationsImportView() {
         pushToast({
           tone: "ok",
           title: "BKQ HANA Sandbox snapshot verified (MANDT 100)",
-          detail: "Local Studio Preview — connect live server to sync external HANA sources.",
+          detail: "Preview mode — connect to your workspace to sync external HANA sources.",
         });
         setHanaConnectOpen(false);
         return;
@@ -964,7 +964,7 @@ export function IntegrationsImportView() {
         pushToast({
           tone: "ok",
           title: `Reset to HANA ${sidLabel} Snapshot complete`,
-          detail: "0 Local Sandbox Deltas · Baseline parity restored (0 writes ever sent to HANA).",
+          detail: "0 Local Sandbox Deltas · Baseline parity restored (read-only against HANA).",
         });
       } else {
         resetHanaSandboxPreview();
@@ -989,7 +989,7 @@ export function IntegrationsImportView() {
     setSubmittedExtQuery(next);
   };
 
-  // Step 1: Dry-Run Migration Upload (`commit: false`), preserving exact T10 SAP LTMC text!
+  // Step 1: Dry-run migration upload (commit: false)
   const handleMigrationUpload = async (kind: "quickbooks" | "sap", fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
@@ -1068,7 +1068,7 @@ export function IntegrationsImportView() {
           canCommit: !blocked,
           committed: false,
         });
-        // CRITICAL T10: Preserve exact text "SAP LTMC pre-check completed for MARA.csv" for live-api-contract.spec.ts:276!
+        // Keep exact "SAP LTMC pre-check completed for <file>" log format for contract tests
         const fileLabel = files.length === 1 ? firstFile.name : files.map((f) => f.name).join(", ");
         setImportLog({
           tone: blocked ? "error" : "ok",
@@ -1098,7 +1098,7 @@ export function IntegrationsImportView() {
           firstFile.size < 1024 ? `${firstFile.size} B` : `${(firstFile.size / 1024).toFixed(1)} KB`;
         setImportLog({
           tone: "info",
-          text: `Validated ${firstFile.name} (${sizeLabel}) in Preview mode. Connect a live workspace to commit this ${kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} import.`,
+          text: `Validated ${firstFile.name} (${sizeLabel}) in Preview mode. Connect to your workspace to commit this ${kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} import.`,
         });
         pushToast({ tone: "info", title: `Validated ${firstFile.name} for ${kind} migration (Preview)` });
       }
@@ -1117,7 +1117,7 @@ export function IntegrationsImportView() {
         pushToast({
           tone: "info",
           title: "Preview commit simulated",
-          detail: "Connect a live workspace to commit this migration to your books.",
+          detail: "Connect to your workspace to commit this migration to your books.",
         });
         return;
       }
@@ -1144,11 +1144,11 @@ export function IntegrationsImportView() {
       const label = pendingMigration.kind === "quickbooks" ? "QuickBooks" : "SAP LTMC";
       setImportLog({
         tone: "ok",
-        text: `${label} migration committed to live ledger (${pendingMigration.fileNames.join(", ")}).`,
+        text: `${label} migration committed to ledger (${pendingMigration.fileNames.join(", ")}).`,
       });
       pushToast({
         tone: "ok",
-        title: `${label} migration committed to live ledger`,
+        title: `${label} migration committed to ledger`,
         detail: "Financial statements, COA, and master records refreshed.",
       });
     } catch (err) {
@@ -1351,7 +1351,7 @@ export function IntegrationsImportView() {
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  Step 1 runs a read-only Trial Balance tie-out & pre-check (commit=false). Step 2 commits validated records to the live tenant ledger (commit=true).
+                  Step 1 runs a read-only Trial Balance tie-out and pre-check. Step 2 commits validated records to your ledger.
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <label className="btn btn-primary" style={{ cursor: "pointer" }}>
@@ -1512,10 +1512,10 @@ export function IntegrationsImportView() {
                         <CheckCircle2 size={13} />
                         <span>
                           {pendingMigration.committed
-                            ? "Committed to Live Ledger"
+                            ? "Committed to Ledger"
                             : importing
                               ? "Committing…"
-                              : "Commit Migration to Live Ledger"}
+                              : "Commit Migration to Ledger"}
                         </span>
                       </button>
                     </div>
@@ -1532,7 +1532,7 @@ export function IntegrationsImportView() {
                 <KeyRound size={14} />
                 <span>Per-Tenant Encrypted Credential Vault & Sync</span>
               </h2>
-              <span className="badge badge-green">AES-256-GCM · Secrets Never Displayed</span>
+              <span className="badge badge-green">Encrypted · Write-Only</span>
             </div>
             <div className="table-wrap">
               <table className="data-table">
@@ -1615,7 +1615,7 @@ export function IntegrationsImportView() {
 
       {showHanaTab && activeTab === "hana" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {/* Honest Empty / Setup State when Live Server has NO HANA snapshot imported yet */}
+          {/* Empty setup state when no HANA snapshot has been imported yet */}
           {isLiveServerConnected && !coverageSummary ? (
             <div className="card" data-testid="hana-setup-empty-card">
               <div className="card-header">
@@ -1639,7 +1639,7 @@ export function IntegrationsImportView() {
                   </div>
                 ) : (
                   <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                    Import a read-only SAP HANA snapshot via HTTPS SQL Gateway, PostgreSQL HANA Mirror, SQLite Mirror, CSV export directory, or inline CSV tables. Zero writes are ever sent back to your source SAP system.
+                    Import a read-only SAP HANA snapshot via HTTPS SQL Gateway, PostgreSQL HANA Mirror, SQLite Mirror, CSV export directory, or inline CSV tables. Changes stay isolated in this workspace without writing back to SAP.
                   </p>
                 )}
                 <div>
@@ -1709,7 +1709,7 @@ export function IntegrationsImportView() {
                               { label: "Tables Mapped", value: `${coverageSummary.tablesMapped}/${coverageSummary.tablesDiscovered}`, mono: true },
                               { label: "Preserved Raw / Z*", value: `${coverageSummary.tablesPreservedRaw}/${coverageSummary.tablesDiscovered}`, mono: true },
                               { label: "Silent Column Drops", value: String(coverageSummary.columnsSilentlyDropped), mono: true, tone: "green" },
-                              { label: "PII Masking", value: coverageSummary.piiMasked ? "HMAC-SHA256 PII MASKED" : "Off", tone: coverageSummary.piiMasked ? "green" : "orange" },
+                              { label: "PII Masking", value: coverageSummary.piiMasked ? "PII Anonymized" : "Off", tone: coverageSummary.piiMasked ? "green" : "orange" },
                             ],
                           },
                         ],
@@ -1731,7 +1731,8 @@ export function IntegrationsImportView() {
                       {isLiveServerConnected ? coverageSummary.columnCoveragePct : "100%"}
                     </span>
                     <span className="kpi-sub mono num">
-                      {coverageSummary.columnsMappedFirstClass} first-class + {coverageSummary.columnsPreservedExtensions} ZZ_* / ext
+                      {coverageSummary.columnsMappedFirstClass} first-class + {coverageSummary.columnsPreservedExtensions}{" "}
+                      {profileConfig.showHanaTabs ? "ZZ_* / ext" : "extensions"}
                     </span>
                   </div>
 
@@ -1797,12 +1798,15 @@ export function IntegrationsImportView() {
                   </div>
                 </div>
 
-                {/* 2. Live ZZ_* & Z* Custom Table Search (C13) */}
+                {/* 2. Custom field and extension table search */}
                 <div className="card" data-testid="hana-extension-search">
                   <div className="card-header">
                     <h2 className="card-title">
                       <Search size={14} />
-                      <span>Live ZZ_* Append & Custom Z* Table Search</span>
+                      <span>
+                        Custom Field &amp; Extension Table Search
+                        {profileConfig.showHanaTabs ? " (ZZ_* / Z*)" : ""}
+                      </span>
                     </h2>
                     {extensionQuickChips.length > 0 && (
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -1825,9 +1829,17 @@ export function IntegrationsImportView() {
                       <input
                         type="text"
                         className="input mono"
-                        aria-label="Search SAP ZZ extensions and custom Z tables"
+                        aria-label={
+                          profileConfig.showHanaTabs
+                            ? "Search custom fields (ZZ_*) and extension tables (Z*)"
+                            : "Search custom fields and extension tables"
+                        }
                         data-testid="hana-ext-search-input"
-                        placeholder="Search persisted ZZ_* append columns or Z* custom table values…"
+                        placeholder={
+                          profileConfig.showHanaTabs
+                            ? "Search custom fields (ZZ_*) or extension tables (Z*)…"
+                            : "Search custom fields or extension table values…"
+                        }
                         value={extQueryInput}
                         onChange={(e) => setExtQueryInput(e.target.value)}
                         onKeyDown={(e) => {
@@ -1860,8 +1872,8 @@ export function IntegrationsImportView() {
                             <tr>
                               <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
                                 {hanaSearchQuery.isLoading
-                                  ? "Searching persisted ZZ_* columns & Z* custom tables…"
-                                  : `No persisted ZZ_* append or Z* custom table rows match "${submittedExtQuery}".`}
+                                  ? "Searching custom fields and extension tables…"
+                                  : `No custom fields or extension table rows match "${submittedExtQuery}".`}
                               </td>
                             </tr>
                           ) : (
@@ -2024,7 +2036,7 @@ export function IntegrationsImportView() {
                   {activeDeltas.length > 0 && (
                     <div className="card-body" style={{ borderTop: "1px solid var(--border-hairline)" }}>
                       <div style={{ fontWeight: 650, fontSize: "var(--text-sm)", marginBottom: 8 }}>
-                        Active Local Sandbox What-If Deltas (Zero Writes Sent to HANA {coverageSummary.sid})
+                        Active Local Sandbox Deltas (Read-Only vs. HANA {coverageSummary.sid})
                       </div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                         {activeDeltas.map((delta) => (
@@ -2272,7 +2284,7 @@ export function IntegrationsImportView() {
         </div>
       </DrawerModal>
 
-      {/* HANA Source Connection & Import Form Drawer (C10: NO "hdb"!) */}
+      {/* HANA source connection and import form drawer */}
       <DrawerModal
         open={hanaConnectOpen}
         onClose={() => setHanaConnectOpen(false)}
@@ -2484,7 +2496,7 @@ export function IntegrationsImportView() {
               checked={hanaMaskPii}
               onChange={(e) => setHanaMaskPii(e.target.checked)}
             />
-            <span>Enable HMAC-SHA256 deterministic PII masking (IBAN, VAT, emails, phones)</span>
+            <span>Anonymize sensitive fields (IBAN, VAT, email, phone) during import</span>
           </label>
 
           {hanaDryRunReport && (
@@ -2544,7 +2556,7 @@ export function IntegrationsImportView() {
       >
         {!isLiveServerConnected ? (
           <div className="banner banner-info">
-            Preview table metadata for <strong className="mono">{customTableDrawer}</strong>. Connect to a live Bomcad server to stream paginated custom table rows via GET /hana/custom-tables/{customTableDrawer}.
+            Preview table metadata for <strong className="mono">{customTableDrawer}</strong>. Connect to your workspace to browse paginated custom table rows.
           </div>
         ) : customTableRowsQuery.isLoading ? (
           <div style={{ color: "var(--text-secondary)" }}>

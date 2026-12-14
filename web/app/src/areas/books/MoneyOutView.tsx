@@ -939,7 +939,7 @@ export function MoneyOutView() {
           detail:
             selectedBillsForCheck.length > 0
               ? `Settled ${selectedBillsForCheck.length} AP bill(s) via Dr 2100 / Cr ${checkBankAccount}.`
-              : `Posted Dr ${checkExpenseAccount.trim() || defaultCheckExpenseAcct} / Cr ${checkBankAccount} and streamed Laser Check PDF.`,
+              : `Posted Dr ${checkExpenseAccount.trim() || defaultCheckExpenseAcct} / Cr ${checkBankAccount} and downloaded check PDF.`,
         });
       } catch (err) {
         reportApiError(`Write & print check #${checkNumber}`, err);
@@ -952,7 +952,7 @@ export function MoneyOutView() {
     pushToast({
       tone: "info",
       title: `Laser Voucher Check #${checkNumber} prepared (${formatMoney(totalAmt)})`,
-      detail: "Local Studio Preview — connect live server to post GL and stream binary PDF.",
+      detail: "Preview mode — connect to your workspace to post this check and download the PDF.",
     });
   };
 
@@ -1060,7 +1060,7 @@ export function MoneyOutView() {
       pushToast({
         tone: "info",
         title: `Prepared IRS 1099 IRIS ${format.toUpperCase()} (${taxYear})`,
-        detail: "Connect your live workspace to generate a verified IRS 1099 IRIS file.",
+        detail: "Connect to your workspace to generate an IRS 1099 IRIS file.",
       });
       return;
     }
@@ -1493,7 +1493,7 @@ export function MoneyOutView() {
                   data-testid="write-print-check-btn"
                 >
                   <Printer size={13} />
-                  <span>{writingCheck ? "Posting & Streaming PDF…" : "Write Check & Download Laser PDF"}</span>
+                  <span>{writingCheck ? "Posting & Downloading PDF…" : "Write Check & Download Laser PDF"}</span>
                 </button>
                 <button
                   type="button"

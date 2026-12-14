@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Building2, Plus, Save, Trash2 } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
-import { useCapabilities } from "../../state/AppStateContext";
+import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
+import { getProfileConfig } from "../../lib/profiles";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   ItemKind,
   ItemRecord,
@@ -275,6 +277,16 @@ export function MrpItemMasterModal({
   onSubmitPayload,
   pushToast,
 }: MrpItemMasterModalProps) {
+  const { activeTenant, activeTenantProfile, hanaMeta, isLiveServerConnected } = useAppState();
+  const showHanaCodes = useMemo(
+    () =>
+      getProfileConfig(activeTenantProfile, {
+        isLive: isLiveServerConnected,
+        hasHanaSandbox: hanaMeta.active,
+        isOfflineHanaTenant: isHanaSandboxTenant(activeTenant),
+      }).showHanaTabs,
+    [activeTenantProfile, isLiveServerConnected, hanaMeta.active, activeTenant],
+  );
   const caps = useCapabilities();
   const canEditEngineering = caps.can_edit_engineering_master || caps.is_admin;
   const canEditFinance = caps.can_manage_finance_master || caps.is_admin;
@@ -623,8 +635,10 @@ export function MrpItemMasterModal({
       onClose={onClose}
       title={
         mode === "edit" && existingRow
-          ? `Material Master (MM02) · ${existingRow.id}`
-          : "New Material Master (MM01)"
+          ? `${showHanaCodes ? "Material Master (MM02)" : "Material Master"} · ${existingRow.id}`
+          : showHanaCodes
+            ? "New Material Master (MM01)"
+            : "New Material"
       }
       subtitle={
         mode === "edit" && existingRow
@@ -955,7 +969,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-status">Material Status (MMSTA)</label>
+                  <label htmlFor="mm02-status" title="SAP field: MMSTA">
+                    Material Status{showHanaCodes ? " (MMSTA)" : ""}
+                  </label>
                   <select
                     id="mm02-status"
                     className="select"
@@ -1077,7 +1093,9 @@ export function MrpItemMasterModal({
             {activeTab === "mrp1" && (
               <div className="form-grid" data-testid="mm02-panel-mrp1">
                 <div className="field">
-                  <label htmlFor="mm02-mrp-type">MRP Type (DISMM)</label>
+                  <label htmlFor="mm02-mrp-type" title="SAP field: DISMM">
+                    MRP Type{showHanaCodes ? " (DISMM)" : ""}
+                  </label>
                   <select
                     id="mm02-mrp-type"
                     className="select"
@@ -1085,13 +1103,15 @@ export function MrpItemMasterModal({
                     value={currentPlantDraft.mrp_type}
                     onChange={(e) => updateCurrentPlant({ mrp_type: e.target.value as MrpType })}
                   >
-                    <option value="PD">PD — Deterministic MRP</option>
+                    <option value="PD">PD — Standard MRP</option>
                     <option value="VB">VB — Manual Reorder Point</option>
                     <option value="ND">ND — No MRP Planning</option>
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-mrp-controller">MRP Controller (DISPO)</label>
+                  <label htmlFor="mm02-mrp-controller" title="SAP field: DISPO">
+                    MRP Controller{showHanaCodes ? " (DISPO)" : ""}
+                  </label>
                   <input
                     id="mm02-mrp-controller"
                     className="input mono"
@@ -1102,7 +1122,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-lot-sizing">Lot Sizing (DISLS)</label>
+                  <label htmlFor="mm02-lot-sizing" title="SAP field: DISLS">
+                    Lot Sizing{showHanaCodes ? " (DISLS)" : ""}
+                  </label>
                   <select
                     id="mm02-lot-sizing"
                     className="select"
@@ -1119,7 +1141,9 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-fixed-lot">Fixed Lot Size (BSTFE)</label>
+                  <label htmlFor="mm02-fixed-lot" title="SAP field: BSTFE">
+                    Fixed Lot Size{showHanaCodes ? " (BSTFE)" : ""}
+                  </label>
                   <input
                     id="mm02-fixed-lot"
                     className="input mono num"
@@ -1130,7 +1154,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-min-lot">Minimum Lot Size (BSTMI)</label>
+                  <label htmlFor="mm02-min-lot" title="SAP field: BSTMI">
+                    Minimum Lot Size{showHanaCodes ? " (BSTMI)" : ""}
+                  </label>
                   <input
                     id="mm02-min-lot"
                     className="input mono num"
@@ -1141,7 +1167,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-max-lot">Maximum Lot Size (BSTMA)</label>
+                  <label htmlFor="mm02-max-lot" title="SAP field: BSTMA">
+                    Maximum Lot Size{showHanaCodes ? " (BSTMA)" : ""}
+                  </label>
                   <input
                     id="mm02-max-lot"
                     className="input mono num"
@@ -1152,7 +1180,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-max-stock">Max Stock Level (MABST)</label>
+                  <label htmlFor="mm02-max-stock" title="SAP field: MABST">
+                    Max Stock Level{showHanaCodes ? " (MABST)" : ""}
+                  </label>
                   <input
                     id="mm02-max-stock"
                     className="input mono num"
@@ -1163,7 +1193,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-rounding">Rounding Value (BSTRF)</label>
+                  <label htmlFor="mm02-rounding" title="SAP field: BSTRF">
+                    Rounding Value{showHanaCodes ? " (BSTRF)" : ""}
+                  </label>
                   <input
                     id="mm02-rounding"
                     className="input mono num"
@@ -1174,7 +1206,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-rop">Reorder Point (MINBE)</label>
+                  <label htmlFor="mm02-rop" title="SAP field: MINBE">
+                    Reorder Point{showHanaCodes ? " (MINBE)" : ""}
+                  </label>
                   <input
                     id="mm02-rop"
                     className="input mono num"
@@ -1191,7 +1225,9 @@ export function MrpItemMasterModal({
             {activeTab === "mrp2" && (
               <div className="form-grid" data-testid="mm02-panel-mrp2">
                 <div className="field">
-                  <label htmlFor="mm02-proc-type">Procurement Type (BESKZ)</label>
+                  <label htmlFor="mm02-proc-type" title="SAP field: BESKZ">
+                    Procurement Type{showHanaCodes ? " (BESKZ)" : ""}
+                  </label>
                   <select
                     id="mm02-proc-type"
                     className="select"
@@ -1205,7 +1241,9 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-spec-proc">Special Procurement (SOBSL)</label>
+                  <label htmlFor="mm02-spec-proc" title="SAP field: SOBSL">
+                    Special Procurement{showHanaCodes ? " (SOBSL)" : ""}
+                  </label>
                   <select
                     id="mm02-spec-proc"
                     className="select"
@@ -1222,7 +1260,9 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-inhouse-days">In-House Production Days (DZEIT)</label>
+                  <label htmlFor="mm02-inhouse-days" title="SAP field: DZEIT">
+                    In-House Production Days{showHanaCodes ? " (DZEIT)" : ""}
+                  </label>
                   <input
                     id="mm02-inhouse-days"
                     type="number"
@@ -1234,7 +1274,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-deliv-days">Planned Delivery Days (PLIFZ)</label>
+                  <label htmlFor="mm02-deliv-days" title="SAP field: PLIFZ">
+                    Planned Delivery Days{showHanaCodes ? " (PLIFZ)" : ""}
+                  </label>
                   <input
                     id="mm02-deliv-days"
                     type="number"
@@ -1246,7 +1288,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-gr-days">GR Processing Days (WEBAZ)</label>
+                  <label htmlFor="mm02-gr-days" title="SAP field: WEBAZ">
+                    GR Processing Days{showHanaCodes ? " (WEBAZ)" : ""}
+                  </label>
                   <input
                     id="mm02-gr-days"
                     type="number"
@@ -1258,7 +1302,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-safety-stock">Safety Stock (EISBE)</label>
+                  <label htmlFor="mm02-safety-stock" title="SAP field: EISBE">
+                    Safety Stock{showHanaCodes ? " (EISBE)" : ""}
+                  </label>
                   <input
                     id="mm02-safety-stock"
                     className="input mono num"
@@ -1268,7 +1314,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-safety-time">Safety Time Days (SHZET)</label>
+                  <label htmlFor="mm02-safety-time" title="SAP field: SHZET">
+                    Safety Time Days{showHanaCodes ? " (SHZET)" : ""}
+                  </label>
                   <input
                     id="mm02-safety-time"
                     type="number"
@@ -1280,7 +1328,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-fence">Planning Time Fence Days (FXHOR)</label>
+                  <label htmlFor="mm02-fence" title="SAP field: FXHOR">
+                    Planning Time Fence Days{showHanaCodes ? " (FXHOR)" : ""}
+                  </label>
                   <input
                     id="mm02-fence"
                     type="number"
@@ -1292,7 +1342,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-source-plant">Source Plant (for Transfer 40)</label>
+                  <label htmlFor="mm02-source-plant">
+                    Source Plant{showHanaCodes ? " (for Transfer 40)" : " (for Stock Transfer)"}
+                  </label>
                   <input
                     id="mm02-source-plant"
                     className="input mono"
@@ -1318,7 +1370,9 @@ export function MrpItemMasterModal({
             {activeTab === "mrp34" && (
               <div className="form-grid" data-testid="mm02-panel-mrp34">
                 <div className="field">
-                  <label htmlFor="mm02-strategy">Strategy Group (STRGR)</label>
+                  <label htmlFor="mm02-strategy" title="SAP field: STRGR">
+                    Strategy Group{showHanaCodes ? " (STRGR)" : ""}
+                  </label>
                   <select
                     id="mm02-strategy"
                     className="select"
@@ -1373,7 +1427,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-avail-check">Availability Check (MTVFP)</label>
+                  <label htmlFor="mm02-avail-check" title="SAP field: MTVFP">
+                    Availability Check{showHanaCodes ? " (MTVFP)" : ""}
+                  </label>
                   <select
                     id="mm02-avail-check"
                     className="select"
@@ -1387,7 +1443,9 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-ind-coll">Individual / Collective (SBDKZ)</label>
+                  <label htmlFor="mm02-ind-coll" title="SAP field: SBDKZ">
+                    Individual / Collective{showHanaCodes ? " (SBDKZ)" : ""}
+                  </label>
                   <select
                     id="mm02-ind-coll"
                     className="select"
@@ -1401,7 +1459,9 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-bom-selection">BOM Selection Method (ALTSL)</label>
+                  <label htmlFor="mm02-bom-selection" title="SAP field: ALTSL">
+                    BOM Selection Method{showHanaCodes ? " (ALTSL)" : ""}
+                  </label>
                   <select
                     id="mm02-bom-selection"
                     className="select"
@@ -1416,7 +1476,9 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-disc-date">Discontinuation Date (AUSDT)</label>
+                  <label htmlFor="mm02-disc-date" title="SAP field: AUSDT">
+                    Discontinuation Date{showHanaCodes ? " (AUSDT)" : ""}
+                  </label>
                   <input
                     id="mm02-disc-date"
                     type="date"
@@ -1427,7 +1489,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-followup">Follow-Up Material (NFMAT)</label>
+                  <label htmlFor="mm02-followup" title="SAP field: NFMAT">
+                    Follow-Up Material{showHanaCodes ? " (NFMAT)" : ""}
+                  </label>
                   <input
                     id="mm02-followup"
                     className="input mono"
@@ -1446,7 +1510,9 @@ export function MrpItemMasterModal({
                   </datalist>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-scrap">Assembly Scrap % (AUSSS)</label>
+                  <label htmlFor="mm02-scrap" title="SAP field: AUSSS">
+                    Assembly Scrap %{showHanaCodes ? " (AUSSS)" : ""}
+                  </label>
                   <input
                     id="mm02-scrap"
                     className="input mono num"
@@ -1472,7 +1538,9 @@ export function MrpItemMasterModal({
             {activeTab === "purchasing" && (
               <div className="form-grid" data-testid="mm02-panel-purchasing">
                 <div className="field">
-                  <label htmlFor="mm02-purch-group">Purchasing Group (EKGRP)</label>
+                  <label htmlFor="mm02-purch-group" title="SAP field: EKGRP">
+                    Purchasing Group{showHanaCodes ? " (EKGRP)" : ""}
+                  </label>
                   <input
                     id="mm02-purch-group"
                     className="input mono"
@@ -1523,7 +1591,9 @@ export function MrpItemMasterModal({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-plant-status">Plant Material Status (MMSTA)</label>
+                  <label htmlFor="mm02-plant-status" title="SAP field: MMSTA">
+                    Plant Material Status{showHanaCodes ? " (MMSTA)" : ""}
+                  </label>
                   <select
                     id="mm02-plant-status"
                     className="select"

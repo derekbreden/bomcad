@@ -619,7 +619,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     previewRoutes,
   ]);
 
-  // 1-Click Friday Batch Invoicing single summary confirmation modal (ZERO 336-modal fatigue!)
+  // Friday Batch Invoicing summary confirmation modal
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
   const [batching, setBatching] = useState(false);
 
@@ -707,7 +707,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         setBatchConfirmOpen(false);
         pushToast({
           tone: "ok",
-          title: `Batched ${filterIds.length} completed visit(s) in 1 click (${formatMoney(batchTotal)})`,
+          title: `Batched ${filterIds.length} completed visit(s) (${formatMoney(batchTotal)})`,
           detail: `Batch ${batchId} posted to customer invoices.`,
         });
       } catch (err) {
@@ -728,7 +728,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       total: total.toFixed(2),
       balanceDue: total.toFixed(2),
       status: "Open",
-      source: `1-Click Friday Batch (${count} routes)`,
+      source: `Friday Batch (${count} routes)`,
     };
     setPreviewInvoices((prev) => [newInvoice, ...prev]);
     setPreviewRoutes((prev) => prev.map((r) => ({ ...r, unbilledVisits: 0 })));
@@ -736,8 +736,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     setBatching(false);
     pushToast({
       tone: "ok",
-      title: `Batched ${count} properties in 1 click (${formatMoney(total)})`,
-      detail: "Replaced 42 individual invoice modals with 1 atomic summary confirmation.",
+      title: `Batched ${count} properties (${formatMoney(total)})`,
+      detail: `Created ${count} customer invoices in preview mode.`,
     });
   };
 
@@ -825,7 +825,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       pushToast({
         tone: "info",
         title: `Invoice PDF prepared for ${inv.id}`,
-        detail: "Connect live server to stream signed invoice PDF.",
+        detail: "Connect to your workspace to download the invoice PDF.",
       });
       return;
     }
@@ -1318,7 +1318,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       {subtab === "batch" && showServiceTabs && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Recurring Service Routes Ready for 1-Click Friday Batch</h2>
+            <h2 className="card-title">Recurring Service Routes Ready for Friday Batch</h2>
             <span className="badge badge-teal num">
               {batchReadyCount} ready · Total {formatMoney(batchTotal)}
             </span>
@@ -1502,7 +1502,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             <div className="card-header">
               <h2 className="card-title">
                 <Truck size={14} />
-                <span>Log Field Service Visit (Offline PWA Ready)</span>
+                <span>Log Field Service Visit</span>
               </h2>
               <span className={`badge ${offlineSync.isOnline ? "badge-green" : "badge-orange"}`}>
                 {offlineSync.isOnline ? "Online" : "Offline Mode"}
@@ -1854,7 +1854,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         />
       )}
 
-      {/* Single Summary Confirmation Modal for Friday Batch Invoicing (replaces 42 modals!) */}
+      {/* Summary confirmation modal for Friday Batch Invoicing */}
       {batchConfirmOpen && (
         <div
           className="modal-backdrop"
@@ -1869,7 +1869,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <strong>Confirm 1-Click Friday Batch Invoicing</strong>
+              <strong>Confirm Friday Batch Invoicing</strong>
               <button
                 type="button"
                 className="btn btn-icon btn-ghost"
@@ -1881,8 +1881,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             <div className="modal-body">
               <div className="banner banner-info">
                 Generates and posts invoices for all{" "}
-                <strong>{batchReadyCount} completed recurring properties</strong> in one atomic
-                transaction.
+                <strong>{batchReadyCount} completed recurring properties</strong> in one batch.
               </div>
               <div className="inspector-kv">
                 <span className="inspector-k">Properties Selected</span>

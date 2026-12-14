@@ -813,7 +813,7 @@ function buildInitialSelections(family: ConfiguratorFamilyInfo): Record<string, 
 }
 
 // ============================================================================
-// Offline Preview Fallback Orders (Local Studio Preview only!)
+// Preview fallback sales orders used when no server is connected
 // ============================================================================
 
 function buildPreviewSalesOrders(company: string): ExtendedSalesOrderRecord[] {
@@ -1046,7 +1046,7 @@ function synthesizePreviewDiagnostics(
 }
 
 // ============================================================================
-// SAP HANA SD Helpers (Per-Line Pricing Waterfall + Honest Credit Simulation!)
+// SAP HANA SD helpers for per-line pricing waterfalls and credit release simulation
 // ============================================================================
 
 function buildLinePricingWaterfall(
@@ -1823,7 +1823,7 @@ export function SalesCpqView() {
     context: "order" | "configurator";
   } | null>(null);
 
-  // Multi-Plant ATP Modal (CO09), Price Lists Drawer (VK11), Custom Product Family Drawer, Customer 360 & Quote focus
+  // Multi-plant availability modal, price lists drawer, custom product family drawer, Customer 360, and quote focus
   const [atpModalOpen, setAtpModalOpen] = useState(false);
   const [atpInitial, setAtpInitial] = useState<SalesAtpInitialContext | null>(null);
   const [priceListsOpen, setPriceListsOpen] = useState(false);
@@ -1972,7 +1972,7 @@ export function SalesCpqView() {
   }, [subtab]);
 
   // --------------------------------------------------------------------------
-  // Tab 4: SAP SD Sandbox state (including selectedHanaLinePosnr fix!)
+  // SAP SD sandbox tab state
   // --------------------------------------------------------------------------
   const [selectedOrderId, setSelectedOrderId] = useState<string>(BKQ_SALES_ORDERS[0].vbeln);
   const [selectedHanaLinePosnr, setSelectedHanaLinePosnr] = useState<string>(
@@ -2460,7 +2460,7 @@ export function SalesCpqView() {
     return cid || "Customer";
   };
 
-  // Sales Orders entries (strictly live when connected; previewOrders only when offline!)
+  // Sales orders entries from the server when connected, or preview orders when offline
   const salesOrderEntries = useMemo(() => {
     if (!isLiveServerConnected) {
       return previewOrders.map((ord, i) => ({
@@ -2777,7 +2777,7 @@ export function SalesCpqView() {
     });
   };
 
-  // Filtered and deterministically sorted sales orders
+  // Filtered and sorted sales orders
   const filteredOrderEntries = useMemo(() => {
     const q = ordersSearch.trim().toLowerCase();
     const deptNeedle = ordersDeptFilter.toLowerCase();
@@ -2887,13 +2887,13 @@ export function SalesCpqView() {
     setOrderDrawerOpen(true);
   };
 
-  // Download Sales Order Acknowledgement PDF (live backend endpoint)
+  // Download Sales Order Acknowledgement PDF
   const handleDownloadOrderAckPdf = async (order: ExtendedSalesOrderRecord) => {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
         title: `Order Acknowledgement PDF (${order.id})`,
-        detail: "Connect to your live workspace to download Sales Order Acknowledgement PDFs.",
+        detail: "Connect to your workspace to download Sales Order Acknowledgement PDFs.",
       });
       return;
     }
@@ -2912,7 +2912,7 @@ export function SalesCpqView() {
     }
   };
 
-  // Inspect selected Sales Order in global Properties Inspector (strictly consistent with real blockers!)
+  // Inspect selected sales order in the global properties inspector
   const inspectSalesOrder = (
     order: ExtendedSalesOrderRecord,
     diag?: SalesOrderDiagnosticsResponse | null,
@@ -3659,7 +3659,7 @@ export function SalesCpqView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: "Connect to your live workspace to log escalations",
+        title: "Connect to your workspace to log escalations",
       });
       return;
     }
@@ -3872,7 +3872,7 @@ export function SalesCpqView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: "Connect to your live workspace to release an MTO Work Order",
+        title: "Connect to your workspace to release an MTO Work Order",
       });
       return;
     }
@@ -4090,7 +4090,7 @@ export function SalesCpqView() {
         pushToast({
           tone: "ok",
           title: `Line ${line.line_no} routed to plant ${rescuePlantId.trim()}${availStr}`,
-          detail: "Live diagnostics updated for new plant stock.",
+          detail: "Order diagnostics updated for the new plant.",
         });
       } else if (mode === "reconfigure") {
         await bomcadApi.reconfigureSalesOrderLine(activeTenant, order.id, line.line_no, {
@@ -4104,7 +4104,7 @@ export function SalesCpqView() {
         pushToast({
           tone: "ok",
           title: `Reconfigured line ${line.line_no} on ${order.id}`,
-          detail: "Solver, 3D fit checks, and diagnostics refreshed.",
+          detail: "Pricing, 3D fit checks, and order diagnostics refreshed.",
         });
       }
       await Promise.all([
@@ -4270,7 +4270,7 @@ export function SalesCpqView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: "Connect to your live workspace to submit an Engineering Change Order",
+        title: "Connect to your workspace to submit an Engineering Change Order",
       });
       return;
     }
@@ -4363,7 +4363,7 @@ export function SalesCpqView() {
         );
       }
     } catch {
-      // Custom/uncataloged items skip VK11 auto-pricing silently.
+      // Custom/uncataloged items skip price-list auto-pricing silently.
     }
   };
 
@@ -4398,8 +4398,8 @@ export function SalesCpqView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Quote ${stdQuoteNumber} ready in local preview`,
-        detail: "Connect to your live workspace to save quotes and convert to orders.",
+        title: `Quote ${stdQuoteNumber} ready in preview`,
+        detail: "Connect to your workspace to save quotes and convert to orders.",
       });
       return;
     }
@@ -4499,7 +4499,7 @@ export function SalesCpqView() {
         pushToast({
           tone: "info",
           title: "Quote PDF ready",
-          detail: "Connect to your live workspace to download PDF documents.",
+          detail: "Connect to your workspace to download PDF documents.",
         });
       }
     }
@@ -4559,7 +4559,7 @@ export function SalesCpqView() {
   const handleEvaluateLiveMatrix = async () => {
     if (!isLiveServerConnected) {
       setLiveMatrixTiers(null);
-      pushToast({ tone: "info", title: "Quantity-break matrix recalculated locally" });
+      pushToast({ tone: "info", title: "Quantity-break pricing recalculated" });
       return;
     }
     setEvaluatingMatrix(true);
@@ -4605,7 +4605,7 @@ export function SalesCpqView() {
         detail: `Part ${partId} Rev ${revision} pricing verified.`,
       });
     } catch (err) {
-      reportApiError("Evaluate live quote matrix", err);
+      reportApiError("Evaluate quote matrix", err);
     } finally {
       setEvaluatingMatrix(false);
     }
@@ -4616,7 +4616,7 @@ export function SalesCpqView() {
       pushToast({
         tone: "info",
         title: `Quote ${quoteNumber} staged in preview`,
-        detail: "Connect live workspace to save quotes and award to Sales Orders.",
+        detail: "Connect to your workspace to save quotes and award to Sales Orders.",
       });
       return;
     }
@@ -4721,7 +4721,7 @@ export function SalesCpqView() {
         pushToast({
           tone: "info",
           title: "CNC Quantity-Break Quote PDF ready",
-          detail: "Connect live workspace to download PDF documents.",
+          detail: "Connect to your workspace to download PDF documents.",
         });
       }
     }
@@ -5197,7 +5197,7 @@ export function SalesCpqView() {
       if (!opts?.silent) {
         pushToast({
           tone: "info",
-          title: "Connect to your live workspace to run 3D variant configuration",
+          title: "Connect to your workspace to run 3D variant configuration",
         });
       }
       return;
@@ -5299,7 +5299,7 @@ export function SalesCpqView() {
     }
   };
 
-  // Auto-run default 3D render once per family when opening the 3D Configurator tab (zero blank gray box!)
+  // Auto-run default 3D render once per family when opening the 3D Configurator tab
   useEffect(() => {
     if (
       subtab !== "configurator" ||
@@ -5472,7 +5472,7 @@ export function SalesCpqView() {
   };
 
   // --------------------------------------------------------------------------
-  // Tab 4: SAP SD Sandbox Logic (Both Shari Traps Fixed!)
+  // SAP SD sandbox state and handlers
   // --------------------------------------------------------------------------
   const hanaOrders = useMemo<LiveHanaOrderView[]>(() => {
     if (!isLiveServerConnected) return mapOfflineBkqOrders(BKQ_SALES_ORDERS);
@@ -5553,12 +5553,12 @@ export function SalesCpqView() {
         afterDeliveryEligible = !order.lifsk && remainingBlocks.length === 0;
       }
 
-      // Honest verdict: ONLY show green "Ready for delivery" when zero blocks remain!
+      // Show green delivery-ready message only when no other blocks remain
       if (afterDeliveryEligible && remainingBlocks.length === 0) {
         pushToast({
           tone: "ok",
           title: `Credit hold released in sandbox for SO ${order.vbeln} — ready for delivery`,
-          detail: "All holds cleared · 1 local sandbox delta recorded (0 HANA writes).",
+          detail: "All holds cleared · 1 local sandbox delta recorded (read-only vs. HANA).",
         });
       } else {
         pushToast({
@@ -5566,7 +5566,7 @@ export function SalesCpqView() {
           title: `Credit hold released for SO ${order.vbeln}, but other blocks remain`,
           detail: `Not yet delivery-eligible. Remaining blocks: ${
             remainingBlocks.length > 0 ? remainingBlocks.join(" · ") : "Delivery/billing hold still active"
-          } (1 local sandbox delta recorded, 0 HANA writes).`,
+          } (1 local sandbox delta recorded, read-only vs. HANA).`,
         });
       }
     } catch (err) {
@@ -5671,7 +5671,7 @@ export function SalesCpqView() {
                   {
                     label: "UKMBP_CMS_SGM",
                     value: isCreditReleased(order)
-                      ? "Released in Sandbox (0 HANA writes)"
+                      ? "Released in Sandbox (Read-Only)"
                       : `${order.creditOverLimit} over ${order.creditLimit ?? ""}`,
                     mono: true,
                     tone: isCreditReleased(order) ? ("green" as const) : ("red" as const),
@@ -8653,7 +8653,7 @@ export function SalesCpqView() {
             } else if (!isLiveServerConnected) {
               pushToast({
                 tone: "info",
-                title: "Connect to your live workspace to submit a Finance release escalation",
+                title: "Connect to your workspace to submit a Finance release escalation",
               });
             } else {
               void (async () => {
@@ -8682,7 +8682,7 @@ export function SalesCpqView() {
                     title: ticketId
                       ? `Created Finance Escalation ${ticketId}`
                       : `Created Finance escalation for ${custName}`,
-                    detail: "Persisted in Escalations Hub for Finance account review.",
+                    detail: "Logged in Escalations Hub for Finance account review.",
                   });
                   if (ticketId) {
                     setFocusEscalationId(ticketId);
@@ -8741,7 +8741,7 @@ export function SalesCpqView() {
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                 {quoteMode === "standard"
-                  ? "Build a multi-line customer quote and convert it into a Sales Order in one click."
+                  ? "Build a multi-line customer quote and convert it directly into a Sales Order."
                   : "Amortize setup, NRE, and outside processing across mutually exclusive quantity tiers."}
               </span>
             </div>
@@ -9083,7 +9083,13 @@ export function SalesCpqView() {
                                       style={{ fontSize: "10.5px", padding: "1px 6px" }}
                                       title={
                                         lookup.applied_rules.length > 0
-                                          ? `${profileConfig.showHanaTabs ? "VK11 " : ""}Applied: ${lookup.applied_rules.join(", ")}`
+                                          ? `${profileConfig.showHanaTabs ? "VK11 " : ""}Applied: ${lookup.applied_rules
+                                              .map((r) =>
+                                                profileConfig.showHanaTabs
+                                                  ? r
+                                                  : r.replace(/^VK11:\s*/i, ""),
+                                              )
+                                              .join(", ")}`
                                           : lookup.price_list_id
                                             ? `Price List ${lookup.price_list_id}`
                                             : profileConfig.showHanaTabs
@@ -9101,7 +9107,9 @@ export function SalesCpqView() {
                                             ? `-${lookup.applied_discount_pct}%`
                                             : "",
                                           lookup.applied_rules[0] && appliedDiscPct === 0
-                                            ? lookup.applied_rules[0]
+                                            ? profileConfig.showHanaTabs
+                                              ? lookup.applied_rules[0]
+                                              : lookup.applied_rules[0].replace(/^VK11:\s*/i, "")
                                             : "",
                                           `${parseDecimal(lookup.margin_pct).toFixed(0)}% GM`,
                                         ]
@@ -9188,7 +9196,7 @@ export function SalesCpqView() {
             </div>
           )}
 
-          {/* CNC Quantity-Break Quote Builder (Preserves all existing CNC CPQ inputs & testids!) */}
+          {/* CNC quantity-break quote builder */}
           {quoteMode === "cnc" && (
             <>
               <div className="card">
@@ -9458,8 +9466,8 @@ export function SalesCpqView() {
                     <span>Mutually Exclusive Quantity-Break Matrix</span>
                   </h2>
                   <div style={{ display: "flex", gap: 6 }}>
-                    {liveMatrixTiers && <span className="badge badge-green">Live Server Matrix</span>}
-                    <span className="badge badge-neutral">Never summed across tiers</span>
+                    {liveMatrixTiers && <span className="badge badge-green">Active Price Matrix</span>}
+                    <span className="badge badge-neutral">Independent quantity options</span>
                   </div>
                 </div>
                 <div className="table-wrap">
@@ -9679,7 +9687,7 @@ export function SalesCpqView() {
                                       title:
                                         awardBlockReason ??
                                         (!isLiveServerConnected
-                                          ? "Connect to your live workspace to award quotes"
+                                          ? "Connect to your workspace to award quotes"
                                           : undefined),
                                       onClick: () => {
                                         if (awardBlockReason || !isLiveServerConnected) return;
@@ -9866,7 +9874,7 @@ export function SalesCpqView() {
           {!isLiveServerConnected ? (
             <div className="card">
               <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                Connect to your live workspace to configure product variants, run real 3D fit &amp; clearance checks, and generate configured sales orders.
+                Connect to your workspace to configure product variants, run 3D fit and clearance checks, and create configured sales orders.
               </div>
             </div>
           ) : configuratorFamiliesQuery.isLoading ? (
@@ -9935,7 +9943,7 @@ export function SalesCpqView() {
               ) : (
                 activeFamily && (
                   <>
-                    {/* 2-Column Split: Options Left, Live 3D Model + Pricing/Verdict Right (ABOVE THE FOLD!) */}
+                    {/* Two-column layout: option pickers on left, 3D model and pricing on right */}
                     <div
                       style={{
                         display: "grid",
@@ -10194,7 +10202,7 @@ export function SalesCpqView() {
                         </div>
                       </div>
 
-                      {/* RIGHT COLUMN: Live 3D Viewer + Fit Verdict + Pricing (ABOVE THE FOLD!) */}
+                      {/* Right column: 3D viewer, fit verdict, and pricing */}
                       <div
                         style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
                         data-testid={configResult ? "configurator-result-panel" : "configurator-stage-panel"}
@@ -10295,7 +10303,7 @@ export function SalesCpqView() {
                                 Saved Quote {savedConfigQuote.quoteId} ({savedConfigQuote.sku})
                               </div>
                               <div className="blocker-banner-detail">
-                                Persisted to Saved Quotes — download PDF or convert to a Sales Order anytime.
+                                Saved to Quotes — download a PDF or convert to a Sales Order anytime.
                               </div>
                             </div>
                             <div className="blocker-banner-actions">
@@ -10355,12 +10363,12 @@ export function SalesCpqView() {
                           </div>
                         )}
 
-                        {/* Live 3D Assembly Viewport Card */}
+                        {/* 3D Assembly Viewport Card */}
                         <div className="card">
                           <div className="card-header">
                             <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                               <Box size={13} />
-                              <span>Live 3D Configured Assembly</span>
+                              <span>3D Configured Assembly</span>
                             </h3>
                             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                               {configResult?.solid_count != null && (
@@ -10431,10 +10439,10 @@ export function SalesCpqView() {
                                 <Box size={28} style={{ opacity: 0.45 }} />
                                 <div>
                                   {configuringVariant
-                                    ? `Generating live 3D ${activeFamily.name} assembly & checking clearances…`
+                                    ? `Generating 3D ${activeFamily.name} assembly and checking clearances…`
                                     : configResult
                                       ? "No 3D mesh generated for this option combination (adjust conflicting options or request an ETO exception)."
-                                      : `Choose options on the left and click Configure & Check 3D Fit to generate the live 3D ${activeFamily.name} assembly.`}
+                                      : `Choose options on the left and click Configure & Check 3D Fit to preview the 3D ${activeFamily.name} assembly.`}
                                 </div>
                               </div>
                             )}
@@ -10494,7 +10502,7 @@ export function SalesCpqView() {
                                   ? `${parseDecimal(configResult.margin_pct).toFixed(1)}%`
                                   : "—"}
                               </span>
-                              <span className="kpi-sub">Live BOM + routing roll-up</span>
+                              <span className="kpi-sub">BOM + routing roll-up</span>
                             </div>
                             <div className="kpi-card" style={{ cursor: "default" }}>
                               <span className="kpi-label">Lead Time</span>
@@ -10860,7 +10868,13 @@ export function SalesCpqView() {
                                                   : "Price list "}
                                               discount ({vk11DiscountPct}% —{" "}
                                               {vk11Rules.length > 0
-                                                ? vk11Rules.join(", ")
+                                                ? vk11Rules
+                                                    .map((r) =>
+                                                      profileConfig.showHanaTabs
+                                                        ? r
+                                                        : r.replace(/^VK11:\s*/i, ""),
+                                                    )
+                                                    .join(", ")
                                                 : `${vk11CustomerTier || "Customer"} tier`}
                                               )
                                             </td>
@@ -11052,7 +11066,7 @@ export function SalesCpqView() {
             <div className="card">
               <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
                 {hanaSalesQuery.isLoading
-                  ? "Loading live SAP HANA SD orders, pricing waterfalls, VBPA partners & VBFA flow…"
+                  ? "Loading SAP HANA SD orders, pricing waterfalls, VBPA partners & VBFA flow…"
                   : "No SAP HANA Sales Orders imported in this tenant snapshot."}
               </div>
             </div>
@@ -11183,7 +11197,7 @@ export function SalesCpqView() {
                   </div>
                 </div>
 
-                {/* Order Lines Table (clicking ANY line updates selectedHanaLinePosnr + PRCD_ELEMENTS!) */}
+                {/* Order lines table; selecting a line updates the pricing waterfall */}
                 <div className="table-wrap">
                   <table className="data-table">
                     <thead>
@@ -11826,6 +11840,7 @@ export function SalesCpqView() {
         editingOrder={editingOrderEntry}
         prefill={soPrefill}
         existingOrderCount={salesOrderEntries.length}
+        showHanaTabs={profileConfig.showHanaTabs}
         onSaved={(savedOrder, isEdit) => {
           if (!isLiveServerConnected) {
             setPreviewOrders((prev) =>
@@ -11861,7 +11876,7 @@ export function SalesCpqView() {
         onError={reportApiError}
       />
 
-      {/* Manage Blocks & Credit Hold Drawer — Server-Truth RBAC via useCapabilities() */}
+      {/* Manage blocks and credit hold drawer */}
       {(() => {
         const blocksCust = blocksTarget ? customerMap.get(blocksTarget.customer_id) : undefined;
         const blocksDiag =
@@ -12567,7 +12582,7 @@ export function SalesCpqView() {
         </form>
       </DrawerModal>
 
-      {/* Multi-Plant ATP / CTP (CO09) & Rescue STO Modal */}
+      {/* Multi-plant availability and rescue transfer modal */}
       <SalesAtpModal
         open={atpModalOpen}
         onClose={() => setAtpModalOpen(false)}
@@ -12585,7 +12600,7 @@ export function SalesCpqView() {
         onError={reportApiError}
       />
 
-      {/* Sales Price Lists & Margin Floors Drawer (VK11) */}
+      {/* Sales price lists and margin floors drawer */}
       <SalesPriceListsDrawer
         open={priceListsOpen}
         onClose={() => setPriceListsOpen(false)}

@@ -468,7 +468,7 @@ export function ReceiptInboxPanel({
         const b64 = typeof res.content_base64 === "string" ? res.content_base64 : "";
         const mime = res.meta?.mime_type || reviewReceipt.mime_type || "application/octet-stream";
         if (!b64) {
-          setPreviewError("Receipt file bytes unavailable for preview.");
+          setPreviewError("Receipt preview unavailable.");
           return;
         }
         createdUrl = base64ToBlobUrl(b64, mime);
@@ -599,8 +599,8 @@ export function ReceiptInboxPanel({
             : "Net receipt total must be greater than $0.00",
         detail:
           cleanedSplits.length === 0
-            ? "Signed credit lines (e.g. -$320.00 patronage credit) are supported when net receipt total is positive."
-            : `Current net split total is ${formatMoney(netSplitTotal)}. Adjust split amounts so net total is positive.`,
+            ? "Credit lines (such as -$320.00 for a patronage credit) are supported as long as the net total is positive."
+            : `Current net split total is ${formatMoney(netSplitTotal)}. Adjust split amounts so the net total is positive.`,
       });
       return;
     }
@@ -667,7 +667,7 @@ export function ReceiptInboxPanel({
         tone: "ok",
         title: `Approved & Posted Receipt ${reviewReceipt.receipt_id}`,
         detail: attachOnlyJournalId.trim()
-          ? `Attached as evidence to ${attachOnlyJournalId.trim()} (zero duplicate expense).`
+          ? `Attached as evidence to ${attachOnlyJournalId.trim()} (attached as documentation only).`
           : `Posted ${cleanedSplits.length} expense line(s) paid from GL ${paidFromAccount}.`,
       });
       setReviewReceipt(null);
@@ -889,7 +889,7 @@ export function ReceiptInboxPanel({
                   Drop a batch of receipt photos or PDFs here
                 </div>
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  Saves originals locally with SHA-256 duplicate protection and opens side-by-side preview for fast coding.
+                  Saves original receipts locally with automatic duplicate detection and side-by-side coding.
                 </div>
               </div>
             </div>
@@ -928,8 +928,8 @@ export function ReceiptInboxPanel({
                       style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}
                     >
                       {receiptsQuery.isLoading
-                        ? "Loading persisted receipt inbox…"
-                        : "No uploaded receipts yet — upload a PDF/image above to persist and review."}
+                        ? "Loading receipt inbox…"
+                        : "No uploaded receipts yet — drop or upload a PDF or image above to review and code."}
                     </td>
                   </tr>
                 ) : (
@@ -1302,7 +1302,7 @@ export function ReceiptInboxPanel({
         title="Review & Approve Receipt"
         subtitle={
           reviewReceipt
-            ? `${reviewReceipt.receipt_id} · ${reviewReceipt.filename} (SHA-256 ${reviewReceipt.sha256.slice(0, 12)})`
+            ? `${reviewReceipt.receipt_id} · ${reviewReceipt.filename}`
             : undefined
         }
         width="xl"
@@ -1418,7 +1418,7 @@ export function ReceiptInboxPanel({
                   )
                 ) : (
                   <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Preview ready once attachment is stored on server.
+                    Preview will appear once the receipt finishes uploading.
                   </span>
                 )}
               </div>
@@ -1603,7 +1603,7 @@ export function ReceiptInboxPanel({
                   <input
                     id="rcp-attach-only"
                     className="input mono"
-                    placeholder="Avoids duplicate expense if already posted"
+                    placeholder="Optional — attach to existing entry without posting a new expense"
                     value={attachOnlyJournalId}
                     onChange={(e) => setAttachOnlyJournalId(e.target.value)}
                   />

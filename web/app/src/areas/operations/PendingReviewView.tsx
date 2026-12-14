@@ -17,8 +17,10 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_PROPOSALS, type DemoProposal } from "../../data/demoWorkspace";
+import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { BomcadArea, StatusTone } from "../../types/domain";
 
@@ -80,8 +82,8 @@ const PREVIEW_PROPOSAL_EXTRAS: Record<
     checks: [
       { code: "PO_EXISTS", label: "PO Record Found", passed: true, message: "PO-4418 is issued on Vendor V-MIDWEST-SS." },
       { code: "PLANT_SCOPE", label: "Plant Scope", passed: true, message: "Plant US01-01 matches actor scope." },
-      { code: "MRP_PEGGING", label: "MD04 Pegging Valid", passed: true, message: "Eliminates -3 EA shortage on WO-8821." },
-      { code: "VENDOR_ACTIVE", label: "Vendor Approved", passed: true, message: "No active EORD source-list block." },
+      { code: "MRP_PEGGING", label: "Supply Pegging Valid", passed: true, message: "Eliminates -3 EA shortage on WO-8821." },
+      { code: "VENDOR_ACTIVE", label: "Vendor Approved", passed: true, message: "No active supplier source-list block." },
       { code: "BUDGET_GUARD", label: "Price Unchanged", passed: true, message: "Unit cost $52.10 within 0.0% tolerance." },
     ],
     payload: {
@@ -119,7 +121,7 @@ const PREVIEW_PROPOSAL_EXTRAS: Record<
   "PROP-2026-0186": {
     diffSummary: "Bump PRT-SHF-405 Rev D -> Rev E (+0.08 mm shoulder clearance) and release rework traveler on 4 WIP units.",
     checks: [
-      { code: "CAD_DIFF_VERIFIED", label: "3D Geometry Delta", passed: true, message: "Removed volume 412 mm^3; interference resolved (+0.04 mm net gap)." },
+      { code: "CAD_DIFF_VERIFIED", label: "3D Geometry Delta", passed: true, message: "Removed volume 412 mm³; interference resolved (+0.04 mm net gap)." },
       { code: "WIP_REWORKABLE", label: "Subtractive Rework Check", passed: true, message: "Material removal only; 4/4 WIP units reworkable at Op 20." },
       { code: "BOM_CONSISTENT", label: "BOM Integrity", passed: true, message: "Parent assembly references updated cleanly." },
       { code: "NC_DIGEST_FLAG", label: "Stale NC Program Flag", passed: true, message: "O04010 flagged for CAM repost on Rev E." },
@@ -715,6 +717,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     activeTenant,
     activeTenantObj,
     activeRoles,
+    hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
     setAgentConnectOpen,
@@ -727,6 +730,13 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   const caps = useCapabilities();
   const queryClient = useQueryClient();
   const activeCompany = activeTenantObj?.companies?.[0];
+  const profileConfig = getProfileConfig(activeTenantObj?.business_profile, {
+    isLive: isLiveServerConnected,
+    hasHanaSandbox: hanaMeta.active,
+    isOfflineHanaTenant: isHanaSandboxTenant(activeTenant),
+  });
+  const showHanaTabs = profileConfig.showHanaTabs;
+  const auditAnalyzerLabel = showHanaTabs ? "SAP Shadow Audit" : "Data Audit";
 
   const normalizedUserRoles = useMemo(
     () => activeRoles.map(normalizeProposalRoleKey).filter(Boolean),
@@ -823,7 +833,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   const [rejectTarget, setRejectTarget] = useState<NormalizedProposal | null>(null);
   const [rejectReason, setRejectReason] = useState("");
 
-  // Deterministic analyzer state (strictly zero chatbot!)
+  // Analyzer toolbar and invoice-match drawer state
   const [runningAnalyzer, setRunningAnalyzer] = useState<string | null>(null);
   const [analyzerBanner, setAnalyzerBanner] = useState<{
     tone: "ok" | "info" | "warn";
@@ -1059,7 +1069,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
 
     if (isLiveServerConnected) {
       try {
-        // Step 1: Call POST /proposals/batch-approve FIRST (preserving 403 RBAC tests!)
+        // Approve selected proposals before executing each one
         const res = await bomcadApi.batchApproveProposals(activeTenant, {
           proposal_ids: proposalIds,
         });
@@ -1068,7 +1078,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
             ? res.proposals.map((item) => String(item.id ?? "")).filter(Boolean)
             : proposalIds;
 
-        // Step 2: Immediately execute each approved proposal via POST /proposals/{id}/execute
+        // Execute each approved proposal via POST /proposals/{id}/execute
         const executedIds: string[] = [];
         const failedExecutions: Array<{ id: string; message: string }> = [];
         for (const id of approvedIds) {
@@ -1088,7 +1098,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           pushToast({
             tone: "ok",
             title: `Approved & Executed ${executedIds.length} verified drafts`,
-            detail: "Posted cleanly to your live books and orders.",
+            detail: "Posted to your books and orders.",
           });
         } else if (executedIds.length > 0) {
           pushToast({
@@ -1111,7 +1121,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       return;
     }
 
-    // Offline Studio Preview: transition verified proposals honestly to Approved — Ready to Execute
+    // Preview mode: move verified proposals to Approved — Ready to Execute
     const approvedSet = new Set(proposalIds);
     setPreviewProposals((prev) =>
       prev.map((p) =>
@@ -1178,7 +1188,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         pushToast({
           tone: "ok",
           title: `Executed ${p.id}`,
-          detail: "Posted cleanly to live records.",
+          detail: "Posted to workspace records.",
         });
       } else {
         setPreviewProposals((prev) =>
@@ -1236,7 +1246,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     }
   };
 
-  // Deterministic Rust Analyzers (strictly zero chatbot!)
+  // Automated verification checks
   const handleRunShortageAnalyzer = async () => {
     if (!canRunSimulationAnalyzers) return;
     setRunningAnalyzer("shortage");
@@ -1244,9 +1254,9 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       if (!isLiveServerConnected) {
         setAnalyzerBanner({
           tone: "info",
-          text: "Shortage Analyzer checks live inventory and MRP pegging once your workspace is connected.",
+          text: "Shortage Check reviews inventory and supply pegging once your workspace is connected.",
         });
-        pushToast({ tone: "info", title: "Shortage Analyzer (Preview mode)" });
+        pushToast({ tone: "info", title: "Shortage Check (Preview mode)" });
         return;
       }
       const res = await bomcadApi.runShortageAnalyzer(activeTenant, {
@@ -1263,15 +1273,15 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           : recs;
       setAnalyzerBanner({
         tone: "ok",
-        text: `Shortage Analyzer finished: ${recs} recommendations evaluated · ${staged} proposals staged in queue.`,
+        text: `Shortage Check finished: ${recs} recommendations evaluated · ${staged} drafts staged for review.`,
       });
       pushToast({
         tone: "ok",
-        title: `Shortage Analyzer completed (${recs} recommendations)`,
-        detail: "Proposal queue refreshed.",
+        title: `Shortage Check complete (${recs} recommendations)`,
+        detail: "Approval queue refreshed.",
       });
     } catch (err) {
-      reportApiError("Shortage Analyzer", err);
+      reportApiError("Shortage Check", err);
     } finally {
       setRunningAnalyzer(null);
     }
@@ -1307,7 +1317,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         setInvoiceMatchOpen(false);
         setAnalyzerBanner({
           tone: "info",
-          text: "3-Way Invoice Match validates supplier bills against live POs and receipts once connected.",
+          text: "3-Way Invoice Match checks supplier bills against purchase orders and receipts once connected.",
         });
         pushToast({ tone: "info", title: "3-Way Invoice Match (Preview mode)" });
         return;
@@ -1343,7 +1353,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         detail: `${staged} draft(s) staged to Approvals.`,
       });
     } catch (err) {
-      reportApiError("3-Way Invoice Match Analyzer", err);
+      reportApiError("3-Way Invoice Match", err);
     } finally {
       setRunningAnalyzer(null);
     }
@@ -1356,9 +1366,9 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       if (!isLiveServerConnected) {
         setAnalyzerBanner({
           tone: "info",
-          text: "SAP Shadow Audit checks live master and inventory records once connected.",
+          text: `${auditAnalyzerLabel} checks master and inventory records once your workspace is connected.`,
         });
-        pushToast({ tone: "info", title: "SAP Shadow Audit (Preview mode)" });
+        pushToast({ tone: "info", title: `${auditAnalyzerLabel} (Preview mode)` });
         return;
       }
       const res = await bomcadApi.runSapAuditAnalyzer(activeTenant, {
@@ -1370,15 +1380,15 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       const staged = Array.isArray(res.staged_proposals) ? res.staged_proposals.length : 0;
       setAnalyzerBanner({
         tone: anomaliesCount > 0 ? "warn" : "ok",
-        text: `SAP Shadow Audit complete: ${anomaliesCount} anomalies detected · ${staged} repair proposal(s) staged.`,
+        text: `${auditAnalyzerLabel} complete: ${anomaliesCount} anomalies detected · ${staged} repair draft(s) staged.`,
       });
       pushToast({
         tone: "ok",
-        title: `SAP Shadow Audit complete (${anomaliesCount} anomalies)`,
-        detail: `${staged} repair proposal(s) staged.`,
+        title: `${auditAnalyzerLabel} complete (${anomaliesCount} anomalies)`,
+        detail: `${staged} repair draft(s) staged.`,
       });
     } catch (err) {
-      reportApiError("SAP Shadow Audit Analyzer", err);
+      reportApiError(auditAnalyzerLabel, err);
     } finally {
       setRunningAnalyzer(null);
     }
@@ -1496,7 +1506,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
               onClick={() => void handleRunSapAuditAnalyzer()}
             >
               {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
-              <span>SAP Audit</span>
+              <span>{showHanaTabs ? "SAP Audit" : "Data Audit"}</span>
             </button>
           )}
         </div>
@@ -1517,7 +1527,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         </div>
       )}
 
-      {/* Pending Drafts with 4 Honest Lifecycle States & Expandable Diff Preview */}
+      {/* Pending drafts table with expandable payload preview */}
       <div className="card">
         <div className="table-wrap">
           <table className="data-table">
@@ -1770,13 +1780,13 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         </div>
       </DrawerModal>
 
-      {/* 3-Way Invoice Match Deterministic Analyzer Modal */}
+      {/* 3-Way Invoice Match Drawer */}
       {canRunInvoiceMatchStaging && (
       <DrawerModal
         open={invoiceMatchOpen}
         onClose={() => setInvoiceMatchOpen(false)}
-        title="Run 3-Way Invoice Match Analyzer"
-        subtitle="Validate XRechnung UBL 2.1, SAT CFDI 4.0, ANSI X12 810, SAP IDoc INVOIC02, or supplier bill against live POs & Goods Receipts."
+        title="3-Way Invoice Match"
+        subtitle="Match a supplier invoice (XRechnung, CFDI, X12 810, IDoc, or PDF) against purchase orders and goods receipts."
         variant="drawer"
         width="md"
         testId="invoice-match-modal"

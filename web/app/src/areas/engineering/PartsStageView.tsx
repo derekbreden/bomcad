@@ -1333,7 +1333,7 @@ export function PartsStageView() {
             title: "Plant Status (T141) & REVLV Drift",
             items: [
               { label: "Plant 2010 Stuttgart", value: "MARC.MMSTA=04 (Blocked) · REVLV 03", mono: true, tone: "red" },
-              { label: "Plant 1010 Milwaukee", value: "Unblocked · REVLV 01 (DRIFT!)", mono: true, tone: "red" },
+              { label: "Plant 1010 Milwaukee", value: "Unblocked · REVLV 01 (Drift)", mono: true, tone: "red" },
               { label: "Plant 3010 Nagoya", value: "MMSTA=02 (Spares Only) · REVLV 02", mono: true, tone: "orange" },
               { label: "Shadow Audit Rule", value: "PLM-CROSS-PLANT-REVLV-DRIFT", mono: true, tone: "red" },
             ],
@@ -1343,7 +1343,7 @@ export function PartsStageView() {
         const partDocs = livePlmDms.filter((d) => d.linkedObjectKey === part.id);
         if (partDocs.length > 0) {
           extraSections.push({
-            title: "Live SAP DMS Documents (DRAW / DRAD)",
+            title: "SAP DMS Documents (DRAW / DRAD)",
             items: partDocs.map((d) => ({
               label: `${d.doknr} v${d.dokvr}`,
               value: d.supplierReleasable ? `${d.dokst} · Released` : `${d.dokst} · Blocked`,
@@ -1355,7 +1355,7 @@ export function PartsStageView() {
         const partClass = livePlmClassifications.find((c) => c.objectKey === part.id);
         if (partClass && partClass.attributes.length > 0) {
           extraSections.push({
-            title: `Live Classification (${partClass.className})`,
+            title: `Classification (${partClass.className})`,
             items: partClass.attributes.map((a) => ({
               label: a.atnam,
               value: a.value,
@@ -1366,7 +1366,7 @@ export function PartsStageView() {
         const partPlants = livePlmPlantStatuses.filter((s) => s.matnr === part.id);
         if (partPlants.length > 0) {
           extraSections.push({
-            title: "Live Plant Governance (MARC / T141)",
+            title: "Plant Governance (MARC / T141)",
             items: partPlants.map((s) => ({
               label: `Plant ${s.werks}`,
               value: `MMSTA=${s.mmsta || "—"} · REVLV ${s.revlv} (${s.orderAllowed ? "Allowed" : "Blocked"})`,
@@ -1515,8 +1515,8 @@ export function PartsStageView() {
       } else {
         pushToast({
           tone: "warn",
-          title: "Local preview mode",
-          detail: "Connect to your Bomcad workspace to sync local CAD folders.",
+          title: "Workspace connection required",
+          detail: "Connect to your workspace to sync local CAD folders.",
         });
       }
     } finally {
@@ -1537,7 +1537,7 @@ export function PartsStageView() {
       pushToast({
         tone: "info",
         title: `Preview mode: ${sku}`,
-        detail: "Connect to your Bomcad workspace to persist new parts.",
+        detail: "Connect to your workspace to save new parts.",
       });
       setNewPartOpen(false);
       return;
@@ -1635,13 +1635,13 @@ export function PartsStageView() {
         pushToast({
           tone: "info",
           title: `${filename} requires workspace conversion`,
-          detail: "Connect to your Bomcad workspace to convert STEP and 3MF models for 3D viewing.",
+          detail: "Connect to your workspace to convert STEP and 3MF models for 3D viewing.",
         });
       } else if (!isDirect) {
         pushToast({
           tone: "info",
           title: `Selected ${filename} (offline preview)`,
-          detail: "Connect to your Bomcad workspace to save drawings to the vault.",
+          detail: "Connect to your workspace to save drawings to the vault.",
         });
       }
       return;
@@ -1687,7 +1687,7 @@ export function PartsStageView() {
         pushToast({
           tone: "ok",
           title: `Uploaded ${uploaded.filename}`,
-          detail: "Converting STEP/3MF geometry on server for interactive 3D viewing…",
+          detail: "Preparing STEP/3MF geometry for interactive 3D viewing…",
         });
       } else if (isDirect) {
         setRemoteModelFileId(uploaded.file_id);
@@ -1791,7 +1791,7 @@ export function PartsStageView() {
       pushToast({
         tone: "info",
         title: "Sign in required",
-        detail: "Sign in to validate plant material status against live rules.",
+        detail: "Sign in to validate plant material release status.",
       });
       return;
     }
@@ -2362,8 +2362,8 @@ export function PartsStageView() {
             </h2>
             <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
               {isOfflineBkq
-                ? `MARA.MSTAE: ${BKQ_PLANT_GOVERNANCE.maraMstae} · Plant-level T141 enforcement active`
-                : `${hanaMeta.sid || "HANA"} · Client ${hanaMeta.mandt || "—"} · Plant-level T141 fail-closed enforcement`}
+                ? `MARA.MSTAE: ${BKQ_PLANT_GOVERNANCE.maraMstae} · Plant-level release status controls active`
+                : `${hanaMeta.sid || "HANA"} · Client ${hanaMeta.mandt || "—"} · Plant-level release status controls active`}
             </div>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -2455,7 +2455,7 @@ export function PartsStageView() {
 
           {displayedPlantStatuses.length === 0 ? (
             <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
-              No MARC plant material status rows returned in this snapshot. Enter any Material and Plant above to test fail-closed T141 order validation.
+              No plant material status rows returned in this snapshot. Enter any Material and Plant above to validate plant release status rules.
             </div>
           ) : (
             <div className="table-wrap">
@@ -3147,15 +3147,15 @@ export function PartsStageView() {
                           ? "No 3D model attached to this part yet — upload a STEP or mesh file"
                           : isLiveServerConnected && engineeringFiles.length > 0
                             ? `${engineeringFiles.length} vault model${engineeringFiles.length === 1 ? "" : "s"} uploaded — create a part to get started`
-                            : "Drop a 3D CAD file here"}
+                            : "Drop a .STEP, .STL, or .3MF file to get started"}
                     </div>
-                    <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 4, maxWidth: 420 }}>
+                    <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 6, maxWidth: 440, lineHeight: 1.5 }}>
                       {selectedPart ? (
                         <>
-                          Part <span className="mono">{selectedPart.id}</span> · supports{" "}
-                          <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
-                          <span className="mono">.stl</span>, <span className="mono">.glb</span>,{" "}
-                          <span className="mono">.3mf</span>, and <span className="mono">.mesh</span>.
+                          Drag a <span className="mono">.STEP</span>, <span className="mono">.STL</span>,{" "}
+                          <span className="mono">.3MF</span>, <span className="mono">.GLB</span>, or{" "}
+                          <span className="mono">.MESH</span> file anywhere here to attach 3D geometry to{" "}
+                          <span className="mono">{selectedPart.id}</span>.
                         </>
                       ) : isLiveServerConnected && engineeringFiles.length > 0 ? (
                         <>
@@ -3163,9 +3163,9 @@ export function PartsStageView() {
                         </>
                       ) : (
                         <>
-                          Supports <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
-                          <span className="mono">.stl</span>, <span className="mono">.glb</span>,{" "}
-                          <span className="mono">.3mf</span>, and <span className="mono">.mesh</span>.
+                          Upload a CAD model to inspect 3D geometry, check clearances, build a BOM, and track revisions. Also supports{" "}
+                          <span className="mono">.STP</span>, <span className="mono">.GLB</span>, and{" "}
+                          <span className="mono">.MESH</span>.
                         </>
                       )}
                     </div>
@@ -3192,7 +3192,7 @@ export function PartsStageView() {
                         style={{ cursor: uploadingCad ? "wait" : "pointer" }}
                       >
                         <Upload size={13} />
-                        <span>{uploadingCad ? "Uploading…" : "Choose 3D CAD File"}</span>
+                        <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
                         <input
                           type="file"
                           accept=".mesh,.glb,.stl,.step,.stp,.3mf"
@@ -3205,6 +3205,19 @@ export function PartsStageView() {
                           }}
                         />
                       </label>
+                      {!selectedPart && activeParts.length === 0 && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setNewPartVaultFileId("");
+                            setNewPartOpen(true);
+                          }}
+                        >
+                          <Plus size={13} />
+                          <span>New Part</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3535,7 +3548,7 @@ export function PartsStageView() {
                 <div className="card-header">
                   <h3 className="card-title">
                     <GitBranch size={14} />
-                    <span>Where Used (CS15) · <span className="mono">{selectedPart.id}</span></span>
+                    <span>{showHanaPlm ? "Where Used (CS15)" : "Where Used"} · <span className="mono">{selectedPart.id}</span></span>
                   </h3>
                   <span className="badge badge-neutral mono">
                     {whereUsedQuery.isLoading ? "Checking…" : `${whereUsedQuery.data?.total_parents ?? 0} parents`}

@@ -39,6 +39,8 @@ import {
 import { formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
+import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
+import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   ClockAction,
@@ -470,6 +472,8 @@ function mapLiveWorkOrdersToJobs(
 export function ShopFloorMesView() {
   const {
     activeTenant,
+    activeTenantProfile,
+    hanaMeta,
     tenants,
     authUser,
     isLiveServerConnected,
@@ -479,6 +483,15 @@ export function ShopFloorMesView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const showHanaCodes = useMemo(
+    () =>
+      getProfileConfig(activeTenantProfile, {
+        isLive: isLiveServerConnected,
+        hasHanaSandbox: hanaMeta.active,
+        isOfflineHanaTenant: isHanaSandboxTenant(activeTenant),
+      }).showHanaTabs,
+    [activeTenantProfile, isLiveServerConnected, hanaMeta.active, activeTenant],
+  );
   const caps = useCapabilities();
   const canReleaseProduction = !isLiveServerConnected || caps.can_release_production;
   const canPostStock = !isLiveServerConnected || caps.can_post_stock;
@@ -496,7 +509,7 @@ export function ShopFloorMesView() {
   const [liveOverrides, setLiveOverrides] = useState<Record<string, Partial<MesJob>>>({});
   const [selectedWo, setSelectedWo] = useState<string>("");
 
-  // View mode & COHV Control Table controls (default = Control Table COHV)
+  // View mode and work order table controls
   const [viewMode, setViewMode] = useState<WoViewMode>("table");
   const [cohvFilter, setCohvFilter] = useState<WoFilterPill>("all");
   const [cohvSearch, setCohvSearch] = useState("");
@@ -546,7 +559,7 @@ export function ShopFloorMesView() {
   const [kitWarehouse, setKitWarehouse] = useState("");
   const [kitWarehouseTouched, setKitWarehouseTouched] = useState(false);
 
-  // Modal: Edit Components & Rush (`PUT /ops/work-orders/{id}/components` - CO02)
+  // Modal: Edit components and priority (`PUT /ops/work-orders/{id}/components`)
   const [editingCompJob, setEditingCompJob] = useState<MesJob | null>(null);
   const [compDrafts, setCompDrafts] = useState<ComponentDraftRow[]>([]);
   const [compPriority, setCompPriority] = useState<WoPriority>("normal");
@@ -758,7 +771,7 @@ export function ShopFloorMesView() {
     retry: false,
   });
 
-  // Live availability inside Edit Components (CO02) modal
+  // Live availability inside Edit Components modal
   const editCompAvailabilityQuery = useQuery({
     queryKey: ["wo-availability", activeTenant, editingCompJob?.workOrderId ?? "", activeCompany],
     queryFn: () =>
@@ -1026,7 +1039,7 @@ export function ShopFloorMesView() {
       pushToast({
         tone: "info",
         title: `Traveler PDF preview for ${selectedJobs.length} work order(s)`,
-        detail: "Connect to your Bomcad workspace to download signed QR shop traveler PDFs.",
+        detail: "Connect to your workspace to download signed QR shop traveler PDFs.",
       });
       return;
     }
@@ -1217,10 +1230,12 @@ export function ShopFloorMesView() {
       pushToast({
         tone: "ok",
         title: nextRush
-          ? `Marked ${job.workOrderId} as RUSH`
-          : `Cleared RUSH priority on ${job.workOrderId}`,
+          ? `Marked ${job.workOrderId} as Rush`
+          : `Cleared Rush priority on ${job.workOrderId}`,
         detail: nextRush
-          ? "Pinned to top of CM25 dispatch board and MRP queues."
+          ? showHanaCodes
+            ? "Pinned to top of CM25 dispatch board and MRP queues."
+            : "Pinned to the top of the dispatch queue and planning schedules."
           : "Returned work order to normal schedule priority.",
       });
     } catch (err) {
@@ -1234,8 +1249,8 @@ export function ShopFloorMesView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Pick List PDF (CO27) preview for ${job.workOrderId}`,
-        detail: "Connect to your Bomcad workspace to download the shop-floor kitting pick sheet PDF.",
+        title: `Pick List PDF${showHanaCodes ? " (CO27)" : ""} preview for ${job.workOrderId}`,
+        detail: "Connect to your workspace to download the shop-floor kitting pick sheet PDF.",
       });
       return;
     }
@@ -1335,9 +1350,7 @@ export function ShopFloorMesView() {
     }
   };
 
-  // =========================================================================
-  // Work Order Creation & Execution Handlers (CO01/CO02/MIGO/CO11N/CO15)
-  // =========================================================================
+  // Work order creation and execution handlers
 
   const openNewWoModal = () => {
     const firstItem = itemsList[0];
@@ -1835,9 +1848,7 @@ export function ShopFloorMesView() {
     }
   };
 
-  // =========================================================================
-  // Existing MES Clocking & Scrap/Remake Handlers (Preserved 100%)
-  // =========================================================================
+  // MES clocking and scrap/remake handlers
 
   const sendClockAction = async (
     job: MesJob,
@@ -2016,7 +2027,7 @@ export function ShopFloorMesView() {
     pushToast({
       tone: "ok",
       title: `Completed Op ${opSeqNum} on ${completingJob.workOrderId}`,
-      detail: `Good ${goodQtyNum} / Scrap ${scrapQtyNum} · Labor (5200) & Overhead (5210) absorbed to WIP (1310).`,
+      detail: `Good ${goodQtyNum} / Scrap ${scrapQtyNum} · Labor and overhead absorbed into WIP.`,
     });
     setCompletingJob(null);
   };
@@ -2058,7 +2069,7 @@ export function ShopFloorMesView() {
       pushToast({
         tone: "info",
         title: `Traveler PDF preview for ${job.workOrderId}`,
-        detail: "Connect to the live Bomcad server to stream a signed QR shop traveler PDF.",
+        detail: "Connect to your workspace to download a signed QR shop traveler PDF.",
       });
       return;
     }
@@ -2436,14 +2447,14 @@ export function ShopFloorMesView() {
       </div>
 
       {isLiveServerConnected && workOrdersQuery.isLoading ? (
-        <div className="banner banner-info">Loading live work orders and MES executions…</div>
+        <div className="banner banner-info">Loading work orders…</div>
       ) : isLiveServerConnected && woErr ? (
         <div
           className="banner banner-error"
           style={{ justifyContent: "space-between", alignItems: "center" }}
         >
           <div>
-            <strong>Failed to load live work orders ({woErr.title})</strong>
+            <strong>Failed to load work orders ({woErr.title})</strong>
             <div style={{ fontSize: "var(--text-xs)" }}>{woErr.message}</div>
           </div>
           <button type="button" className="btn" onClick={() => void workOrdersQuery.refetch()}>
@@ -2458,9 +2469,9 @@ export function ShopFloorMesView() {
             style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}
           >
             <div>
-              <strong>No active Work Orders in {activeTenantObj?.legal_name?.trim() || "this workspace"}</strong>
+              <strong>No work orders in {activeTenantObj?.legal_name?.trim() || "this workspace"} yet</strong>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 4 }}>
-                Create a Work Order or convert a Planned Order from Planning to start shop floor execution.
+                Create your first work order to kit materials, clock setup and run time, and track job costs, or release planned orders from Planning.
               </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
@@ -2599,8 +2610,31 @@ export function ShopFloorMesView() {
           </div>
 
           {filteredSortedCohvJobs.length === 0 ? (
-            <div style={{ padding: "28px 12px", textAlign: "center", fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-              No work orders match the selected filter.
+            <div
+              style={{
+                padding: "28px 12px",
+                textAlign: "center",
+                fontSize: "var(--text-sm)",
+                color: "var(--text-muted)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <span>No work orders match the selected filter.</span>
+              {(cohvFilter !== "all" || cohvSearch.trim()) && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setCohvFilter("all");
+                    setCohvSearch("");
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
             </div>
           ) : (
             <div className="table-wrap">
@@ -2891,7 +2925,7 @@ export function ShopFloorMesView() {
                           type="button"
                           className={`btn ${job.phase === "unattended_spindle" ? "btn-primary" : ""}`}
                           onClick={() => void sendClockAction(job, "start_unattended_spindle")}
-                          title="Lights-out unattended machine spindle run (machine time only, 0 direct labor)"
+                          title="Lights-out unattended spindle run (tracks machine time without direct labor)"
                         >
                           <Moon size={12} />
                           <span>Unattended Spindle</span>
@@ -3247,7 +3281,7 @@ export function ShopFloorMesView() {
                 }}
               />
               <span>
-                <strong>Rush Order</strong> — pin to top of CM25 dispatch queue
+                <strong>Rush Order</strong> — pin to the top of the dispatch queue
               </span>
             </label>
           </div>
@@ -3395,9 +3429,7 @@ export function ShopFloorMesView() {
         })()}
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* MODAL: Edit Work Order Components & Rush (CO02)                       */}
-      {/* ===================================================================== */}
+      {/* Modal: Edit work order components and priority */}
       <DrawerModal
         open={Boolean(editingCompJob)}
         onClose={() => setEditingCompJob(null)}
@@ -3970,7 +4002,7 @@ export function ShopFloorMesView() {
                   onChange={(e) => setSplitWoIsRush(e.target.checked)}
                 />
                 <span>
-                  <strong>Mark split child order as RUSH (P0)</strong> for immediate CM25 priority
+                  <strong>Mark split order as Rush</strong> — pin to the top of the dispatch queue
                 </span>
               </label>
             </div>
@@ -4029,9 +4061,7 @@ export function ShopFloorMesView() {
         </form>
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* MODAL: Release Work Order & Live ATP Missing-Parts Gate               */}
-      {/* ===================================================================== */}
+      {/* Modal: Release work order and component availability check */}
       <WoReleaseModal
         job={releasingJob}
         activeTenant={activeTenant}
@@ -4120,7 +4150,7 @@ export function ShopFloorMesView() {
         open={Boolean(completingJob)}
         onClose={() => setCompletingJob(null)}
         title={completingJob ? `Complete Operation · ${completingJob.workOrderId}` : "Complete Operation"}
-        subtitle="Finalizes labor & spindle timers and posts absorbed Direct Labor (5200) and Overhead (5210) into WIP (1310)."
+        subtitle="Finalizes labor and machine timers and posts direct labor and overhead into WIP."
         variant="modal"
         width="sm"
         footer={

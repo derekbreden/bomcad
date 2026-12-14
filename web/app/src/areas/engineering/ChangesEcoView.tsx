@@ -494,7 +494,7 @@ function parseLiveHanaEcms(raw: Record<string, unknown> | undefined): Normalized
             replacementCastingsQty: parseDecimal(String(wo.replacement_casting_qty ?? "0")),
             reworkInPlaceQty: parseDecimal(String(wo.rework_in_place_qty ?? "0")),
             alertCode: errCodes[0] ?? (wo.stale_order_rev_flag ? "ECM-STALE-ORDER-REV" : null),
-            disposition: String(wo.rationale ?? "Evaluated against live AFKO / RESB cutover."),
+            disposition: String(wo.rationale ?? "Evaluated against active work order cutover."),
           };
         })
       : [];
@@ -663,6 +663,8 @@ export function ChangesEcoView() {
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
   const showHanaEcm = isLiveServerConnected ? hanaMeta.active : isOfflineBkq;
+  const showHanaTabs = showHanaEcm;
+  const showSapCodes = showHanaTabs;
 
   const [subtab, setSubtab] = useState<"cnc-eco" | "eto" | "hana-ecm">(
     showHanaEcm ? "hana-ecm" : "cnc-eco",
@@ -1247,7 +1249,7 @@ export function ChangesEcoView() {
       "REWORK IN PLACE — Material removed only (+0.08 mm shoulder relief); existing WIP salvable.",
   };
 
-  // HANA ECM multi-ECO normalization (ZERO BKQ spread in live mode!)
+  // HANA ECM multi-ECO normalization
   const liveHanaEcms = useMemo(
     () => (isLiveServerConnected ? parseLiveHanaEcms(hanaPlmQuery.data) : []),
     [hanaPlmQuery.data, isLiveServerConnected],
@@ -1302,7 +1304,7 @@ export function ChangesEcoView() {
       pushToast({
         tone: "info",
         title: "Sign in required",
-        detail: "Sign in to run live 3D revision comparison and ECO impact analysis.",
+        detail: "Sign in to run 3D revision comparison and ECO impact analysis.",
       });
       return;
     }
@@ -2034,7 +2036,7 @@ export function ChangesEcoView() {
           title: "3D Geometry Diff & WIP Disposition",
           items: [
             { label: "Change Master", value: `${ecm.aennr} (${ecm.aenst})`, mono: true },
-            { label: "Effective Date (DATUV)", value: ecm.datuv, mono: true },
+            { label: showSapCodes ? "Effective Date (DATUV)" : "Effective Date", value: ecm.datuv, mono: true },
             {
               label: "3D Geometry Delta",
               value: `+${ecm.addedMm3.toLocaleString()} mm³ added · ${ecm.removedMm3.toLocaleString()} mm³ removed`,
@@ -2134,7 +2136,7 @@ export function ChangesEcoView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Engineering Changes, CCB &amp; ECO Governance</h1>
+          <h1 className="view-title">Engineering Changes</h1>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           <OpenEscalationsChip
@@ -2459,7 +2461,7 @@ export function ChangesEcoView() {
                                         ...(sla.escalationRole ? [{ label: "Escalation Role", value: formatEnumLabel(sla.escalationRole) }] : []),
                                         ...(eco.due_date ? [{ label: "Due Date (SLA)", value: eco.due_date, mono: true }] : []),
                                         ...(sla.slaHours ? [{ label: "Workflow SLA", value: `${sla.slaHours}h (${overdue ? "Overdue" : "Within SLA"})`, mono: true }] : []),
-                                        ...(eco.effective_date ? [{ label: "Effective Date (DATUV)", value: eco.effective_date, mono: true }] : []),
+                                        ...(eco.effective_date ? [{ label: showSapCodes ? "Effective Date (DATUV)" : "Effective Date", value: eco.effective_date, mono: true }] : []),
                                         ...(eco.external_issue_key ? [{ label: "JIRA Key", value: eco.external_issue_key, mono: true }] : []),
                                         ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
                                       ],
@@ -2570,7 +2572,7 @@ export function ChangesEcoView() {
                                 </div>
                                 {eco.effective_date && (
                                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                    DATUV {eco.effective_date}
+                                    {showSapCodes ? `DATUV ${eco.effective_date}` : `Effective ${eco.effective_date}`}
                                   </div>
                                 )}
                               </td>
@@ -2729,7 +2731,7 @@ export function ChangesEcoView() {
             </div>
           )}
 
-          {/* ECO Implementation Result Banner + 1-Click Push BOM Redlines to Open Work Orders */}
+          {/* ECO Implementation Result Banner + Push BOM Redlines to Open Work Orders */}
           {isLiveServerConnected && implementResult && (
             <div className="card" data-testid="eco-implement-result-card">
               <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -3097,7 +3099,7 @@ export function ChangesEcoView() {
         </>
       )}
 
-      {/* SAP HANA ECM Tab (100% Live Multi-ECO in Live Mode; Offline BKQ Preview Preserved) */}
+      {/* SAP HANA ECM Tab */}
       {subtab === "hana-ecm" && showHanaEcm && (
         <div data-testid="hana-ecm-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
           {isLiveServerConnected && liveHanaEcms.length > 1 && (
@@ -3126,7 +3128,7 @@ export function ChangesEcoView() {
             <div className="card">
               <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
                 {hanaPlmQuery.isLoading
-                  ? "Loading live SAP HANA ECM change masters (AENR / AEOI / AFKO)…"
+                  ? "Loading SAP HANA ECM change masters (AENR / AEOI / AFKO)…"
                   : `No SAP AENR Engineering Change Masters returned for ${activeTenant}.`}
               </div>
             </div>
@@ -3243,7 +3245,7 @@ export function ChangesEcoView() {
                     inspectHanaEcmOrder(activeEcm, activeEcm.affectedOrders[1])
                   }
                 >
-                  <span className="kpi-label">Post-DATUV Audit Alert</span>
+                  <span className="kpi-label">Effective-Date Cutover Alert</span>
                   <span
                     className="kpi-value mono"
                     style={{
@@ -3256,7 +3258,7 @@ export function ChangesEcoView() {
                   <span className="kpi-sub">
                     {activeEcm.findings.length > 0
                       ? `${activeEcm.findings.length} finding(s) on orders scheduled >= ${activeEcm.datuv}`
-                      : `All post-DATUV orders aligned to Rev ${activeEcm.toRev}`}
+                      : `All post-cutover orders aligned to Rev ${activeEcm.toRev}`}
                   </span>
                 </div>
               </div>
@@ -3279,7 +3281,11 @@ export function ChangesEcoView() {
                 <div className="card-header">
                   <h2 className="card-title">
                     <Layers size={14} />
-                    <span>Live SAP AFKO / RESB Production Order Cutover Impact</span>
+                    <span>
+                      {showHanaTabs
+                        ? "Production Order Cutover Impact (AFKO / RESB)"
+                        : "Production Order Cutover Impact"}
+                    </span>
                   </h2>
                   <span className="badge badge-teal mono">
                     AEOI: {activeEcm.aeoiLinks.length} Linked Objects
@@ -3525,7 +3531,7 @@ export function ChangesEcoView() {
               />
             </label>
             <label className="form-field">
-              <span>Effective Date (DATUV)</span>
+              <span>{showSapCodes ? "Effective Date (DATUV)" : "Effective Date"}</span>
               <input
                 type="date"
                 className="input mono"

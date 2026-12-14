@@ -196,7 +196,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       pushToast({
         tone: "ok",
         title: `Saved Service Customer ${payload.name}`,
-        detail: `${propCity}, ${propState} (${custTaxZone}) — Local Studio Preview.`,
+        detail: `${propCity}, ${propState} (${custTaxZone}) — Preview mode.`,
       });
       setCustomerDrawerOpen(false);
       return;
@@ -243,7 +243,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       pushToast({
         tone: "ok",
         title: `Saved Recurring Route ${payload.route_id}`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       setRouteDrawerOpen(false);
       return;
@@ -275,7 +275,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       pushToast({
         tone: "info",
         title: `Shifted ${routes.length} routes forward +1 day for rainout`,
-        detail: "Local Studio Preview.",
+        detail: "Recorded in preview mode.",
       });
       return;
     }
@@ -301,7 +301,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       pushToast({
         tone: "ok",
         title: `Rainout Shift Day: moved ${routes.length} route(s) forward +1 day`,
-        detail: "Updated next_due_date and day_of_week via books.service.routes.upsert.",
+        detail: "Rescheduled upcoming route dates forward by one day.",
       });
     } catch (err) {
       reportApiError("Rainout shift routes", err);
@@ -328,7 +328,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       pushToast({
         tone: "ok",
         title: `Attached proof photo to visit ${visitId}`,
-        detail: `${file.name} (${(file.size / 1024).toFixed(1)} KB) via books.service.visits.attach_photo.`,
+        detail: `${file.name} (${(file.size / 1024).toFixed(1)} KB) saved to visit record.`,
       });
     } catch (err) {
       reportApiError(`Attach photo to ${visitId}`, err);
@@ -480,7 +480,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               {visits.length === 0 ? (
                 <tr>
                   <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
-                    No visits logged yet in this vault.
+                    No visits logged yet.
                   </td>
                 </tr>
               ) : (
@@ -546,12 +546,12 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         </div>
       </div>
 
-      {/* GL-Backed Job & Neighborhood Profitability */}
+      {/* Job & Neighborhood Profitability */}
       <div className="card" data-testid="service-profitability-card">
         <div className="card-header">
           <h2 className="card-title">
             <TrendingUp size={14} />
-            <span>GL-Backed Job & Neighborhood Profitability</span>
+            <span>Job & Neighborhood Profitability</span>
           </h2>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <input
@@ -606,7 +606,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                     <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
                       {liveAuthed
                         ? "No billed service jobs in selected date window."
-                        : "Connect live server to run GL-backed job & neighborhood profitability."}
+                        : "Connect to your workspace to view job & neighborhood profitability."}
                     </td>
                   </tr>
                 ) : (
@@ -641,7 +641,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         open={customerDrawerOpen}
         onClose={() => setCustomerDrawerOpen(false)}
         title="Add / Update Service Customer & Property"
-        subtitle="Persists gate codes, dog warnings, turf height, and KS/MO/NE destination tax zone"
+        subtitle="Saves gate codes, dog warnings, turf height, and destination tax zone"
         width="lg"
         testId="service-customer-drawer"
         footer={
@@ -853,7 +853,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         open={routeDrawerOpen}
         onClose={() => setRouteDrawerOpen(false)}
         title="Add / Update Recurring Service Route"
-        subtitle="Binds customer property to a weekly, biweekly, or monthly billing & crew schedule"
+        subtitle="Links a customer property to a weekly, biweekly, or monthly billing and crew schedule"
         width="md"
         testId="service-route-drawer"
         footer={

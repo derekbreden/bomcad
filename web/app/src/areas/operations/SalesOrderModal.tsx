@@ -90,6 +90,7 @@ export interface SalesOrderModalProps {
   editingOrder?: { id: string; version: number; data: ExtendedSalesOrderRecord } | null;
   prefill?: SalesOrderPrefill | null;
   existingOrderCount: number;
+  showHanaTabs?: boolean;
   onSaved: (order: ExtendedSalesOrderRecord, isEdit: boolean) => void;
   onError: (context: string, err: unknown) => void;
 }
@@ -208,11 +209,52 @@ export function isBlockingMaterialStatus(raw?: string | null): boolean {
   );
 }
 
+export function formatMaterialStatusLabel(
+  raw?: string | null,
+  discontinuedDate?: string,
+): string | null {
+  const trimmed = (raw ?? "").trim();
+  const norm = trimmed.toLowerCase();
+  if (!norm) return discontinuedDate ? "Discontinued" : null;
+  switch (norm) {
+    case "00":
+    case "active":
+    case "released":
+      return "Active";
+    case "01":
+      return "Blocked for procurement";
+    case "02":
+      return "Blocked for BOM / routing";
+    case "04":
+    case "blocked_all":
+      return "Blocked for all uses";
+    case "blocked_for_sales":
+      return "Blocked for sales";
+    case "blocked":
+      return "Blocked";
+    case "hold":
+      return "On hold";
+    case "prototype":
+      return "Prototype";
+    case "obsolete":
+      return "Obsolete";
+    case "discontinued":
+      return "Discontinued";
+    default:
+      if (/[a-z]/i.test(trimmed) && trimmed.length > 2) {
+        return trimmed
+          .replace(/[_-]+/g, " ")
+          .replace(/\b\w/g, (ch) => ch.toUpperCase());
+      }
+      return `Status ${trimmed}`;
+  }
+}
+
 export function resolveItemMmstaStatus(
   item: ExtendedItemRecord | null | undefined,
   plantId: string,
-): { code: string | null; blocked: boolean; discontinuedDate?: string } {
-  if (!item) return { code: null, blocked: false };
+): { code: string | null; label: string | null; blocked: boolean; discontinuedDate?: string } {
+  if (!item) return { code: null, label: null, blocked: false };
   const plantCfg = item.plant_mrp?.[plantId];
   const plantMmsta = plantCfg?.material_status?.trim() || null;
   const globalMmsta = item.material_status?.trim() || null;
@@ -220,10 +262,12 @@ export function resolveItemMmstaStatus(
   const today = todayIsoDate();
   const discDate = plantCfg?.discontinuation_date;
   const isDiscontinued = Boolean(discDate && discDate <= today);
+  const discontinuedDate = isDiscontinued ? discDate : undefined;
   return {
     code,
+    label: formatMaterialStatusLabel(code, discontinuedDate),
     blocked: isBlockingMaterialStatus(code) || isDiscontinued,
-    discontinuedDate: isDiscontinued ? discDate : undefined,
+    discontinuedDate,
   };
 }
 
@@ -293,6 +337,7 @@ export function SalesOrderModal({
   editingOrder,
   prefill,
   existingOrderCount,
+  showHanaTabs = false,
   onSaved,
   onError,
 }: SalesOrderModalProps) {
@@ -610,9 +655,9 @@ export function SalesOrderModal({
     orderDate && requestedDate && requestedDate < orderDate,
   );
 
-  // Detect any line with a blocking MARC.MMSTA status at selected plant
+  // Detect any line with a blocking material status at the selected plant
   const blockedMaterialLines = useMemo(() => {
-    const flagged: Array<{ lineNo: number; itemId: string; code: string }> = [];
+    const flagged: Array<{ lineNo: number; itemId: string; code: string; label: string }> = [];
     for (const l of lines) {
       if (!l.item_id.trim() || l.is_configured_mto) continue;
       const itemObj = itemByKey.get(l.item_id.trim());
@@ -622,6 +667,9 @@ export function SalesOrderModal({
           lineNo: l.line_no,
           itemId: l.item_id.trim(),
           code: st.code || (st.discontinuedDate ? `Discontinued ${st.discontinuedDate}` : "Blocked"),
+          label:
+            st.label ||
+            (st.discontinuedDate ? `Discontinued ${st.discontinuedDate}` : st.code ? `Status ${st.code}` : "Blocked"),
         });
       }
     }
@@ -1133,19 +1181,24 @@ export function SalesOrderModal({
           </div>
         )}
 
-        {/* MARC.MMSTA Material Status warning banner */}
+        {/* Material status warning banner */}
         {blockedMaterialLines.length > 0 && (
           <div className="blocker-banner blocker-banner--error" data-testid="so-modal-mmsta-warning">
             <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
               <AlertTriangle size={15} style={{ color: "var(--status-red)", marginTop: 2, flexShrink: 0 }} />
               <div>
                 <div className="blocker-banner-title">
-                  Plant Material Status (MARC.MMSTA) blocks sales release on {blockedMaterialLines.length} line
-                  {blockedMaterialLines.length === 1 ? "" : "s"}
+                  {showHanaTabs
+                    ? `Plant Material Status (MARC.MMSTA) blocks sales release on ${blockedMaterialLines.length} line${blockedMaterialLines.length === 1 ? "" : "s"}`
+                    : `Material status blocks sales release on ${blockedMaterialLines.length} line${blockedMaterialLines.length === 1 ? "" : "s"}`}
                 </div>
                 <div className="blocker-banner-detail">
                   {blockedMaterialLines
-                    .map((b) => `Line ${b.lineNo} (${b.itemId}: status ${b.code})`)
+                    .map((b) =>
+                      showHanaTabs
+                        ? `Line ${b.lineNo} (${b.itemId}: status ${b.code})`
+                        : `Line ${b.lineNo} (${b.itemId}: ${b.label})`,
+                    )
                     .join(" · ")}{" "}
                   — Engineering clearance is required before shipment.
                 </div>
@@ -1256,7 +1309,7 @@ export function SalesOrderModal({
                           </div>
                         )}
 
-                        {/* Inline MARC.MMSTA Status, Shipped Lock & 3D Configured MTO Badges */}
+                        {/* Inline material status, shipped lock, and configured MTO badges */}
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
                           {hasShippedQty && (
                             <span
@@ -1274,14 +1327,26 @@ export function SalesOrderModal({
                             </span>
                           )}
                           {!line.is_configured_mto && mmsta.blocked && (
-                            <span className="badge badge-red mono" data-testid={`so-line-mmsta-badge-${idx}`}>
-                              MMSTA {mmsta.code || "DISC"} · Blocked (SO)
+                            <span
+                              className={`badge badge-red${showHanaTabs ? " mono" : ""}`}
+                              data-testid={`so-line-mmsta-badge-${idx}`}
+                            >
+                              {showHanaTabs
+                                ? `MMSTA ${mmsta.code || "DISC"} · Blocked (SO)`
+                                : `${mmsta.label || (mmsta.code ? `Status ${mmsta.code}` : "Discontinued")} · Blocked`}
                             </span>
                           )}
                           {!line.is_configured_mto && !mmsta.blocked && mmsta.code && (
-                            <span className="badge badge-green mono" data-testid={`so-line-mmsta-badge-${idx}`}>
+                            <span
+                              className={`badge badge-green${showHanaTabs ? " mono" : ""}`}
+                              data-testid={`so-line-mmsta-badge-${idx}`}
+                            >
                               <CheckCircle2 size={10} />
-                              <span>MMSTA {mmsta.code}</span>
+                              <span>
+                                {showHanaTabs
+                                  ? `MMSTA ${mmsta.code}`
+                                  : mmsta.label || `Status ${mmsta.code}`}
+                              </span>
                             </span>
                           )}
                         </div>
@@ -1380,7 +1445,9 @@ export function SalesOrderModal({
                                 style={{ fontSize: "11px", color: "var(--text-muted)" }}
                                 title={
                                   lookup.applied_rules.length > 0
-                                    ? `Applied: ${lookup.applied_rules.join(", ")}`
+                                    ? `Applied: ${lookup.applied_rules
+                                        .map((r) => (showHanaTabs ? r : r.replace(/^VK11:\s*/i, "")))
+                                        .join(", ")}`
                                     : "Price list lookup"
                                 }
                               >
@@ -1466,7 +1533,9 @@ export function SalesOrderModal({
             </div>
 
             <div className="field">
-              <label htmlFor="so-partner-ship-select">Ship-To Account / Location (WE)</label>
+              <label htmlFor="so-partner-ship-select">
+                Ship-To Account / Location{showHanaTabs ? " (WE)" : ""}
+              </label>
               {customers.length > 0 || customerShipToLocations.length > 0 ? (
                 <select
                   id="so-partner-ship-select"
@@ -1526,7 +1595,9 @@ export function SalesOrderModal({
             </div>
 
             <div className="field">
-              <label htmlFor="so-partner-bill-select">Bill-To Account (RE)</label>
+              <label htmlFor="so-partner-bill-select">
+                Bill-To Account{showHanaTabs ? " (RE)" : ""}
+              </label>
               {customers.length > 0 ? (
                 <select
                   id="so-partner-bill-select"
@@ -1562,7 +1633,9 @@ export function SalesOrderModal({
             </div>
 
             <div className="field">
-              <label htmlFor="so-partner-payer-select">Payer Account (RG — Credit Exposure)</label>
+              <label htmlFor="so-partner-payer-select">
+                Payer Account ({showHanaTabs ? "RG — " : ""}Credit Exposure)
+              </label>
               {customers.length > 0 ? (
                 <select
                   id="so-partner-payer-select"
@@ -1739,7 +1812,7 @@ export function SalesOrderModal({
           </div>
         </div>
 
-        {/* Optional Holds — Editable ONLY for roles with can_manage_credit_and_blocks */}
+        {/* Optional holds — editable only for roles with can_manage_credit_and_blocks */}
         {caps.can_manage_credit_and_blocks ? (
           <div className="form-grid">
             <div className="field">

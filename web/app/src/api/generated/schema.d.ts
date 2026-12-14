@@ -5489,11 +5489,14 @@ export type components = {
             requested_ship_date?: string;
         };
         ConvertPlannedOrderRequest: {
+            allow_missing_parts_override?: boolean;
+            auto_release?: boolean;
             buyer?: string;
             company?: string;
             due_date?: string;
             is_subcontract?: boolean;
             issue_immediately?: boolean;
+            override_reason?: string;
             part_id?: string;
             planning_date?: string;
             plant?: string;

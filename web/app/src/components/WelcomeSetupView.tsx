@@ -46,32 +46,32 @@ const PROFILE_CHOICES: Array<{
   {
     id: "hardware_d2c",
     title: "Hardware / D2C Maker",
-    summary: "3D parts, BOM explosion, assembly builds, and landed-cost books.",
+    summary: "3D parts, bills of materials, assembly builds, and landed-cost accounting.",
   },
   {
     id: "ag_farm",
     title: "Farm / Agriculture",
-    summary: "Schedule F accounts, crop enterprises, equipment, and fuel tax credits.",
+    summary: "Schedule F accounts, crop and livestock tracking, equipment, and fuel tax credits.",
   },
   {
     id: "cnc_job_shop",
     title: "CNC Job Shop",
-    summary: "G-code analysis, bar remnants, shop floor clocking, and quality certs.",
+    summary: "Toolpath analysis, bar-stock remnants, shop-floor time tracking, and quality certificates.",
   },
   {
     id: "local_service",
     title: "Local Field Service",
-    summary: "Recurring routes, Friday batch billing, and offline field visit logs.",
+    summary: "Recurring service routes, batch Friday billing, and offline visit logs.",
   },
   {
     id: "smb_general",
     title: "General Small Business",
-    summary: "Double-entry books, invoices, bills, bank reconciliation, and CPA export.",
+    summary: "Double-entry accounting, invoices, bills, bank reconciliation, and CPA exports.",
   },
   {
     id: "enterprise_mfg",
     title: "Multi-Plant Manufacturing",
-    summary: "Multi-plant MRP II planning, finite capacity Gantt, and consolidated books.",
+    summary: "Multi-plant material planning, work-center scheduling, and consolidated books.",
   },
 ];
 
@@ -87,8 +87,8 @@ const SAMPLE_WORKSPACES: Array<{
     profile: "hardware_d2c",
     category: "Hardware Product",
     companyName: "Sunpulse Telemetry",
-    highlights: "3D + BOM + Books",
-    detail: "Interactive 3D enclosure, multi-level BOM, build orders, and product COGS.",
+    highlights: "3D, BOM & Books",
+    detail: "Interactive 3D enclosure, multi-level bill of materials, build orders, and product costs.",
     icon: <Box size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />,
   },
   {
@@ -96,31 +96,31 @@ const SAMPLE_WORKSPACES: Array<{
     category: "Orchard & Farm",
     companyName: "Cedar Ridge Orchard",
     highlights: "Schedule F Books",
-    detail: "Crop enterprises, equipment & loans, Form 4136 fuel credits, and CPA pack.",
+    detail: "Crop tracking, equipment and loans, Form 4136 fuel credits, and year-end CPA export.",
     icon: <Sprout size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />,
   },
   {
     profile: "cnc_job_shop",
     category: "CNC Job Shop",
     companyName: "Redstone Precision",
-    highlights: "3D + G-Code + Quality",
-    detail: "Billet sizing, Haas/Fanuc toolpaths, bar remnants, and AS9102 inspection certs.",
+    highlights: "3D, Machining & Quality",
+    detail: "Stock sizing, Haas and Fanuc toolpaths, bar remnants, and AS9102 inspection certificates.",
     icon: <Cpu size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />,
   },
   {
     profile: "local_service",
     category: "Field Service",
     companyName: "Sparkline Exterior",
-    highlights: "Routes + Batch Billing",
-    detail: "Recurring customer routes, 1-click Friday invoicing, and mobile visit capture.",
+    highlights: "Routes & Batch Billing",
+    detail: "Recurring customer routes, batch Friday invoicing, and mobile visit capture.",
     icon: <Truck size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />,
   },
   {
     profile: "enterprise_mfg",
-    category: "Multi-Plant Mfg",
+    category: "Multi-Plant Manufacturing",
     companyName: "Midwest Hydraulic Controls",
-    highlights: "MRP II + CM25",
-    detail: "Multi-plant supply/demand, finite capacity dispatch, and consolidated books.",
+    highlights: "Multi-Plant MRP",
+    detail: "Multi-plant supply planning, capacity scheduling, and consolidated books.",
     icon: <Factory size={16} style={{ color: "var(--status-blue-ink)", flexShrink: 0 }} />,
   },
 ];
@@ -382,7 +382,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
       pushToast({
         tone: "ok",
         title: `Opened ${chosenTenant.legal_name || sample.companyName}`,
-        detail: `${sample.category} sample workspace is live and editable.`,
+        detail: `${sample.category} sample workspace is ready to explore and edit.`,
       });
     } catch (err) {
       const formatted = formatApiError(err);
@@ -413,7 +413,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
           <div className="welcome-trust-banner">
             <Lock size={14} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }} />
             <span>
-              Your data stays stored privately on your computer — exportable anytime, zero lock-in.
+              Your workspace is stored privately on your computer — export your full records anytime.
             </span>
           </div>
 
@@ -469,14 +469,14 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
           >
             {authTab === "token" ? (
               <div className="field">
-                <label htmlFor="welcome-bearer-token">Access Token (bct_… or bca_…)</label>
+                <label htmlFor="welcome-bearer-token">Access Token</label>
                 <input
                   id="welcome-bearer-token"
                   type="password"
                   className="input mono"
                   value={bearerToken}
                   onChange={(e) => setBearerToken(e.target.value)}
-                  placeholder="Paste your scoped access token"
+                  placeholder="Paste your access token (bct_… or bca_…)"
                   autoComplete="off"
                   required
                 />
@@ -575,7 +575,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 Start Your Workspace
               </h1>
               <p style={{ margin: "4px 0 0", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                Each company is stored privately on your computer as its own standalone file. Set up your own business or explore a live interactive sample.
+                Each company is stored privately on your computer in its own file. Set up your own business or explore an interactive sample.
               </p>
             </div>
           </div>
@@ -666,7 +666,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 </div>
 
                 <div className="field">
-                  <label>First Step After Creating (Optional)</label>
+                  <label>Where to Start (Optional)</label>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     <button
                       type="button"
@@ -681,7 +681,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                       onClick={() => setQuickJump("import_books")}
                     >
                       <FileSpreadsheet size={13} />
-                      <span>Import QuickBooks / PcMars / CSV</span>
+                      <span>Import Books / CSV</span>
                     </button>
                     <button
                       type="button"
@@ -707,18 +707,18 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             </div>
           </div>
 
-          {/* Path 2: Try a Live Interactive Sample in 1 Click */}
+          {/* Path 2: Explore a Sample Workspace */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
                 <Sparkles size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                <span>Try a Live Interactive Sample in 1 Click</span>
+                <span>Explore a Sample Workspace</span>
               </h2>
-              <span className="badge badge-teal">Live editable sample</span>
+              <span className="badge badge-teal">Interactive sample</span>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <p style={{ margin: 0, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                Opens a live editable sample workspace with realistic accounts, transactions, and records so you can explore right away. Add your own company anytime from the top-left switcher.
+                Open an editable sample workspace pre-filled with realistic accounts, transactions, and records. You can add your own company anytime from the workspace switcher.
               </p>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -756,7 +756,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                             color: "var(--text-secondary)",
                           }}
                         >
-                          {isBusy ? "Setting up live sample workspace…" : sample.detail}
+                          {isBusy ? "Opening sample workspace…" : sample.detail}
                         </div>
                       </div>
                       <ArrowRight
