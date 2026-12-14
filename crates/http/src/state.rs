@@ -4,6 +4,8 @@ use std::sync::{Arc, RwLock};
 
 use bomcad_auth::{AuthService, AuthenticatedPrincipal, CorsPolicy};
 use bomcad_erp_core::{CompanyCode, ErpError, ErpResult, PlantId, Role};
+use bomcad_integrations::service::{IntegrationError, IntegrationResult, WebhookTenantLookup};
+use bomcad_integrations::vault::{MasterKey, TenantCredentialVault, VaultError};
 use bomcad_master::{CompanyRecord, ListQuery, MasterStore, has_master_schema};
 use bomcad_platform_db::{
     InPlaceRestoreReport, TenantBackupReport, TenantDb, TenantDescriptor, TenantRegistry,
@@ -31,6 +33,7 @@ struct AppInner {
     cors: CorsPolicy,
     secure_cookies: bool,
     workspace_root: Option<PathBuf>,
+    vault_master_key: MasterKey,
     sse_channels: RwLock<BTreeMap<String, broadcast::Sender<JsonValue>>>,
 }
 
@@ -48,6 +51,7 @@ impl App {
                 cors,
                 secure_cookies,
                 workspace_root: None,
+                vault_master_key: MasterKey::generate(),
                 sse_channels: RwLock::new(BTreeMap::new()),
             }),
         }
@@ -61,6 +65,21 @@ impl App {
                 cors: self.inner.cors.clone(),
                 secure_cookies: self.inner.secure_cookies,
                 workspace_root: Some(root),
+                vault_master_key: self.inner.vault_master_key.clone(),
+                sse_channels: RwLock::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    pub fn with_vault_master_key(self, key: MasterKey) -> Self {
+        Self {
+            inner: Arc::new(AppInner {
+                auth: Arc::clone(&self.inner.auth),
+                tenants: Arc::clone(&self.inner.tenants),
+                cors: self.inner.cors.clone(),
+                secure_cookies: self.inner.secure_cookies,
+                workspace_root: self.inner.workspace_root.clone(),
+                vault_master_key: key,
                 sse_channels: RwLock::new(BTreeMap::new()),
             }),
         }
@@ -127,6 +146,23 @@ impl App {
         principal: &AuthenticatedPrincipal,
     ) -> ErpResult<PathBuf> {
         self.inner.tenants.tenant_dir(&principal.tenant_slug)
+    }
+
+    /// Opens the encrypted per-tenant credential vault for a verified caller principal.
+    pub(crate) fn open_verified_vault(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<TenantCredentialVault, VaultError> {
+        let dir = self
+            .inner
+            .tenants
+            .tenant_dir(&principal.tenant_slug)
+            .map_err(|e| VaultError::Validation(e.to_string()))?;
+        TenantCredentialVault::open(
+            &dir,
+            &principal.tenant_slug,
+            self.inner.vault_master_key.clone(),
+        )
     }
 
     /// Creates a portable `.tar.gz` backup of a verified caller principal's tenant vault.
@@ -332,5 +368,29 @@ impl App {
         Err(SampleError::Conflict(format!(
             "unable to allocate an unused workspace slug derived from '{base_slug}'"
         )))
+    }
+}
+
+impl WebhookTenantLookup for App {
+    fn open_tenant(&self, slug: &str) -> IntegrationResult<(Arc<TenantDb>, PathBuf)> {
+        let db = self.inner.tenants.open_tenant(slug).map_err(|err| match err {
+            ErpError::NotFound(msg) => IntegrationError::NotFound(msg),
+            other => IntegrationError::Erp(other),
+        })?;
+        let dir = self.inner.tenants.tenant_dir(slug)?;
+        Ok((db, dir))
+    }
+
+    fn open_vault(&self, slug: &str) -> Option<TenantCredentialVault> {
+        let dir = self.inner.tenants.tenant_dir(slug).ok()?;
+        TenantCredentialVault::open(&dir, slug, self.inner.vault_master_key.clone()).ok()
+    }
+
+    fn list_tenant_slugs(&self) -> Vec<String> {
+        self.inner
+            .tenants
+            .list_tenants()
+            .map(|list| list.into_iter().map(|d| d.slug).collect())
+            .unwrap_or_default()
     }
 }

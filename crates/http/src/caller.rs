@@ -15,6 +15,11 @@ use bomcad_auth::{
 use bomcad_erp_core::{
     Actor, CompanyCode, ErpError, ErpResult, Permission, PlantId, Role, capabilities_for_actor,
 };
+use bomcad_integrations::service::{
+    IntegrationResult, WebhookHeaders, WebhookOutcome, process_global_webhook,
+    process_tenant_webhook,
+};
+use bomcad_integrations::vault::{TenantCredentialVault, VaultError};
 use bomcad_platform_db::{
     InPlaceRestoreReport, TenantBackupReport, TenantDb, TenantDescriptor,
 };
@@ -34,6 +39,8 @@ use crate::state::App;
 pub enum Access {
     /// Route answers without credentials (status check, OpenAPI spec, sign-in endpoints).
     Public,
+    /// Route verifies a cryptographic provider HMAC or JWT webhook signature.
+    SignedWebhook,
     /// Route requires a verified user session or bearer token (no tenant path parameter).
     SignedIn {
         allow_agent: bool,
@@ -50,7 +57,7 @@ impl Access {
     /// Returns true if a tenant member holding `role` (and `is_agent`) satisfies this rule.
     pub fn allows_role(self, role: Role, is_agent: bool) -> bool {
         match self {
-            Self::Public => true,
+            Self::Public | Self::SignedWebhook => true,
             Self::SignedIn { allow_agent, .. } => !is_agent || allow_agent,
             Self::TenantAny {
                 permissions,
@@ -69,6 +76,10 @@ impl Access {
         matches!(self, Self::Public)
     }
 
+    pub fn is_signed_webhook(self) -> bool {
+        matches!(self, Self::SignedWebhook)
+    }
+
     pub fn is_tenant_scoped(self) -> bool {
         matches!(self, Self::TenantAny { .. })
     }
@@ -82,6 +93,46 @@ struct Sealed;
 pub struct PublicContext {
     pub app: App,
     _sealed: Sealed,
+}
+
+/// Context passed to cryptographically signed webhook receivers.
+#[derive(Clone)]
+pub struct SignedWebhookContext {
+    app: App,
+    _sealed: Sealed,
+}
+
+impl SignedWebhookContext {
+    /// Verifies and ingests a cryptographically signed tenant webhook.
+    pub fn process_tenant_webhook(
+        &self,
+        tenant: &str,
+        provider: &str,
+        headers: &WebhookHeaders,
+        body: &[u8],
+        now_unix: i64,
+    ) -> IntegrationResult<WebhookOutcome> {
+        let outcome = process_tenant_webhook(&self.app, tenant, provider, headers, body, now_unix)?;
+        if let Some((ref slug, ref event)) = outcome.notify_tenant {
+            self.app.publish_tenant_event(slug, event.clone());
+        }
+        Ok(outcome)
+    }
+
+    /// Verifies and routes a cryptographically signed global webhook.
+    pub fn process_global_webhook(
+        &self,
+        provider: &str,
+        headers: &WebhookHeaders,
+        body: &[u8],
+        now_unix: i64,
+    ) -> IntegrationResult<WebhookOutcome> {
+        let outcome = process_global_webhook(&self.app, provider, headers, body, now_unix)?;
+        if let Some((ref slug, ref event)) = outcome.notify_tenant {
+            self.app.publish_tenant_event(slug, event.clone());
+        }
+        Ok(outcome)
+    }
 }
 
 /// Context passed to `SignedIn` handlers after credentials have been verified.
@@ -208,8 +259,24 @@ impl TenantContext {
         &self.principal.actor
     }
 
+    pub fn display_name(&self) -> &str {
+        &self.principal.display_name
+    }
+
+    pub fn is_agent(&self) -> bool {
+        self.principal.is_agent
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.app.workspace_root()
+    }
+
     pub fn tenant_dir(&self) -> ErpResult<PathBuf> {
         self.app.verified_tenant_dir(&self.principal)
+    }
+
+    pub fn credential_vault(&self) -> Result<TenantCredentialVault, VaultError> {
+        self.app.open_verified_vault(&self.principal)
     }
 
     pub fn tenant_members(&self) -> ErpResult<Vec<TenantMemberRecord>> {
@@ -259,6 +326,31 @@ impl RouteGate for PublicGate {
     fn authorize<'a>(&'a self, app: &'a App, _parts: &'a mut Parts) -> GateFuture<'a, PublicContext> {
         Box::pin(async move {
             Ok(PublicContext {
+                app: app.clone(),
+                _sealed: Sealed,
+            })
+        })
+    }
+}
+
+/// Gate for cryptographically signed external webhook routes.
+#[derive(Clone, Copy)]
+pub struct SignedWebhookGate;
+
+impl RouteGate for SignedWebhookGate {
+    type Context = SignedWebhookContext;
+
+    fn access(&self) -> Access {
+        Access::SignedWebhook
+    }
+
+    fn authorize<'a>(
+        &'a self,
+        app: &'a App,
+        _parts: &'a mut Parts,
+    ) -> GateFuture<'a, SignedWebhookContext> {
+        Box::pin(async move {
+            Ok(SignedWebhookContext {
                 app: app.clone(),
                 _sealed: Sealed,
             })
@@ -326,6 +418,10 @@ impl Gate {
         PublicGate
     }
 
+    pub fn signed_webhook() -> SignedWebhookGate {
+        SignedWebhookGate
+    }
+
     /// Any signed-in caller (session cookie, loopback token, or scoped API/agent token).
     pub fn signed_in() -> SessionGate {
         SessionGate {
@@ -363,6 +459,14 @@ impl Gate {
         TenantGate {
             permissions: WRITE_DRAFT,
             allow_agent: false,
+        }
+    }
+
+    /// Tenant access requiring at least one listed permission, with configurable agent access.
+    pub fn tenant_any(permissions: &'static [Permission], allow_agent: bool) -> TenantGate {
+        TenantGate {
+            permissions,
+            allow_agent,
         }
     }
 

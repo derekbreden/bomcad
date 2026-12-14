@@ -272,6 +272,21 @@ impl ApiError {
         }
     }
 
+    pub fn custom(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        details: Option<JsonValue>,
+    ) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            details,
+            retryable: false,
+        }
+    }
+
     pub fn method_not_allowed() -> Self {
         Self {
             status: StatusCode::METHOD_NOT_ALLOWED,
@@ -502,6 +517,24 @@ impl RawBody {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
+    }
+
+    pub fn accept(&self) -> &str {
+        self.headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    }
+
+    /// Converts HTTP headers into a lowercased header map for webhook verification.
+    pub fn webhook_headers(&self) -> bomcad_integrations::service::WebhookHeaders {
+        let mut map = std::collections::BTreeMap::new();
+        for (name, val) in &self.headers {
+            if let Ok(s) = val.to_str() {
+                map.insert(name.as_str().to_ascii_lowercase(), s.to_string());
+            }
+        }
+        bomcad_integrations::service::WebhookHeaders(map)
     }
 
     /// Extracts the first file part payload from a `multipart/form-data` body.

@@ -15,11 +15,28 @@
 //!   [`ShadowMigrationReport`] anomalies into approved, verifiable snapshot repairs proven by
 //!   re-running [`bomcad_sap_bridge::federate_and_audit`].
 
+pub mod analyzers;
 pub mod invoice_match;
+pub mod mrp_hydration;
 pub mod proposal_bus;
 pub mod queue;
 pub mod sap_repair;
+pub mod service;
 pub mod shortage;
+
+pub use analyzers::{
+    CallerExpediteQuoteInput, CallerSubstituteInput, InvoiceMatchAnalyzerInput,
+    InvoiceMatchAnalyzerOutput, SapAuditAnalyzerInput, SapAuditAnalyzerOutput,
+    ShortageAnalyzerInput, ShortageAnalyzerOutput, run_invoice_match_analyzer,
+    run_sap_audit_analyzer, run_shortage_analyzer,
+};
+pub use mrp_hydration::{HydratedTenantMrp, hydrate_live_tenant_mrp};
+pub use service::{
+    BatchApproveExecuteOutput, BatchApproveOutput, BatchDecisionInput, CompactSceneInput,
+    CompactSolidInput, ListProposalsFilter, ProposalListOutput, ProposalService,
+    StageProposalInput, actor_sign_off, confine_tenant_cad_path, open_tenant_books_workspace,
+    parse_proposal_status, parse_workspace_area, resolve_company_code, resolve_scene_from_input,
+};
 
 pub use invoice_match::{
     IncomingInvoicePayload, InvoiceMatchCopilotReport, InvoiceMatchRequest, parse_idoc_invoic02,

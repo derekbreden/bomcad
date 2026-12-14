@@ -28,14 +28,17 @@ use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bomcad_auth::{AuthService, AuthStore, CorsPolicy};
-use bomcad_erp_core::ErpResult;
+use bomcad_erp_core::{ErpError, ErpResult};
+use bomcad_integrations::vault::MasterKey;
 use bomcad_platform_db::TenantRegistry;
 use uuid::Uuid;
 
 use crate::envelope::HEADER_REQUEST_ID;
 use crate::routes::build_http_router;
 
-pub use caller::{Access, Gate, PublicContext, Session, SessionCookie, TenantContext};
+pub use caller::{
+    Access, Gate, PublicContext, Session, SessionCookie, SignedWebhookContext, TenantContext,
+};
 pub use contract::openapi_json;
 pub use envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, RawJson, RawReply,
@@ -107,13 +110,16 @@ pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
     let (auth_service, loopback_token) =
         AuthService::local_single_owner(auth_store, "local-owner", "Local Owner")?;
     let tenants = TenantRegistry::open(&root)?;
+    let vault_key = MasterKey::load_or_create_in_dir(&root)
+        .map_err(|e| ErpError::Storage(format!("loading vault master key: {e}")))?;
     let app = App::new(
         Arc::new(auth_service),
         Arc::new(tenants),
         config.cors.clone(),
         config.secure_cookies,
     )
-    .with_workspace_root(config.workspace.clone());
+    .with_workspace_root(config.workspace.clone())
+    .with_vault_master_key(vault_key);
     Ok(BootedServer {
         app,
         loopback_token,

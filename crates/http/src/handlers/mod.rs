@@ -1,9 +1,12 @@
+pub mod analyzers;
 pub mod auth;
 pub mod crm;
 pub mod escalations;
+pub mod integrations;
 pub mod issues;
 pub mod master;
 pub mod migrations;
 pub mod odata;
+pub mod proposals;
 pub mod system;
 pub mod tenants;

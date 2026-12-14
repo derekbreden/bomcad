@@ -602,11 +602,13 @@ name = "bomcad-copilots"
 version = "0.1.0"
 dependencies = [
  "bomcad-books",
+ "bomcad-compare",
  "bomcad-compliance",
  "bomcad-configurator",
  "bomcad-erp-core",
  "bomcad-finance",
  "bomcad-fit",
+ "bomcad-io",
  "bomcad-ledger",
  "bomcad-master",
  "bomcad-mrp",
@@ -822,6 +824,7 @@ dependencies = [
  "base64 0.22.1",
  "bomcad-auth",
  "bomcad-books",
+ "bomcad-copilots",
  "bomcad-crm",
  "bomcad-erp-core",
  "bomcad-escalations",

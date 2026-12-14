@@ -52,6 +52,10 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                     op.insert("security".into(), json!([]));
                     op.insert("x-bomcad-access".into(), json!({ "kind": "public" }));
                 }
+                Access::SignedWebhook => {
+                    op.insert("security".into(), json!([{ "webhookSignature": [] }]));
+                    op.insert("x-bomcad-access".into(), json!({ "kind": "signed_webhook" }));
+                }
                 Access::SignedIn {
                     allow_agent,
                     allow_pinned,
@@ -224,6 +228,11 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
+                },
+                "webhookSignature": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Webhook-Signature",
                 },
             },
             "schemas": JsonValue::Object(schemas),

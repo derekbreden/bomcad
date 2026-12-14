@@ -1,0 +1,1254 @@
+//! Live tenant hydration for multi-plant MRP and finite-capacity APS planning.
+//!
+//! Reads live inventory positions, master records, open orders, reservations,
+//! forecasts, source lists, quota arrangements, firmed planned orders, and
+//! maintenance outages directly from `TenantDb` and `MasterStore`.
+
+mod helpers;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bomcad_erp_core::{
+    BusinessCalendar, CompanyCode, Currency, ErpResult, EventFilter, EventStore, PartId, PlantId,
+    Qty, Unit,
+};
+use bomcad_ledger::{StockBucket, StockLedger};
+use bomcad_master::{
+    BomRecord, CompanyRecord, ItemRecord, MasterStore, PlannedOrderKind as MasterPlannedOrderKind,
+    PlannedOrderRecord, PlannedOrderStatus, PlanningStrategy as MasterPlanningStrategy,
+    PlantMrpSettings, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingRecord, SalesOrderRecord,
+    SalesOrderStatus, StoredEntity, WorkCenterRecord, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
+};
+use bomcad_mrp::sap_extensions::{
+    BatchExpiryRecord, DateEffectiveBomEdge, QuotaArrangement, SourceListEntry,
+};
+use bomcad_mrp::{
+    ApsConfig, DemandSource, DependentReservation, IndependentDemand, MakeOrBuyV2, MrpPartV2,
+    MrpV2Input, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantBomEdge,
+    PlantPartKey, PmBreakdownOutage, ScheduledReceipt, SupplySource,
+};
+use bomcad_ops::{
+    OpsEngine, Routing, RoutingId, WorkCenter, WorkCenterExtensions, WorkCenterId, WorkCenterKind,
+    WorkOrder, WorkOrderId, WorkOrderStatus,
+};
+use bomcad_platform_db::TenantDb;
+use bomcad_procure::{PoStatus, PurchaseOrder};
+use bomcad_sales::{SalesOrder, SalesOrderStatus as CoreSalesOrderStatus};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use rust_decimal::Decimal;
+
+pub(crate) use helpers::{ensure_master_schema, list_all_master};
+use helpers::{
+    bom_uses_date_effective_features, is_non_stock_po_category, list_all_master_stored,
+    map_item_to_mrp_part, master_routing_to_ops, master_wc_to_ops, parse_iso_date,
+    parse_planning_segment, parse_pm_outages, parse_quota_items_from_payload,
+    pct_points_to_fraction, select_active_boms_by_parent_plant,
+};
+
+/// Live planning snapshot hydrated from `TenantDb` and `MasterStore`.
+pub struct HydratedTenantMrp {
+    pub company: CompanyCode,
+    pub default_plant: PlantId,
+    pub currency: Currency,
+    pub mrp_input: MrpV2Input,
+    pub aps_config: Option<ApsConfig>,
+    pub pm_outages: Vec<PmBreakdownOutage>,
+    pub excluded_q_stock_count: usize,
+    pub items_by_id: BTreeMap<PartId, ItemRecord>,
+    pub master_pos: Vec<PurchaseOrderRecord>,
+    pub master_sos: Vec<SalesOrderRecord>,
+    pub master_wcs: Vec<WorkCenterRecord>,
+    pub master_routings: Vec<RoutingRecord>,
+    pub active_boms: BTreeMap<(PartId, PlantId), Vec<BomRecord>>,
+    pub plants: Vec<PlantRecord>,
+    pub wo_priority_by_id: BTreeMap<String, (String, bool)>,
+}
+
+/// Hydrates live multi-plant MRP inputs and optional APS config from a tenant database.
+pub fn hydrate_live_tenant_mrp(
+    db: &TenantDb,
+    company: &CompanyCode,
+    requested_plant: Option<&str>,
+    planning_date: NaiveDate,
+    store_override: Option<&dyn EventStore>,
+) -> ErpResult<HydratedTenantMrp> {
+    ensure_master_schema(db)?;
+    let store: &dyn EventStore = store_override.unwrap_or(db);
+    let plan_year = planning_date.year();
+
+    let company_rec = db.with_reader(|conn| {
+        Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?.map(|s| s.data))
+    })?;
+    let currency = company_rec
+        .as_ref()
+        .map(|c| c.base_currency)
+        .unwrap_or(Currency::USD);
+
+    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let default_plant = requested_plant
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new)
+        .or_else(|| plants.first().map(|p| p.plant_id.clone()))
+        .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str())));
+
+    let mut plant_calendars: BTreeMap<PlantId, BusinessCalendar> = BTreeMap::new();
+    for pl in &plants {
+        let cal = BusinessCalendar::from_code(&pl.calendar_code, &pl.country_iso2, plan_year);
+        plant_calendars.insert(pl.plant_id.clone(), cal);
+    }
+    let default_calendar = plant_calendars
+        .get(&default_plant)
+        .cloned()
+        .unwrap_or_else(|| BusinessCalendar::from_code("STD", "", plan_year));
+
+    let items = list_all_master::<ItemRecord>(db, company)?;
+    let boms = list_all_master::<BomRecord>(db, company)?;
+    let master_sos = list_all_master::<SalesOrderRecord>(db, company)?;
+    let master_pos_stored = list_all_master_stored::<PurchaseOrderRecord>(db, company)?;
+    let master_wos_stored = list_all_master_stored::<WorkOrderRecord>(db, company)?;
+    let master_prs = list_all_master::<PurchaseRequisitionRecord>(db, company)?;
+    let master_plos = list_all_master::<PlannedOrderRecord>(db, company)?;
+    let master_wcs = list_all_master::<WorkCenterRecord>(db, company)?;
+    let master_routings = list_all_master::<RoutingRecord>(db, company)?;
+
+    let master_pos: Vec<PurchaseOrderRecord> = master_pos_stored
+        .iter()
+        .map(|s| s.data.clone())
+        .collect();
+
+    let mut mrp_input = MrpV2Input::new(planning_date, default_calendar.clone());
+    mrp_input.isolate_wbs_segments = true;
+    mrp_input.plant_calendars = plant_calendars.clone();
+
+    let active_boms = select_active_boms_by_parent_plant(&boms, planning_date);
+    let mut bom_parents_by_plant: BTreeSet<(PartId, PlantId)> = BTreeSet::new();
+    let mut phantom_children_from_bom: BTreeSet<(PartId, PlantId)> = BTreeSet::new();
+
+    for ((parent_id, plant_id), bom_list) in &active_boms {
+        bom_parents_by_plant.insert((parent_id.clone(), plant_id.clone()));
+        let use_date_effective = bom_uses_date_effective_features(bom_list);
+
+        for bom in bom_list {
+            let base_qty = if bom.base_qty > Decimal::ZERO {
+                bom.base_qty
+            } else {
+                Decimal::ONE
+            };
+            for (idx, line) in bom.lines.iter().enumerate() {
+                if line.is_optional || line.qty_per.is_zero() {
+                    continue;
+                }
+                if line.is_phantom {
+                    phantom_children_from_bom
+                        .insert((line.component_item_id.clone(), bom.plant_id.clone()));
+                }
+                let raw_qty = (line.qty_per / base_qty).normalize();
+                let effective_qty = if line.is_by_product && raw_qty > Decimal::ZERO {
+                    -raw_qty
+                } else {
+                    raw_qty
+                };
+                let scrap_rate = if effective_qty < Decimal::ZERO {
+                    Decimal::ZERO
+                } else {
+                    pct_points_to_fraction(line.component_scrap_pct)
+                };
+
+                if use_date_effective {
+                    let eff_from = line.effective_from.or(bom.valid_from);
+                    let eff_to = line.effective_to.or(bom.valid_to);
+                    let alt_group = line
+                        .alt_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|g| !g.is_empty())
+                        .map(ToOwned::to_owned);
+                    mrp_input.date_effective_bom.push(DateEffectiveBomEdge {
+                        plant: bom.plant_id.clone(),
+                        parent: bom.parent_item_id.clone(),
+                        child: line.component_item_id.clone(),
+                        item_no: Some(format!("{:04}", (idx + 1) * 10)),
+                        qty_per: effective_qty,
+                        scrap_rate,
+                        valid_from: eff_from,
+                        valid_to: eff_to,
+                        is_phantom: line.is_phantom,
+                        alt_item_group: alt_group,
+                        alt_priority: Some((idx + 1) as u32),
+                        alt_strategy: None,
+                        usage_prob_pct: line.usage_probability_pct,
+                        eco_number: None,
+                    });
+                } else {
+                    mrp_input.plant_bom_edges.push(PlantBomEdge {
+                        plant: bom.plant_id.clone(),
+                        parent: bom.parent_item_id.clone(),
+                        child: line.component_item_id.clone(),
+                        qty_per: effective_qty,
+                        scrap_rate,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut items_by_id: BTreeMap<PartId, ItemRecord> = BTreeMap::new();
+    let mut registered_part_plants: BTreeSet<(PartId, PlantId)> = BTreeSet::new();
+    for item in items {
+        if item.plant_mrp.is_empty() {
+            let plant = default_plant.clone();
+            let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
+            let mut part = map_item_to_mrp_part(&item, &plant, &PlantMrpSettings::default(), has_bom);
+            if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
+                part.is_phantom = true;
+            }
+            mrp_input.parts.push(part);
+            registered_part_plants.insert((item.id.clone(), plant));
+        } else {
+            for (plant_str, settings) in &item.plant_mrp {
+                let plant = PlantId::new(plant_str);
+                if let Some(cal_code) = settings
+                    .planning_calendar
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    mrp_input
+                        .plant_calendars
+                        .entry(plant.clone())
+                        .or_insert_with(|| BusinessCalendar::from_code(cal_code, "", plan_year));
+                }
+                let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
+                let mut part = map_item_to_mrp_part(&item, &plant, settings, has_bom);
+                if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
+                    part.is_phantom = true;
+                }
+                mrp_input.parts.push(part);
+                registered_part_plants.insert((item.id.clone(), plant));
+            }
+        }
+        items_by_id.insert(item.id.clone(), item);
+    }
+
+    let mut ensure_part_in_plant = |pid: &PartId, plant: &PlantId, is_parent: bool| {
+        if registered_part_plants.insert((pid.clone(), plant.clone())) {
+            if let Some(item) = items_by_id.get(pid) {
+                let settings = item
+                    .plant_mrp
+                    .get(plant.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut part = map_item_to_mrp_part(item, plant, &settings, is_parent);
+                if phantom_children_from_bom.contains(&(pid.clone(), plant.clone())) {
+                    part.is_phantom = true;
+                }
+                mrp_input.parts.push(part);
+            } else {
+                let mut part = MrpPartV2::new(
+                    pid.clone(),
+                    plant.clone(),
+                    if is_parent {
+                        MakeOrBuyV2::Make
+                    } else {
+                        MakeOrBuyV2::Buy
+                    },
+                    5,
+                    Decimal::ZERO,
+                );
+                if phantom_children_from_bom.contains(&(pid.clone(), plant.clone())) {
+                    part.is_phantom = true;
+                }
+                mrp_input.parts.push(part);
+            }
+        }
+    };
+    for edge in &mrp_input.plant_bom_edges {
+        ensure_part_in_plant(&edge.parent, &edge.plant, true);
+        ensure_part_in_plant(&edge.child, &edge.plant, false);
+    }
+    for edge in &mrp_input.date_effective_bom {
+        ensure_part_in_plant(&edge.parent, &edge.plant, true);
+        ensure_part_in_plant(&edge.child, &edge.plant, false);
+    }
+
+    let ledger = StockLedger::project(store, company)?;
+    let mut proj_vfdat_map: BTreeMap<(PlantId, PartId, String), NaiveDate> = BTreeMap::new();
+    if let Ok(proj_rows) = db.query_stock_positions(company, None, None) {
+        for r in proj_rows {
+            if let Some(vfdat) = parse_iso_date(r.vfdat.as_deref()) {
+                proj_vfdat_map.insert(
+                    (PlantId::new(&r.plant), PartId::new(&r.part_id), r.lot_id),
+                    vfdat,
+                );
+            }
+        }
+    }
+    for ((co, pl, pid, lot), dates) in &ledger.batch_dates {
+        if co == company
+            && let Some(vfdat) = dates.vfdat
+        {
+            proj_vfdat_map.insert((pl.clone(), pid.clone(), lot.0.clone()), vfdat);
+        }
+    }
+
+    let mut excluded_q_stock_count = 0usize;
+    let mut unrestricted_batch_candidates: BTreeMap<(PartId, PlantId), Vec<BatchExpiryRecord>> =
+        BTreeMap::new();
+    let mut nodes_with_vfdat: BTreeSet<(PartId, PlantId)> = BTreeSet::new();
+
+    for pos in ledger.positions() {
+        if pos.on_hand <= Decimal::ZERO {
+            continue;
+        }
+        match &pos.key.bucket {
+            StockBucket::Unrestricted => {
+                let node = (pos.key.part_id.clone(), pos.key.plant.clone());
+                *mrp_input
+                    .plant_initial_stock
+                    .entry(node.clone())
+                    .or_insert(Decimal::ZERO) += pos.on_hand;
+
+                let lot_str = pos
+                    .key
+                    .lot_id
+                    .as_ref()
+                    .map(|l| l.0.clone())
+                    .unwrap_or_default();
+                let vfdat = proj_vfdat_map
+                    .get(&(pos.key.plant.clone(), pos.key.part_id.clone(), lot_str.clone()))
+                    .copied();
+                if vfdat.is_some() {
+                    nodes_with_vfdat.insert(node.clone());
+                }
+                let batch_id = if !lot_str.is_empty() {
+                    lot_str
+                } else {
+                    format!("UNLOT-{}", pos.key.storage_location.as_str())
+                };
+                unrestricted_batch_candidates
+                    .entry(node)
+                    .or_default()
+                    .push(BatchExpiryRecord {
+                        part_id: pos.key.part_id.clone(),
+                        plant: pos.key.plant.clone(),
+                        storage_location: pos.key.storage_location.as_str().to_string(),
+                        batch_id,
+                        unrestricted_qty: pos.on_hand,
+                        quality_qty: Decimal::ZERO,
+                        blocked_qty: Decimal::ZERO,
+                        vfdat,
+                        heat_lot: None,
+                        mill_cert_url: None,
+                    });
+            }
+            StockBucket::ProjectQStock(wbs) => {
+                excluded_q_stock_count += 1;
+                let seg_key = PlantPartKey::project_wbs(
+                    pos.key.part_id.clone(),
+                    pos.key.plant.clone(),
+                    wbs.as_str(),
+                );
+                *mrp_input
+                    .segment_initial_stock
+                    .entry(seg_key)
+                    .or_insert(Decimal::ZERO) += pos.on_hand;
+            }
+            StockBucket::SalesOrderEStock { sales_order_id } => {
+                let seg_key = PlantPartKey::sales_order(
+                    pos.key.part_id.clone(),
+                    pos.key.plant.clone(),
+                    sales_order_id.as_str(),
+                );
+                *mrp_input
+                    .segment_initial_stock
+                    .entry(seg_key)
+                    .or_insert(Decimal::ZERO) += pos.on_hand;
+            }
+            StockBucket::AtSubcontractor { vendor_id } => {
+                *mrp_input
+                    .subcontractor_stock
+                    .entry((
+                        pos.key.part_id.clone(),
+                        pos.key.plant.clone(),
+                        vendor_id.clone(),
+                    ))
+                    .or_insert(Decimal::ZERO) += pos.on_hand;
+            }
+            StockBucket::InTransit => {
+                *mrp_input
+                    .in_transit_stock
+                    .entry((pos.key.part_id.clone(), pos.key.plant.clone()))
+                    .or_insert(Decimal::ZERO) += pos.on_hand;
+            }
+            StockBucket::Quarantine
+            | StockBucket::Blocked
+            | StockBucket::VendorConsignmentKStock { .. }
+            | StockBucket::CustomerReturns => {}
+        }
+    }
+
+    for node in nodes_with_vfdat {
+        if let Some(batches) = unrestricted_batch_candidates.remove(&node) {
+            mrp_input.batch_stock.extend(batches);
+        }
+    }
+
+    let master_po_by_id: BTreeMap<String, &StoredEntity<PurchaseOrderRecord>> = master_pos_stored
+        .iter()
+        .map(|s| (s.data.id.clone(), s))
+        .collect();
+    let mut seen_po_ids: BTreeSet<String> = BTreeSet::new();
+    let po_events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("po".to_string()),
+        ..Default::default()
+    })?;
+    let mut po_last_event_at: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    for ev in &po_events {
+        let entry = po_last_event_at
+            .entry(ev.aggregate_id.clone())
+            .or_insert(ev.recorded_at);
+        if ev.recorded_at > *entry {
+            *entry = ev.recorded_at;
+        }
+    }
+    for (po_id, last_ev_at) in &po_last_event_at {
+        if let Ok(po) = PurchaseOrder::replay_from_store_for_company(store, company, po_id) {
+            seen_po_ids.insert(po.id.clone());
+            let master_stored = master_po_by_id.get(&po.id).copied();
+            let master_closed = master_stored.is_some_and(|m| {
+                matches!(
+                    m.data.status,
+                    PurchaseOrderStatus::Cancelled
+                        | PurchaseOrderStatus::Closed
+                        | PurchaseOrderStatus::Received
+                )
+            });
+            if master_closed
+                || !matches!(po.status, PoStatus::Approved | PoStatus::PartiallyReceived)
+            {
+                continue;
+            }
+            let master_is_newer = master_stored.is_some_and(|m| m.updated_at > *last_ev_at);
+            for line in &po.lines {
+                let m_line = master_stored.and_then(|m| {
+                    m.data
+                        .lines
+                        .iter()
+                        .find(|ml| ml.line_no == line.line_no || ml.item_id == line.part_id)
+                });
+                if m_line.is_some_and(|ml| is_non_stock_po_category(&ml.item_category)) {
+                    continue;
+                }
+                let ordered = if master_is_newer {
+                    m_line.map(|ml| ml.qty_ordered).unwrap_or(line.ordered_qty)
+                } else {
+                    line.ordered_qty
+                };
+                let received = m_line
+                    .map(|ml| ml.qty_received.max(line.received_qty))
+                    .unwrap_or(line.received_qty);
+                let open_qty = (ordered - received).max(Decimal::ZERO);
+                if open_qty <= Decimal::ZERO {
+                    continue;
+                }
+                let due_date = if master_is_newer {
+                    m_line
+                        .and_then(|ml| ml.vendor_confirmed_date.or(ml.vendor_promise_date))
+                        .or_else(|| {
+                            master_stored
+                                .and_then(|m| m.data.vendor_confirmed_date.or(m.data.expected_date))
+                        })
+                        .or(line.expected_delivery)
+                        .unwrap_or(planning_date)
+                } else {
+                    line.expected_delivery
+                        .or_else(|| {
+                            m_line.and_then(|ml| ml.vendor_confirmed_date.or(ml.vendor_promise_date))
+                        })
+                        .or_else(|| {
+                            master_stored
+                                .and_then(|m| m.data.vendor_confirmed_date.or(m.data.expected_date))
+                        })
+                        .unwrap_or(planning_date)
+                };
+                let rcpt_id = format!("{}-L{}", po.id, line.line_no);
+                if let Some(ref wbs) = line.wbs_id {
+                    mrp_input.receipt_segments.insert(
+                        rcpt_id.clone(),
+                        PlanningSegment::ProjectWbs(wbs.as_str().to_string()),
+                    );
+                }
+                mrp_input.scheduled_receipts.push(ScheduledReceipt {
+                    id: rcpt_id,
+                    part_id: line.part_id.clone(),
+                    plant: po.plant.clone(),
+                    source: SupplySource::PurchaseOrder,
+                    due_date,
+                    qty: open_qty,
+                });
+            }
+        }
+    }
+    for po in &master_pos {
+        if seen_po_ids.contains(&po.id)
+            || !matches!(
+                po.status,
+                PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived
+            )
+        {
+            continue;
+        }
+        for line in &po.lines {
+            if is_non_stock_po_category(&line.item_category) {
+                continue;
+            }
+            let open_qty = (line.qty_ordered - line.qty_received).max(Decimal::ZERO);
+            if open_qty <= Decimal::ZERO {
+                continue;
+            }
+            mrp_input.scheduled_receipts.push(ScheduledReceipt {
+                id: format!("{}-L{}", po.id, line.line_no),
+                part_id: line.item_id.clone(),
+                plant: po.plant_id.clone(),
+                source: SupplySource::PurchaseOrder,
+                due_date: line
+                    .vendor_confirmed_date
+                    .or(line.vendor_promise_date)
+                    .or(po.vendor_confirmed_date)
+                    .or(po.expected_date)
+                    .unwrap_or(planning_date),
+                qty: open_qty,
+            });
+        }
+    }
+
+    let plo_segment_by_id: BTreeMap<&str, &str> = master_plos
+        .iter()
+        .filter_map(|p| p.segment.as_deref().map(|s| (p.id.as_str(), s)))
+        .collect();
+    for pr in &master_prs {
+        if !matches!(
+            pr.status,
+            PurchaseRequisitionStatus::Open | PurchaseRequisitionStatus::Approved
+        ) || pr.converted_po_id.is_some()
+            || pr.qty <= Decimal::ZERO
+            || is_non_stock_po_category(&pr.item_category)
+            || pr.item_id.as_str().trim().is_empty()
+        {
+            continue;
+        }
+        if let Some(ref src_plo) = pr.source_planned_order_id
+            && let Some(&seg_str) = plo_segment_by_id.get(src_plo.as_str())
+        {
+            let seg = parse_planning_segment(Some(seg_str));
+            if !seg.is_unrestricted() {
+                mrp_input.receipt_segments.insert(pr.id.clone(), seg);
+            }
+        }
+        mrp_input.scheduled_receipts.push(ScheduledReceipt {
+            id: pr.id.clone(),
+            part_id: pr.item_id.clone(),
+            plant: pr.plant_id.clone(),
+            source: SupplySource::PurchaseRequisition,
+            due_date: pr.needed_date,
+            qty: pr.qty,
+        });
+    }
+
+    let sto_rows = db.list_stos(company, None, None)?;
+    for sto in &sto_rows {
+        let st_lower = sto.status.trim().to_ascii_lowercase();
+        if matches!(st_lower.as_str(), "received" | "closed" | "cancelled") {
+            continue;
+        }
+        let qty_ordered = sto
+            .qty_ordered_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let qty_in_transit = sto
+            .qty_in_transit_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let qty_received = sto
+            .qty_received_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let open_qty = (qty_ordered - qty_received).max(Decimal::ZERO);
+        if open_qty <= Decimal::ZERO {
+            continue;
+        }
+        let part_id = PartId::new(&sto.part_id);
+        let recv_plant = PlantId::new(&sto.receiving_plant);
+        let sup_plant = PlantId::new(&sto.supplying_plant);
+        let due_date = parse_iso_date(sto.due_date.as_deref()).unwrap_or(planning_date);
+        let seg = parse_planning_segment(sto.segment.as_deref());
+        if !seg.is_unrestricted() {
+            mrp_input
+                .receipt_segments
+                .insert(sto.sto_id.clone(), seg.clone());
+        }
+        mrp_input.scheduled_receipts.push(ScheduledReceipt {
+            id: sto.sto_id.clone(),
+            part_id: part_id.clone(),
+            plant: recv_plant.clone(),
+            source: SupplySource::StockTransferOrder,
+            due_date,
+            qty: open_qty,
+        });
+        if qty_in_transit > Decimal::ZERO
+            && let Some(it_qty) = mrp_input
+                .in_transit_stock
+                .get_mut(&(part_id.clone(), recv_plant.clone()))
+        {
+            *it_qty = (*it_qty - qty_in_transit).max(Decimal::ZERO);
+        }
+        let unshipped = (qty_ordered - qty_in_transit - qty_received).max(Decimal::ZERO);
+        if unshipped > Decimal::ZERO && sup_plant != recv_plant {
+            let transit_days = items_by_id
+                .get(&part_id)
+                .and_then(|i| i.plant_mrp.get(recv_plant.as_str()))
+                .map(|s| i64::from(s.lead_time_days))
+                .unwrap_or(0);
+            let cal = mrp_input
+                .plant_calendars
+                .get(&sup_plant)
+                .unwrap_or(&mrp_input.calendar);
+            let ship_date = if transit_days > 0 {
+                cal.sub_working_days(due_date, transit_days)
+            } else {
+                due_date
+            };
+            mrp_input.wo_reservations.push(DependentReservation {
+                reservation_id: format!("STO-SHIP-{}", sto.sto_id),
+                work_order_id: sto.sto_id.clone(),
+                part_id,
+                plant: sup_plant,
+                segment: seg,
+                required_date: ship_date,
+                open_qty: unshipped,
+            });
+        }
+    }
+    mrp_input.in_transit_stock.retain(|_, q| *q > Decimal::ZERO);
+
+    let mut ops_replay = OpsEngine::new("mrp-hydrate");
+    ops_replay.replay_orders_from_store(store, Some(company))?;
+    let wo_events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("wo".to_string()),
+        ..Default::default()
+    })?;
+    let mut wo_last_event_at: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    for ev in &wo_events {
+        let entry = wo_last_event_at
+            .entry(ev.aggregate_id.clone())
+            .or_insert(ev.recorded_at);
+        if ev.recorded_at > *entry {
+            *entry = ev.recorded_at;
+        }
+    }
+
+    let master_wo_by_id: BTreeMap<String, &StoredEntity<WorkOrderRecord>> = master_wos_stored
+        .iter()
+        .map(|s| (s.data.id.clone(), s))
+        .collect();
+    let wo_priority_by_id: BTreeMap<String, (String, bool)> = master_wos_stored
+        .iter()
+        .map(|s| {
+            let is_rush = s.data.is_rush || s.data.priority.eq_ignore_ascii_case("rush");
+            let priority = if is_rush {
+                "rush".to_string()
+            } else if s.data.priority.trim().is_empty() {
+                "normal".to_string()
+            } else {
+                s.data.priority.clone()
+            };
+            (s.data.id.clone(), (priority, is_rush))
+        })
+        .collect();
+    let mut seen_wo_ids: BTreeSet<String> = BTreeSet::new();
+    let mut open_work_orders: Vec<WorkOrder> = Vec::new();
+
+    for (wo_id_key, wo) in ops_replay.work_orders() {
+        seen_wo_ids.insert(wo_id_key.0.clone());
+        let master_stored = master_wo_by_id.get(&wo_id_key.0).copied();
+        let master_closed = master_stored.is_some_and(|m| {
+            matches!(
+                m.data.status,
+                MasterWorkOrderStatus::Completed
+                    | MasterWorkOrderStatus::Closed
+                    | MasterWorkOrderStatus::Cancelled
+            )
+        });
+        if ops_replay.is_order_cancelled(wo_id_key)
+            || !wo.status.is_open_for_scheduling()
+            || master_closed
+        {
+            continue;
+        }
+        let last_ev = wo_last_event_at.get(&wo_id_key.0).copied();
+        let master_is_newer = master_stored
+            .zip(last_ev)
+            .is_some_and(|(m, ev_ts)| m.updated_at > ev_ts);
+
+        let ops_open = ops_replay.remaining_good_qty_to_deliver(wo_id_key);
+        let open_qty = match master_stored {
+            Some(m) => {
+                let m_open = (m.data.qty_ordered - m.data.qty_completed - m.data.qty_scrapped
+                    + m.data.qty_remake)
+                    .max(Decimal::ZERO);
+                if master_is_newer {
+                    m_open
+                } else {
+                    ops_open.min(m_open)
+                }
+            }
+            None => ops_open,
+        };
+        if open_qty <= Decimal::ZERO {
+            continue;
+        }
+        let planned_start = if master_is_newer {
+            master_stored
+                .map(|m| m.data.start_date)
+                .unwrap_or(wo.planned_start)
+        } else {
+            wo.planned_start
+        };
+        let planned_due = if master_is_newer {
+            master_stored
+                .map(|m| m.data.due_date)
+                .unwrap_or(wo.planned_due)
+        } else {
+            wo.planned_due
+        };
+
+        let wo_segment = if let Some(wbs) = wo
+            .wbs_id
+            .as_ref()
+            .or_else(|| master_stored.and_then(|m| m.data.wbs_id.as_ref()))
+        {
+            PlanningSegment::ProjectWbs(wbs.as_str().to_string())
+        } else if let Some(so_id) = master_stored.and_then(|m| m.data.sales_order_id.as_ref()) {
+            let is_mto = items_by_id
+                .get(&wo.part_id)
+                .and_then(|it| it.plant_mrp.get(wo.plant.as_str()))
+                .is_some_and(|s| {
+                    matches!(s.planning_strategy, MasterPlanningStrategy::MakeToOrder20)
+                });
+            if is_mto {
+                PlanningSegment::SalesOrderMto(so_id.clone())
+            } else {
+                PlanningSegment::PlantUnrestricted
+            }
+        } else {
+            PlanningSegment::PlantUnrestricted
+        };
+
+        if !wo_segment.is_unrestricted() {
+            mrp_input
+                .receipt_segments
+                .insert(wo.id.0.clone(), wo_segment.clone());
+        }
+        mrp_input.scheduled_receipts.push(ScheduledReceipt {
+            id: wo.id.0.clone(),
+            part_id: wo.part_id.clone(),
+            plant: wo.plant.clone(),
+            source: SupplySource::WorkOrder,
+            due_date: planned_due,
+            qty: open_qty,
+        });
+
+        let master_components = master_stored
+            .map(|m| m.data.components.as_slice())
+            .filter(|c| !c.is_empty());
+        if let Some(components) = master_components {
+            for comp in components {
+                let open_res = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+                if open_res > Decimal::ZERO {
+                    mrp_input.wo_reservations.push(DependentReservation {
+                        reservation_id: format!("RES-{}-{}", wo.id.0, comp.part_id.0),
+                        work_order_id: wo.id.0.clone(),
+                        part_id: comp.part_id.clone(),
+                        plant: wo.plant.clone(),
+                        segment: wo_segment.clone(),
+                        required_date: planned_start,
+                        open_qty: open_res,
+                    });
+                }
+            }
+        } else {
+            for res in &wo.reservations {
+                let open_res = res.remaining_qty();
+                if open_res > Decimal::ZERO {
+                    mrp_input.wo_reservations.push(DependentReservation {
+                        reservation_id: format!("RES-{}-{}", wo.id.0, res.part_id.0),
+                        work_order_id: wo.id.0.clone(),
+                        part_id: res.part_id.clone(),
+                        plant: wo.plant.clone(),
+                        segment: wo_segment.clone(),
+                        required_date: planned_start,
+                        open_qty: open_res,
+                    });
+                }
+            }
+        }
+
+        let mut aps_wo = wo.clone();
+        if let Some(m) = master_stored
+            && m.data.qty_ordered > Decimal::ZERO
+        {
+            aps_wo.planned_qty.value = m.data.qty_ordered + m.data.qty_remake;
+            aps_wo.completed_qty = aps_wo.completed_qty.max(m.data.qty_completed);
+            aps_wo.scrapped_qty = aps_wo.scrapped_qty.max(m.data.qty_scrapped);
+        }
+        aps_wo.planned_start = planned_start;
+        aps_wo.planned_due = planned_due;
+        open_work_orders.push(aps_wo);
+    }
+
+    for stored_wo in &master_wos_stored {
+        let wo = &stored_wo.data;
+        if seen_wo_ids.contains(&wo.id)
+            || !matches!(
+                wo.status,
+                MasterWorkOrderStatus::Planned
+                    | MasterWorkOrderStatus::Released
+                    | MasterWorkOrderStatus::InProgress
+            )
+        {
+            continue;
+        }
+        let open_qty =
+            (wo.qty_ordered - wo.qty_completed - wo.qty_scrapped + wo.qty_remake).max(Decimal::ZERO);
+        if open_qty <= Decimal::ZERO {
+            continue;
+        }
+        let wo_segment = if let Some(ref wbs) = wo.wbs_id {
+            PlanningSegment::ProjectWbs(wbs.as_str().to_string())
+        } else if let Some(ref so_id) = wo.sales_order_id {
+            let is_mto = items_by_id
+                .get(&wo.item_id)
+                .and_then(|it| it.plant_mrp.get(wo.plant_id.as_str()))
+                .is_some_and(|s| {
+                    matches!(s.planning_strategy, MasterPlanningStrategy::MakeToOrder20)
+                });
+            if is_mto {
+                PlanningSegment::SalesOrderMto(so_id.clone())
+            } else {
+                PlanningSegment::PlantUnrestricted
+            }
+        } else {
+            PlanningSegment::PlantUnrestricted
+        };
+        if !wo_segment.is_unrestricted() {
+            mrp_input
+                .receipt_segments
+                .insert(wo.id.clone(), wo_segment.clone());
+        }
+        mrp_input.scheduled_receipts.push(ScheduledReceipt {
+            id: wo.id.clone(),
+            part_id: wo.item_id.clone(),
+            plant: wo.plant_id.clone(),
+            source: SupplySource::WorkOrder,
+            due_date: wo.due_date,
+            qty: open_qty,
+        });
+        for comp in &wo.components {
+            let open_res = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+            if open_res > Decimal::ZERO {
+                mrp_input.wo_reservations.push(DependentReservation {
+                    reservation_id: format!("RES-{}-{}", wo.id, comp.part_id.0),
+                    work_order_id: wo.id.clone(),
+                    part_id: comp.part_id.clone(),
+                    plant: wo.plant_id.clone(),
+                    segment: wo_segment.clone(),
+                    required_date: wo.start_date,
+                    open_qty: open_res,
+                });
+            }
+        }
+        let unit = items_by_id
+            .get(&wo.item_id)
+            .map(|i| i.base_unit)
+            .unwrap_or(Unit::Ea);
+        let std_cost = items_by_id
+            .get(&wo.item_id)
+            .map(|i| i.standard_unit_cost_6dp)
+            .unwrap_or(Decimal::ZERO);
+        open_work_orders.push(WorkOrder {
+            id: WorkOrderId::new(&wo.id),
+            company: wo.company.clone(),
+            plant: wo.plant_id.clone(),
+            part_id: wo.item_id.clone(),
+            revision: wo.revision.clone(),
+            planned_qty: Qty::new(wo.qty_ordered + wo.qty_remake, unit),
+            completed_qty: wo.qty_completed,
+            scrapped_qty: wo.qty_scrapped,
+            status: match wo.status {
+                MasterWorkOrderStatus::Planned => WorkOrderStatus::Planned,
+                MasterWorkOrderStatus::Released => WorkOrderStatus::Released,
+                MasterWorkOrderStatus::InProgress => WorkOrderStatus::InProgress,
+                _ => WorkOrderStatus::Released,
+            },
+            routing_id: RoutingId::new(
+                wo.routing_id
+                    .clone()
+                    .unwrap_or_else(|| format!("RT-{}", wo.item_id.as_str())),
+            ),
+            wbs_id: wo.wbs_id.clone(),
+            currency,
+            functional_currency: currency,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: std_cost,
+            planned_start: wo.start_date,
+            planned_due: wo.due_date,
+            actual_start: None,
+            actual_finish: None,
+            git_commit: wo.cad_commit.clone(),
+            reservations: Vec::new(),
+            confirmations: Vec::new(),
+            wip_material_cost: wo.actual_material_cost,
+            wip_labor_cost: wo.actual_labor_cost,
+            wip_machine_cost: wo.actual_overhead_cost,
+            wip_scrapped_cost: wo.actual_scrap_cost,
+            wip_completed_fg_cost: Decimal::ZERO,
+            variance_posted: Decimal::ZERO,
+            wip_functional_balance: Decimal::ZERO,
+        });
+    }
+
+    let mut seen_so_ids: BTreeSet<String> = BTreeSet::new();
+    let so_events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("so".to_string()),
+        ..Default::default()
+    })?;
+    let so_agg_ids: BTreeSet<String> = so_events.into_iter().map(|e| e.aggregate_id).collect();
+    for so_id in so_agg_ids {
+        if let Ok(so) = SalesOrder::replay_from_store_for_company(store, company, &so_id) {
+            seen_so_ids.insert(so.id.clone());
+            if matches!(
+                so.status,
+                CoreSalesOrderStatus::Created
+                    | CoreSalesOrderStatus::Allocated
+                    | CoreSalesOrderStatus::PartiallyShipped
+            ) {
+                for line in &so.lines {
+                    let open_qty = line.open_to_ship();
+                    if open_qty <= Decimal::ZERO {
+                        continue;
+                    }
+                    let dem_id = format!("{}-L{}", so.id, line.line_no);
+                    if registered_part_plants.insert((line.part_id.clone(), so.plant.clone())) {
+                        if let Some(it) = items_by_id.get(&line.part_id) {
+                            let settings = it
+                                .plant_mrp
+                                .get(so.plant.as_str())
+                                .cloned()
+                                .unwrap_or_default();
+                            let has_bom = bom_parents_by_plant
+                                .contains(&(line.part_id.clone(), so.plant.clone()));
+                            mrp_input
+                                .parts
+                                .push(map_item_to_mrp_part(it, &so.plant, &settings, has_bom));
+                        } else {
+                            mrp_input.parts.push(MrpPartV2::new(
+                                line.part_id.clone(),
+                                so.plant.clone(),
+                                MakeOrBuyV2::Make,
+                                5,
+                                Decimal::ZERO,
+                            ));
+                        }
+                    }
+                    mrp_input.independent_demands.push(IndependentDemand {
+                        id: dem_id,
+                        part_id: line.part_id.clone(),
+                        plant: so.plant.clone(),
+                        source: match &line.wbs_id {
+                            Some(wbs) => DemandSource::Wbs(wbs.clone()),
+                            None => DemandSource::SalesOrder,
+                        },
+                        due_date: line.promised_date.unwrap_or(so.requested_delivery_date),
+                        qty: open_qty,
+                    });
+                }
+            }
+        }
+    }
+    for so in &master_sos {
+        if seen_so_ids.contains(&so.id)
+            || matches!(
+                so.status,
+                SalesOrderStatus::Cancelled
+                    | SalesOrderStatus::Closed
+                    | SalesOrderStatus::Shipped
+                    | SalesOrderStatus::Invoiced
+            )
+        {
+            continue;
+        }
+        for line in &so.lines {
+            let open_qty = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+            if open_qty <= Decimal::ZERO {
+                continue;
+            }
+            let dem_id = format!("{}-L{}", so.id, line.line_no);
+            if registered_part_plants.insert((line.item_id.clone(), so.plant_id.clone())) {
+                if let Some(it) = items_by_id.get(&line.item_id) {
+                    let settings = it
+                        .plant_mrp
+                        .get(so.plant_id.as_str())
+                        .cloned()
+                        .unwrap_or_default();
+                    let has_bom = bom_parents_by_plant
+                        .contains(&(line.item_id.clone(), so.plant_id.clone()));
+                    mrp_input
+                        .parts
+                        .push(map_item_to_mrp_part(it, &so.plant_id, &settings, has_bom));
+                } else {
+                    mrp_input.parts.push(MrpPartV2::new(
+                        line.item_id.clone(),
+                        so.plant_id.clone(),
+                        MakeOrBuyV2::Make,
+                        5,
+                        Decimal::ZERO,
+                    ));
+                }
+            }
+            mrp_input.independent_demands.push(IndependentDemand {
+                id: dem_id,
+                part_id: line.item_id.clone(),
+                plant: so.plant_id.clone(),
+                source: match &line.wbs_id {
+                    Some(wbs) => DemandSource::Wbs(wbs.clone()),
+                    None => DemandSource::SalesOrder,
+                },
+                due_date: line
+                    .requested_date
+                    .or(so.requested_date)
+                    .unwrap_or(so.order_date),
+                qty: open_qty,
+            });
+        }
+    }
+
+    let pir_rows = db.list_mrp_pirs(company, None, None)?;
+    for pir in pir_rows {
+        if !pir.active {
+            continue;
+        }
+        let qty = pir
+            .qty_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let consumed = pir
+            .consumed_qty_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let open_qty = (qty - consumed).max(Decimal::ZERO);
+        if open_qty <= Decimal::ZERO {
+            continue;
+        }
+        let Some(period_date) = parse_iso_date(Some(&pir.period_date)) else {
+            continue;
+        };
+        let part_id = PartId::new(&pir.part_id);
+        let plant_id = PlantId::new(&pir.plant);
+        let mode = pir.consumption_mode.trim().to_ascii_lowercase();
+        let (bwd, fwd) = match mode.as_str() {
+            "1" | "backward" | "backward_only" => (i64::from(pir.bwd_days), 0),
+            "3" | "forward" | "forward_only" => (0, i64::from(pir.fwd_days)),
+            "0" | "none" => (0, 0),
+            _ => (i64::from(pir.bwd_days), i64::from(pir.fwd_days)),
+        };
+        for p in &mut mrp_input.parts {
+            if p.part_id == part_id
+                && p.plant == plant_id
+                && matches!(
+                    p.planning_strategy,
+                    PlanningStrategy::PlanningWithFinalAssembly40 { .. }
+                )
+            {
+                p.planning_strategy = PlanningStrategy::PlanningWithFinalAssembly40 {
+                    backward_days: bwd,
+                    forward_days: fwd,
+                };
+            }
+        }
+        mrp_input.independent_demands.push(IndependentDemand {
+            id: pir.pir_id,
+            part_id,
+            plant: plant_id,
+            source: DemandSource::Forecast,
+            due_date: period_date,
+            qty: open_qty,
+        });
+    }
+
+    for sl in db.list_mrp_source_lists(company, None, None)? {
+        mrp_input.source_list.push(SourceListEntry {
+            part_id: PartId::new(&sl.part_id),
+            plant: PlantId::new(&sl.plant),
+            vendor_id: sl.vendor_id,
+            valid_from: parse_iso_date(Some(&sl.valid_from)),
+            valid_to: parse_iso_date(Some(&sl.valid_to)),
+            is_fixed: sl.fixed_vendor,
+            is_blocked: sl.blocked,
+            mrp_relevant: Some("1".to_string()),
+            block_reason: None,
+        });
+    }
+
+    for qr in db.list_mrp_quota_arrangements(company, None, None)? {
+        let items = parse_quota_items_from_payload(&qr.payload_json);
+        if !items.is_empty() {
+            mrp_input.quota_arrangements.push(QuotaArrangement {
+                quota_number: qr.id,
+                part_id: PartId::new(&qr.part_id),
+                plant: PlantId::new(&qr.plant),
+                valid_from: parse_iso_date(Some(&qr.valid_from)),
+                valid_to: parse_iso_date(Some(&qr.valid_to)),
+                items,
+            });
+        }
+    }
+
+    for plo in &master_plos {
+        if plo.firmed && matches!(plo.status, PlannedOrderStatus::Firmed) {
+            let kind = match plo.kind {
+                MasterPlannedOrderKind::Make => PlannedOrderKind::Make,
+                MasterPlannedOrderKind::Buy | MasterPlannedOrderKind::Subcontract => {
+                    PlannedOrderKind::Buy
+                }
+                MasterPlannedOrderKind::Transfer => PlannedOrderKind::Transfer {
+                    source_plant: plo
+                        .source_plant
+                        .clone()
+                        .unwrap_or_else(|| default_plant.clone()),
+                },
+            };
+            let est_unit = items_by_id
+                .get(&plo.part_id)
+                .map(|i| i.standard_unit_cost_6dp)
+                .unwrap_or(Decimal::ZERO);
+            mrp_input.firmed_planned_orders.push(PlannedOrder {
+                id: plo.id.clone(),
+                part_id: plo.part_id.clone(),
+                plant: plo.plant_id.clone(),
+                kind,
+                llc: 0,
+                start_date: plo.start_date,
+                due_date: plo.due_date,
+                qty: plo.qty,
+                estimated_cost: (plo.qty * est_unit).round_dp(2),
+            });
+            mrp_input.firmed_order_segments.insert(
+                plo.id.clone(),
+                parse_planning_segment(plo.segment.as_deref()),
+            );
+        }
+    }
+
+    let mut wc_effective_caps: BTreeMap<String, u32> = BTreeMap::new();
+    let mut ops_wcs: Vec<WorkCenter> = Vec::with_capacity(master_wcs.len());
+    let mut wc_ext_map: BTreeMap<String, WorkCenterExtensions> = BTreeMap::new();
+    let mut known_wc_ids: BTreeSet<String> = BTreeSet::new();
+
+    for wc in &master_wcs {
+        let cal = mrp_input
+            .plant_calendars
+            .get(&wc.plant_id)
+            .cloned()
+            .unwrap_or_else(|| default_calendar.clone());
+        let (ops_wc, ext) = master_wc_to_ops(wc, currency, cal);
+        let eff_cap = ext.effective_daily_capacity_minutes(ops_wc.daily_capacity_minutes);
+        wc_effective_caps.insert(wc.id.clone(), eff_cap);
+        known_wc_ids.insert(wc.id.clone());
+        wc_ext_map.insert(wc.id.clone(), ext);
+        ops_wcs.push(ops_wc);
+    }
+
+    let pm_outages = parse_pm_outages(db, company, planning_date, store_override, &wc_effective_caps)?;
+
+    let aps_config = if !ops_wcs.is_empty() || !master_routings.is_empty() {
+        for rt in &master_routings {
+            for op in &rt.ops {
+                if known_wc_ids.insert(op.work_center_id.clone()) {
+                    let cal = mrp_input
+                        .plant_calendars
+                        .get(&rt.plant_id)
+                        .cloned()
+                        .unwrap_or_else(|| default_calendar.clone());
+                    ops_wcs.push(WorkCenter {
+                        id: WorkCenterId::new(&op.work_center_id),
+                        plant: rt.plant_id.clone(),
+                        name: op.work_center_id.clone(),
+                        kind: WorkCenterKind::Cnc,
+                        daily_capacity_minutes: 480,
+                        labor_rate_per_hr: Decimal::from(65),
+                        machine_rate_per_hr: Decimal::from(45),
+                        currency,
+                        cost_center: None,
+                        calendar: cal,
+                    });
+                }
+            }
+        }
+
+        let mut primary_routings: BTreeMap<PartId, Routing> = BTreeMap::new();
+        let mut cfg = ApsConfig::new(ops_wcs, BTreeMap::new(), open_work_orders)
+            .with_pm_outages(pm_outages.clone());
+        for (wc_id, ext) in wc_ext_map {
+            cfg.set_wc_extensions(wc_id, ext);
+        }
+        for (wo_id, (priority, is_rush)) in &wo_priority_by_id {
+            cfg.set_order_priority(
+                wo_id.clone(),
+                ApsConfig::priority_rank_from_label(priority, *is_rush),
+            );
+        }
+        for rt in &master_routings {
+            if rt.ops.is_empty() {
+                continue;
+            }
+            let ops_rt = master_routing_to_ops(rt);
+            primary_routings
+                .entry(rt.item_id.clone())
+                .or_insert_with(|| ops_rt.clone());
+            cfg.add_plant_routing(rt.plant_id.clone(), rt.item_id.clone(), ops_rt);
+        }
+        cfg.routings = primary_routings;
+        Some(cfg)
+    } else {
+        None
+    };
+
+    Ok(HydratedTenantMrp {
+        company: company.clone(),
+        default_plant,
+        currency,
+        mrp_input,
+        aps_config,
+        pm_outages,
+        excluded_q_stock_count,
+        items_by_id,
+        master_pos,
+        master_sos,
+        master_wcs,
+        master_routings,
+        active_boms,
+        plants,
+        wo_priority_by_id,
+    })
+}

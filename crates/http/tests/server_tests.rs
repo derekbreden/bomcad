@@ -31,6 +31,7 @@ fn fill_path(template: &str, tenant: &str) -> String {
             "tenant" => out.push_str(tenant),
             "project_key" => out.push_str("ENG"),
             "issue_key" => out.push_str("ENG-999"),
+            "provider" => out.push_str("stripe"),
             _ => {
                 out.push_str(param);
                 out.push_str("-missing");
@@ -87,7 +88,7 @@ fn route_table_and_generated_openapi_have_zero_dangling_refs_and_full_query_para
                 "tenant route must include {{tenant}}: {}",
                 entry.path
             );
-        } else {
+        } else if !entry.access.is_signed_webhook() {
             assert!(
                 !entry.path.contains("{tenant}"),
                 "non-tenant route cannot include {{tenant}}: {}",

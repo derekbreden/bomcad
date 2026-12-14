@@ -2,7 +2,8 @@ use axum::Router;
 
 use crate::caller::Gate;
 use crate::handlers::{
-    auth, crm, escalations, issues, master, migrations, odata, system, tenants,
+    analyzers, auth, crm, escalations, integrations, issues, master, migrations, odata, proposals,
+    system, tenants,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -121,6 +122,33 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/migrations/quickbooks", post(migrations::post_quickbooks), Gate::tenant_human_any(bomcad_integrations::migrate::MIGRATION_WRITE_PERMS), doc("migrations", "migrate_quickbooks", "Dry-run or commit a QuickBooks IIF, CSV, QBO JSON, or ZIP migration"))
         .route("/api/tenants/{tenant}/migrations/pcmars", post(migrations::post_pcmars), Gate::tenant_human_any(bomcad_integrations::migrate::MIGRATION_WRITE_PERMS), doc("migrations", "migrate_pcmars", "Dry-run or commit a PcMars farm CSV migration"))
         .route("/api/tenants/{tenant}/migrations/sap", post(migrations::post_sap), Gate::tenant_human_any(bomcad_integrations::migrate::MIGRATION_WRITE_PERMS), doc("migrations", "migrate_sap", "Dry-run or commit an SAP S/4HANA LTMC or Business One cutover migration"))
+        // Proposals
+        .route("/api/tenants/{tenant}/proposals", get(proposals::list_proposals), Gate::tenant_read(), doc("proposals", "list_proposals", "List staged proposals and summary metrics"))
+        .route("/api/tenants/{tenant}/proposals", post(proposals::stage_proposal), Gate::tenant_write(), doc("proposals", "stage_proposal", "Stage and deterministically verify a proposal"))
+        .route("/api/tenants/{tenant}/proposals/batch-approve", post(proposals::batch_approve), Gate::tenant_human_write(), doc("proposals", "batch_approve_proposals", "Approve multiple proposals in one human action"))
+        .route("/api/tenants/{tenant}/proposals/batch-approve-and-execute", post(proposals::batch_approve_and_execute), Gate::tenant_human_write(), doc("proposals", "batch_approve_and_execute_proposals", "Approve and execute multiple proposals in one human action"))
+        .route("/api/tenants/{tenant}/proposals/{id}/approve", post(proposals::approve_proposal), Gate::tenant_human_write(), doc("proposals", "approve_proposal", "Approve a staged proposal"))
+        .route("/api/tenants/{tenant}/proposals/{id}/reject", post(proposals::reject_proposal), Gate::tenant_human_write(), doc("proposals", "reject_proposal", "Reject a staged proposal with a reason"))
+        .route("/api/tenants/{tenant}/proposals/{id}/execute", post(proposals::execute_proposal), Gate::tenant_human_write(), doc("proposals", "execute_proposal", "Execute an approved proposal idempotently"))
+        // Deterministic Analyzers
+        .route("/api/tenants/{tenant}/analyzers/shortage", post(analyzers::analyze_shortage), Gate::tenant_any(analyzers::PERMS_RUN_SIMULATION, true), doc("analyzers", "analyze_shortage", "Run multi-plant MRP shortage and 3D substitute-fit analysis"))
+        .route("/api/tenants/{tenant}/analyzers/invoice-match", post(analyzers::analyze_invoice_match), Gate::tenant_read(), doc("analyzers", "analyze_invoice_match", "Run supplier invoice 3-way match against live purchase orders and goods receipts"))
+        .route("/api/tenants/{tenant}/analyzers/sap-audit", post(analyzers::analyze_sap_audit), Gate::tenant_any(analyzers::PERMS_RUN_SIMULATION, true), doc("analyzers", "analyze_sap_audit", "Run dual-SAP S/4HANA and Business One shadow migration audit"))
+        // External Integrations, Credential Vault & Signed Webhooks
+        .route("/api/tenants/{tenant}/integrations/status", get(integrations::get_status), Gate::tenant_read(), doc("integrations", "get_integrations_status", "List adapter readiness merged with configured tenant credentials"))
+        .route("/api/tenants/{tenant}/integrations/credentials", get(integrations::list_tenant_credentials), Gate::tenant_read(), doc("integrations", "list_integration_credentials", "List redacted encrypted credential metadata for a tenant"))
+        .route("/api/tenants/{tenant}/integrations/credentials/{provider}", put(integrations::put_credential), Gate::tenant_human_any(integrations::PERMS_CREDENTIALS_WRITE), doc("integrations", "put_integration_credential", "Encrypt and store provider credentials in the tenant vault"))
+        .route("/api/tenants/{tenant}/integrations/credentials/{provider}", delete(integrations::remove_credential), Gate::tenant_human_any(integrations::PERMS_CREDENTIALS_WRITE), doc("integrations", "delete_integration_credential", "Delete stored provider credentials from the tenant vault"))
+        .route("/api/tenants/{tenant}/integrations/sync/{provider}", post(integrations::trigger_sync), Gate::tenant_human_any(integrations::PERMS_POST_JOURNAL), doc("integrations", "sync_integration_provider", "Pull transactions, orders, or payouts from a configured provider"))
+        .route("/api/tenants/{tenant}/integrations/nacha", post(integrations::post_nacha), Gate::tenant_human_any(integrations::PERMS_POST_JOURNAL), doc("integrations", "generate_nacha_batch", "Generate a validated NACHA ACH batch file"))
+        .route("/api/tenants/{tenant}/integrations/nexus/summary", get(integrations::get_nexus_summary), Gate::tenant_read(), doc("integrations", "get_nexus_summary", "Evaluate live tenant sales against 50-state economic nexus thresholds"))
+        .route("/api/tenants/{tenant}/integrations/nexus/evaluate", post(integrations::post_evaluate_nexus), Gate::tenant_read(), doc("integrations", "evaluate_nexus_sales", "Evaluate explicit state sales records against economic nexus rules"))
+        .route("/api/tenants/{tenant}/integrations/1099/iris", post(integrations::post_1099_iris), Gate::tenant_read(), doc("integrations", "export_1099_iris", "Export IRS 1099 IRIS CSV or XML submission"))
+        .route("/api/tenants/{tenant}/integrations/payments/link", post(integrations::post_payment_link), Gate::tenant_human_any(integrations::PERMS_POST_INVOICE), doc("integrations", "create_payment_link", "Create a live Stripe or Square checkout payment link"))
+        .route("/api/tenants/{tenant}/integrations/jira/export-eco", post(integrations::post_jira_export_eco), Gate::tenant_human_write(), doc("integrations", "export_eco_to_jira", "Format an ECO into a Jira issue payload and stamp external key"))
+        .route("/api/tenants/{tenant}/webhooks/{provider}", post(integrations::post_tenant_webhook), Gate::signed_webhook(), doc("webhooks", "receive_tenant_webhook", "Receive a cryptographically signed tenant webhook"))
+        .route("/api/tenants/{tenant}/integrations/webhooks/{provider}", post(integrations::post_tenant_webhook), Gate::signed_webhook(), doc("webhooks", "receive_tenant_integration_webhook", "Receive a cryptographically signed tenant integration webhook"))
+        .route("/api/webhooks/{provider}", post(integrations::post_global_webhook), Gate::signed_webhook(), doc("webhooks", "receive_global_webhook", "Receive and route a cryptographically signed global webhook"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

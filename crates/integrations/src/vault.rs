@@ -194,6 +194,64 @@ impl MasterKey {
         Self::parse_encoded(&raw)
     }
 
+    /// Loads the vault master key from `BOMCAD_VAULT_MASTER_KEY`, or loads/creates
+    /// `<root>/.vault_master.key` with `0o600` permissions on Unix.
+    pub fn load_or_create_in_dir(root: &Path) -> VaultResult<Self> {
+        if std::env::var_os(ENV_VAULT_MASTER_KEY).is_some() {
+            return Self::from_env();
+        }
+        let key_path = root.join(".vault_master.key");
+        if key_path.exists() {
+            return Self::from_key_file(&key_path);
+        }
+
+        fs::create_dir_all(root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+        }
+
+        let master_key = Self::generate();
+        let hex_encoded = hex::encode(master_key.as_bytes());
+        let tmp_path = root.join(format!(".vault_master.key.{}.tmp", Uuid::now_v7()));
+        let write_res: std::io::Result<()> = (|| {
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?
+            };
+            #[cfg(not(unix))]
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(hex_encoded.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VaultError::Io(err));
+        }
+
+        if key_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+            return Self::from_key_file(&key_path);
+        }
+        fs::rename(&tmp_path, &key_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(master_key)
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.bytes
     }

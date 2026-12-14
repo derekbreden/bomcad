@@ -8,4 +8,5 @@
 
 pub mod adapters;
 pub mod migrate;
+pub mod service;
 pub mod vault;
