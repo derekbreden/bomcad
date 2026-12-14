@@ -357,7 +357,9 @@ export function CreateInvoiceModal({
         pushToast({
           tone: "ok",
           title: `Posted Invoice ${String(payload.invoice_id)} (${formatMoney(grandTotal)})`,
-          detail: `Dr 1200 AR · Ship-to ${stateInfo.code}${taxNote ? ` · ${taxNote}` : ""}`,
+          detail: isAgFarm
+            ? `Dr 1200 AR${taxNote.trim() ? ` · ${taxNote.trim()}` : ""}`
+            : `Dr 1200 AR · Ship-to ${stateInfo.code}${taxNote.trim() ? ` · ${taxNote.trim()}` : ""}`,
         });
         onClose();
       } catch (err) {
@@ -377,7 +379,9 @@ export function CreateInvoiceModal({
       balanceDue: netBalanceDue.toFixed(2),
       source: estimateId.trim()
         ? `Estimate ${estimateId.trim()}`
-        : `Invoice (${stateInfo.code})`,
+        : isAgFarm
+          ? "Farm Sales Invoice"
+          : `Invoice (${stateInfo.code})`,
     });
     pushToast({
       tone: "ok",

@@ -177,6 +177,7 @@ import type {
   SalesEscalationsResponse,
   SalesOrderDiagnosticsResponse,
   SalesOrderNoteMutationResponse,
+  SalesOrderRecord,
   SalesOrdersReadinessSummaryResponse,
   SalesPriceListsResponse,
   SalesPriceLookupRequest,
@@ -1879,6 +1880,34 @@ export const bomcadApi = {
   ) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(id)}/award`,
+      { method: "POST", body: payload },
+    ),
+  convertBooksEstimateToSalesOrder: (
+    tenant: string,
+    estimateId: string,
+    payload: {
+      company?: string;
+      plant?: string;
+      customer_id?: string;
+      customer_name?: string;
+      currency?: string;
+      requested_ship_date?: string;
+      customer_po?: string;
+      lines: Array<{
+        item_id?: string;
+        description: string;
+        qty: string | number;
+        unit_price: string | number;
+      }>;
+    },
+  ) =>
+    apiRequest<{
+      sales_order: SalesOrderRecord;
+      sales_order_record?: SalesOrderRecord;
+      service_item_id?: string | null;
+      estimate_id?: string;
+    }>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/estimates/${encodeURIComponent(estimateId)}/convert-to-sales-order`,
       { method: "POST", body: payload },
     ),
   downloadSalesQuotePdf: (tenant: string, id: string, query?: { company?: string }) =>

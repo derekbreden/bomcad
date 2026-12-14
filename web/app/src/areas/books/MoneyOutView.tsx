@@ -1138,7 +1138,7 @@ export function MoneyOutView() {
                   data-testid="checks-tab-write-check-btn"
                 >
                   <Plus size={12} />
-                  <span>+ Write Check (Multi-Line Splits)</span>
+                  <span>Write Check (Multi-Line Splits)</span>
                 </button>
               </div>
             </div>

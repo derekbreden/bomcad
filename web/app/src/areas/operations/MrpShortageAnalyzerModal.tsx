@@ -100,7 +100,7 @@ export function MrpShortageAnalyzerModal({
     if (!isLiveServerConnected) {
       setResult({
         shortagesAnalyzed: 2,
-        stagedCount: 1,
+        stagedCount: stageProposals ? 1 : 0,
         excludedQStock: 0,
         apsEnabled: true,
         recommendations: [
@@ -112,7 +112,7 @@ export function MrpShortageAnalyzerModal({
             vendorOrSource: "VEND-TK-01",
             recoveryDays: "-3d saved",
             costDelta: "$52.10/u",
-            proposalId: "PROP-PREVIEW-1",
+            proposalId: stageProposals ? "PROP-PREVIEW-1" : undefined,
           },
         ],
         unsourcedShortages: [],
@@ -167,6 +167,8 @@ export function MrpShortageAnalyzerModal({
         : Array.isArray(report.shortages)
           ? (report.shortages as Array<Record<string, unknown>>)
           : [];
+      const hasStagedArray =
+        Array.isArray(report.staged_proposals) || Array.isArray(res.staged_proposals);
       const rawStaged = Array.isArray(report.staged_proposals)
         ? (report.staged_proposals as Array<Record<string, unknown>>)
         : Array.isArray(res.staged_proposals)
@@ -293,9 +295,11 @@ export function MrpShortageAnalyzerModal({
               ? rec.proposal_id.trim()
               : proposalByIdxOrPart.get(partId);
         const propId =
-          candidatePropId && (stagedIds.size === 0 || stagedIds.has(candidatePropId) || stageProposals)
+          stageProposals &&
+          candidatePropId &&
+          (hasStagedArray ? stagedIds.has(candidatePropId) : true)
             ? candidatePropId
-            : candidatePropId;
+            : undefined;
 
         return {
           id: String(rec.idempotent_proposal_id ?? rec.id ?? rec.option_id ?? `rec-${idx}`),
@@ -324,16 +328,15 @@ export function MrpShortageAnalyzerModal({
         ),
       }));
 
-      const stagedCount =
-        rawStaged.length > 0
-          ? rawStaged.length
-          : Number(
-              report.proposals_created ??
-                report.staged_count ??
-                res.proposals_created ??
-                res.staged_count ??
-                (stageProposals ? recommendations.filter((r) => Boolean(r.proposalId)).length : 0),
-            );
+      const stagedCount = hasStagedArray
+        ? rawStaged.length
+        : Number(
+            report.proposals_created ??
+              report.staged_count ??
+              res.proposals_created ??
+              res.staged_count ??
+              (stageProposals ? recommendations.filter((r) => Boolean(r.proposalId)).length : 0),
+          );
       const shortagesAnalyzed = Number(
         report.shortages_analyzed ??
           Math.max(

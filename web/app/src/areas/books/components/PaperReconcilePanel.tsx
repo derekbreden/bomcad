@@ -27,13 +27,25 @@ type PaperReconcileEntryWithHuman = PaperReconcileEntryDto & {
 export interface PaperReconcilePanelProps {
   accountCode: string;
   accountName: string;
+  isLiabilityAccount?: boolean;
 }
 
-export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcilePanelProps) {
+export function PaperReconcilePanel({
+  accountCode,
+  accountName,
+  isLiabilityAccount,
+}: PaperReconcilePanelProps) {
   const { activeTenant, activeTenantObj, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
   const companyCode = activeTenantObj?.companies?.[0];
+  const isLiability =
+    isLiabilityAccount ??
+    (accountCode.startsWith("2") ||
+      accountName.toLowerCase().includes("credit card") ||
+      accountName.toLowerCase().includes("line of credit") ||
+      accountName.toLowerCase().includes("loc") ||
+      accountName.toLowerCase().includes("loan"));
 
   const [statementDate, setStatementDate] = useState(todayIsoDate);
   const [endingBalance, setEndingBalance] = useState(() =>
@@ -373,9 +385,9 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
 
         <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            Reconcile straight from your mailed or printed bank statement — no CSV or OFX download
+            Reconcile straight from your mailed or printed statement — no CSV or OFX download
             needed. Enter the Ending Date and Ending Balance from page 1 of your statement, then
-            check off each cleared check or deposit until the difference reaches <strong>$0.00</strong>.
+            check off each cleared {isLiability ? "charge or payment" : "check or deposit"} until the difference reaches <strong>$0.00</strong>.
           </p>
           <div className="form-grid">
             <div className="field">
@@ -491,8 +503,12 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
                 <th style={{ width: 96, padding: "6px 6px" }}>Date</th>
                 <th style={{ width: 108, padding: "6px 6px" }}>Ref / Check #</th>
                 <th style={{ padding: "6px 6px" }}>Payee / Description</th>
-                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>Payment (-)</th>
-                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>Deposit (+)</th>
+                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>
+                  {isLiability ? "Charge (+)" : "Payment (-)"}
+                </th>
+                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>
+                  {isLiability ? "Payment (-)" : "Deposit (+)"}
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -565,10 +581,22 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
                         {humanDesc}
                       </td>
                       <td className="align-right money money-neg" style={{ padding: "6px 6px" }}>
-                        {amt < 0 ? formatMoney(Math.abs(amt)) : "—"}
+                        {isLiability
+                          ? amt > 0
+                            ? formatMoney(amt)
+                            : "—"
+                          : amt < 0
+                            ? formatMoney(Math.abs(amt))
+                            : "—"}
                       </td>
                       <td className="align-right money money-pos" style={{ padding: "6px 6px" }}>
-                        {amt > 0 ? formatMoney(amt) : "—"}
+                        {isLiability
+                          ? amt < 0
+                            ? formatMoney(Math.abs(amt))
+                            : "—"
+                          : amt > 0
+                            ? formatMoney(amt)
+                            : "—"}
                       </td>
                     </tr>
                   );

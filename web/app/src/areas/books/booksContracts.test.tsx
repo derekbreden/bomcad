@@ -1719,7 +1719,12 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const convertSoBtn = await screen.findByTestId("convert-est-so-EST-99");
     fireEvent.click(convertSoBtn);
     await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/master/sales-orders") && r.method === "POST")).toBe(true);
+      expect(
+        requests.some(
+          (r) =>
+            r.path.endsWith("/ops/estimates/EST-99/convert-to-sales-order") && r.method === "POST",
+        ),
+      ).toBe(true);
     });
     fireEvent.click(screen.getByTestId("tab-farm-registers"));
     fireEvent.click(screen.getByTestId("farm-tab-crop-share"));
@@ -2299,10 +2304,18 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     fireEvent.click(estBtn);
     await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/master/sales-orders") && r.method === "POST")).toBe(true);
+      expect(
+        requests.some(
+          (r) =>
+            r.path.endsWith("/ops/estimates/EST-R3/convert-to-sales-order") && r.method === "POST",
+        ),
+      ).toBe(true);
     });
-    const soReq = requests.find((r) => r.path.endsWith("/master/sales-orders") && r.method === "POST")!;
-    expect(soReq.body).toMatchObject({ plant_id: "P200", currency: "CAD", company: "FARM01" });
+    const soReq = requests.find(
+      (r) =>
+        r.path.endsWith("/ops/estimates/EST-R3/convert-to-sales-order") && r.method === "POST",
+    )!;
+    expect(soReq.body).toMatchObject({ plant: "P200", currency: "CAD", company: "FARM01" });
     await waitFor(() => {
       expect(screen.getByTestId("estimate-status-EST-R3")).toHaveTextContent("Converted");
     });

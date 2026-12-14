@@ -55,6 +55,17 @@ interface DraftDiscountRule {
   discount_pct: string;
 }
 
+function normalizeCustomerTierOption(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  const matched = CUSTOMER_TIER_OPTIONS.find((opt) => opt.value.toLowerCase() === lower);
+  if (matched) return matched.value;
+  if (lower === "preferred") return "Silver";
+  if (lower === "vip") return "Platinum";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
 function makeBlankEntry(): DraftPriceEntry {
   return {
     key: `pe-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -161,7 +172,7 @@ export function SalesPriceListsDrawer({
       (pl.discount_rules ?? []).map((r, idx) => ({
         key: `dr-${idx}-${r.name}`,
         name: r.name,
-        customer_tier: r.customer_tier ?? "",
+        customer_tier: normalizeCustomerTierOption(r.customer_tier),
         min_qty: r.min_qty !== undefined ? String(r.min_qty) : "",
         discount_pct: String(r.discount_pct ?? "0"),
       })),

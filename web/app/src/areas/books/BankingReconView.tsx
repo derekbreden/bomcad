@@ -649,7 +649,8 @@ export function BankingReconView() {
   const selectedAccountMeta = reconcilableAccounts.find((a) => a.code === activeAccountCode);
   const registerAccountMeta = reconcilableAccounts.find((a) => a.code === registerAccountCode);
   const isLiabilityRegister = Boolean(
-    registerAccountCode === "2050" ||
+    registerAccountCode.startsWith("2") ||
+      registerAccountCode === "2050" ||
       registerAccountCode === "2310" ||
       registerAccountCode === "2510" ||
       registerAccountMeta?.accountType.toLowerCase().includes("liability") ||
@@ -774,7 +775,13 @@ export function BankingReconView() {
               label: "Account Change",
               value: formatMoney(delta, "USD", true),
               mono: true,
-              tone: delta >= 0 ? "green" : "red",
+              tone: isLiabilityRegister
+                ? delta <= 0
+                  ? "green"
+                  : "red"
+                : delta >= 0
+                  ? "green"
+                  : "red",
             },
             {
               label: "Running Balance",
@@ -904,8 +911,8 @@ export function BankingReconView() {
       "Ref / Check #",
       "Payee / Description",
       "Category / Offset",
-      "Payment (-)",
-      "Deposit (+)",
+      isLiabilityRegister ? "Charge (+)" : "Payment (-)",
+      isLiabilityRegister ? "Payment (-)" : "Deposit (+)",
       "Balance",
     ];
     const rows = registerModel.entries.map((entry) => {
@@ -919,13 +926,27 @@ export function BankingReconView() {
           : offsetLines.length > 1
             ? `Split (${offsetLines.map((l) => l.account).join(", ")})`
             : "";
+      const col5Val = isLiabilityRegister
+        ? delta > 0
+          ? delta.toFixed(2)
+          : ""
+        : delta < 0
+          ? Math.abs(delta).toFixed(2)
+          : "";
+      const col6Val = isLiabilityRegister
+        ? delta < 0
+          ? Math.abs(delta).toFixed(2)
+          : ""
+        : delta > 0
+          ? delta.toFixed(2)
+          : "";
       return [
         entry.date,
         entry.reference || entry.id,
         getHumanEntryDescription(entry),
         offsetLabel,
-        delta < 0 ? Math.abs(delta).toFixed(2) : "",
-        delta > 0 ? delta.toFixed(2) : "",
+        col5Val,
+        col6Val,
         entry.running_balance ?? "",
       ];
     });
@@ -941,7 +962,15 @@ export function BankingReconView() {
   };
 
   const handlePrintRegister = () => {
-    const headers = ["Date", "Ref / Check #", "Payee / Description", "Category", "Payment (-)", "Deposit (+)", "Balance"];
+    const headers = [
+      "Date",
+      "Ref / Check #",
+      "Payee / Description",
+      "Category",
+      isLiabilityRegister ? "Charge (+)" : "Payment (-)",
+      isLiabilityRegister ? "Payment (-)" : "Deposit (+)",
+      "Balance",
+    ];
     const rows = registerModel.entries.map((entry) => {
       const delta = parseDecimal(entry.account_delta ?? "0");
       const offsetLines = entry.lines.filter(
@@ -953,13 +982,27 @@ export function BankingReconView() {
           : offsetLines.length > 1
             ? `Split (${offsetLines.length})`
             : "—";
+      const col5Str = isLiabilityRegister
+        ? delta > 0
+          ? formatMoney(delta)
+          : "—"
+        : delta < 0
+          ? formatMoney(Math.abs(delta))
+          : "—";
+      const col6Str = isLiabilityRegister
+        ? delta < 0
+          ? formatMoney(Math.abs(delta))
+          : "—"
+        : delta > 0
+          ? formatMoney(delta)
+          : "—";
       return [
         entry.date,
         entry.reference || entry.id,
         getHumanEntryDescription(entry),
         offsetLabel,
-        delta < 0 ? formatMoney(Math.abs(delta)) : "—",
-        delta > 0 ? formatMoney(delta) : "—",
+        col5Str,
+        col6Str,
         entry.running_balance !== undefined ? formatMoney(entry.running_balance) : "—",
       ];
     });
@@ -999,11 +1042,11 @@ export function BankingReconView() {
         id: `JE-QE-${Date.now().toString().slice(-5)}`,
         date: qeDate,
         description: payee,
-        reference: qeRef.trim() || (isDeposit ? "DEPOSIT" : isLiabilityRegister ? "CHARGE" : "CHK"),
+        reference: qeRef.trim() || (isDeposit ? (isLiabilityRegister ? "PAYMENT" : "DEPOSIT") : isLiabilityRegister ? "CHARGE" : "CHK"),
         is_reversed: false,
         total_debit: amt.toFixed(2),
         total_credit: amt.toFixed(2),
-        account_delta: (isDeposit ? amt : -amt).toFixed(2),
+        account_delta: (isLiabilityRegister ? (isDeposit ? -amt : amt) : isDeposit ? amt : -amt).toFixed(2),
         running_balance: "0.00",
         lines: isDeposit
           ? [
@@ -2115,7 +2158,7 @@ export function BankingReconView() {
                           setQePayment(e.target.value);
                           if (e.target.value) setQeDeposit("");
                         }}
-                        aria-label="Quick entry payment"
+                        aria-label={isLiabilityRegister ? "Quick entry charge" : "Quick entry payment"}
                         data-testid="quick-entry-payment"
                       />
                     </td>
@@ -2136,7 +2179,7 @@ export function BankingReconView() {
                           setQeDeposit(e.target.value);
                           if (e.target.value) setQePayment("");
                         }}
-                        aria-label="Quick entry deposit"
+                        aria-label={isLiabilityRegister ? "Quick entry payment" : "Quick entry deposit"}
                         data-testid="quick-entry-deposit"
                       />
                     </td>
@@ -2289,13 +2332,25 @@ export function BankingReconView() {
                             className="align-right money money-neg"
                             style={{ padding: "6px 5px", fontSize: "11.5px" }}
                           >
-                            {delta < 0 ? formatMoney(Math.abs(delta)) : "—"}
+                            {isLiabilityRegister
+                              ? delta > 0
+                                ? formatMoney(delta)
+                                : "—"
+                              : delta < 0
+                                ? formatMoney(Math.abs(delta))
+                                : "—"}
                           </td>
                           <td
                             className="align-right money money-pos"
                             style={{ padding: "6px 5px", fontSize: "11.5px" }}
                           >
-                            {delta > 0 ? formatMoney(delta) : "—"}
+                            {isLiabilityRegister
+                              ? delta < 0
+                                ? formatMoney(Math.abs(delta))
+                                : "—"
+                              : delta > 0
+                                ? formatMoney(delta)
+                                : "—"}
                           </td>
                           <td
                             className="align-right money"
@@ -2379,6 +2434,7 @@ export function BankingReconView() {
         <PaperReconcilePanel
           accountCode={registerAccountCode}
           accountName={registerAccountMeta?.name ?? `Account ${registerAccountCode}`}
+          isLiabilityAccount={isLiabilityRegister}
         />
       )}
 

@@ -44,7 +44,7 @@ import {
 } from "../../offline/queue";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import { useAppState } from "../../state/AppStateContext";
-import type { SalesOrderRecord, VisitAddOnLine, VisitStatus } from "../../types/domain";
+import type { VisitAddOnLine, VisitStatus } from "../../types/domain";
 import { ContactsBookPanel } from "./components/ContactsBookPanel";
 import { FarmRegistersPanel } from "./components/FarmRegistersPanel";
 import {
@@ -660,92 +660,69 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   };
 
   const handleConvertEstimateToSalesOrder = async (est: LiveEstimateRow) => {
-    const soId = `SO-${est.estimate_id.replace(/^EST-?/i, "") || Date.now().toString().slice(-5)}`;
+    const fallbackSoId = `SO-${est.estimate_id.replace(/^EST-?/i, "") || Date.now().toString().slice(-5)}`;
     const companyCode = resolvedCompanyMeta.code;
     const currency = resolvedCompanyMeta.currency;
     const plantId = resolvedDefaultPlant;
     const orderDate = todayIsoDate();
-    const lines = (
+    const conversionLines = (
       est.lines.length > 0
         ? est.lines
         : [
             {
-              part_id: "SERVICE",
+              part_id: undefined,
               description: `From Estimate ${est.estimate_id}`,
               quantity: "1",
               unit_price: est.total,
             },
           ]
-    ).map((l, idx) => ({
-      line_no: idx + 1,
-      item_id: (l.part_id && l.part_id.trim()) || "SERVICE",
-      description: l.description || `Item ${idx + 1}`,
-      qty_ordered: l.quantity || "1",
-      unit: "ea",
-      unit_price: parseDecimal(l.unit_price).toFixed(2),
-      requested_date: est.valid_until || orderDate,
-    }));
-
-    const payload: SalesOrderRecord = {
-      id: soId,
-      company: companyCode,
-      plant_id: plantId,
-      customer_id: est.customer_id || "CUST-001",
-      customer_po: est.estimate_id,
-      order_date: orderDate,
-      requested_date: est.valid_until || orderDate,
-      currency,
-      payment_terms_days: 30,
-      status: "confirmed",
-      lines,
-    };
+    ).map((l, idx) => {
+      const rawSku = l.part_id?.trim() ?? "";
+      return {
+        item_id: rawSku && rawSku.toUpperCase() !== "SERVICE" ? rawSku : undefined,
+        description: l.description || `Item ${idx + 1}`,
+        qty: l.quantity || "1",
+        unit_price: parseDecimal(l.unit_price).toFixed(2),
+      };
+    });
 
     if (!isLiveServerConnected) {
-      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: soId }));
+      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: fallbackSoId }));
       pushToast({
         tone: "ok",
-        title: `Created Sales Order ${soId} from Estimate ${est.estimate_id}`,
-        detail: `${lines.length} line(s) on plant ${plantId} (${currency}) — preview mode.`,
+        title: `Created Sales Order ${fallbackSoId} from Estimate ${est.estimate_id}`,
+        detail: `${conversionLines.length} line(s) on plant ${plantId} (${currency}) — preview mode.`,
       });
       return;
     }
 
     setConvertingEstId(est.estimate_id);
     try {
-      await bomcadApi.createMaster(
-        activeTenant,
-        "sales-orders",
-        payload as unknown as Record<string, unknown>,
-      );
-      // Persist converted status onto the mirrored Master Quote record when present
-      const masterQuote = masterQuoteById.get(est.estimate_id);
-      if (masterQuote) {
-        try {
-          await bomcadApi.updateMaster(
-            activeTenant,
-            "quotes",
-            masterQuote.id,
-            masterQuote.version,
-            {
-              ...masterQuote.data,
-              status: "converted",
-              converted_so_id: soId,
-            },
-          );
-        } catch {
-          // Best-effort status sync if user only has SO write access
-        }
-      }
-      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: soId }));
+      const res = await bomcadApi.convertBooksEstimateToSalesOrder(activeTenant, est.estimate_id, {
+        company: companyCode,
+        plant: plantId,
+        customer_id: est.customer_id?.trim() || undefined,
+        customer_name: est.customer_name?.trim() || undefined,
+        currency,
+        requested_ship_date: est.valid_until || orderDate,
+        customer_po: est.estimate_id,
+        lines: conversionLines,
+      });
+      const createdSoId = res.sales_order?.id || fallbackSoId;
+      const resolvedPlant = res.sales_order?.plant_id || plantId;
+      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: createdSoId }));
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-quotes", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-items", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
-        title: `Created Sales Order ${soId}`,
-        detail: `Converted ${est.estimate_id} (${lines.length} line${lines.length === 1 ? "" : "s"}, plant ${plantId}, ${currency}) to a confirmed Sales Order.`,
+        title: `Created Sales Order ${createdSoId}`,
+        detail: `Converted ${est.estimate_id} (${conversionLines.length} line${conversionLines.length === 1 ? "" : "s"}, plant ${resolvedPlant}, ${currency}) to a confirmed Sales Order.`,
       });
     } catch (err) {
       reportApiError(`Convert estimate ${est.estimate_id} to Sales Order`, err);

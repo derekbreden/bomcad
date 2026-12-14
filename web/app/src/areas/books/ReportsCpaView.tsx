@@ -2903,22 +2903,42 @@ export function ReportsCpaView() {
               (r) => r.physicalQty != null || r.avgPricePerUnit != null,
             );
             const showAcreageCols = dimensionKey === "enterprise";
-            const colCount = 6 + (hasPhysicalMetrics ? 2 : 0) + (showAcreageCols ? 2 : 0);
+            const colCount = 4 + (hasPhysicalMetrics ? 1 : 0) + (showAcreageCols ? 2 : 0);
             return (
               <div className="table-wrap">
-                <table className="data-table">
+                <table
+                  className="data-table"
+                  style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}
+                >
                   <thead>
                     <tr>
-                      <th>Enterprise / Profit Center</th>
-                      {showAcreageCols && <th className="align-right">Acres</th>}
-                      {showAcreageCols && <th className="align-right">$/Acre</th>}
-                      {hasPhysicalMetrics && <th className="align-right">Volume</th>}
-                      {hasPhysicalMetrics && <th className="align-right">Avg $/Unit</th>}
-                      <th className="align-right">Revenue</th>
-                      <th className="align-right">COGS</th>
-                      <th className="align-right">Gross Margin</th>
-                      <th className="align-right">OpEx</th>
-                      <th className="align-right">Net Income</th>
+                      <th style={{ padding: "5px 5px", fontSize: "11px" }}>
+                        {dimensionKey === "enterprise" ? "Enterprise" : "Profit Center"}
+                      </th>
+                      {showAcreageCols && (
+                        <th className="align-right" style={{ width: 92, padding: "5px 5px", fontSize: "11px" }}>
+                          Acres
+                        </th>
+                      )}
+                      {showAcreageCols && (
+                        <th className="align-right" style={{ width: 102, padding: "5px 5px", fontSize: "11px" }}>
+                          $/Acre
+                        </th>
+                      )}
+                      {hasPhysicalMetrics && (
+                        <th className="align-right" style={{ width: 102, padding: "5px 5px", fontSize: "11px" }}>
+                          Qty / $/Unit
+                        </th>
+                      )}
+                      <th className="align-right" style={{ width: 94, padding: "5px 5px", fontSize: "11px" }}>
+                        Rev
+                      </th>
+                      <th className="align-right" style={{ width: 94, padding: "5px 5px", fontSize: "11px" }}>
+                        Exp
+                      </th>
+                      <th className="align-right" style={{ width: 96, padding: "5px 5px", fontSize: "11px" }}>
+                        Net
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2946,6 +2966,7 @@ export function ReportsCpaView() {
                           row.netPerAcre != null ? `${formatMoney(row.netPerAcre)}/ac` : "—";
                         const revPerAcreLabel =
                           row.revenuePerAcre != null ? `Rev ${formatMoney(row.revenuePerAcre)}/ac` : null;
+                        const totalExpenses = row.cogs + row.opex;
                         return (
                           <tr
                             key={row.dimension}
@@ -2987,17 +3008,38 @@ export function ReportsCpaView() {
                               })
                             }
                           >
-                            <td style={{ fontWeight: 600 }}>{row.dimension}</td>
+                            <td
+                              style={{
+                                padding: "5px 5px",
+                                fontWeight: 600,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={row.dimension}
+                            >
+                              {row.dimension}
+                            </td>
                             {showAcreageCols && (
-                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                              <td
+                                className="align-right"
+                                style={{ padding: "5px 5px", overflow: "hidden" }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
                                 {isEditingAcres ? (
-                                  <div style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+                                  <div style={{ display: "inline-flex", gap: 3, alignItems: "center", maxWidth: "100%" }}>
                                     <input
                                       type="number"
                                       step="any"
                                       min="0"
                                       className="input mono num"
-                                      style={{ width: 68, padding: "2px 5px", fontSize: "var(--text-xs)", textAlign: "right" }}
+                                      style={{
+                                        width: 44,
+                                        minWidth: 0,
+                                        padding: "2px 3px",
+                                        fontSize: "11px",
+                                        textAlign: "right",
+                                      }}
                                       value={editingAcresVal}
                                       onChange={(e) => setEditingAcresVal(e.target.value)}
                                       onKeyDown={(e) => {
@@ -3015,7 +3057,7 @@ export function ReportsCpaView() {
                                     <button
                                       type="button"
                                       className="btn btn-primary"
-                                      style={{ padding: "2px 6px", fontSize: "11px" }}
+                                      style={{ padding: "2px 4px", fontSize: "10.5px", whiteSpace: "nowrap" }}
                                       disabled={savingAcresKey === row.dimension}
                                       onClick={() => void handleSaveEnterpriseAcres(row.dimension)}
                                       data-testid={`enterprise-acres-save-${row.dimension}`}
@@ -3027,7 +3069,7 @@ export function ReportsCpaView() {
                                   <button
                                     type="button"
                                     className="btn btn-ghost mono num"
-                                    style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
+                                    style={{ padding: "2px 4px", fontSize: "11.5px", whiteSpace: "nowrap" }}
                                     onClick={() => {
                                       setEditingAcresKey(row.dimension);
                                       setEditingAcresVal(row.acres != null ? String(row.acres) : "");
@@ -3043,28 +3085,106 @@ export function ReportsCpaView() {
                               </td>
                             )}
                             {showAcreageCols && (
-                              <td className="align-right money" data-testid={`enterprise-per-acre-${row.dimension}`}>
-                                <div className={row.netPerAcre != null ? (row.netPerAcre >= 0 ? "money-pos" : "money-neg") : ""}>
+                              <td
+                                className="align-right money"
+                                style={{ padding: "5px 5px", fontSize: "11.5px", overflow: "hidden" }}
+                                data-testid={`enterprise-per-acre-${row.dimension}`}
+                                title={revPerAcreLabel ? `${netPerAcreLabel} (${revPerAcreLabel})` : netPerAcreLabel}
+                              >
+                                <div
+                                  className={row.netPerAcre != null ? (row.netPerAcre >= 0 ? "money-pos" : "money-neg") : ""}
+                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                >
                                   {netPerAcreLabel}
                                 </div>
                                 {revPerAcreLabel && (
-                                  <div style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
+                                  <div
+                                    style={{
+                                      fontSize: "10px",
+                                      color: "var(--text-muted)",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
                                     {revPerAcreLabel}
                                   </div>
                                 )}
                               </td>
                             )}
                             {hasPhysicalMetrics && (
-                              <td className="align-right mono num">{qtyLabel}</td>
+                              <td
+                                className="align-right"
+                                style={{ padding: "5px 5px", fontSize: "11.5px", overflow: "hidden" }}
+                                title={qtyLabel !== "—" || avgLabel !== "—" ? `${qtyLabel} · ${avgLabel}` : undefined}
+                              >
+                                <div
+                                  className="mono num"
+                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                >
+                                  {qtyLabel}
+                                </div>
+                                {avgLabel !== "—" && (
+                                  <div
+                                    className="money"
+                                    style={{
+                                      fontSize: "10.5px",
+                                      color: "var(--text-muted)",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {avgLabel}
+                                  </div>
+                                )}
+                              </td>
                             )}
-                            {hasPhysicalMetrics && (
-                              <td className="align-right money">{avgLabel}</td>
-                            )}
-                            <td className="align-right money">{formatMoney(row.revenue)}</td>
-                            <td className="align-right money">{formatMoney(row.cogs)}</td>
-                            <td className="align-right money">{formatMoney(row.grossMargin)}</td>
-                            <td className="align-right money">{formatMoney(row.opex)}</td>
-                            <td className={`align-right money ${row.netIncome >= 0 ? "money-pos" : "money-neg"}`} style={{ fontWeight: 700 }}>
+                            <td
+                              className="align-right money"
+                              style={{
+                                padding: "5px 5px",
+                                fontSize: "11.5px",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                              }}
+                              title={formatMoney(row.revenue)}
+                            >
+                              {formatMoney(row.revenue)}
+                            </td>
+                            <td
+                              className="align-right money"
+                              style={{ padding: "5px 5px", fontSize: "11.5px", overflow: "hidden" }}
+                              title={`COGS ${formatMoney(row.cogs)} + OpEx ${formatMoney(row.opex)}`}
+                            >
+                              <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {formatMoney(totalExpenses)}
+                              </div>
+                              {row.cogs !== 0 && (
+                                <div
+                                  style={{
+                                    fontSize: "10px",
+                                    color: "var(--text-muted)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  COGS {formatMoney(row.cogs)}
+                                </div>
+                              )}
+                            </td>
+                            <td
+                              className={`align-right money ${row.netIncome >= 0 ? "money-pos" : "money-neg"}`}
+                              style={{
+                                padding: "5px 5px",
+                                fontSize: "11.5px",
+                                fontWeight: 700,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                              }}
+                              title={`Gross Margin ${formatMoney(row.grossMargin)} · Net Income ${formatMoney(row.netIncome)}`}
+                            >
                               {formatMoney(row.netIncome)}
                             </td>
                           </tr>

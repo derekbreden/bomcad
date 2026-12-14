@@ -1813,7 +1813,7 @@ export function SalesCpqView() {
     queryKey: ["sales-order-diagnostics", activeTenant, selectedSoId],
     queryFn: () =>
       bomcadApi.getSalesOrderDiagnostics(activeTenant, selectedSoId!, activeCompany),
-    enabled: liveAuthenticated && subtab === "orders" && Boolean(selectedSoId),
+    enabled: liveAuthenticated && subtab === "orders" && Boolean(selectedSoId && selectedSoEntry),
     retry: false,
   });
 
@@ -2657,10 +2657,15 @@ export function SalesCpqView() {
         sku,
         status: woStatus,
       });
+      const isPlannedWo = woStatus.toLowerCase() === "planned";
       pushToast({
         tone: "ok",
-        title: `Released MTO Work Order ${woId || ""}`.trim(),
-        detail: `Line ${line.line_no} (${sku}) hydrated with configured BOM & routing.`,
+        title: isPlannedWo
+          ? `Created Planned Work Order ${woId || ""}`.trim()
+          : `Released MTO Work Order ${woId || ""}`.trim(),
+        detail: isPlannedWo
+          ? `Created Planned Work Order ${woId || "WO"} (ready for Production release) for line ${line.line_no} (${sku}).`
+          : `Line ${line.line_no} (${sku}) hydrated with configured BOM & routing.`,
       });
     } catch (err) {
       reportApiError(`Release MTO work order for ${order.id} line ${line.line_no}`, err);
@@ -3303,6 +3308,7 @@ export function SalesCpqView() {
     try {
       let createdSoId = "";
       let createdWoId = "";
+      let createdWoStatus = "";
 
       const isMasterPersisted = (quotesQuery.data?.quotes ?? []).some(
         (q) => String(q.id ?? "") === awardQuoteTarget.id,
@@ -3328,71 +3334,60 @@ export function SalesCpqView() {
             (res.sales_order as Record<string, unknown> | undefined)?.id ??
             "",
         );
-        createdWoId = String(
-          res.work_order_id ??
-            (res.work_order as Record<string, unknown> | undefined)?.id ??
-            "",
-        );
+        const woRecord = res.work_order as Record<string, unknown> | undefined;
+        createdWoId = String(res.work_order_id ?? woRecord?.id ?? "");
+        createdWoStatus = String(woRecord?.status ?? "").toLowerCase();
       } else {
-        // Books-only estimate not yet mirrored: create hydrated Sales Order directly
+        // Books-only estimate not yet mirrored: route through backend estimate converter so catalog service SKUs are auto-ensured
         const custObj = customerMap.get(awardQuoteTarget.customerId);
         const today = todayIsoDate();
-        const newSoId = `SO-${today.slice(0, 4)}-${1001 + salesOrderEntries.length}`;
-        const plantId = livePlants[0]?.data?.plant_id ?? livePlants[0]?.id ?? "MAIN";
-        const payload: ExtendedSalesOrderRecord = {
-          id: newSoId,
-          company: activeCompany,
-          plant_id: plantId,
-          customer_id: awardQuoteTarget.customerId || "CUST-01",
-          customer_po: awardCustomerPo.trim() || undefined,
-          order_date: today,
-          requested_date: addDaysIso(today, 14),
-          currency: "USD",
-          payment_terms_days: custObj?.payment_terms_days || 30,
-          bill_to: custObj?.billing_address ?? custObj?.shipping_address,
-          ship_to: custObj?.shipping_address ?? custObj?.billing_address,
-          status: "confirmed",
-          partners: custObj
-            ? {
-                sold_to: custObj.name,
-                ship_to_name: custObj.name,
-                bill_to_name: custObj.name,
-                payer_name: custObj.name,
-              }
-            : undefined,
-          lines: awardQuoteTarget.lines.map((l, idx) => ({
-            line_no: l.line_no || (idx + 1) * 10,
-            item_id: l.item_id || `ITEM-${idx + 1}`,
-            description: l.description || awardQuoteTarget.title,
-            qty_ordered: l.qty || "1",
-            qty_shipped: "0",
-            unit: normalizeOrderUnit(l.unit),
-            unit_price: parseDecimal(l.unit_price).toFixed(2),
-            requested_date: addDaysIso(today, 14),
-          })),
-        };
-        const created = await bomcadApi.createMaster(
+        const plantId = livePlants[0]?.data?.plant_id ?? livePlants[0]?.id ?? undefined;
+        const converted = await bomcadApi.convertBooksEstimateToSalesOrder(
           activeTenant,
-          "sales-orders",
-          payload as unknown as Record<string, unknown>,
+          awardQuoteTarget.id,
+          {
+            company: activeCompany,
+            plant: plantId,
+            customer_id: awardQuoteTarget.customerId || undefined,
+            customer_name: custObj?.name || undefined,
+            requested_ship_date: addDaysIso(today, 14),
+            customer_po: awardCustomerPo.trim() || awardQuoteTarget.id,
+            lines: awardQuoteTarget.lines.map((l) => {
+              const rawSku = l.item_id?.trim() ?? "";
+              return {
+                item_id: rawSku && rawSku.toUpperCase() !== "SERVICE" ? rawSku : undefined,
+                description: l.description || awardQuoteTarget.title,
+                qty: l.qty || "1",
+                unit_price: parseDecimal(l.unit_price).toFixed(2),
+              };
+            }),
+          },
         );
-        createdSoId = created.id || newSoId;
+        createdSoId = converted.sales_order?.id || "";
       }
 
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-quotes", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-items", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
+
+      const woToastSegment = createdWoId
+        ? createdWoStatus === "planned"
+          ? `Created Planned Work Order ${createdWoId} (ready for Production release)`
+          : `Released Work Order ${createdWoId}`
+        : "";
 
       pushToast({
         tone: "ok",
         title: `Converted ${awardQuoteTarget.id} to Sales Order${createdSoId ? ` ${createdSoId}` : ""}`,
         detail: [
-          createdWoId ? `Work Order ${createdWoId}` : "",
+          woToastSegment,
           awardCustomerPo.trim() ? `PO ${awardCustomerPo.trim()}` : "",
           awardDepositPct.trim() && parseDecimal(awardDepositPct) > 0
             ? `${awardDepositPct}% deposit`
@@ -8963,7 +8958,7 @@ export function SalesCpqView() {
                 checked={awardCreateWo}
                 onChange={(e) => setAwardCreateWo(e.target.checked)}
               />
-              <span>Auto-release linked Work Order on award</span>
+              <span>Create linked Work Order on award</span>
             </label>
           </div>
         </form>

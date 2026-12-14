@@ -932,17 +932,20 @@ export function AssetsLoansTaxView() {
           </button>
         </div>
         <div className="table-wrap">
-          <table className="data-table">
+          <table
+            className="data-table"
+            style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}
+          >
             <thead>
               <tr>
-                <th>Loan ID</th>
-                <th>Lender</th>
-                <th>GL</th>
-                <th>Type</th>
-                <th className="align-right">APR</th>
-                <th className="align-right">Principal Bal</th>
-                <th className="align-right">Monthly Pmt</th>
-                <th className="align-right">Actions</th>
+                <th style={{ width: 94, padding: "5px 5px", fontSize: "11px" }}>Loan ID</th>
+                <th style={{ padding: "5px 5px", fontSize: "11px" }}>Lender</th>
+                <th style={{ width: 46, padding: "5px 5px", fontSize: "11px" }}>GL</th>
+                <th style={{ width: 82, padding: "5px 5px", fontSize: "11px" }}>Type</th>
+                <th className="align-right" style={{ width: 52, padding: "5px 5px", fontSize: "11px" }}>APR</th>
+                <th className="align-right" style={{ width: 92, padding: "5px 5px", fontSize: "11px" }}>Principal</th>
+                <th className="align-right" style={{ width: 84, padding: "5px 5px", fontSize: "11px" }}>Mo. Pmt</th>
+                <th className="align-right" style={{ width: 158, padding: "5px 5px", fontSize: "11px" }}>Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -982,30 +985,94 @@ export function AssetsLoansTaxView() {
                       })
                     }
                   >
-                    <td className="mono" style={{ fontWeight: 700 }}>{l.id}</td>
-                    <td>{l.lender}</td>
-                    <td className="mono">{l.glAccount}</td>
-                    <td><span className="badge badge-neutral">{l.kind}</span></td>
-                    <td className="align-right mono num">{l.aprPct}%</td>
-                    <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(l.principalRemaining)}</td>
-                    <td className="align-right money">{formatMoney(l.monthlyPayment)}</td>
-                    <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: "inline-flex", gap: 4, flexWrap: "nowrap" }}>
+                    <td
+                      className="mono"
+                      style={{
+                        padding: "5px 5px",
+                        fontSize: "11.5px",
+                        fontWeight: 700,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={l.id}
+                    >
+                      {l.id}
+                    </td>
+                    <td
+                      style={{
+                        padding: "5px 5px",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={l.lender}
+                    >
+                      {l.lender}
+                    </td>
+                    <td className="mono" style={{ padding: "5px 5px", fontSize: "11.5px" }}>
+                      {l.glAccount}
+                    </td>
+                    <td style={{ padding: "5px 5px", overflow: "hidden" }} title={l.kind}>
+                      <span
+                        className="badge badge-neutral"
+                        style={{ fontSize: "10.5px", padding: "1px 5px", whiteSpace: "nowrap" }}
+                      >
+                        {l.kind === "Line of Credit" ? "LOC" : l.kind}
+                      </span>
+                    </td>
+                    <td className="align-right mono num" style={{ padding: "5px 5px", fontSize: "11.5px" }}>
+                      {l.aprPct}%
+                    </td>
+                    <td
+                      className="align-right money"
+                      style={{
+                        padding: "5px 5px",
+                        fontSize: "11.5px",
+                        fontWeight: 700,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                      title={formatMoney(l.principalRemaining)}
+                    >
+                      {formatMoney(l.principalRemaining)}
+                    </td>
+                    <td
+                      className="align-right money"
+                      style={{
+                        padding: "5px 5px",
+                        fontSize: "11.5px",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                      title={formatMoney(l.monthlyPayment)}
+                    >
+                      {formatMoney(l.monthlyPayment)}
+                    </td>
+                    <td
+                      className="align-right"
+                      style={{ padding: "5px 4px", overflow: "hidden" }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div style={{ display: "inline-flex", gap: 3, flexWrap: "nowrap" }}>
                         <button
                           type="button"
                           className="btn btn-ghost"
+                          style={{ padding: "2px 5px", fontSize: "11px", gap: 2, whiteSpace: "nowrap" }}
                           onClick={() => setExpandedLoanId(isHistoryOpen ? null : l.id)}
                           data-testid={`loan-history-btn-${l.id}`}
                         >
-                          {isHistoryOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          {isHistoryOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                           <span>History</span>
                         </button>
                         <button
                           type="button"
                           className="btn btn-ghost"
+                          style={{ padding: "2px 5px", fontSize: "11px", whiteSpace: "nowrap" }}
                           onClick={() => setLoanActivityTarget(l)}
+                          title="Record payment, LOC draw, or view amortization schedule"
                         >
-                          Pay / Draw / Schedule
+                          Pay / Draw
                         </button>
                       </div>
                     </td>
@@ -1549,7 +1616,7 @@ export function AssetsLoansTaxView() {
                   <tbody>
                     {payrollBatches.map((b) => {
                       const bId = String(b.batch_id ?? "");
-                      const isReversed = reversedBatchIds.has(bId);
+                      const isReversed = Boolean(b.is_reversed) || reversedBatchIds.has(bId);
                       const busy = reversingBatchId === bId;
                       return (
                         <tr key={bId} style={{ opacity: isReversed ? 0.6 : 1 }}>

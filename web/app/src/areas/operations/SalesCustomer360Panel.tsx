@@ -296,7 +296,7 @@ export function SalesCustomer360Panel({
     setCEmail("");
     setCPhone("");
     setCTerms("30");
-    setCCreditLimit("50000.00");
+    setCCreditLimit("");
     setCCreditHold(false);
     setCDeliveryBlock("");
     setCBillingBlock("");

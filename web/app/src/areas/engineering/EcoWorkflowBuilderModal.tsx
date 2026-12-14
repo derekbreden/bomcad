@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Check, CheckSquare, Clock, Plus, Settings2, ShieldCheck, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
@@ -18,12 +18,96 @@ const LANE_OPTIONS = [
 
 const ROLE_OPTIONS = [
   "engineer",
-  "quality",
-  "manufacturing",
+  "quality_inspector",
   "planner",
+  "shop_floor_operator",
   "buyer",
   "admin",
 ];
+
+function canonicalRoleKey(role: string): string {
+  switch (role.trim().toLowerCase()) {
+    case "admin":
+    case "administrator":
+    case "owner":
+      return "admin";
+    case "engineer":
+    case "engineering":
+      return "engineer";
+    case "quality":
+    case "quality_inspector":
+    case "qa":
+      return "quality_inspector";
+    case "planner":
+    case "manufacturing":
+    case "mfg":
+      return "planner";
+    case "buyer":
+    case "purchasing":
+    case "procurement":
+      return "buyer";
+    case "accountant":
+    case "finance":
+      return "accountant";
+    case "sales_rep":
+    case "sales":
+      return "sales_rep";
+    case "operator":
+    case "shop_floor_operator":
+    case "shop_floor":
+      return "shop_floor_operator";
+    case "warehouse":
+    case "warehouse_operator":
+    case "warehouse_clerk":
+      return "warehouse_operator";
+    case "viewer":
+    case "auditor":
+    case "read_only":
+      return "auditor";
+    default:
+      return role.trim().toLowerCase();
+  }
+}
+
+function normalizeRoleList(roles: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const r of roles) {
+    const canon = canonicalRoleKey(r);
+    if (canon && !seen.has(canon)) {
+      seen.add(canon);
+      out.push(canon);
+    }
+  }
+  return out;
+}
+
+function formatRoleLabel(role: string): string {
+  switch (canonicalRoleKey(role)) {
+    case "admin":
+      return "Admin";
+    case "engineer":
+      return "Engineering";
+    case "quality_inspector":
+      return "Quality";
+    case "planner":
+      return "Planner / Mfg";
+    case "buyer":
+      return "Purchasing";
+    case "accountant":
+      return "Accounting";
+    case "sales_rep":
+      return "Sales";
+    case "shop_floor_operator":
+      return "Shop Operator";
+    case "warehouse_operator":
+      return "Warehouse";
+    case "auditor":
+      return "Auditor / Read-Only";
+    default:
+      return role.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+}
 
 function formatLaneLabel(lane?: string | null): string {
   const k = (lane ?? "").trim().toLowerCase();
@@ -62,10 +146,13 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
   });
 
   const workflows: EcoWorkflowDto[] = workflowsQuery.data?.workflows ?? [];
-  const availableRoles =
-    membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
-      ? membersQuery.data.available_roles
-      : ROLE_OPTIONS;
+  const availableRoles = useMemo(() => {
+    const raw =
+      membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
+        ? membersQuery.data.available_roles
+        : ROLE_OPTIONS;
+    return normalizeRoleList(raw);
+  }, [membersQuery.data?.available_roles]);
 
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(null);
   const [isCreatingNew, setIsCreatingNew] = useState(false);
@@ -100,7 +187,10 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         name: s.name,
         order: s.order ?? idx + 1,
         mode: s.mode || "parallel",
-        roles: Array.isArray(s.roles) ? [...s.roles] : ["engineer"],
+        roles:
+          Array.isArray(s.roles) && s.roles.length > 0
+            ? normalizeRoleList(s.roles)
+            : ["engineer"],
         min_approvals: s.min_approvals ?? 1,
         sla_hours: s.sla_hours ?? null,
       })),
@@ -152,7 +242,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           name: "Quality Assurance Sign-Off",
           order: 1,
           mode: "parallel",
-          roles: ["quality", "admin"],
+          roles: ["quality_inspector", "admin"],
           min_approvals: 1,
           sla_hours: 24,
         },
@@ -192,7 +282,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           name: "Quality Assurance Review",
           order: 1,
           mode: "parallel",
-          roles: ["quality", "admin"],
+          roles: ["quality_inspector", "admin"],
           min_approvals: 1,
           sla_hours: 24,
         },
@@ -201,7 +291,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           name: "Manufacturing & Shop Release",
           order: 2,
           mode: "sequential",
-          roles: ["manufacturing", "planner", "admin"],
+          roles: ["planner", "admin"],
           min_approvals: 1,
           sla_hours: 24,
         },
@@ -251,12 +341,13 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             s.sla_hours !== null && s.sla_hours !== undefined && Number(s.sla_hours) > 0
               ? Math.max(1, Math.round(Number(s.sla_hours)))
               : null;
+          const normalizedRoles = normalizeRoleList(s.roles);
           return {
             stage_id: s.stage_id || `stage-${idx + 1}`,
             name: s.name.trim() || `Stage ${idx + 1}`,
             order: Number(s.order ?? idx + 1) || idx + 1,
             mode: s.mode || "parallel",
-            roles: s.roles.length > 0 ? s.roles : ["engineer"],
+            roles: normalizedRoles.length > 0 ? normalizedRoles : ["engineer"],
             min_approvals: Math.max(1, Number(s.min_approvals ?? 1) || 1),
             sla_hours: stSla,
           };
@@ -312,14 +403,16 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
   };
 
   const toggleStageRole = (stageIdx: number, role: string) => {
+    const canon = canonicalRoleKey(role);
     setStages((prev) =>
       prev.map((st, idx) => {
         if (idx !== stageIdx) return st;
-        const has = st.roles.includes(role);
-        if (has && st.roles.length <= 1) return st;
+        const normalized = normalizeRoleList(st.roles);
+        const has = normalized.includes(canon);
+        if (has && normalized.length <= 1) return { ...st, roles: normalized };
         return {
           ...st,
-          roles: has ? st.roles.filter((r) => r !== role) : [...st.roles, role],
+          roles: has ? normalized.filter((r) => r !== canon) : [...normalized, canon],
         };
       }),
     );
@@ -703,17 +796,19 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     Required Roles:
                   </span>
                   {availableRoles.map((role) => {
-                    const checked = st.roles.includes(role);
+                    const canon = canonicalRoleKey(role);
+                    const checked = st.roles.some((r) => canonicalRoleKey(r) === canon);
                     return (
                       <button
-                        key={role}
+                        key={canon}
                         type="button"
                         className={`btn ${checked ? "btn-primary" : ""}`}
                         style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
-                        onClick={() => toggleStageRole(idx, role)}
+                        onClick={() => toggleStageRole(idx, canon)}
+                        data-testid={`wf-stage-${idx}-role-${canon}`}
                       >
                         {checked && <Check size={10} />}
-                        <span>{role.replace(/_/g, " ")}</span>
+                        <span>{formatRoleLabel(canon)}</span>
                       </button>
                     );
                   })}

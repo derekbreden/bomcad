@@ -808,11 +808,17 @@ export function EcoDetailDrawer({
     ? whereUsedQuery.data.parents
     : [];
   const statusLower = String(eco?.status ?? "draft").toLowerCase();
+  const canEditDraft = statusLower === "draft" || statusLower === "changes_requested";
+  const canPushToWorkOrders = statusLower === "approved" || statusLower === "implemented";
   const isOverdue = useMemo(() => {
     if (!eco?.due_date) return false;
     if (statusLower === "implemented" || statusLower === "rejected") return false;
     return eco.due_date < todayIsoDate();
   }, [eco?.due_date, statusLower]);
+
+  useEffect(() => {
+    if (!canEditDraft) setEditingDraft(false);
+  }, [canEditDraft]);
 
   return (
     <DrawerModal
@@ -1032,7 +1038,7 @@ export function EcoDetailDrawer({
                 <span>{statusLower === "approved" ? "Implement ECO" : "Approve to Implement"}</span>
               </button>
             )}
-            {statusLower !== "implemented" && (
+            {canEditDraft && (
               <button
                 type="button"
                 className="btn"
@@ -1268,7 +1274,7 @@ export function EcoDetailDrawer({
           )}
 
           {/* Inline Draft Editor (`patchEco`) */}
-          {editingDraft && (
+          {editingDraft && canEditDraft && (
             <div className="card" data-testid="eco-edit-draft-panel">
               <div className="card-header">
                 <h3 className="card-title">
@@ -2111,7 +2117,12 @@ export function EcoDetailDrawer({
                   type="button"
                   className="btn btn-primary"
                   style={{ padding: "4px 10px", fontSize: "var(--text-xs)" }}
-                  disabled={busyAction === "push-wo" || selectedWoIds.length === 0}
+                  disabled={!canPushToWorkOrders || busyAction === "push-wo" || selectedWoIds.length === 0}
+                  title={
+                    !canPushToWorkOrders
+                      ? "Approve or implement ECO before pushing redlines to open shop work orders"
+                      : "Push approved BOM redlines to selected open work orders"
+                  }
                   onClick={() => void handlePushToWorkOrders()}
                   data-testid="eco-push-work-orders-btn"
                 >

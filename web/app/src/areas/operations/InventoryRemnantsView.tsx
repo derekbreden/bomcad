@@ -950,17 +950,28 @@ export function InventoryRemnantsView() {
   useEffect(() => {
     if (!newPoOpen || !needsMissingPrefillHydration || itemsList.length === 0) return;
     let preferredVendor: string | undefined;
+    for (const line of newPoLines) {
+      const matched = itemsList.find(
+        (it) => it.id === line.item_id || (it.sku && it.sku === line.item_id),
+      );
+      if (!matched?.plant_mrp) continue;
+      const plantEntry = defaultPlantId ? matched.plant_mrp[defaultPlantId] : undefined;
+      const foundVendor =
+        plantEntry?.preferred_vendor_id?.trim() ||
+        Object.values(matched.plant_mrp)
+          .find((m) => m.preferred_vendor_id?.trim())
+          ?.preferred_vendor_id?.trim();
+      if (foundVendor) {
+        preferredVendor = foundVendor;
+        break;
+      }
+    }
     setNewPoLines((prev) =>
       prev.map((line) => {
         const matched = itemsList.find(
           (it) => it.id === line.item_id || (it.sku && it.sku === line.item_id),
         );
         if (!matched) return line;
-        if (!preferredVendor && matched.plant_mrp) {
-          const mrpEntries = Object.values(matched.plant_mrp);
-          const foundVendor = mrpEntries.find((m) => m.preferred_vendor_id?.trim())?.preferred_vendor_id?.trim();
-          if (foundVendor) preferredVendor = foundVendor;
-        }
         const stdCost = parseDecimal(matched.standard_unit_cost_6dp);
         const curCost = parseDecimal(line.unit_cost);
         return {
@@ -976,7 +987,7 @@ export function InventoryRemnantsView() {
       setNewPoVendorId(preferredVendor);
     }
     setNeedsMissingPrefillHydration(false);
-  }, [newPoOpen, needsMissingPrefillHydration, itemsList]);
+  }, [newPoOpen, needsMissingPrefillHydration, itemsList, newPoLines, defaultPlantId]);
 
   useEffect(() => {
     if (newPoOpen) {
