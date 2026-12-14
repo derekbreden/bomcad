@@ -129,6 +129,9 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     let has_holds = has_credit_hold || has_delivery_block || has_billing_block;
+    let has_schedule_technical_blocker = notes_indicate_schedule_or_technical_review(&data.notes);
+    let has_tax_cert_blocker = notes_indicate_tax_exemption_review(&data.notes);
+    let has_other_blocker = has_schedule_technical_blocker || has_tax_cert_blocker;
 
     let is_pending_status = raw_status.is_empty()
         || raw_status == "draft"
@@ -150,6 +153,7 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         && is_confirmed_state
         && !is_pending_status
         && !has_holds
+        && !has_other_blocker
         && !missing_bill_to
         && !missing_ship_to;
 
@@ -179,6 +183,12 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         }
         if missing_ship_to || missing_bill_to {
             badges.push(("ADDRESS REQUIRED", BadgeStyle::Warn));
+        }
+        if has_schedule_technical_blocker {
+            badges.push(("SCHEDULE / TECH REVIEW", BadgeStyle::Warn));
+        }
+        if has_tax_cert_blocker {
+            badges.push(("TAX CERT REQUIRED", BadgeStyle::Warn));
         }
     }
 
@@ -241,25 +251,56 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         if has_billing_block {
             reasons.push("billing verification");
         }
+        if has_tax_cert_blocker {
+            reasons.push("tax exemption verification");
+        }
+        if has_schedule_technical_blocker {
+            reasons.push("schedule and technical review");
+        }
         if reasons.is_empty() {
             reasons.push("order review");
         }
-        let detail = format!(
-            "Pending {} — not cleared for scheduled shipment until all holds and address details are finalized.",
-            reasons.join(" / ")
-        );
+        let heading = if has_schedule_technical_blocker {
+            if has_holds && (missing_ship_to || missing_bill_to) {
+                "DRAFT — PENDING HOLDS, ADDRESS & SCHEDULE / TECHNICAL REVIEW"
+            } else if has_holds {
+                "DRAFT — PENDING HOLDS & SCHEDULE / TECHNICAL REVIEW"
+            } else if missing_ship_to || missing_bill_to {
+                "DRAFT — PENDING ADDRESS & SCHEDULE / TECHNICAL REVIEW"
+            } else {
+                "DRAFT — PENDING SCHEDULE / TECHNICAL REVIEW"
+            }
+        } else {
+            "DRAFT — PENDING HOLDS / ADDRESS"
+        };
+        let detail = if has_other_blocker && !has_holds && !missing_ship_to && !missing_bill_to {
+            format!(
+                "Pending {} — not cleared for scheduled shipment until all schedule, technical, and order review items are finalized.",
+                reasons.join(" / ")
+            )
+        } else if has_other_blocker {
+            format!(
+                "Pending {} — not cleared for scheduled shipment until all holds, address details, and review items are finalized.",
+                reasons.join(" / ")
+            )
+        } else {
+            format!(
+                "Pending {} — not cleared for scheduled shipment until all holds and address details are finalized.",
+                reasons.join(" / ")
+            )
+        };
         if has_holds {
             (
                 Color::from_rgb8(0xFE, 0xE2, 0xE2),
                 Color::from_rgb8(0x99, 0x1B, 0x1B),
-                "DRAFT — PENDING HOLDS / ADDRESS",
+                heading,
                 detail,
             )
         } else {
             (
                 Color::from_rgb8(0xFE, 0xF3, 0xC7),
                 Color::from_rgb8(0x92, 0x40, 0x0E),
-                "DRAFT — PENDING HOLDS / ADDRESS",
+                heading,
                 detail,
             )
         }
@@ -550,6 +591,38 @@ fn has_address_lines(party: &PartyAddress) -> bool {
     !party.street.trim().is_empty()
         || !party.city.trim().is_empty()
         || !party.postal_code.trim().is_empty()
+}
+
+fn notes_indicate_schedule_or_technical_review(notes: &[String]) -> bool {
+    notes.iter().any(|n| {
+        let low = n.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        low.contains("schedule and technical review")
+            || low.contains("schedule / technical review")
+            || low.contains("schedule/technical review")
+            || low.contains("technical review")
+            || low.contains("engineering review")
+            || low.contains("stock shortage")
+            || low.contains("backorder")
+            || low.contains("open eco")
+            || (low.starts_with("action required")
+                && (low.contains("schedule")
+                    || low.contains("technical")
+                    || low.contains("engineering")
+                    || low.contains("stock")
+                    || low.contains("shortage")
+                    || low.contains("eco")
+                    || low.contains("pricing")))
+    })
+}
+
+fn notes_indicate_tax_exemption_review(notes: &[String]) -> bool {
+    notes.iter().any(|n| {
+        let low = n.trim().to_ascii_lowercase();
+        low.contains("tax exemption")
+    })
 }
 
 fn seller_contact_lines(branding: &CompanyBranding) -> Vec<String> {
@@ -882,5 +955,52 @@ mod tests {
         assert!(!text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
         assert!(!text.contains("Pending Clearance"));
         assert!(!text.contains("TBD"));
+    }
+
+    #[test]
+    fn sales_order_ack_banner_includes_schedule_and_technical_review_alongside_missing_address() {
+        let mut doc = base_ack_doc();
+        doc.status = "draft_pending_holds_address".to_string();
+        doc.ship_to.street.clear();
+        doc.ship_to.city.clear();
+        doc.ship_to.postal_code.clear();
+        doc.notes.push(
+            "Action required before shipment: confirm shipping address / complete order schedule and technical review."
+                .to_string(),
+        );
+
+        let bytes = render_sales_order_ack_pdf(&doc).expect("render combined blocker SO ack");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(
+            text.contains("DRAFT \u{2014} PENDING ADDRESS & SCHEDULE / TECHNICAL REVIEW"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Pending address confirmation / schedule and technical review"),
+            "{text}"
+        );
+        assert!(text.contains("ADDRESS REQUIRED"));
+        assert!(text.contains("SCHEDULE / TECH REVIEW"));
+        assert!(!text.contains("CONFIRMED"));
+        assert!(!text.contains("Cleared for Scheduled Shipment"));
+
+        let mut tech_only = base_ack_doc();
+        tech_only.notes.push(
+            "Action required before shipment: complete order schedule and technical review."
+                .to_string(),
+        );
+        let tech_bytes =
+            render_sales_order_ack_pdf(&tech_only).expect("render schedule/technical SO ack");
+        let tech_text = extract_pdf_text(&tech_bytes);
+        assert!(
+            tech_text.contains("DRAFT \u{2014} PENDING SCHEDULE / TECHNICAL REVIEW"),
+            "{tech_text}"
+        );
+        assert!(
+            tech_text.contains("Pending schedule and technical review"),
+            "{tech_text}"
+        );
+        assert!(!tech_text.contains("CONFIRMED"));
     }
 }

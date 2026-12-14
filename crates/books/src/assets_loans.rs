@@ -42,8 +42,10 @@ fn norm_ccy(amount: Decimal, currency: Currency) -> Decimal {
 pub const GAIN_ON_ASSET_DISPOSAL_ACCOUNT: &str = "4900";
 /// Other-expense account debited on net loss from fixed asset / breeding livestock disposal (Form 4797).
 pub const LOSS_ON_ASSET_DISPOSAL_ACCOUNT: &str = "6590";
-/// Feeder/market livestock sales account (Schedule F Part I Line 1).
+/// Feeder/market livestock sales account (Schedule F Part I Line 1a).
 pub const FEEDER_LIVESTOCK_SALES_ACCOUNT: &str = "4110";
+/// Cost of feeder/market livestock bought for resale (Schedule F Part I Line 1b).
+pub const FEEDER_LIVESTOCK_COGS_ACCOUNT: &str = accounts::COGS;
 /// IRS statutory 1099-NEC / 1099-MISC Box 1 reporting threshold through tax year 2025 ($600.00).
 pub const IRS_1099_THRESHOLD_CENTS: i64 = 60_000;
 /// IRS statutory 1099-NEC / 1099-MISC Box 1 reporting threshold for tax year 2026 and later ($2,000.00).
@@ -251,13 +253,12 @@ pub fn statutory_section_179_limits_for_regime(
 ) -> (Decimal, Decimal) {
     match regime {
         DepreciationTaxRegime::TcjaPhaseDown => statutory_section_179_limits(tax_year),
-        DepreciationTaxRegime::Obbba2025 => {
-            if tax_year >= 2025 {
-                (Decimal::from(2_500_000), Decimal::from(4_000_000))
-            } else {
-                statutory_section_179_limits(tax_year)
-            }
-        }
+        DepreciationTaxRegime::Obbba2025 => match tax_year {
+            2025 => (Decimal::from(2_500_000), Decimal::from(4_000_000)),
+            // Rev. Proc. 2025-32 inflation-indexed OBBBA § 179 caps starting tax year 2026.
+            y if y >= 2026 => (Decimal::from(2_560_000), Decimal::from(4_090_000)),
+            _ => statutory_section_179_limits(tax_year),
+        },
     }
 }
 
@@ -2418,6 +2419,8 @@ pub fn dispose_fixed_asset_v2(
     let mut journal_entry_id = None;
     if req.post_to_ledger
         && (net_proceeds != Decimal::ZERO
+            || sale_proceeds != Decimal::ZERO
+            || disposal_costs != Decimal::ZERO
             || disposed_cost_basis != Decimal::ZERO
             || disposed_accum_depr != Decimal::ZERO)
     {
@@ -2430,57 +2433,70 @@ pub fn dispose_fixed_asset_v2(
             AccountType::ContraAsset,
             Some("Form 4562 Accumulated Depreciation"),
         )?;
-        let sec1231_acct = ensure_role_account(
-            ws,
-            &req.sign_off,
-            AccountRole::Form4797Sec1231,
-            small_biz_accounts::FORM_4797_SEC_1231_GAIN_LOSS,
-            "Form 4797 Part I — Sec. 1231 Capital Gain / (Loss)",
-            AccountType::Revenue,
-            Some("Form 4797 Part I"),
-        )?;
-        let sec1245_acct = ensure_role_account(
-            ws,
-            &req.sign_off,
-            AccountRole::Form4797Sec1245,
-            small_biz_accounts::FORM_4797_SEC_1245_RECAPTURE,
-            "Form 4797 Part III — Sec. 1245 Ordinary Recapture",
-            AccountType::Revenue,
-            Some("Form 4797 Part III"),
-        )?;
-        if asset.livestock_class == LivestockClass::FeederResale {
+        let (sec1231_acct, sec1245_acct) = if asset.livestock_class == LivestockClass::FeederResale
+        {
             ensure_system_books_account(
                 ws,
                 &req.sign_off,
                 FEEDER_LIVESTOCK_SALES_ACCOUNT,
-                "Livestock Sales (Market / Feeder)",
+                "Livestock & Produce Bought for Resale",
                 AccountType::Revenue,
                 AccountRole::Revenue,
-                Some("Schedule F Part I Line 1"),
+                Some("Schedule F Line 1a"),
             )?;
-        }
-        if total_gain_loss > Decimal::ZERO && total_gain_loss > sec1245 + sec1231 {
             ensure_system_books_account(
                 ws,
                 &req.sign_off,
-                GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
-                "Gain on Disposal of Assets (Form 4797)",
-                AccountType::Revenue,
-                AccountRole::Revenue,
-                Some("Form 4797 Gain"),
-            )?;
-        }
-        if total_gain_loss < Decimal::ZERO {
-            ensure_system_books_account(
-                ws,
-                &req.sign_off,
-                LOSS_ON_ASSET_DISPOSAL_ACCOUNT,
-                "Loss on Disposal of Assets (Form 4797)",
+                FEEDER_LIVESTOCK_COGS_ACCOUNT,
+                "Cost of Livestock Bought for Resale",
                 AccountType::Expense,
-                AccountRole::Expense,
-                Some("Form 4797 Loss"),
+                AccountRole::Cogs,
+                Some("Schedule F Line 1b"),
             )?;
-        }
+            (None, None)
+        } else {
+            let s1231 = ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::Form4797Sec1231,
+                small_biz_accounts::FORM_4797_SEC_1231_GAIN_LOSS,
+                "Form 4797 Part I — Sec. 1231 Capital Gain / (Loss)",
+                AccountType::Revenue,
+                Some("Form 4797 Part I"),
+            )?;
+            let s1245 = ensure_role_account(
+                ws,
+                &req.sign_off,
+                AccountRole::Form4797Sec1245,
+                small_biz_accounts::FORM_4797_SEC_1245_RECAPTURE,
+                "Form 4797 Part III — Sec. 1245 Ordinary Recapture",
+                AccountType::Revenue,
+                Some("Form 4797 Part III"),
+            )?;
+            if total_gain_loss > Decimal::ZERO && total_gain_loss > sec1245 + sec1231 {
+                ensure_system_books_account(
+                    ws,
+                    &req.sign_off,
+                    GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
+                    "Gain on Disposal of Assets (Form 4797)",
+                    AccountType::Revenue,
+                    AccountRole::Revenue,
+                    Some("Form 4797 Gain"),
+                )?;
+            }
+            if total_gain_loss < Decimal::ZERO {
+                ensure_system_books_account(
+                    ws,
+                    &req.sign_off,
+                    LOSS_ON_ASSET_DISPOSAL_ACCOUNT,
+                    "Loss on Disposal of Assets (Form 4797)",
+                    AccountType::Expense,
+                    AccountRole::Expense,
+                    Some("Form 4797 Loss"),
+                )?;
+            }
+            (Some(s1231), Some(s1245))
+        };
 
         let catalog = load_accounts_catalog(ws)?;
         let proceeds_acct = require_active_account(&catalog, &req.proceeds_account)?;
@@ -2539,52 +2555,79 @@ pub fn dispose_fixed_asset_v2(
                 .with_dimensions(dims.clone()),
             );
         }
-        if total_gain_loss > Decimal::ZERO {
-            if asset.livestock_class == LivestockClass::FeederResale {
+        if asset.livestock_class == LivestockClass::FeederResale {
+            let mut rev_dims = dims.clone().with_tax_line_hint("Schedule F Line 1a");
+            if let Some(hc) = culled_head_count {
+                rev_dims = rev_dims.with_custom("head_count", hc.to_string());
+            }
+            let cogs_dims = dims.with_tax_line_hint("Schedule F Line 1b");
+            if sale_proceeds > Decimal::ZERO {
                 je_lines.push(
                     JournalLine::credit(
                         FEEDER_LIVESTOCK_SALES_ACCOUNT,
-                        total_gain_loss,
+                        sale_proceeds,
+                        ccy,
+                        format!(
+                            "Schedule F Line 1a feeder/resale livestock sales — {}",
+                            asset.name
+                        ),
+                    )
+                    .with_dimensions(rev_dims),
+                );
+            }
+            let basis_and_costs = round_ccy(adjusted_basis + disposal_costs, ccy);
+            if basis_and_costs > Decimal::ZERO {
+                je_lines.push(
+                    JournalLine::debit(
+                        FEEDER_LIVESTOCK_COGS_ACCOUNT,
+                        basis_and_costs,
+                        ccy,
+                        format!(
+                            "Schedule F Line 1b cost basis of feeder/resale livestock sold — {}",
+                            asset.name
+                        ),
+                    )
+                    .with_dimensions(cogs_dims),
+                );
+            }
+        } else if total_gain_loss > Decimal::ZERO {
+            if sec1245 > Decimal::ZERO
+                && let Some(acct) = sec1245_acct
+            {
+                je_lines.push(
+                    JournalLine::credit(
+                        acct,
+                        sec1245,
+                        ccy,
+                        format!("Form 4797 Part III Sec. 1245 Recapture — {}", asset.name),
+                    )
+                    .with_dimensions(dims.clone()),
+                );
+            }
+            if sec1231 > Decimal::ZERO
+                && let Some(acct) = sec1231_acct
+            {
+                je_lines.push(
+                    JournalLine::credit(
+                        acct,
+                        sec1231,
+                        ccy,
+                        format!("Form 4797 Part I Sec. 1231 Capital Gain — {}", asset.name),
+                    )
+                    .with_dimensions(dims.clone()),
+                );
+            }
+            let short_term_rem = round_ccy(total_gain_loss - sec1245 - sec1231, ccy);
+            if short_term_rem > Decimal::ZERO {
+                je_lines.push(
+                    JournalLine::credit(
+                        GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
+                        short_term_rem,
                         ccy,
                         format!("{classification} — {}", asset.name),
                     )
                     .with_dimensions(dims),
                 );
-            } else {
-                if sec1245 > Decimal::ZERO {
-                    je_lines.push(
-                        JournalLine::credit(
-                            sec1245_acct,
-                            sec1245,
-                            ccy,
-                            format!("Form 4797 Part III Sec. 1245 Recapture — {}", asset.name),
-                        )
-                        .with_dimensions(dims.clone()),
-                    );
-                }
-                if sec1231 > Decimal::ZERO {
-                    je_lines.push(
-                        JournalLine::credit(
-                            sec1231_acct,
-                            sec1231,
-                            ccy,
-                            format!("Form 4797 Part I Sec. 1231 Capital Gain — {}", asset.name),
-                        )
-                        .with_dimensions(dims.clone()),
-                    );
-                }
-                let short_term_rem = round_ccy(total_gain_loss - sec1245 - sec1231, ccy);
-                if short_term_rem > Decimal::ZERO {
-                    je_lines.push(
-                        JournalLine::credit(
-                            GAIN_ON_ASSET_DISPOSAL_ACCOUNT,
-                            short_term_rem,
-                            ccy,
-                            format!("{classification} — {}", asset.name),
-                        )
-                        .with_dimensions(dims),
-                    );
-                }
             }
         } else if total_gain_loss < Decimal::ZERO {
             je_lines.push(
@@ -4615,8 +4658,16 @@ pub(crate) fn collect_1099_summary_and_journals(
         }
     }
 
-    // Map `internal_bill_id` -> `vendor_id` from both `books.bill_recorded` and `ap.invoice_posted`.
-    let mut bill_to_vendor: BTreeMap<String, (String, String)> = BTreeMap::new();
+    #[derive(Clone)]
+    struct BillMeta1099 {
+        vendor_id: String,
+        vendor_name: String,
+        expense_accounts: Vec<AccountCode>,
+    }
+
+    // Map `internal_bill_id` -> vendor & originating expense accounts from `books.bill_recorded`
+    // and `ap.invoice_posted` (falling back to the posted bill journal's debit lines).
+    let mut bill_meta: BTreeMap<String, BillMeta1099> = BTreeMap::new();
     let bill_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_bill".to_string()),
@@ -4629,7 +4680,53 @@ pub(crate) fn collect_1099_summary_and_journals(
             ev.payload.get("vendor_id").and_then(|v| v.as_str()),
             ev.payload.get("vendor_name").and_then(|v| v.as_str()),
         ) {
-            bill_to_vendor.insert(iid.to_string(), (vid.to_string(), vname.to_string()));
+            let mut expense_accounts: Vec<AccountCode> = ev
+                .payload
+                .get("lines")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|line| {
+                            line.get("account_code")
+                                .or_else(|| line.get("account"))
+                                .and_then(|c| c.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(AccountCode::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if expense_accounts.is_empty()
+                && let Some(offset) = ev
+                    .payload
+                    .get("offset_account")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                expense_accounts.push(AccountCode::from(offset));
+            }
+            if expense_accounts.is_empty()
+                && let Some(bill_je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str())
+                && let Some(bill_je) = journals_by_id.get(bill_je_id)
+            {
+                expense_accounts = bill_je
+                    .lines
+                    .iter()
+                    .filter(|l| l.functional_debit > Decimal::ZERO)
+                    .map(|l| l.account.clone())
+                    .collect();
+            }
+            let meta = BillMeta1099 {
+                vendor_id: vid.to_string(),
+                vendor_name: vname.to_string(),
+                expense_accounts,
+            };
+            bill_meta.insert(iid.to_string(), meta.clone());
+            if let Some(bid) = ev.payload.get("bill_id").and_then(|v| v.as_str()) {
+                bill_meta.entry(bid.to_string()).or_insert(meta);
+            }
         }
     }
     let ap_inv_events = ws.store().query(&EventFilter {
@@ -4644,9 +4741,32 @@ pub(crate) fn collect_1099_summary_and_journals(
             ev.payload.get("counterparty_tax_id").and_then(|v| v.as_str()),
             ev.payload.get("counterparty_name").and_then(|v| v.as_str()),
         ) {
-            bill_to_vendor
+            let je_debits = || -> Vec<AccountCode> {
+                ev.payload
+                    .get("journal_entry_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|je_id| journals_by_id.get(je_id))
+                    .map(|je| {
+                        je.lines
+                            .iter()
+                            .filter(|l| l.functional_debit > Decimal::ZERO)
+                            .map(|l| l.account.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            bill_meta
                 .entry(iid.to_string())
-                .or_insert_with(|| (tid.to_string(), cname.to_string()));
+                .and_modify(|existing| {
+                    if existing.expense_accounts.is_empty() {
+                        existing.expense_accounts = je_debits();
+                    }
+                })
+                .or_insert_with(|| BillMeta1099 {
+                    vendor_id: tid.to_string(),
+                    vendor_name: cname.to_string(),
+                    expense_accounts: je_debits(),
+                });
         }
     }
 
@@ -4658,7 +4778,15 @@ pub(crate) fn collect_1099_summary_and_journals(
         hit_medical_account: bool,
         hit_non_medical_account: bool,
     }
+    struct UnprofiledTotals {
+        vendor_id: String,
+        legal_name: String,
+        form_1099_type: Form1099Type,
+        reportable: Decimal,
+        payment_count: usize,
+    }
     let mut totals_by_vendor: BTreeMap<String, VendorTotals> = BTreeMap::new();
+    let mut unprofiled_by_key: BTreeMap<String, UnprofiledTotals> = BTreeMap::new();
     let mut counted_je_ids: BTreeSet<String> = BTreeSet::new();
 
     let resolve_profile_key = |vendor_id: &str, vendor_name: &str| -> Option<String> {
@@ -4814,12 +4942,16 @@ pub(crate) fn collect_1099_summary_and_journals(
     }
 
     // Source 2: Canonical AP Bill Settlements (`ap.payment_posted`).
+    // Deduplicates per `(journal_entry_id, invoice_id)` so multi-bill checks count each settled
+    // bill, then records counted AP `journal_entry_id`s so check and direct-JE scans skip them.
     let ap_pay_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("ap".to_string()),
         event_type: Some("ap.payment_posted".to_string()),
         ..Default::default()
     })?;
+    let mut counted_ap_payments: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut ap_paid_je_ids: BTreeSet<String> = BTreeSet::new();
     for ev in ap_pay_events {
         let Some(inv_id) = ev.payload.get("invoice_id").and_then(|v| v.as_str()) else {
             continue;
@@ -4833,28 +4965,24 @@ pub(crate) fn collect_1099_summary_and_journals(
         let Ok(pay_date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
             continue;
         };
-        if pay_date.year() != tax_year || reversed_je_ids.contains(je_id) {
+        if pay_date.year() != tax_year
+            || reversed_je_ids.contains(je_id)
+            || counted_je_ids.contains(je_id)
+        {
             continue;
         }
         let amt = ev
             .payload
             .get("cash_functional_amount")
             .or_else(|| ev.payload.get("amount"))
+            .or_else(|| ev.payload.get("booked_functional_amount"))
             .and_then(|v| v.as_str())
             .and_then(|s| s.parse::<Decimal>().ok())
             .unwrap_or(Decimal::ZERO);
         if amt <= Decimal::ZERO {
             continue;
         }
-
-        let (vid, vname) = bill_to_vendor
-            .get(inv_id)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), String::new()));
-        let Some(pkey) = resolve_profile_key(&vid, &vname) else {
-            continue;
-        };
-        if !counted_je_ids.insert(je_id.to_string()) {
+        if !counted_ap_payments.insert((je_id.to_string(), inv_id.to_string())) {
             continue;
         }
 
@@ -4875,14 +5003,73 @@ pub(crate) fn collect_1099_summary_and_journals(
             false
         };
 
-        let entry = totals_by_vendor.entry(pkey).or_default();
-        if excluded_1099k {
-            entry.excluded_1099k += amt;
-        } else {
-            entry.reportable += amt;
-            entry.payment_count += 1;
+        let meta = bill_meta.get(inv_id);
+        let (vid, vname) = meta
+            .map(|m| (m.vendor_id.as_str(), m.vendor_name.as_str()))
+            .unwrap_or(("", ""));
+        if let Some(pkey) = resolve_profile_key(vid, vname) {
+            ap_paid_je_ids.insert(je_id.to_string());
+            let entry = totals_by_vendor.entry(pkey).or_default();
+            if let Some(m) = meta {
+                let has_med = m
+                    .expense_accounts
+                    .iter()
+                    .any(|c| is_medical_1099_account(c));
+                let has_other_1099 = m
+                    .expense_accounts
+                    .iter()
+                    .any(|c| is_1099_eligible_account(c) && !is_medical_1099_account(c));
+                if has_med {
+                    entry.hit_medical_account = true;
+                }
+                if has_other_1099 || (!has_med && !m.expense_accounts.is_empty()) {
+                    entry.hit_non_medical_account = true;
+                }
+            }
+            if excluded_1099k {
+                entry.excluded_1099k += amt;
+            } else {
+                entry.reportable += amt;
+                entry.payment_count += 1;
+            }
+        } else if !excluded_1099k {
+            let matched_1099_acct = meta.and_then(|m| {
+                m.expense_accounts
+                    .iter()
+                    .find(|c| is_medical_1099_account(c))
+                    .or_else(|| m.expense_accounts.iter().find(|c| is_1099_eligible_account(c)))
+            });
+            if let Some(matched_acct) = matched_1099_acct {
+                ap_paid_je_ids.insert(je_id.to_string());
+                let payee_name = if !vname.trim().is_empty() {
+                    vname.trim().to_string()
+                } else if !vid.trim().is_empty() {
+                    vid.trim().to_string()
+                } else {
+                    inv_id.to_string()
+                };
+                let resolved_vid = if !vid.trim().is_empty() {
+                    vid.trim().to_string()
+                } else {
+                    format!("DIRECT-{}", sanitize_1099_vendor_slug(&payee_name))
+                };
+                let inferred_type = infer_form_1099_type(matched_acct);
+                let ukey = format!("{}::{:?}", resolved_vid.to_ascii_uppercase(), inferred_type);
+                let agg = unprofiled_by_key
+                    .entry(ukey)
+                    .or_insert_with(|| UnprofiledTotals {
+                        vendor_id: resolved_vid,
+                        legal_name: payee_name,
+                        form_1099_type: inferred_type,
+                        reportable: Decimal::ZERO,
+                        payment_count: 0,
+                    });
+                agg.reportable += amt;
+                agg.payment_count += 1;
+            }
         }
     }
+    counted_je_ids.extend(ap_paid_je_ids);
 
     // Source 3: Written Checks (`books_check` events, excluding voided checks).
     let check_events = ws.store().query(&EventFilter {
@@ -5041,15 +5228,6 @@ pub(crate) fn collect_1099_summary_and_journals(
 
     // Source 5: Quick-Entry / direct cash, check, ACH, EFT, and Operating LOC journal payments
     // hitting 1099-eligible expense accounts (including unprofiled payees flagged for missing W-9).
-    struct UnprofiledTotals {
-        vendor_id: String,
-        legal_name: String,
-        form_1099_type: Form1099Type,
-        reportable: Decimal,
-        payment_count: usize,
-    }
-    let mut unprofiled_by_key: BTreeMap<String, UnprofiledTotals> = BTreeMap::new();
-
     for je in journals_by_id.values() {
         if je.posting_date.year() != tax_year
             || je.reverses_entry_id.is_some()
@@ -7566,9 +7744,26 @@ mod tests {
             StatutoryDepreciationOptions::for_year(2025).default_regime,
             DepreciationTaxRegime::Obbba2025
         );
+        let opts_2025 = StatutoryDepreciationOptions::for_year(2025);
+        assert_eq!(opts_2025.obbba_section_179_max, Decimal::from(2_500_000));
         assert_eq!(
-            StatutoryDepreciationOptions::for_year(2026).default_regime,
-            DepreciationTaxRegime::Obbba2025
+            opts_2025.obbba_section_179_phaseout,
+            Decimal::from(4_000_000)
+        );
+        let opts_2026 = StatutoryDepreciationOptions::for_year(2026);
+        assert_eq!(opts_2026.default_regime, DepreciationTaxRegime::Obbba2025);
+        assert_eq!(opts_2026.obbba_section_179_max, Decimal::from(2_560_000));
+        assert_eq!(
+            opts_2026.obbba_section_179_phaseout,
+            Decimal::from(4_090_000)
+        );
+        assert_eq!(
+            statutory_section_179_limits_for_regime(2025, DepreciationTaxRegime::Obbba2025),
+            (Decimal::from(2_500_000), Decimal::from(4_000_000))
+        );
+        assert_eq!(
+            statutory_section_179_limits_for_regime(2026, DepreciationTaxRegime::Obbba2025),
+            (Decimal::from(2_560_000), Decimal::from(4_090_000))
         );
         assert_eq!(
             statutory_bonus_depreciation_rate_for_date(d(2024, 6, 15), DepreciationTaxRegime::Obbba2025),
@@ -7782,5 +7977,540 @@ mod tests {
             .expect("rent row in IRIS export");
         assert_eq!(rent_row.box_1_amount, "3100.00");
         assert_eq!(rent_row.box_6_amount, "");
+    }
+
+    #[test]
+    fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendors() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+        use crate::checks::{WriteCheckV2Request, write_check};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("MB1099");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-MB1099".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("100000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("100000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 1. Profiled custom-hire vendor paid across two bills on a single check ($1,100 + $1,300 = $2,400).
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-COMBINE".into(),
+                legal_name: "Platte Custom Combining LLC".into(),
+                tin_or_ein: "47-1002003".into(),
+                entity_type: VendorEntityType::Llc,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: Some("10 Grain Rd, Wahoo, NE 68066".into()),
+                w9_on_file: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let c_b1 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "COMB-1".into(),
+                date: d(2026, 9, 10),
+                due_date: Some(d(2026, 10, 10)),
+                vendor_id: "V-COMBINE".into(),
+                vendor_name: "Platte Custom Combining LLC".into(),
+                printed_reference: "INV-C1".into(),
+                receipt_id: None,
+                offset_account: Some("6130".into()),
+                description: "North 80 combining".into(),
+                amount: dec("1100.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let c_b2 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "COMB-2".into(),
+                date: d(2026, 9, 15),
+                due_date: Some(d(2026, 10, 15)),
+                vendor_id: "V-COMBINE".into(),
+                vendor_name: "Platte Custom Combining LLC".into(),
+                printed_reference: "INV-C2".into(),
+                receipt_id: None,
+                offset_account: Some("6130".into()),
+                description: "South 80 combining".into(),
+                amount: dec("1300.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        write_check(
+            &ws,
+            WriteCheckV2Request {
+                check_id: Some("CHK-MB-COMB".into()),
+                check_number: Some("4001".into()),
+                bank_account_code: "1100".into(),
+                date: d(2026, 9, 25),
+                payee_vendor_id: Some("V-COMBINE".into()),
+                payee_name: "Platte Custom Combining LLC".into(),
+                memo: "Settle both combining bills".into(),
+                lines: vec![],
+                apply_to_bills: vec![],
+                apply_to_bill_ids: vec![c_b1.internal_bill_id, c_b2.internal_bill_id],
+                payee_address_lines: vec![],
+                bank_name: None,
+                micr: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 2. Profiled C-Corp vet clinic created with default Nec, paid on 6310 via multi-bill check -> Box 6.
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-VET-PC".into(),
+                legal_name: "Boone Veterinary Associates PC".into(),
+                tin_or_ein: "47-4445556".into(),
+                entity_type: VendorEntityType::CCorp,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: Some("220 Main St, Boone, IA 50036".into()),
+                w9_on_file: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let v_b1 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "VET-PC-1".into(),
+                date: d(2026, 4, 5),
+                due_date: Some(d(2026, 5, 5)),
+                vendor_id: "V-VET-PC".into(),
+                vendor_name: "Boone Veterinary Associates PC".into(),
+                printed_reference: "V-101".into(),
+                receipt_id: None,
+                offset_account: Some("6310".into()),
+                description: "Spring herd vaccinations".into(),
+                amount: dec("1400.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let v_b2 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "VET-PC-2".into(),
+                date: d(2026, 4, 18),
+                due_date: Some(d(2026, 5, 18)),
+                vendor_id: "V-VET-PC".into(),
+                vendor_name: "Boone Veterinary Associates PC".into(),
+                printed_reference: "V-102".into(),
+                receipt_id: None,
+                offset_account: Some("6310".into()),
+                description: "Pregnancy testing".into(),
+                amount: dec("1200.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        write_check(
+            &ws,
+            WriteCheckV2Request {
+                check_id: Some("CHK-MB-VETPC".into()),
+                check_number: Some("4002".into()),
+                bank_account_code: "1100".into(),
+                date: d(2026, 4, 28),
+                payee_vendor_id: Some("V-VET-PC".into()),
+                payee_name: "Boone Veterinary Associates PC".into(),
+                memo: "Settle April vet bills".into(),
+                lines: vec![],
+                apply_to_bills: vec![],
+                apply_to_bill_ids: vec![v_b1.internal_bill_id, v_b2.internal_bill_id],
+                payee_address_lines: vec![],
+                bank_name: None,
+                micr: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 3. Unprofiled vet vendor paid across two 6310 bills on one check -> synthesized Box 6 + missing W-9.
+        let uv_b1 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "UVET-1".into(),
+                date: d(2026, 6, 2),
+                due_date: Some(d(2026, 7, 2)),
+                vendor_id: "V-UNPROF-VET".into(),
+                vendor_name: "Cedar Creek Large Animal Vet".into(),
+                printed_reference: "UV-1".into(),
+                receipt_id: None,
+                offset_account: Some("6310".into()),
+                description: "Calf scours treatment".into(),
+                amount: dec("1150.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let uv_b2 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "UVET-2".into(),
+                date: d(2026, 6, 12),
+                due_date: Some(d(2026, 7, 12)),
+                vendor_id: "V-UNPROF-VET".into(),
+                vendor_name: "Cedar Creek Large Animal Vet".into(),
+                printed_reference: "UV-2".into(),
+                receipt_id: None,
+                offset_account: Some("6310".into()),
+                description: "Bull breeding soundness".into(),
+                amount: dec("1250.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        write_check(
+            &ws,
+            WriteCheckV2Request {
+                check_id: Some("CHK-MB-UVET".into()),
+                check_number: Some("4003".into()),
+                bank_account_code: "1100".into(),
+                date: d(2026, 6, 20),
+                payee_vendor_id: Some("V-UNPROF-VET".into()),
+                payee_name: "Cedar Creek Large Animal Vet".into(),
+                memo: "June vet care".into(),
+                lines: vec![],
+                apply_to_bills: vec![],
+                apply_to_bill_ids: vec![uv_b1.internal_bill_id, uv_b2.internal_bill_id],
+                payee_address_lines: vec![],
+                bank_name: None,
+                micr: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 4. Unprofiled repair shop paid on 6250 via AP bill payment -> synthesized 1099-NEC + missing W-9.
+        record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "UREP-1".into(),
+                date: d(2026, 7, 1),
+                due_date: Some(d(2026, 7, 31)),
+                vendor_id: "V-UNPROF-REP".into(),
+                vendor_name: "Heartland Diesel & Hydraulic".into(),
+                printed_reference: "R-701".into(),
+                receipt_id: None,
+                offset_account: Some("6250".into()),
+                description: "Combine hydraulic pump overhaul".into(),
+                amount: dec("2200.00"),
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        pay_vendor_bill(
+            &ws,
+            PayBillRequest {
+                payment_id: "PAY-UREP-1".into(),
+                bill_id: "UREP-1".into(),
+                vendor_id: Some("V-UNPROF-REP".into()),
+                date: d(2026, 7, 15),
+                amount: dec("2200.00"),
+                pay_from_account: "1100".into(),
+                reference: "ACH-REP-701".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let summary = compute_1099_summary(&ws, 2026).unwrap();
+        assert!(summary.excluded_corporate_vendors.is_empty());
+
+        let combine_row = summary
+            .nec_vendors
+            .iter()
+            .find(|v| v.vendor_id == "V-COMBINE")
+            .expect("multi-bill custom combiner row");
+        assert_eq!(combine_row.reportable_amount, dec("2400.00"));
+        assert_eq!(combine_row.payment_count, 2);
+
+        let unprof_rep = summary
+            .nec_vendors
+            .iter()
+            .find(|v| v.vendor_id == "V-UNPROF-REP")
+            .expect("unprofiled 6250 AP repair row");
+        assert_eq!(unprof_rep.reportable_amount, dec("2200.00"));
+        assert!(unprof_rep.missing_w9);
+        assert!(summary.missing_w9_vendor_ids.contains(&"V-UNPROF-REP".to_string()));
+
+        let vet_pc = summary
+            .misc_medical_vendors
+            .iter()
+            .find(|v| v.vendor_id == "V-VET-PC")
+            .expect("profiled C-Corp vet routed to 1099-MISC Box 6");
+        assert_eq!(vet_pc.form_1099_type, Form1099Type::MiscMedical);
+        assert_eq!(vet_pc.reportable_amount, dec("2600.00"));
+        assert_eq!(vet_pc.payment_count, 2);
+
+        let unprof_vet = summary
+            .misc_medical_vendors
+            .iter()
+            .find(|v| v.vendor_id == "V-UNPROF-VET")
+            .expect("unprofiled multi-bill AP vet routed to 1099-MISC Box 6");
+        assert_eq!(unprof_vet.form_1099_type, Form1099Type::MiscMedical);
+        assert_eq!(unprof_vet.reportable_amount, dec("2400.00"));
+        assert_eq!(unprof_vet.payment_count, 2);
+        assert!(unprof_vet.missing_w9);
+        assert!(summary.missing_w9_vendor_ids.contains(&"V-UNPROF-VET".to_string()));
+
+        let iris = build_1099_iris_export(&ws, 2026).unwrap();
+        assert_eq!(iris.total_1099_nec, dec("4600.00"));
+        assert_eq!(iris.total_1099_misc_medical, dec("5000.00"));
+        let iris_vet_pc = iris
+            .rows
+            .iter()
+            .find(|r| r.recipient_vendor_id == "V-VET-PC")
+            .expect("IRIS row for V-VET-PC");
+        assert_eq!(iris_vet_pc.box_1_amount, "");
+        assert_eq!(iris_vet_pc.box_6_amount, "2600.00");
+        let iris_unprof_vet = iris
+            .rows
+            .iter()
+            .find(|r| r.recipient_vendor_id == "V-UNPROF-VET")
+            .expect("IRIS row for V-UNPROF-VET");
+        assert_eq!(iris_unprof_vet.box_1_amount, "");
+        assert_eq!(iris_unprof_vet.box_6_amount, "2400.00");
+        assert!(!iris_unprof_vet.w9_on_file);
+    }
+
+    #[test]
+    fn feeder_resale_livestock_disposals_report_gross_line_1a_and_basis_line_1b_on_schedule_f() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FEEDER1A");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-FEEDER".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("100000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("100000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Register 4 feeder steer lots on 1360 (Feeder Livestock Held for Resale).
+        for (id, name, cost) in [
+            ("STEER-GAIN", "Lot 1 Feeder Steers (Gain)", "20000.00"),
+            ("STEER-LOSS", "Lot 2 Feeder Steers (Loss)", "18000.00"),
+            ("STEER-EVEN", "Lot 3 Feeder Steers (Break-Even)", "5000.00"),
+            ("STEER-DEAD", "Lot 4 Feeder Steer (Death Loss)", "1500.00"),
+        ] {
+            register_fixed_asset(
+                &ws,
+                RegisterFixedAssetRequest {
+                    asset_id: id.into(),
+                    name: name.into(),
+                    category: "livestock".into(),
+                    in_service_date: d(2026, 2, 1),
+                    cost_basis: dec(cost),
+                    salvage_value: Decimal::ZERO,
+                    method: DepreciationMethod::Macrs5,
+                    useful_life_months: None,
+                    section_179_election: None,
+                    livestock_class: LivestockClass::FeederResale,
+                    asset_account: "1360".into(),
+                    funding_account: Some("1100".into()),
+                    enterprise_tag: Some("CATTLE-2026".into()),
+                    serial_or_vin: None,
+                    notes: name.into(),
+                    sign_off: owner(),
+                },
+            )
+            .unwrap();
+        }
+
+        // Dispose Loss lot first to verify negative Line 1c on Schedule F without touching Form 4797 (6590).
+        let disp_loss = dispose_fixed_asset(
+            &ws,
+            DisposeFixedAssetRequest {
+                disposal_id: "DISP-STEER-LOSS".into(),
+                asset_id: "STEER-LOSS".into(),
+                disposal_date: d(2026, 8, 10),
+                sale_proceeds: dec("12000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: true,
+                notes: "Sold at market decline".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(disp_loss.total_gain_loss, dec("-6000.00"));
+        assert_eq!(disp_loss.form_4797_part, "Schedule F Part I Line 1");
+
+        for basis in [
+            crate::types::AccountingBasis::Cash,
+            crate::types::AccountingBasis::Accrual,
+        ] {
+            let sf_loss = crate::reports::build_schedule_f_report(
+                &ws,
+                d(2026, 1, 1),
+                d(2026, 12, 31),
+                basis,
+            )
+            .unwrap();
+            let line = |code: &str| {
+                sf_loss
+                    .part_i_income
+                    .iter()
+                    .find(|l| l.line == code)
+                    .unwrap()
+                    .amount
+            };
+            assert_eq!(line("1a"), dec("12000.00"));
+            assert_eq!(line("1b"), dec("18000.00"));
+            assert_eq!(line("1c"), dec("-6000.00"));
+            assert_eq!(sf_loss.gross_farm_income_line_9, dec("-6000.00"));
+            assert_eq!(sf_loss.net_farm_profit_line_34, dec("-6000.00"));
+            assert!(sf_loss.form_4797_part_i_iii.is_empty());
+            assert_eq!(sf_loss.form_4797_net_total, Decimal::ZERO);
+        }
+
+        // Dispose Gain, Break-Even, and $0-proceeds Death Loss lots.
+        for (did, aid, proceeds) in [
+            ("DISP-STEER-GAIN", "STEER-GAIN", "30000.00"),
+            ("DISP-STEER-EVEN", "STEER-EVEN", "5000.00"),
+            ("DISP-STEER-DEAD", "STEER-DEAD", "0.00"),
+        ] {
+            dispose_fixed_asset(
+                &ws,
+                DisposeFixedAssetRequest {
+                    disposal_id: did.into(),
+                    asset_id: aid.into(),
+                    disposal_date: d(2026, 9, 15),
+                    sale_proceeds: dec(proceeds),
+                    disposal_costs: Decimal::ZERO,
+                    proceeds_account: "1100".into(),
+                    post_to_ledger: true,
+                    is_cattle_or_horse: true,
+                    notes: did.into(),
+                    sign_off: owner(),
+                },
+            )
+            .unwrap();
+        }
+
+        for basis in [
+            crate::types::AccountingBasis::Cash,
+            crate::types::AccountingBasis::Accrual,
+        ] {
+            let sf = crate::reports::build_schedule_f_report(
+                &ws,
+                d(2026, 1, 1),
+                d(2026, 12, 31),
+                basis,
+            )
+            .unwrap();
+            let line = |code: &str| {
+                sf.part_i_income
+                    .iter()
+                    .find(|l| l.line == code)
+                    .unwrap()
+                    .amount
+            };
+            // 1a = 12,000 + 30,000 + 5,000 + 0 = 47,000; 1b = 18,000 + 20,000 + 5,000 + 1,500 = 44,500; 1c = 2,500.
+            assert_eq!(line("1a"), dec("47000.00"));
+            assert_eq!(line("1b"), dec("44500.00"));
+            assert_eq!(line("1c"), dec("2500.00"));
+            assert_eq!(sf.gross_farm_income_line_9, dec("2500.00"));
+            assert_eq!(sf.net_farm_profit_line_34, dec("2500.00"));
+            assert!(sf.form_4797_part_i_iii.is_empty());
+            assert_eq!(sf.form_4797_net_total, Decimal::ZERO);
+        }
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
+            .unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit("1360"), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit("6590"), Decimal::ZERO);
     }
 }

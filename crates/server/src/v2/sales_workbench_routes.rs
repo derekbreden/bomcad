@@ -324,6 +324,68 @@ fn effective_line_plant(order: &SalesOrderRecord, line: &SalesOrderLineRecord) -
         .unwrap_or_else(|| order.plant_id.clone())
 }
 
+/// Propagates updated master order lines (and terminal/shipped status when applicable) to the
+/// event-sourced `SalesOrder` aggregate whenever the order already exists in `EventStore`.
+fn sync_sales_order_lines_to_event_store(
+    db: &TenantDb,
+    company: &CompanyCode,
+    updated: &SalesOrderRecord,
+    actor_id: &str,
+) -> Result<(), ApiV2Err> {
+    let Ok(mut so) =
+        bomcad_sales::SalesOrder::replay_from_store_for_company(db, company, &updated.id)
+    else {
+        return Ok(());
+    };
+    let synced_lines: Vec<bomcad_sales::SalesOrderLine> = updated
+        .lines
+        .iter()
+        .map(|l| bomcad_sales::SalesOrderLine {
+            line_no: l.line_no,
+            part_id: l.item_id.clone(),
+            description: if l.description.trim().is_empty() {
+                l.item_id.as_str().to_string()
+            } else {
+                l.description.clone()
+            },
+            ordered_qty: l.qty_ordered,
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: l.qty_shipped,
+            invoiced_qty: Decimal::ZERO,
+            unit: l.unit,
+            list_unit_price: l.unit_price,
+            discount_pct: Decimal::ZERO,
+            net_unit_price: l.unit_price,
+            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+            commodity_code: None,
+            wbs_id: l.wbs_id.clone(),
+            source_plant: Some(effective_line_plant(updated, l)),
+            fulfillment_path: None,
+            promised_date: l.requested_date.or(updated.requested_date),
+        })
+        .collect();
+    let new_status = match updated.status {
+        SalesOrderStatus::Shipped
+            if so.status != bomcad_sales::SalesOrderStatus::PartiallyShipped =>
+        {
+            Some(bomcad_sales::SalesOrderStatus::Shipped)
+        }
+        SalesOrderStatus::Invoiced => Some(bomcad_sales::SalesOrderStatus::Invoiced),
+        SalesOrderStatus::Closed => Some(bomcad_sales::SalesOrderStatus::Closed),
+        SalesOrderStatus::Cancelled => Some(bomcad_sales::SalesOrderStatus::Cancelled),
+        _ => None,
+    };
+    let sync_actor = bomcad_erp_core::Actor::system_admin(actor_id);
+    so.sync_lines(
+        synced_lines,
+        new_status,
+        &sync_actor,
+        db,
+        SALES_WORKBENCH_WRITER_ID,
+    )
+    .map_err(map_erp_err_v2)
+}
+
 fn default_owner_role(department: &str) -> String {
     match department {
         "Sales" => "sales_rep",
@@ -3705,6 +3767,24 @@ impl DiagnosticsCompanySnapshot {
             .or_else(|| self.items_by_sku.get(&trimmed.to_ascii_uppercase()))
     }
 
+    fn is_synthetic_local_owner(m: &TenantMemberView) -> bool {
+        if m.is_local_owner {
+            return true;
+        }
+        let uid = m.user_id.trim().to_ascii_lowercase();
+        let name = m.display_name.trim().to_ascii_lowercase();
+        let email = m.email.trim().to_ascii_lowercase();
+        uid == "local-owner"
+            || uid == "local_owner"
+            || name == "workspace owner"
+            || name == "local-owner"
+            || name == "local_owner"
+            || name == "local owner"
+            || email.ends_with("@local.test")
+            || email.ends_with("@local.bomcad")
+            || email.starts_with("local-owner@")
+    }
+
     fn member_is_eligible(&self, m: &TenantMemberView) -> bool {
         m.is_active
             && !m.roles.is_empty()
@@ -3712,8 +3792,7 @@ impl DiagnosticsCompanySnapshot {
             && (m.allowed_companies.is_empty()
                 || m.allowed_companies.iter().any(|c| c == &self.company))
             && !m.display_name.trim().is_empty()
-            && !m.display_name.trim().eq_ignore_ascii_case("local-owner")
-            && !m.user_id.trim().eq_ignore_ascii_case("local-owner")
+            && !Self::is_synthetic_local_owner(m)
     }
 
     fn resolve_member_by_ref(&self, raw: &str) -> Option<&TenantMemberView> {
@@ -3748,8 +3827,7 @@ impl DiagnosticsCompanySnapshot {
                 .iter()
                 .filter(|m| self.member_is_eligible(m))
                 .find(|m| {
-                    !m.is_local_owner
-                        && m.roles.contains(role)
+                    m.roles.contains(role)
                         && (!m.roles.contains(&Role::Admin) || *role == Role::Admin)
                 })
             {
@@ -3761,26 +3839,15 @@ impl DiagnosticsCompanySnapshot {
                 .members
                 .iter()
                 .filter(|m| self.member_is_eligible(m))
-                .find(|m| !m.is_local_owner && m.roles.contains(role))
+                .find(|m| m.roles.contains(role))
             {
                 return Some(found);
             }
         }
-        if let Some(admin) = self
-            .members
-            .iter()
-            .filter(|m| self.member_is_eligible(m))
-            .find(|m| !m.is_local_owner && m.roles.contains(&Role::Admin))
-        {
-            return Some(admin);
-        }
         self.members
             .iter()
             .filter(|m| self.member_is_eligible(m))
-            .find(|m| {
-                primary_roles.iter().any(|r| m.roles.contains(r))
-                    || m.roles.contains(&Role::Admin)
-            })
+            .find(|m| m.roles.contains(&Role::Admin))
     }
 
     fn default_owner(&self, department: &str) -> (String, Option<String>) {
@@ -5952,6 +6019,7 @@ pub async fn post_sales_order_split_line(
 
     let mut child_backorder_order: Option<SalesOrderRecord> = None;
     let mut new_schedule_line_no: Option<u32> = None;
+    let mut parent_transitioned_to_shipped = false;
 
     if req.split_to_new_order {
         let child_id = db
@@ -6015,10 +6083,30 @@ pub async fn post_sales_order_split_line(
             notes: Vec::new(),
         };
 
+        let parent_fully_shipped = matches!(
+            updated.status,
+            SalesOrderStatus::PartiallyShipped
+                | SalesOrderStatus::Confirmed
+                | SalesOrderStatus::InProduction
+        ) && !updated.lines.is_empty()
+            && updated
+                .lines
+                .iter()
+                .all(|l| l.qty_shipped > Decimal::ZERO && l.qty_shipped >= l.qty_ordered);
+        if parent_fully_shipped {
+            updated.status = SalesOrderStatus::Shipped;
+            parent_transitioned_to_shipped = true;
+        }
+
         let extra_note = notes_clean
             .as_deref()
             .map(|n| format!(" — {n}"))
             .unwrap_or_default();
+        let shipped_note = if parent_fully_shipped {
+            "; parent order transitioned to shipped"
+        } else {
+            ""
+        };
         append_so_audit_note(
             &db,
             &company,
@@ -6042,7 +6130,7 @@ pub async fn post_sales_order_split_line(
             &principal,
             "Sales",
             format!(
-                "Split line {} ({}): ship {} {} now, moved {} {} to backorder {}{}",
+                "Split line {} ({}): ship {} {} now, moved {} {} to backorder {}{}{}",
                 req.line_no,
                 orig_line.item_id.as_str(),
                 ship_now_qty,
@@ -6050,7 +6138,8 @@ pub async fn post_sales_order_split_line(
                 backorder_qty,
                 orig_line.unit,
                 child_so.id,
-                extra_note
+                extra_note,
+                shipped_note
             ),
         )?;
 
@@ -6111,6 +6200,8 @@ pub async fn post_sales_order_split_line(
             .map_err(map_erp_err_v2)?;
     }
 
+    sync_sales_order_lines_to_event_store(&db, &company, &updated, &principal.actor.id)?;
+
     let order_subtotal = sales_order_total_value(&updated).round_dp(2);
     let child_subtotal = child_backorder_order
         .as_ref()
@@ -6118,6 +6209,8 @@ pub async fn post_sales_order_split_line(
 
     let split_summary = json!({
         "parent_order_id": &updated.id,
+        "parent_status": updated.status.as_str(),
+        "parent_status_transitioned_to_shipped": parent_transitioned_to_shipped,
         "source_line_no": req.line_no,
         "backorder_line_no": new_schedule_line_no,
         "child_backorder_order_id": child_backorder_order.as_ref().map(|c| c.id.as_str()),
@@ -6343,6 +6436,7 @@ pub async fn post_sales_order_line_swap_sku(
 
     db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
         .map_err(map_erp_err_v2)?;
+    sync_sales_order_lines_to_event_store(&db, &company, &updated, &principal.actor.id)?;
 
     let new_unit_price = updated.lines[line_idx].unit_price;
     let new_line_total = (updated.lines[line_idx].qty_ordered * new_unit_price).round_dp(2);
@@ -6536,6 +6630,7 @@ pub async fn patch_sales_order_line_plant(
 
     db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
         .map_err(map_erp_err_v2)?;
+    sync_sales_order_lines_to_event_store(&db, &company, &updated, &principal.actor.id)?;
 
     let ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
     let sum = ledger.summary_filtered(&line_item_id, Some(&target_plant_id), None);
@@ -6958,6 +7053,7 @@ pub async fn post_sales_order_line_reconfigure(
 
     db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
         .map_err(map_erp_err_v2)?;
+    sync_sales_order_lines_to_event_store(&db, &company, &updated, &principal.actor.id)?;
 
     let order_total = sales_order_total_value(&updated).round_dp(2);
     let ev = EventEnvelope::new(
@@ -12527,5 +12623,380 @@ mod tests {
             persisted_child.data.credit_status.as_deref(),
             Some("blocked")
         );
+    }
+
+    #[tokio::test]
+    async fn split_line_transitions_fully_shipped_parent_syncs_event_store_and_excludes_synthetic_owner() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3493).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "split-sync-owner",
+                "legal_name": "Midwest Hydraulics Co.",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let db = state
+            .open_tenant_for_master("split-sync-owner")
+            .expect("open tenant db");
+        let company = CompanyCode::new("US01");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Milwaukee Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-SYNC",
+            "company": "US01",
+            "code": "SYNC1",
+            "name": "Northstar Heavy Equipment",
+            "credit_hold": true,
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            },
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let item_a: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-A-100",
+            "company": "US01",
+            "sku": "PART-A-100",
+            "name": "Hydraulic Valve A",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "250.00"
+        }))
+        .expect("item_a");
+        let item_b: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-B-200",
+            "company": "US01",
+            "sku": "PART-B-200",
+            "name": "Hydraulic Valve B Substitute",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "110.00",
+            "default_sell_price": "275.00"
+        }))
+        .expect("item_b");
+        let so_partial: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-PARTIAL-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-SYNC",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::PartiallyShipped,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-A-100",
+                "description": "Hydraulic Valve A",
+                "qty_ordered": "10",
+                "qty_shipped": "5",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }))
+        .expect("so_partial");
+        let so_swap: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-SWAP-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-SYNC",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-A-100",
+                "description": "Hydraulic Valve A",
+                "qty_ordered": "4",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }))
+        .expect("so_swap");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item_a)?;
+            MasterStore::create(tx, &item_b)?;
+            MasterStore::create(tx, &so_partial)?;
+            MasterStore::create(tx, &so_swap)?;
+            Ok(())
+        })
+        .expect("seed records");
+
+        // Verify Finance blocker falls back to Credit & Finance Team instead of synthetic local owner.
+        let (st_diag, diag) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/split-sync-owner/sales/orders/SO-SWAP-1/diagnostics",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_diag, StatusCode::OK, "{diag}");
+        let fin_blocker = diag["data"]["blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .find(|b| b["department"] == "Finance")
+            .expect("finance blocker");
+        assert_eq!(fin_blocker["owner_name"], "Credit & Finance Team");
+        let fin_contact = fin_blocker["owner_contact"].as_str().unwrap_or("");
+        assert!(!fin_contact.contains("@local.test"), "{fin_contact}");
+        assert!(!fin_contact.contains("@local.bomcad"), "{fin_contact}");
+
+        let synthetic_members = vec![
+            TenantMemberView {
+                user_id: "usr-local-1".to_string(),
+                email: "owner@local.test".to_string(),
+                display_name: "Workspace Owner".to_string(),
+                is_active: true,
+                created_at: "2026-06-01T00:00:00Z".to_string(),
+                roles: vec![Role::Admin],
+                allowed_companies: Vec::new(),
+                allowed_plants: Vec::new(),
+                is_local_owner: true,
+            },
+            TenantMemberView {
+                user_id: "usr-local-2".to_string(),
+                email: "owner@local.test".to_string(),
+                display_name: "Workspace Owner".to_string(),
+                is_active: true,
+                created_at: "2026-06-01T00:00:00Z".to_string(),
+                roles: vec![Role::Admin],
+                allowed_companies: Vec::new(),
+                allowed_plants: Vec::new(),
+                is_local_owner: false,
+            },
+        ];
+        let snap = DiagnosticsCompanySnapshot::load_with_members(&db, &company, synthetic_members)
+            .expect("load snapshot");
+        let (owner_name, owner_contact) = snap.default_owner("Finance");
+        assert_eq!(owner_name, "Credit & Finance Team");
+        assert!(owner_contact.as_deref() != Some("owner@local.test"));
+
+        // Seed both orders in EventStore (with 5 shipped on SO-PARTIAL-1) to verify immediate sync.
+        let sys_actor = bomcad_erp_core::Actor::system_admin("test-seeder");
+        let ship_date = NaiveDate::from_ymd_opt(2026, 6, 12).unwrap();
+        let mut policy = bomcad_ledger::LedgerPolicy::new(Currency::USD)
+            .with_writer("test-seeder")
+            .with_company_currency("US01", Currency::USD);
+        policy.register_part(bomcad_ledger::PartValuationConfig::new(
+            PartId::new("PART-A-100"),
+            Unit::Ea,
+            bomcad_ledger::ValuationMethod::Fifo,
+            bomcad_ledger::InventoryClass::FinishedGoods,
+            Currency::USD,
+        ));
+        bomcad_ledger::LedgerService::post_movement(
+            db.as_ref(),
+            &sys_actor,
+            &policy,
+            bomcad_ledger::MovementRequest::goods_receipt_po(
+                "US01",
+                "P100",
+                "MAIN",
+                PartId::new("PART-A-100"),
+                Qty::each(20),
+                Decimal::from(100),
+                ship_date,
+                "GR-SYNC-1",
+            ),
+        )
+        .expect("receive PART-A-100");
+
+        let mut ev_partial = bomcad_sales::SalesOrder::create(
+            "SO-PARTIAL-1",
+            company.clone(),
+            PlantId::new("P100"),
+            CustomerId::new("CUST-SYNC"),
+            None,
+            None,
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            ship_date,
+            ship_date,
+            vec![bomcad_sales::SalesOrderLine {
+                line_no: 1,
+                part_id: PartId::new("PART-A-100"),
+                description: "Hydraulic Valve A".to_string(),
+                ordered_qty: Decimal::from(10),
+                allocated_qty: Decimal::from(10),
+                shipped_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                list_unit_price: Decimal::from(250),
+                discount_pct: Decimal::ZERO,
+                net_unit_price: Decimal::from(250),
+                line_total: Decimal::from(2500),
+                commodity_code: None,
+                wbs_id: None,
+                source_plant: Some(PlantId::new("P100")),
+                fulfillment_path: None,
+                promised_date: Some(ship_date),
+            }],
+            None,
+            &sys_actor,
+            db.as_ref(),
+            "test-seeder",
+        )
+        .expect("create ev_partial");
+        bomcad_sales::ship_sales_order(
+            &mut ev_partial,
+            bomcad_sales::ShipmentRequest {
+                shipment_id: "SHP-P1".to_string(),
+                ship_date,
+                ship_from_plant: Some(PlantId::new("P100")),
+                carrier: "Freight".to_string(),
+                tracking_no: None,
+                lines: vec![bomcad_sales::ShipmentLineInput {
+                    so_line_no: 1,
+                    quantity: Decimal::from(5),
+                    storage_location: bomcad_erp_core::StorageLocation::new("MAIN"),
+                    lot_id: None,
+                    serial_nos: Vec::new(),
+                    source_bucket: None,
+                    consume_reservation: false,
+                }],
+            },
+            &policy,
+            &sys_actor,
+            db.as_ref(),
+            "test-seeder",
+        )
+        .expect("ship 5 of 10");
+
+        bomcad_sales::SalesOrder::create(
+            "SO-SWAP-1",
+            company.clone(),
+            PlantId::new("P100"),
+            CustomerId::new("CUST-SYNC"),
+            None,
+            None,
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            ship_date,
+            ship_date,
+            vec![bomcad_sales::SalesOrderLine {
+                line_no: 1,
+                part_id: PartId::new("PART-A-100"),
+                description: "Hydraulic Valve A".to_string(),
+                ordered_qty: Decimal::from(4),
+                allocated_qty: Decimal::from(4),
+                shipped_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                list_unit_price: Decimal::from(250),
+                discount_pct: Decimal::ZERO,
+                net_unit_price: Decimal::from(250),
+                line_total: Decimal::from(1000),
+                commodity_code: None,
+                wbs_id: None,
+                source_plant: Some(PlantId::new("P100")),
+                fulfillment_path: None,
+                promised_date: Some(ship_date),
+            }],
+            None,
+            &sys_actor,
+            db.as_ref(),
+            "test-seeder",
+        )
+        .expect("create ev_swap");
+
+        // Split remaining 5 unshipped units off SO-PARTIAL-1 into -BO1.
+        let (st_sp, sp_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/split-sync-owner/sales/orders/SO-PARTIAL-1/split-line",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "line_no": 1,
+                "ship_now_qty": "5",
+                "split_to_new_order": true
+            })),
+        )
+        .await;
+        assert_eq!(st_sp, StatusCode::OK, "{sp_res}");
+        assert_eq!(sp_res["data"]["sales_order"]["status"], "shipped");
+        assert_eq!(sp_res["data"]["child_backorder_order"]["id"], "SO-PARTIAL-1-BO1");
+        assert_eq!(
+            sp_res["data"]["split_summary"]["parent_status_transitioned_to_shipped"],
+            true
+        );
+
+        let persisted_parent = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-PARTIAL-1"))
+            .expect("read parent")
+            .expect("parent exists")
+            .data;
+        assert_eq!(persisted_parent.status, SalesOrderStatus::Shipped);
+
+        let replayed_parent = bomcad_sales::SalesOrder::replay_from_store_for_company(
+            db.as_ref(),
+            &company,
+            "SO-PARTIAL-1",
+        )
+        .expect("replay parent from EventStore");
+        assert_eq!(replayed_parent.status, bomcad_sales::SalesOrderStatus::Shipped);
+        assert_eq!(replayed_parent.lines[0].ordered_qty, Decimal::from(5));
+        assert_eq!(replayed_parent.lines[0].shipped_qty, Decimal::from(5));
+
+        // Swap SKU on SO-SWAP-1 and verify EventStore syncs immediately.
+        let (st_sw, sw_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/split-sync-owner/sales/orders/SO-SWAP-1/lines/1/swap-sku",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "substitute_item_id": "PART-B-200",
+                "reason": "Direct substitute"
+            })),
+        )
+        .await;
+        assert_eq!(st_sw, StatusCode::OK, "{sw_res}");
+        let replayed_swap = bomcad_sales::SalesOrder::replay_from_store_for_company(
+            db.as_ref(),
+            &company,
+            "SO-SWAP-1",
+        )
+        .expect("replay swapped order from EventStore");
+        assert_eq!(replayed_swap.lines[0].part_id, PartId::new("PART-B-200"));
+        assert_eq!(replayed_swap.lines[0].allocated_qty, Decimal::ZERO);
+        assert_eq!(replayed_swap.lines[0].net_unit_price, Decimal::from(275));
     }
 }

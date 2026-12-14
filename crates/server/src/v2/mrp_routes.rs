@@ -3390,15 +3390,9 @@ fn compute_planned_order_reschedule_dates(
     } else {
         fallback_lead_days.max(0)
     };
-    if advance_past_due {
-        let new_start = planning_date.max(target - Duration::days(lead_days));
-        let new_due = target.max(new_start + Duration::days(lead_days));
-        Ok((new_start, new_due))
-    } else {
-        let new_due = target;
-        let new_start = new_due - Duration::days(lead_days);
-        Ok((new_start, new_due))
-    }
+    let new_start = (target - Duration::days(lead_days)).max(planning_date);
+    let new_due = target.max(new_start + Duration::days(lead_days));
+    Ok((new_start, new_due))
 }
 
 fn lookup_item_lead_time_days(db: &TenantDb, part_id: &PartId, plant_id: &PlantId) -> i64 {
@@ -4299,7 +4293,11 @@ pub async fn post_mrp_exception_execute(
                                 }
                             }
                         },
-                        qty: req_qty_opt.unwrap_or(plo.qty),
+                        qty: if action_norm == "create_order" {
+                            req_qty_opt.map_or(plo.qty, |q| q.max(plo.qty))
+                        } else {
+                            plo.qty
+                        },
                         start_date: plo.start_date,
                         due_date: plo.due_date,
                         firmed: true,
@@ -9443,5 +9441,255 @@ mod tests {
                 .any(|p| p["part_id"] == "BOLT-M8"),
             "cancelled Draft PO should no longer supply MRP: {m3}"
         );
+    }
+
+    #[tokio::test]
+    async fn live_past_due_plo_reschedule_preserves_qty_prevents_self_reversal_and_stops_duplicates()
+    {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open state"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_auth,
+            Some(&json!({
+                "slug": "plo-resched-co",
+                "legal_name": "PLO Reschedule Guard Corp",
+                "company_code": "PR01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_tok, r_tok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &owner_auth,
+            Some(&json!({
+                "name": "planner-pr",
+                "tenant_slug": "plo-resched-co",
+                "is_agent": false,
+                "roles": ["planner"]
+            })),
+        )
+        .await;
+        assert_eq!(st_tok, StatusCode::CREATED, "{r_tok}");
+        let planner_auth = format!("Bearer {}", r_tok["data"]["token"].as_str().unwrap());
+
+        let db = state
+            .open_tenant_for_master("plo-resched-co")
+            .expect("open db");
+        let d_plan = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        db.with_writer_tx(|tx| {
+            for (pid, name) in [("P100", "Milwaukee Main"), ("P200", "Stuttgart Hub")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: CompanyCode::new("PR01"),
+                        name: name.into(),
+                        address: Default::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "STD".into(),
+                    },
+                )?;
+            }
+            let mut plant_mrp = BTreeMap::new();
+            plant_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    mrp_type: MasterMrpType::PD,
+                    lead_time_days: 8,
+                    special_procurement: SpecialProcurement::StoTransfer40,
+                    source_plant: Some(PlantId::new("P200")),
+                    ..Default::default()
+                },
+            );
+            plant_mrp.insert(
+                "P200".to_string(),
+                PlantMrpSettings {
+                    mrp_type: MasterMrpType::PD,
+                    lead_time_days: 5,
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("MHC-BODY-01"),
+                    company: CompanyCode::new("PR01"),
+                    sku: "MHC-BODY-01".into(),
+                    name: "Machined Valve Body".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(90),
+                    default_sell_price: Decimal::from(180),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp,
+                    revision: Some(Revision::new("A")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-PR-1".into(),
+                    company: CompanyCode::new("PR01"),
+                    plant_id: PlantId::new("P100"),
+                    customer_id: CustomerId::new("CUST-PR"),
+                    customer_po: None,
+                    order_date: d_plan,
+                    requested_date: Some(d_plan),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: SalesOrderStatus::Confirmed,
+                    lines: vec![SalesOrderLineRecord {
+                        line_no: 10,
+                        item_id: PartId::new("MHC-BODY-01"),
+                        description: "Machined Valve Body".into(),
+                        qty_ordered: Decimal::from(9),
+                        qty_shipped: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: Decimal::from(180),
+                        requested_date: Some(d_plan),
+                        wbs_id: None,
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
+                    }],
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: None,
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed plo reschedule tenant");
+
+        // Initial MD04 emits a 9-ea past-due live transfer PLO for P100.
+        let (st_m1, m1) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/plo-resched-co/mrp/md04?company=PR01&plant=P100&part_id=MHC-BODY-01&planning_date=2026-12-14",
+            &planner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::OK, "{m1}");
+        let live_plo = m1["data"]["mrp"]["planned_orders"]
+            .as_array()
+            .expect("planned orders")
+            .iter()
+            .find(|p| p["part_id"] == "MHC-BODY-01" && p["plant"] == "P100")
+            .expect("initial P100 transfer PLO");
+        let live_plo_id = live_plo["id"].as_str().unwrap().to_string();
+        assert_eq!(live_plo["qty"], "9");
+
+        // Rescheduling live PLO with a smaller pegged slice quantity preserves the full 9-ea qty.
+        let (st_r1, r1) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/plo-resched-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "PR01",
+                "planning_date": "2026-12-14",
+                "exception_code": "06",
+                "reference_id": live_plo_id,
+                "action": "reschedule",
+                "target_date": "2026-12-14",
+                "quantity": "2"
+            })),
+        )
+        .await;
+        assert_eq!(st_r1, StatusCode::OK, "{r1}");
+        assert_eq!(r1["data"]["planned_order"]["qty"], "9");
+        assert_eq!(r1["data"]["planned_order"]["start_date"], "2026-12-14");
+        let rescheduled_due = r1["data"]["planned_order"]["due_date"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            rescheduled_due.as_str() > "2026-12-14",
+            "rescheduled due_date should advance past planning_date: {r1}"
+        );
+
+        // Re-executing reschedule or expedite on the stored firmed PLO with target=planning_date
+        // keeps start_date clamped at planning_date.
+        for repeat_action in ["reschedule", "expedite"] {
+            let (st_rep, r_rep) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/plo-resched-co/mrp/exceptions/execute",
+                &planner_auth,
+                Some(&json!({
+                    "company": "PR01",
+                    "planning_date": "2026-12-14",
+                    "exception_code": "06",
+                    "reference_id": live_plo_id,
+                    "action": repeat_action,
+                    "target_date": "2026-12-14",
+                    "quantity": "3"
+                })),
+            )
+            .await;
+            assert_eq!(st_rep, StatusCode::OK, "{r_rep}");
+            assert_eq!(r_rep["data"]["planned_order"]["qty"], "9");
+            assert_eq!(r_rep["data"]["planned_order"]["start_date"], "2026-12-14");
+            assert_eq!(r_rep["data"]["planned_order"]["due_date"], rescheduled_due);
+        }
+
+        // Next MD04 run credits the rescheduled firmed PLO without spawning a duplicate order.
+        let (st_m2, m2) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/plo-resched-co/mrp/md04?company=PR01&plant=P100&part_id=MHC-BODY-01&planning_date=2026-12-14",
+            &planner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_m2, StatusCode::OK, "{m2}");
+        let p100_plos: Vec<&Value> = m2["data"]["mrp"]["planned_orders"]
+            .as_array()
+            .expect("planned orders after reschedule")
+            .iter()
+            .filter(|p| p["part_id"] == "MHC-BODY-01" && p["plant"] == "P100")
+            .collect();
+        assert_eq!(
+            p100_plos.len(),
+            1,
+            "rescheduled firmed transfer should not spawn a duplicate order: {p100_plos:?}"
+        );
+        assert_eq!(p100_plos[0]["id"], live_plo_id);
+        assert_eq!(p100_plos[0]["qty"], "9");
+        assert_eq!(p100_plos[0]["start_date"], "2026-12-14");
+        assert_eq!(p100_plos[0]["due_date"], rescheduled_due);
     }
 }

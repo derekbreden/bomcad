@@ -1668,12 +1668,19 @@ fn build_schedule_f_csv(
     to: NaiveDate,
 ) -> ErpResult<String> {
     let sf_cash = build_schedule_f_report(ws, from, to, AccountingBasis::Cash)?;
-    let sf_accrual = build_schedule_f_report_from_is(
+    let mut sf_accrual = build_schedule_f_report_from_is(
         accrual_is,
         AccountingBasis::Accrual,
         catalog,
         engine.coa(),
     );
+    crate::reports::apply_sec77_ccc_forfeited_memo(
+        ws,
+        engine,
+        accrual_is,
+        catalog,
+        &mut sf_accrual,
+    )?;
 
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
@@ -1956,8 +1963,9 @@ fn build_1099_summary_csv(
             if line.missing_w9 || !line.w9_on_file {
                 notes.push("W-9 missing".to_string());
             }
+            let agg_key = format!("{}::{}", line.vendor_id, ftype);
             aggs.insert(
-                line.vendor_id.clone(),
+                agg_key,
                 Vendor1099Agg {
                     vendor_id: line.vendor_id,
                     vendor_name: line.legal_name,
@@ -1993,6 +2001,8 @@ fn build_1099_summary_csv(
         event_type: Some("ap.payment_posted".to_string()),
         ..Default::default()
     }) {
+        let mut counted_ap_bill_payments: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut ap_paid_je_ids: BTreeSet<String> = BTreeSet::new();
         for ev in ap_evs {
             let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str()) else {
                 continue;
@@ -2006,12 +2016,14 @@ fn build_1099_summary_csv(
             if je.posting_date < from || je.posting_date > to {
                 continue;
             }
-            // Exclude credit-card payments (IRS Form 1099-K handles card settlements).
+            // Exclude credit-card and processor payments (IRS Form 1099-K handles card settlements).
             let paid_by_card = je.lines.iter().any(|l| {
-                catalog
-                    .get(&l.account)
-                    .is_some_and(|a| a.role == AccountRole::CreditCard)
-                    && l.functional_credit > Decimal::ZERO
+                catalog.get(&l.account).is_some_and(|a| {
+                    matches!(
+                        a.role,
+                        AccountRole::CreditCard | AccountRole::ProcessorClearing
+                    )
+                }) && l.functional_credit > Decimal::ZERO
             });
             if paid_by_card {
                 continue;
@@ -2025,6 +2037,10 @@ fn build_1099_summary_csv(
             let Some(bill) = bill_ref.and_then(|r| bill_by_id.get(r)) else {
                 continue;
             };
+            if !counted_ap_bill_payments.insert((je_id.to_string(), bill.internal_bill_id.clone()))
+            {
+                continue;
+            }
             if tracked_vendor_ids.contains(&bill.vendor_id.trim().to_ascii_uppercase())
                 || tracked_vendor_names.contains(&bill.vendor_name.trim().to_ascii_lowercase())
             {
@@ -2037,8 +2053,16 @@ fn build_1099_summary_csv(
                 bill.lines
                     .iter()
                     .map(|l| AccountCode::from(l.account_code.as_str()))
-                    .find(|c| is_1099_account(c))
-            } else if is_1099_account(&bill.offset_account) {
+                    .find(|c| form_type_for_account(c) == "1099-MISC Box 6")
+                    .or_else(|| {
+                        bill.lines
+                            .iter()
+                            .map(|l| AccountCode::from(l.account_code.as_str()))
+                            .find(|c| is_1099_account(c))
+                    })
+            } else if form_type_for_account(&bill.offset_account) == "1099-MISC Box 6"
+                || is_1099_account(&bill.offset_account)
+            {
                 Some(bill.offset_account.clone())
             } else {
                 None
@@ -2047,7 +2071,7 @@ fn build_1099_summary_csv(
                 continue;
             };
 
-            let paid_amt: Decimal = je
+            let je_bank_or_loc_total: Decimal = je
                 .lines
                 .iter()
                 .filter(|l| {
@@ -2057,27 +2081,39 @@ fn build_1099_summary_csv(
                 })
                 .map(|l| l.functional_credit - l.functional_debit)
                 .sum();
+            if je_bank_or_loc_total <= Decimal::ZERO {
+                continue;
+            }
+            let paid_amt = ev
+                .payload
+                .get("cash_functional_amount")
+                .or_else(|| ev.payload.get("amount"))
+                .or_else(|| ev.payload.get("booked_functional_amount"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<Decimal>().ok())
+                .filter(|a| *a > Decimal::ZERO)
+                .unwrap_or_else(|| bill.amount.min(je_bank_or_loc_total));
             if paid_amt <= Decimal::ZERO {
                 continue;
             }
 
-            counted_je_ids.insert(je_id.to_string());
+            ap_paid_je_ids.insert(je_id.to_string());
             let ftype = form_type_for_account(&matched_acct).to_string();
-            let entry = aggs
-                .entry(bill.vendor_id.clone())
-                .or_insert_with(|| Vendor1099Agg {
-                    vendor_id: bill.vendor_id.clone(),
-                    vendor_name: bill.vendor_name.clone(),
-                    tin_masked: "W-9 REQUIRED".into(),
-                    form_type: ftype,
-                    total_paid: Decimal::ZERO,
-                    payment_count: 0,
-                    filing_required_override: None,
-                    notes: vec!["W-9 missing".into()],
-                });
+            let agg_key = format!("{}::{}", bill.vendor_id, ftype);
+            let entry = aggs.entry(agg_key).or_insert_with(|| Vendor1099Agg {
+                vendor_id: bill.vendor_id.clone(),
+                vendor_name: bill.vendor_name.clone(),
+                tin_masked: "W-9 REQUIRED".into(),
+                form_type: ftype,
+                total_paid: Decimal::ZERO,
+                payment_count: 0,
+                filing_required_override: None,
+                notes: vec!["W-9 missing".into()],
+            });
             entry.total_paid += paid_amt;
             entry.payment_count += 1;
         }
+        counted_je_ids.extend(ap_paid_je_ids);
     }
 
     // 3. Detect remaining direct check/bank/LOC postings to any live `AccountRole::Contractors1099`
@@ -5691,6 +5727,300 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn cpa_zip_1099_and_schedule_f_match_multi_bill_checks_and_sec77_forfeiture_memo() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_master::{BusinessProfile, MasterStore};
+        use bomcad_platform_db::TenantDb;
+        use crate::ag_domain::{
+            CccLoanTaxElection, CccSettlementKind, RecordCccLoanRequest, SettleCccLoanRequest,
+            record_ccc_loan, settle_ccc_loan,
+        };
+        use crate::assets_loans::{
+            Form1099Type, UpsertVendorTaxProfileRequest, VendorEntityType, compute_1099_summary,
+            upsert_vendor_tax_profile,
+        };
+        use crate::checks::{WriteCheckV2Request, write_check};
+        use crate::purchasing::{RecordBillRequest, record_vendor_bill};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("ZIPPAR");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+
+        crate::accounts::update_company_branding(
+            &ws,
+            crate::accounts::UpdateCompanyBrandingRequest {
+                legal_name: Some("Callahan Creek Farms LLC".into()),
+                street: Some("420 County Rd 12".into()),
+                city: Some("Wahoo".into()),
+                state: Some("NE".into()),
+                postal_code: Some("68066".into()),
+                country_iso2: Some("US".into()),
+                phone: None,
+                email: None,
+                website: None,
+                tax_id: Some("47-2233445".into()),
+                remit_to_note: None,
+                logo_png_base64: None,
+                show_barcode: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        crate::accounts::record_opening_balances(
+            &ws,
+            crate::accounts::OpeningBalanceRequest {
+                entry_id: "OPEN-ZIPPAR".into(),
+                date: nd(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    crate::accounts::OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("100000.00"),
+                        side: Some("debit".into()),
+                    },
+                    crate::accounts::OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("100000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 1. Multi-bill check to unprofiled vet clinic on 6310 ($1,200 + $1,400 = $2,600).
+        let vet_b1 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "ZV-1".into(),
+                date: nd(2026, 4, 1),
+                due_date: Some(nd(2026, 5, 1)),
+                vendor_id: "V-ZVET".into(),
+                vendor_name: "Saunders Large Animal Vet".into(),
+                printed_reference: "ZV-101".into(),
+                receipt_id: None,
+                offset_account: Some("6310".into()),
+                description: "Calving visit".into(),
+                amount: dec("1200.00"),
+                attachment_id: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let vet_b2 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "ZV-2".into(),
+                date: nd(2026, 4, 15),
+                due_date: Some(nd(2026, 5, 15)),
+                vendor_id: "V-ZVET".into(),
+                vendor_name: "Saunders Large Animal Vet".into(),
+                printed_reference: "ZV-102".into(),
+                receipt_id: None,
+                offset_account: Some("6310".into()),
+                description: "Herd vaccinations".into(),
+                amount: dec("1400.00"),
+                attachment_id: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        write_check(
+            &ws,
+            WriteCheckV2Request {
+                check_id: Some("CHK-ZVET".into()),
+                check_number: Some("5001".into()),
+                bank_account_code: "1100".into(),
+                date: nd(2026, 4, 25),
+                payee_vendor_id: Some("V-ZVET".into()),
+                payee_name: "Saunders Large Animal Vet".into(),
+                memo: "April vet bills".into(),
+                lines: vec![],
+                apply_to_bills: vec![],
+                apply_to_bill_ids: vec![vet_b1.internal_bill_id, vet_b2.internal_bill_id],
+                payee_address_lines: vec![],
+                bank_name: None,
+                micr: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 2. Multi-bill check to profiled custom hire vendor ($1,100 + $1,300 = $2,400).
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-ZHIRE".into(),
+                legal_name: "Prairie Custom Baling LLC".into(),
+                tin_or_ein: "47-5551234".into(),
+                entity_type: VendorEntityType::Llc,
+                track_1099: true,
+                form_1099_type: Form1099Type::Nec,
+                is_attorney_or_medical: false,
+                address: Some("10 Hay Rd, Wahoo, NE 68066".into()),
+                w9_on_file: true,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let ch_b1 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "ZCH-1".into(),
+                date: nd(2026, 7, 1),
+                due_date: Some(nd(2026, 8, 1)),
+                vendor_id: "V-ZHIRE".into(),
+                vendor_name: "Prairie Custom Baling LLC".into(),
+                printed_reference: "CH-1".into(),
+                receipt_id: None,
+                offset_account: Some("6130".into()),
+                description: "First cutting baling".into(),
+                amount: dec("1100.00"),
+                attachment_id: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let ch_b2 = record_vendor_bill(
+            &ws,
+            RecordBillRequest {
+                bill_id: "ZCH-2".into(),
+                date: nd(2026, 7, 20),
+                due_date: Some(nd(2026, 8, 20)),
+                vendor_id: "V-ZHIRE".into(),
+                vendor_name: "Prairie Custom Baling LLC".into(),
+                printed_reference: "CH-2".into(),
+                receipt_id: None,
+                offset_account: Some("6130".into()),
+                description: "Second cutting baling".into(),
+                amount: dec("1300.00"),
+                attachment_id: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        write_check(
+            &ws,
+            WriteCheckV2Request {
+                check_id: Some("CHK-ZCH".into()),
+                check_number: Some("5002".into()),
+                bank_account_code: "1100".into(),
+                date: nd(2026, 7, 28),
+                payee_vendor_id: Some("V-ZHIRE".into()),
+                payee_name: "Prairie Custom Baling LLC".into(),
+                memo: "July baling bills".into(),
+                lines: vec![],
+                apply_to_bills: vec![],
+                apply_to_bill_ids: vec![ch_b1.internal_bill_id, ch_b2.internal_bill_id],
+                payee_address_lines: vec![],
+                bank_name: None,
+                micr: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 3. IRC § 77 CCC loan (2025) forfeited in 2026 -> Schedule F Line 5b = $10,000, Line 5c = $0, P&L unaffected.
+        record_ccc_loan(
+            &ws,
+            RecordCccLoanRequest {
+                loan_id: "CCC-ZIP-77".into(),
+                date: nd(2025, 11, 1),
+                maturity_date: nd(2026, 8, 1),
+                commodity: "soybeans".into(),
+                crop_year: 2025,
+                pledged_bushels: dec("2000"),
+                loan_rate_per_bushel: dec("5.00"),
+                principal_amount: None,
+                apr_percent: dec("5.00"),
+                tax_election: CccLoanTaxElection::Section77Income,
+                deposit_account: "1100".into(),
+                liability_account: None,
+                enterprise_tag: Some("BEANS-2025".into()),
+                notes: "IRC § 77 loan".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        settle_ccc_loan(
+            &ws,
+            SettleCccLoanRequest {
+                settlement_id: "CCC-ZIP-FORF".into(),
+                loan_id: "CCC-ZIP-77".into(),
+                date: nd(2026, 8, 15),
+                settlement_kind: CccSettlementKind::CommodityForfeiture,
+                principal_retired: dec("10000.00"),
+                cash_paid_or_received: Decimal::ZERO,
+                interest_paid: Decimal::ZERO,
+                bank_account: "1100".into(),
+                notes: "Forfeited IRC § 77 soybeans".into(),
+                sign_off: owner,
+            },
+        )
+        .unwrap();
+
+        let summary = compute_1099_summary(&ws, 2026).unwrap();
+        assert_eq!(summary.total_1099_misc_medical, dec("2600.00"));
+        assert_eq!(summary.total_1099_nec, dec("2400.00"));
+
+        let iris = build_1099_iris_export_with_branding(&ws, 2026, false).unwrap();
+        assert!(iris.xml_content.contains("<MedicalHealthCarePymtAmt>2600.00</MedicalHealthCarePymtAmt>"));
+        assert!(iris.xml_content.contains("<NonemployeeCompAmt>2400.00</NonemployeeCompAmt>"));
+
+        let zip =
+            build_accountant_zip_bytes(&ws, nd(2026, 1, 1), nd(2026, 12, 31), "ag_farm").unwrap();
+        let mut arc = ZipArchive::new(Cursor::new(zip.zip_bytes.as_slice())).unwrap();
+
+        let f1099 = String::from_utf8(read_zip_entry(&mut arc, "07_1099_summary.csv")).unwrap();
+        assert_eq!(f1099.matches("Saunders Large Animal Vet").count(), 1, "{f1099}");
+        assert_eq!(f1099.matches("Prairie Custom Baling LLC").count(), 1, "{f1099}");
+        assert!(
+            f1099.contains("V-ZVET,Saunders Large Animal Vet,W-9 REQUIRED,1099-MISC Box 6,2600.00,2000.00,true,2,W-9 missing"),
+            "{f1099}"
+        );
+        assert!(
+            f1099.contains("V-ZHIRE,Prairie Custom Baling LLC,***-**-1234,1099-NEC,2400.00,2000.00,true,2,"),
+            "{f1099}"
+        );
+
+        // Both Cash and Accrual P&L exclude 4153 memo and show exact -$5,000.00 net income (-2600 - 2400).
+        for pl_name in ["01_profit_and_loss_cash.csv", "02_profit_and_loss_accrual.csv"] {
+            let pl = String::from_utf8(read_zip_entry(&mut arc, pl_name)).unwrap();
+            assert!(!pl.contains("4153"), "{pl_name}: {pl}");
+            assert!(pl.contains(",-5000.00"), "{pl_name}: {pl}");
+        }
+
+        // Schedule F CSV shows Line 5b = 10000.00 on both Cash and Accrual and Line 5c = 0.00.
+        let sf_csv =
+            String::from_utf8(read_zip_entry(&mut arc, "06_schedule_f_form_1040.csv")).unwrap();
+        assert!(
+            sf_csv.contains("Part I,5b,Schedule F Line 5b,CCC loans forfeited,10000.00,10000.00,4153"),
+            "{sf_csv}"
+        );
+        assert!(
+            sf_csv.contains("Part I,5c,Schedule F Line 5c,CCC loans forfeited — Taxable amount,0.00,0.00,"),
+            "{sf_csv}"
         );
     }
 }

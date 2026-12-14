@@ -6458,8 +6458,80 @@ fn is_non_obsolete_file(row: &TenantFileRow) -> bool {
     !row.pdm_state.trim().eq_ignore_ascii_case("obsolete")
 }
 
+fn is_released_from_rev_file(row: &TenantFileRow, from_rev: &str, to_rev: &str) -> bool {
+    let from = from_rev.trim();
+    let to = to_rev.trim();
+    if from.is_empty() || from.eq_ignore_ascii_case(to) {
+        return false;
+    }
+    row.pdm_state.trim().eq_ignore_ascii_case("released")
+        && row
+            .revision
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|r| !r.is_empty() && r.eq_ignore_ascii_case(from))
+}
+
+fn is_valid_eco_target_cad_file(row: &TenantFileRow, eco: &EcoRecord) -> bool {
+    let before_id = eco
+        .before_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    is_non_obsolete_file(row)
+        && before_id != Some(row.file_id.as_str())
+        && !is_released_from_rev_file(row, eco.from_rev.as_str(), eco.to_rev.as_str())
+        && classify_vault_file_kind(row) == VaultFileKind::CadModel
+}
+
+fn validate_eco_after_file_id(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco_from_rev: &str,
+    eco_to_rev: &str,
+    before_file_id: Option<&str>,
+    after_file_id: Option<&str>,
+) -> Result<(), ApiV2Err> {
+    let Some(af) = after_file_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let bf = before_file_id.map(str::trim).filter(|s| !s.is_empty());
+    if bf == Some(af) {
+        return Err(ApiV2Err::validation(
+            "after_file_id cannot match before_file_id; attach a new proposed 3D CAD file for the target revision",
+        ));
+    }
+    if let Ok(row) = load_tenant_file_row(db, company, af) {
+        if classify_vault_file_kind(&row) == VaultFileKind::DrawingPdf {
+            return Err(ApiV2Err::validation(format!(
+                "after_file_id ('{}') is for the proposed 3D CAD file, not a 2D drawing PDF; attach revised 2D drawing PDFs to the ECO via eco_id or revision '{}'",
+                row.filename,
+                eco_to_rev.trim()
+            )));
+        }
+        if !is_non_obsolete_file(&row) {
+            return Err(ApiV2Err::validation(format!(
+                "after_file_id '{}' ('{}') is obsolete and cannot be used as the proposed target revision CAD file",
+                row.file_id, row.filename
+            )));
+        }
+        if is_released_from_rev_file(&row, eco_from_rev, eco_to_rev) {
+            return Err(ApiV2Err::validation(format!(
+                "after_file_id '{}' ('{}') is already released at Rev {}; upload a new proposed Rev {} 3D CAD file instead of reusing the released baseline file",
+                row.file_id,
+                row.filename,
+                eco_from_rev.trim(),
+                eco_to_rev.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn file_belongs_to_eco_target_revision(f: &TenantFileRow, eco: &EcoRecord) -> bool {
-    if !is_non_obsolete_file(f) {
+    if !is_non_obsolete_file(f)
+        || is_released_from_rev_file(f, eco.from_rev.as_str(), eco.to_rev.as_str())
+    {
         return false;
     }
     let after_file_id = eco
@@ -6473,11 +6545,11 @@ fn file_belongs_to_eco_target_revision(f: &TenantFileRow, eco: &EcoRecord) -> bo
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if after_file_id == Some(f.file_id.as_str()) {
-        return true;
-    }
     if before_file_id == Some(f.file_id.as_str()) {
         return false;
+    }
+    if after_file_id == Some(f.file_id.as_str()) {
+        return true;
     }
     let directly_linked_to_eco = f
         .linked_entity_kind
@@ -8429,6 +8501,14 @@ async fn post_ecm_eco(
     let _ = parse_process_kind(req.process_kind.as_deref())?;
     validate_eco_bom_changes(&req.bom_changes)?;
     validate_eco_routing_changes(&req.routing_changes)?;
+    validate_eco_after_file_id(
+        &db,
+        &company,
+        req.from_rev.trim(),
+        req.to_rev.trim(),
+        req.before_file_id.as_deref(),
+        req.after_file_id.as_deref(),
+    )?;
 
     let effective_date = parse_opt_naive_date(req.effective_date.as_deref(), "effective_date")?;
     let due_date = parse_opt_naive_date(req.due_date.as_deref(), "due_date")?;
@@ -10165,6 +10245,21 @@ async fn patch_ecm_eco(
     }
     if let Some(ref af) = req.after_file_id {
         eco.after_file_id = (!af.trim().is_empty()).then(|| af.trim().to_string());
+    }
+    if (req.after_file_id.is_some()
+        || req.before_file_id.is_some()
+        || req.from_rev.is_some()
+        || req.to_rev.is_some())
+        && eco.after_file_id.is_some()
+    {
+        validate_eco_after_file_id(
+            &db,
+            &company,
+            eco.from_rev.as_str(),
+            eco.to_rev.as_str(),
+            eco.before_file_id.as_deref(),
+            eco.after_file_id.as_deref(),
+        )?;
     }
     if let Some(op_seq) = req.affected_op_seq {
         eco.affected_op_seq = Some(op_seq);
@@ -12401,11 +12496,88 @@ async fn post_ecm_eco_implement(
     let mut superseded_routing_ids: Vec<String> = Vec::new();
     let mut staged_prs: Vec<Value> = Vec::new();
 
-    let after_sha = if bump_item_rev {
-        eco.after_file_id
+    let company_files = db
+        .list_tenant_files(&company, None)
+        .map_err(map_erp_err_v2)?;
+    let files_by_id: BTreeMap<&str, &TenantFileRow> = company_files
+        .iter()
+        .map(|f| (f.file_id.as_str(), f))
+        .collect();
+    let before_file_id_trimmed = eco
+        .before_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut after_file_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref fid) = eco.after_file_id {
+        let trimmed = fid.trim();
+        if !trimmed.is_empty()
+            && before_file_id_trimmed.as_deref() != Some(trimmed)
+            && files_by_id.get(trimmed).is_none_or(|row| {
+                is_non_obsolete_file(row)
+                    && !is_released_from_rev_file(row, eco.from_rev.as_str(), eco.to_rev.as_str())
+            })
+        {
+            after_file_ids.insert(trimmed.to_string());
+        }
+    }
+    for f in &company_files {
+        let attached_to_eco = f.eco_id.as_deref() == Some(eco.eco_id.as_str())
+            || (f
+                .linked_entity_kind
+                .as_deref()
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("eco"))
+                && f.linked_entity_id.as_deref() == Some(eco.eco_id.as_str()));
+        let tagged_for_to_rev = f.linked_entity_id.as_deref() == Some(eco.part_id.as_str())
+            && f.revision.as_deref().map(str::trim).is_some_and(|r| {
+                !r.is_empty()
+                    && r.eq_ignore_ascii_case(eco.to_rev.as_str())
+                    && !r.eq_ignore_ascii_case(eco.from_rev.as_str())
+            });
+        if (attached_to_eco || tagged_for_to_rev)
+            && before_file_id_trimmed.as_deref() != Some(f.file_id.as_str())
+            && !f.pdm_state.eq_ignore_ascii_case("obsolete")
+            && !f.pdm_state.eq_ignore_ascii_case("released")
+        {
+            after_file_ids.insert(f.file_id.clone());
+        }
+    }
+
+    let resolved_after_cad: Option<(String, String)> = if bump_item_rev {
+        let explicit = eco
+            .after_file_id
             .as_deref()
-            .and_then(|fid| load_tenant_file_row(&db, &company, fid).ok())
-            .map(|r| r.sha256)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|fid| files_by_id.get(fid).copied())
+            .filter(|row| is_valid_eco_target_cad_file(row, &eco));
+        let chosen = explicit
+            .or_else(|| {
+                after_file_ids
+                    .iter()
+                    .filter_map(|fid| files_by_id.get(fid.as_str()).copied())
+                    .filter(|row| is_valid_eco_target_cad_file(row, &eco))
+                    .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.file_id.cmp(&b.file_id)))
+            })
+            .or_else(|| {
+                company_files
+                    .iter()
+                    .filter(|row| {
+                        is_valid_eco_target_cad_file(row, &eco)
+                            && row.pdm_state.trim().eq_ignore_ascii_case("released")
+                            && (row.eco_id.as_deref() == Some(eco.eco_id.as_str())
+                                || (row.linked_entity_id.as_deref() == Some(eco.part_id.as_str())
+                                    && row.revision.as_deref().map(str::trim).is_some_and(|r| {
+                                        !r.is_empty()
+                                            && r.eq_ignore_ascii_case(eco.to_rev.as_str())
+                                            && !r.eq_ignore_ascii_case(eco.from_rev.as_str())
+                                    })))
+                    })
+                    .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.file_id.cmp(&b.file_id)))
+            });
+        chosen.map(|r| (r.file_id.clone(), r.sha256.clone()))
     } else {
         None
     };
@@ -12416,7 +12588,8 @@ async fn post_ecm_eco_implement(
             && let Some(mut item_stored) =
                 MasterStore::get::<ItemRecord>(tx, eco.part_id.as_str())?
         {
-            if let Some(ref sha) = after_sha {
+            if let Some((ref cad_fid, ref sha)) = resolved_after_cad {
+                item_stored.data.cad_file = Some(cad_fid.clone());
                 item_stored.data.cad_digest = Some(sha.clone());
             }
             item_stored.data.revision = Some(eco.to_rev.clone());
@@ -12651,46 +12824,6 @@ async fn post_ecm_eco_implement(
     // 3. Atomically transition linked PDM Vault files:
     //    - `after_file_id` & proposed ECO files -> `released` (with `revision = to_rev`)
     //    - `before_file_id` & superseded released `from_rev` files -> `obsolete`
-    let company_files = db
-        .list_tenant_files(&company, None)
-        .map_err(map_erp_err_v2)?;
-    let files_by_id: BTreeMap<&str, &TenantFileRow> = company_files
-        .iter()
-        .map(|f| (f.file_id.as_str(), f))
-        .collect();
-    let mut after_file_ids: BTreeSet<String> = BTreeSet::new();
-    if let Some(ref fid) = eco.after_file_id {
-        let trimmed = fid.trim();
-        if !trimmed.is_empty()
-            && files_by_id
-                .get(trimmed)
-                .is_none_or(|row| is_non_obsolete_file(row))
-        {
-            after_file_ids.insert(trimmed.to_string());
-        }
-    }
-    for f in &company_files {
-        let attached_to_eco = f.eco_id.as_deref() == Some(eco.eco_id.as_str())
-            || (f
-                .linked_entity_kind
-                .as_deref()
-                .is_some_and(|k| k.trim().eq_ignore_ascii_case("eco"))
-                && f.linked_entity_id.as_deref() == Some(eco.eco_id.as_str()));
-        let tagged_for_to_rev = f.linked_entity_id.as_deref() == Some(eco.part_id.as_str())
-            && f.revision.as_deref().map(str::trim).is_some_and(|r| {
-                !r.is_empty()
-                    && r.eq_ignore_ascii_case(eco.to_rev.as_str())
-                    && !r.eq_ignore_ascii_case(eco.from_rev.as_str())
-            });
-        if (attached_to_eco || tagged_for_to_rev)
-            && eco.before_file_id.as_deref() != Some(f.file_id.as_str())
-            && !f.pdm_state.eq_ignore_ascii_case("obsolete")
-            && !f.pdm_state.eq_ignore_ascii_case("released")
-        {
-            after_file_ids.insert(f.file_id.clone());
-        }
-    }
-
     let mut replacement_kinds: BTreeSet<VaultFileKind> = BTreeSet::new();
     for fid in &after_file_ids {
         if let Some(row) = files_by_id.get(fid.as_str())
@@ -12750,6 +12883,12 @@ async fn post_ecm_eco_implement(
 
     for fid in &after_file_ids {
         if let Ok(row) = load_tenant_file_row(&db, &company, fid) {
+            if !is_non_obsolete_file(&row)
+                || before_file_id_trimmed.as_deref() == Some(row.file_id.as_str())
+                || is_released_from_rev_file(&row, eco.from_rev.as_str(), eco.to_rev.as_str())
+            {
+                continue;
+            }
             let prev_state = row.pdm_state.clone();
             if db
                 .update_file_pdm_fields(
@@ -19771,5 +19910,624 @@ mod eco_governance_and_pdm_tests {
         )
         .await;
         assert_eq!(st_locked_rej, StatusCode::CONFLICT, "{locked_rej_res}");
+    }
+
+    #[tokio::test]
+    async fn eco_after_file_id_rejects_pdf_before_file_obsolete_and_released_from_rev() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+
+        let (st_cad_a, cad_a_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-GUARD_RevA.step",
+                "content_base64": "U1RFUC1SRVZBLQ==",
+                "revision": "A",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-GUARD"
+            })),
+        )
+        .await;
+        assert_eq!(st_cad_a, StatusCode::CREATED, "{cad_a_res}");
+        let cad_a_id = cad_a_res["data"]["file_id"].as_str().unwrap().to_string();
+
+        let (st_obs, obs_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-GUARD_Obs.step",
+                "content_base64": "U1RFUC1PQlMt",
+                "revision": "B",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-GUARD"
+            })),
+        )
+        .await;
+        assert_eq!(st_obs, StatusCode::CREATED, "{obs_res}");
+        let obs_id = obs_res["data"]["file_id"].as_str().unwrap().to_string();
+
+        for target_state in ["pending_approval", "released"] {
+            let (st, res) = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/ccb-org/files/{cad_a_id}/transition"),
+                &eng_cookie,
+                Some(json!({ "company": "CCB1", "to_state": target_state })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+        }
+        for target_state in ["pending_approval", "released", "obsolete"] {
+            let (st, res) = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/ccb-org/files/{obs_id}/transition"),
+                &eng_cookie,
+                Some(json!({ "company": "CCB1", "to_state": target_state })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+        }
+
+        let (st_pdf_b, pdf_b_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-GUARD_RevB.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": "JVBERi0xLjQK",
+                "revision": "B",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-GUARD"
+            })),
+        )
+        .await;
+        assert_eq!(st_pdf_b, StatusCode::CREATED, "{pdf_b_res}");
+        let pdf_b_id = pdf_b_res["data"]["file_id"].as_str().unwrap().to_string();
+
+        let (st_cad_b, cad_b_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-GUARD_RevB.step",
+                "content_base64": "U1RFUC1SRVZCLQ==",
+                "revision": "B",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-GUARD"
+            })),
+        )
+        .await;
+        assert_eq!(st_cad_b, StatusCode::CREATED, "{cad_b_res}");
+        let cad_b_id = cad_b_res["data"]["file_id"].as_str().unwrap().to_string();
+
+        for (label, payload) in [
+            (
+                "same_before_and_after",
+                json!({
+                    "company": "CCB1",
+                    "part_id": "VALVE-GUARD",
+                    "from_rev": "A",
+                    "to_rev": "B",
+                    "title": "Duplicate before/after",
+                    "before_file_id": "FILE-SAME-1",
+                    "after_file_id": "FILE-SAME-1"
+                }),
+            ),
+            (
+                "drawing_pdf_as_after",
+                json!({
+                    "company": "CCB1",
+                    "part_id": "VALVE-GUARD",
+                    "from_rev": "A",
+                    "to_rev": "B",
+                    "title": "PDF as after_file_id",
+                    "after_file_id": pdf_b_id
+                }),
+            ),
+            (
+                "released_from_rev_as_after",
+                json!({
+                    "company": "CCB1",
+                    "part_id": "VALVE-GUARD",
+                    "from_rev": "A",
+                    "to_rev": "B",
+                    "title": "Released Rev A as after_file_id",
+                    "after_file_id": cad_a_id
+                }),
+            ),
+            (
+                "obsolete_as_after",
+                json!({
+                    "company": "CCB1",
+                    "part_id": "VALVE-GUARD",
+                    "from_rev": "A",
+                    "to_rev": "B",
+                    "title": "Obsolete file as after_file_id",
+                    "after_file_id": obs_id
+                }),
+            ),
+        ] {
+            let (st, res) = req_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/ccb-org/ecm/ecos",
+                &admin_cookie,
+                Some(payload),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{label} should return 422: {res}"
+            );
+        }
+
+        let (st_draft, draft_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-GUARD-PATCH",
+                "part_id": "VALVE-GUARD",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Guard patch validation",
+                "before_file_id": cad_a_id
+            })),
+        )
+        .await;
+        assert_eq!(st_draft, StatusCode::CREATED, "{draft_res}");
+
+        for (label, patch_body) in [
+            ("patch_pdf", json!({ "company": "CCB1", "after_file_id": pdf_b_id })),
+            (
+                "patch_same_as_before",
+                json!({ "company": "CCB1", "after_file_id": cad_a_id }),
+            ),
+            (
+                "patch_released_from_rev_without_before",
+                json!({ "company": "CCB1", "before_file_id": "", "after_file_id": cad_a_id }),
+            ),
+            ("patch_obsolete", json!({ "company": "CCB1", "after_file_id": obs_id })),
+        ] {
+            let (st, res) = req_json(
+                &app,
+                Method::PATCH,
+                "/api/v2/tenants/ccb-org/ecm/ecos/ECO-GUARD-PATCH",
+                &admin_cookie,
+                Some(patch_body),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{label} should return 422: {res}"
+            );
+        }
+
+        let (st_ok, ok_res) = req_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-GUARD-PATCH",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1", "after_file_id": cad_b_id })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{ok_res}");
+
+        let (st_leg_a, leg_a_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-FORCE_RevA.step",
+                "content_base64": "U1RFUC1GT1JDRV9SRVZBLQ==",
+                "revision": "A",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-FORCE"
+            })),
+        )
+        .await;
+        assert_eq!(st_leg_a, StatusCode::CREATED, "{leg_a_res}");
+        let cad_force_a_id = leg_a_res["data"]["file_id"].as_str().unwrap().to_string();
+        for target_state in ["pending_approval", "released"] {
+            let (st, res) = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/ccb-org/files/{cad_force_a_id}/transition"),
+                &eng_cookie,
+                Some(json!({ "company": "CCB1", "to_state": target_state })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+        }
+
+        let row_force_a = load_tenant_file_row(&db, &co, &cad_force_a_id).unwrap();
+        let row_obs = load_tenant_file_row(&db, &co, &obs_id).unwrap();
+        let row_b = load_tenant_file_row(&db, &co, &cad_b_id).unwrap();
+
+        let forced_eco = EcoRecord {
+            eco_id: "ECO-GUARD-FORCE".to_string(),
+            company: co.clone(),
+            part_id: PartId::new("VALVE-FORCE"),
+            from_rev: Revision::new("A"),
+            to_rev: Revision::new("B"),
+            title: "Pre-existing row pointing to released from_rev".to_string(),
+            reason: None,
+            status: "approved".to_string(),
+            process_kind: Some("subtractive_cnc".to_string()),
+            before_file_id: None,
+            after_file_id: Some(cad_force_a_id.clone()),
+            affected_op_seq: None,
+            held_work_orders: Vec::new(),
+            stale_nc_programs: Vec::new(),
+            bom_changes: Vec::new(),
+            effective_date: None,
+            routing_changes: Vec::new(),
+            sales_order_id: None,
+            customer_id: None,
+            wbs_id: None,
+            source_ncr_id: None,
+            source_capa_id: None,
+            workflow_id: None,
+            lane: None,
+            priority: None,
+            assignee: None,
+            due_date: None,
+            external_issue_key: None,
+            drafted_by: None,
+            rejected_reason: None,
+            changes_requested_note: None,
+            created_at: Some(Utc::now().to_rfc3339()),
+        };
+        assert!(!file_belongs_to_eco_target_revision(
+            &row_force_a,
+            &forced_eco
+        ));
+
+        let mut forced_obs = forced_eco.clone();
+        forced_obs.part_id = PartId::new("VALVE-GUARD");
+        forced_obs.after_file_id = Some(obs_id.clone());
+        assert!(!file_belongs_to_eco_target_revision(&row_obs, &forced_obs));
+
+        let mut forced_same = forced_eco.clone();
+        forced_same.part_id = PartId::new("VALVE-GUARD");
+        forced_same.before_file_id = Some(cad_b_id.clone());
+        forced_same.after_file_id = Some(cad_b_id.clone());
+        assert!(!file_belongs_to_eco_target_revision(&row_b, &forced_same));
+
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &forced_eco))
+            .unwrap();
+        let (st_imp, imp_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-GUARD-FORCE/implement",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "bump_item_rev": true })),
+        )
+        .await;
+        assert_eq!(st_imp, StatusCode::OK, "{imp_res}");
+        assert!(
+            !imp_res["data"]["released_file_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(cad_force_a_id.as_str())),
+            "released from_rev file should stay untouched: {imp_res}"
+        );
+        let row_a_after = load_tenant_file_row(&db, &co, &cad_force_a_id).unwrap();
+        assert_eq!(row_a_after.pdm_state, "released");
+        assert_eq!(row_a_after.revision.as_deref(), Some("A"));
+    }
+
+    #[tokio::test]
+    async fn eco_implement_updates_item_cad_file_and_digest_from_after_file_or_attached_cad() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "CAD Cutover Workflow",
+                "lane": "standard_ccb",
+                "stages": [{
+                    "stage_id": "stage-eng",
+                    "name": "Engineering",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["engineer", "admin"],
+                    "min_approvals": 1
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_a1, a1_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "HOUSING-CAD-1_RevA.step",
+                "content_base64": "U1RFUC1IMV9SRVZBLQ==",
+                "revision": "A",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "HOUSING-CAD-1"
+            })),
+        )
+        .await;
+        assert_eq!(st_a1, StatusCode::CREATED, "{a1_res}");
+        let cad1_a_id = a1_res["data"]["file_id"].as_str().unwrap().to_string();
+        let cad1_a_sha = a1_res["data"]["sha256"].as_str().unwrap().to_string();
+
+        let (st_a2, a2_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "HOUSING-CAD-2_RevA.step",
+                "content_base64": "U1RFUC1IMl9SRVZBLQ==",
+                "revision": "A",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "HOUSING-CAD-2"
+            })),
+        )
+        .await;
+        assert_eq!(st_a2, StatusCode::CREATED, "{a2_res}");
+        let cad2_a_id = a2_res["data"]["file_id"].as_str().unwrap().to_string();
+        let cad2_a_sha = a2_res["data"]["sha256"].as_str().unwrap().to_string();
+
+        for fid in [&cad1_a_id, &cad2_a_id] {
+            for target_state in ["pending_approval", "released"] {
+                let (st, res) = req_json(
+                    &app,
+                    Method::POST,
+                    &format!("/api/v2/tenants/ccb-org/files/{fid}/transition"),
+                    &eng_cookie,
+                    Some(json!({ "company": "CCB1", "to_state": target_state })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK, "{res}");
+            }
+        }
+
+        db.with_writer_tx(|tx| {
+            let mk_item = |id: &str, fid: &str, sha: &str| ItemRecord {
+                id: PartId::new(id),
+                company: co.clone(),
+                sku: id.to_string(),
+                name: id.to_string(),
+                description: id.to_string(),
+                kind: ItemKind::Manufactured,
+                base_unit: Unit::Ea,
+                uom_conversions: Vec::new(),
+                standard_unit_cost_6dp: Decimal::from(50),
+                default_sell_price: Decimal::from(100),
+                revenue_account: None,
+                cogs_account: None,
+                inventory_account: None,
+                service_tax_category: None,
+                cad_part_id: None,
+                cad_file: Some(fid.to_string()),
+                cad_digest: Some(sha.to_string()),
+                min_remaining_shelf_life_days: None,
+                total_shelf_life_days: None,
+                valuation_method: None,
+                plant_mrp: BTreeMap::new(),
+                revision: Some(Revision::new("A")),
+                material_status: None,
+                purchasing_group: None,
+                procurement_type: None,
+            };
+            let _ = MasterStore::create(tx, &mk_item("HOUSING-CAD-1", &cad1_a_id, &cad1_a_sha))?;
+            let _ = MasterStore::create(tx, &mk_item("HOUSING-CAD-2", &cad2_a_id, &cad2_a_sha))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (st_b1, b1_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "HOUSING-CAD-1_RevB.step",
+                "content_base64": "U1RFUC1IMV9SRVZC",
+                "revision": "B",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "HOUSING-CAD-1"
+            })),
+        )
+        .await;
+        assert_eq!(st_b1, StatusCode::CREATED, "{b1_res}");
+        let cad1_b_id = b1_res["data"]["file_id"].as_str().unwrap().to_string();
+        let cad1_b_sha = b1_res["data"]["sha256"].as_str().unwrap().to_string();
+
+        let (st_e1, e1_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-CADPTR-1",
+                "part_id": "HOUSING-CAD-1",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Cut over housing 1 CAD pointer",
+                "workflow_id": wf_id,
+                "before_file_id": cad1_a_id,
+                "after_file_id": cad1_b_id
+            })),
+        )
+        .await;
+        assert_eq!(st_e1, StatusCode::CREATED, "{e1_res}");
+
+        let (st_s1, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-CADPTR-1/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_s1, StatusCode::OK);
+        let (st_sg1, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-CADPTR-1/signoff",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "stage_id": "stage-eng", "decision": "approved" })),
+        )
+        .await;
+        assert_eq!(st_sg1, StatusCode::OK);
+        let (st_i1, i1_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-CADPTR-1/implement",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "bump_item_rev": true })),
+        )
+        .await;
+        assert_eq!(st_i1, StatusCode::OK, "{i1_res}");
+
+        let item1 = db
+            .with_reader(|c| MasterStore::get::<ItemRecord>(c, "HOUSING-CAD-1"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(item1.revision.as_ref().map(Revision::as_str), Some("B"));
+        assert_eq!(item1.cad_file.as_deref(), Some(cad1_b_id.as_str()));
+        assert_eq!(item1.cad_digest.as_deref(), Some(cad1_b_sha.as_str()));
+
+        let (st_e2, e2_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-CADPTR-2",
+                "part_id": "HOUSING-CAD-2",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Cut over housing 2 CAD pointer via ECO-attached CAD",
+                "workflow_id": wf_id
+            })),
+        )
+        .await;
+        assert_eq!(st_e2, StatusCode::CREATED, "{e2_res}");
+
+        let (st_pdf2, pdf2_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "HOUSING-CAD-2_RevB.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": "JVBERi0xLjQK",
+                "revision": "B",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "HOUSING-CAD-2",
+                "eco_id": "ECO-CADPTR-2"
+            })),
+        )
+        .await;
+        assert_eq!(st_pdf2, StatusCode::CREATED, "{pdf2_res}");
+
+        let (st_b2, b2_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "HOUSING-CAD-2_RevB.step",
+                "content_base64": "U1RFUC1IMl9SRVZC",
+                "revision": "B",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "HOUSING-CAD-2",
+                "eco_id": "ECO-CADPTR-2"
+            })),
+        )
+        .await;
+        assert_eq!(st_b2, StatusCode::CREATED, "{b2_res}");
+        let cad2_b_id = b2_res["data"]["file_id"].as_str().unwrap().to_string();
+        let cad2_b_sha = b2_res["data"]["sha256"].as_str().unwrap().to_string();
+
+        let (st_s2, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-CADPTR-2/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_s2, StatusCode::OK);
+        let (st_sg2, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-CADPTR-2/signoff",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "stage_id": "stage-eng", "decision": "approved" })),
+        )
+        .await;
+        assert_eq!(st_sg2, StatusCode::OK);
+        let (st_i2, i2_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-CADPTR-2/implement",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "bump_item_rev": true })),
+        )
+        .await;
+        assert_eq!(st_i2, StatusCode::OK, "{i2_res}");
+
+        let item2 = db
+            .with_reader(|c| MasterStore::get::<ItemRecord>(c, "HOUSING-CAD-2"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(item2.revision.as_ref().map(Revision::as_str), Some("B"));
+        assert_eq!(item2.cad_file.as_deref(), Some(cad2_b_id.as_str()));
+        assert_eq!(item2.cad_digest.as_deref(), Some(cad2_b_sha.as_str()));
     }
 }

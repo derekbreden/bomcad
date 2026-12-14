@@ -908,7 +908,7 @@ pub fn record_grain_scale_ticket(
                 posting_date: req.date,
                 document_date: req.date,
                 period: FiscalPeriod::from_date(req.date),
-                reference: format!("GRAIN-BASIS:{tid}"),
+                reference: format!("GRAIN-BASIS:{tid}:INV:{}", inv.invoice_id),
                 source_event_id: None,
                 reverses_entry_id: None,
                 lines: vec![
@@ -2208,8 +2208,8 @@ pub fn settle_ccc_loan(
                     &req.sign_off,
                     CCC_SEC77_FORFEITED_MEMO_ACCOUNT,
                     "CCC Loans Forfeited (Already Reported Under IRC § 77)",
-                    AccountType::Revenue,
-                    AccountRole::Revenue,
+                    AccountType::Equity,
+                    AccountRole::Equity,
                     Some("Schedule F Line 5b (CCC Loans Forfeited — Already Reported Under IRC § 77)"),
                 )?;
                 ensure_system_books_account(
@@ -3707,6 +3707,13 @@ mod tests {
         assert_eq!(forf.gross_forfeited_line_5b, dec("10000.00"));
         assert_eq!(forf.taxable_forfeited_line_5c, Decimal::ZERO);
 
+        let engine = build_finance_engine(&ws).unwrap();
+        let cash_pl_2026 =
+            compute_cash_basis_income_statement(&ws, d(2026, 1, 1), d(2026, 12, 31)).unwrap();
+        let accrual_pl_2026 = engine
+            .income_statement(ws.store(), ws.company(), d(2026, 1, 1), d(2026, 12, 31))
+            .unwrap();
+
         for basis in [
             crate::types::AccountingBasis::Cash,
             crate::types::AccountingBasis::Accrual,
@@ -3731,9 +3738,27 @@ mod tests {
             assert_eq!(line("5b"), dec("10000.00"));
             assert_eq!(line("5c"), Decimal::ZERO);
             assert_eq!(sf_2026.gross_farm_income_line_9, dec("17200.00"));
+            assert_eq!(cash_pl_2026.net_income, sf_2026.net_farm_profit_line_34);
+            assert_eq!(accrual_pl_2026.net_income, sf_2026.net_farm_profit_line_34);
+
+            let fs = crate::reports::financial_statements(
+                &ws,
+                d(2026, 1, 1),
+                d(2026, 12, 31),
+                basis,
+            )
+            .unwrap();
+            let fs_sf = fs.schedule_f.expect("ag_farm schedule_f");
+            let fs_5b = fs_sf
+                .part_i_income
+                .iter()
+                .find(|l| l.line == "5b")
+                .unwrap()
+                .amount;
+            assert_eq!(fs_5b, dec("10000.00"));
+            assert_eq!(fs.income_statement.net_income, fs_sf.net_farm_profit_line_34);
         }
 
-        let engine = build_finance_engine(&ws).unwrap();
         let tb = engine
             .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
             .unwrap();
@@ -3743,5 +3768,250 @@ mod tests {
             .balance_sheet(ws.store(), ws.company(), d(2026, 12, 31))
             .unwrap();
         assert_eq!(bs.total_assets, bs.total_liabilities + bs.total_equity);
+    }
+
+    #[test]
+    fn sec77_basis_relief_aligns_with_sec453_deferred_grain_cash_collection_and_reversal() {
+        use crate::builds_sales::{RecordCustomerPaymentRequest, record_customer_payment};
+        use crate::reports::{ReverseJournalRequest, reverse_journal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = std::sync::Arc::new(
+            bomcad_platform_db::TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap(),
+        );
+        let company = bomcad_erp_core::CompanyCode::new("SEC77DEF");
+        tenant_db
+            .with_writer_tx(|tx| {
+                bomcad_master::MasterStore::init_schema(tx)?;
+                bomcad_master::MasterStore::seed_coa_for_profile(
+                    tx,
+                    company.as_str(),
+                    bomcad_master::BusinessProfile::AgFarm,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            std::sync::Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(bomcad_master::BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-SEC77DEF".into(),
+                date: d(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 2025 IRC § 77 loan (4,000 bu @ $2.00 = $8,000) redeemed in 2025 for $8,000 basis on 1350.
+        record_ccc_loan(
+            &ws,
+            RecordCccLoanRequest {
+                loan_id: "CCC-DEF-77".into(),
+                date: d(2025, 10, 1),
+                maturity_date: d(2026, 7, 1),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                pledged_bushels: dec("4000"),
+                loan_rate_per_bushel: dec("2.00"),
+                principal_amount: None,
+                apr_percent: dec("5.00"),
+                tax_election: CccLoanTaxElection::Section77Income,
+                deposit_account: "1100".into(),
+                liability_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                notes: "IRC § 77 corn loan".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        settle_ccc_loan(
+            &ws,
+            SettleCccLoanRequest {
+                settlement_id: "CCC-DEF-REPAY".into(),
+                loan_id: "CCC-DEF-77".into(),
+                date: d(2025, 11, 1),
+                settlement_kind: CccSettlementKind::CashRepayment,
+                principal_retired: dec("8000.00"),
+                cash_paid_or_received: dec("8000.00"),
+                interest_paid: Decimal::ZERO,
+                bank_account: "1100".into(),
+                notes: "Redeem 4,000 bu corn before deferred delivery".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Deliver 4,000 bu @ $4.50 = $18,000 gross, $400 drying -> $17,600 deferred AR invoice.
+        let tkt = record_grain_scale_ticket(
+            &ws,
+            RecordGrainScaleTicketRequest {
+                ticket_id: "TKT-DEF-77".into(),
+                date: d(2025, 11, 15),
+                elevator_customer_id: "C-ADM".into(),
+                elevator_name: "ADM Grain Co.".into(),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                bin_id: None,
+                contract_id: None,
+                gross_bushels: dec("4000"),
+                moisture_pct: None,
+                shrink_bushels: Decimal::ZERO,
+                net_bushels: None,
+                price_per_bushel: dec("4.50"),
+                drying_charge: dec("400.00"),
+                storage_charge: Decimal::ZERO,
+                checkoff_assessment: Decimal::ZERO,
+                hauling_deduction: Decimal::ZERO,
+                other_deductions: Decimal::ZERO,
+                deferred_payment_date: Some(d(2026, 1, 15)),
+                deposit_account: "1100".into(),
+                revenue_account: None,
+                deduction_expense_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                field_tract: None,
+                notes: "IRC § 453 deferred payment delivery of § 77 redeemed corn".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let inv_id = tkt.invoice_id.expect("deferred invoice id");
+        assert_eq!(inv_id, "GRAIN-DEF-TKT-DEF-77");
+
+        let line_amt = |sf: &crate::reports::ScheduleFReport, code: &str| {
+            sf.part_i_income
+                .iter()
+                .chain(sf.part_ii_expenses.iter())
+                .find(|l| l.line == code)
+                .unwrap()
+                .amount
+        };
+
+        // 2025 Cash Basis defers both grain proceeds and § 77 basis relief until 2026 collection.
+        let sf_2025_cash = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2025, 1, 1),
+            d(2025, 12, 31),
+            crate::types::AccountingBasis::Cash,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_2025_cash, "5a"), dec("8000.00"));
+        assert_eq!(line_amt(&sf_2025_cash, "2"), Decimal::ZERO);
+        assert_eq!(line_amt(&sf_2025_cash, "32"), Decimal::ZERO);
+
+        // 2025 Accrual Basis recognizes $18,000 gross - $8,000 basis relief = $10,000 on Line 2.
+        let sf_2025_accrual = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2025, 1, 1),
+            d(2025, 12, 31),
+            crate::types::AccountingBasis::Accrual,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_2025_accrual, "5a"), dec("8000.00"));
+        assert_eq!(line_amt(&sf_2025_accrual, "2"), dec("10000.00"));
+        assert_eq!(line_amt(&sf_2025_accrual, "32"), dec("400.00"));
+
+        // Collect 50% ($8,800) in Jan 2026: Cash Basis recognizes 50% of gross ($9,000), basis (-$4,000), and drying ($200).
+        let p1 = record_customer_payment(
+            &ws,
+            RecordCustomerPaymentRequest {
+                payment_id: "PAY-DEF-77-1".into(),
+                invoice_id: inv_id.clone(),
+                date: d(2026, 1, 15),
+                amount: dec("8800.00"),
+                deposit_account: "1100".into(),
+                reference: "ACH-ADM-1".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let sf_2026_half = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            crate::types::AccountingBasis::Cash,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_2026_half, "2"), dec("5000.00"));
+        assert_eq!(line_amt(&sf_2026_half, "32"), dec("200.00"));
+        assert_eq!(sf_2026_half.net_farm_profit_line_34, dec("4800.00"));
+
+        // Collect remaining 50% ($8,800) in Feb 2026: Cash Basis recognizes exact $10,000 Line 2 and $9,600 net profit.
+        let p2 = record_customer_payment(
+            &ws,
+            RecordCustomerPaymentRequest {
+                payment_id: "PAY-DEF-77-2".into(),
+                invoice_id: inv_id,
+                date: d(2026, 2, 15),
+                amount: dec("8800.00"),
+                deposit_account: "1100".into(),
+                reference: "ACH-ADM-2".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let sf_2026_full = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            crate::types::AccountingBasis::Cash,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_2026_full, "2"), dec("10000.00"));
+        assert_eq!(line_amt(&sf_2026_full, "32"), dec("400.00"));
+        assert_eq!(sf_2026_full.net_farm_profit_line_34, dec("9600.00"));
+
+        // 2026 Accrual Basis recognizes $0 on collection (already booked in 2025).
+        let sf_2026_accrual = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            crate::types::AccountingBasis::Accrual,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_2026_accrual, "2"), Decimal::ZERO);
+        assert_eq!(sf_2026_accrual.net_farm_profit_line_34, Decimal::ZERO);
+
+        // Reversing payment #2 restores 2026 Cash Basis to the 50% collection amounts.
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: p2.journal.entry.id,
+                date: d(2026, 2, 20),
+                reason: "Reverse second installment check".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let sf_2026_after_rev = crate::reports::build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            crate::types::AccountingBasis::Cash,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_2026_after_rev, "2"), dec("5000.00"));
+        assert_eq!(line_amt(&sf_2026_after_rev, "32"), dec("200.00"));
+        assert_eq!(sf_2026_after_rev.net_farm_profit_line_34, dec("4800.00"));
+        assert!(!p1.journal.entry.id.is_empty());
     }
 }

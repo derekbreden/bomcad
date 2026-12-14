@@ -7,7 +7,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::pdf_writer::{
-    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
+    measure_text_width, truncate_to_width, wrap_text, Align, BadgeStyle, CellContent,
+    DocumentMeta, Font, PageSize, PdfDocument, TableColumn, TableRow, BORDER_LIGHT, SLATE_DARK,
+    SLATE_MUTED, TEAL_ACCENT, TEAL_LIGHT_BG, ZEBRA_BG,
 };
 use crate::{format_qty, PdfError, PdfResult};
 
@@ -226,7 +228,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         Some(&qr_uri),
         Some(&data.eco_id),
     )?;
-    doc.advance_y(-4.0);
+    doc.advance_y(-5.0);
 
     let eff_date_str = data
         .effective_date
@@ -236,7 +238,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         ("ECO / ECN #", data.eco_id.clone()),
         ("Primary Part", data.part_id.clone()),
         (
-            "Effective Revision",
+            "Revision",
             format!("Rev {} -> Rev {}", data.from_rev, data.to_rev),
         ),
         ("Effective Date", eff_date_str),
@@ -257,8 +259,17 @@ pub fn render_eco_release_packet_pdf_with_signers(
     doc.advance_y(-4.0);
 
     // Scope, Reason & Affected Parts.
+    let title_line = if data.affected_parts.is_empty() {
+        format!("Change Title: {}", data.title)
+    } else {
+        format!(
+            "Change Title: {} · Affected Parts: {}",
+            data.title,
+            data.affected_parts.join(", ")
+        )
+    };
     let mut summary_lines = vec![
-        format!("Change Title: {}", data.title),
+        title_line,
         format!(
             "Engineering Reason: {}",
             if data.reason.trim().is_empty() {
@@ -268,41 +279,38 @@ pub fn render_eco_release_packet_pdf_with_signers(
             }
         ),
     ];
-    if !data.affected_parts.is_empty() {
-        summary_lines.push(format!("Affected Parts: {}", data.affected_parts.join(", ")));
-    }
     for n in &data.notes {
         let t = n.trim();
         if !t.is_empty() {
             summary_lines.push(t.to_string());
         }
     }
-    doc.draw_callout_box("Change Scope & Engineering Rationale", &summary_lines);
-    doc.advance_y(-4.0);
+    draw_eco_callout_box(&mut doc, "Change Scope & Engineering Rationale", &summary_lines);
 
-    // 1. Redline BOM Deltas Table.
-    doc.draw_section_heading(&format!(
-        "Redline BOM Deltas ({} change{})",
-        data.bom_deltas.len(),
-        if data.bom_deltas.len() == 1 { "" } else { "s" }
-    ));
-    let bom_cols = vec![
-        TableColumn::new("Action", 72.0, Align::Center),
-        TableColumn::new("Component Part", 104.0, Align::Left),
-        TableColumn::new("Replacement Part", 104.0, Align::Left),
-        TableColumn::new("Qty / UoM", 72.0, Align::Right),
-        TableColumn::new("Redline Note", 188.0, Align::Left),
-    ];
-    let bom_rows: Vec<TableRow> = if data.bom_deltas.is_empty() {
-        vec![TableRow::texts([
-            "-",
-            "No BOM structure modifications",
-            "-",
-            "-",
-            "Drawing/specification or routing revision only.",
-        ])]
+    // 1. Redline BOM Deltas.
+    draw_eco_section_heading(
+        &mut doc,
+        &format!(
+            "Redline BOM Deltas ({} change{})",
+            data.bom_deltas.len(),
+            if data.bom_deltas.len() == 1 { "" } else { "s" }
+        ),
+    );
+    if data.bom_deltas.is_empty() {
+        draw_eco_notice_strip(
+            &mut doc,
+            "No BOM structure modifications — drawing/specification or routing revision only.",
+        );
     } else {
-        data.bom_deltas
+        let bom_cols = vec![
+            TableColumn::new("Action", 72.0, Align::Center),
+            TableColumn::new("Component Part", 104.0, Align::Left),
+            TableColumn::new("Replacement Part", 104.0, Align::Left),
+            TableColumn::new("Qty / UoM", 72.0, Align::Right),
+            TableColumn::new("Redline Note", 188.0, Align::Left),
+        ];
+        let bom_rows: Vec<TableRow> = data
+            .bom_deltas
             .iter()
             .map(|d| {
                 let (act_lbl, act_style) = match d.action.trim().to_ascii_lowercase().as_str() {
@@ -332,36 +340,32 @@ pub fn render_eco_release_packet_pdf_with_signers(
                     CellContent::Text(d.note.clone().unwrap_or_else(|| "-".to_string())),
                 ])
             })
-            .collect()
-    };
-    doc.draw_table(&bom_cols, &bom_rows);
-    doc.advance_y(-4.0);
+            .collect();
+        draw_eco_table(&mut doc, &bom_cols, &bom_rows);
+    }
 
-    // 2. Redline Routing Deltas Table.
-    doc.draw_section_heading(&format!(
-        "Redline Routing Deltas ({} change{})",
-        data.routing_deltas.len(),
-        if data.routing_deltas.len() == 1 { "" } else { "s" }
-    ));
-    let rt_cols = vec![
-        TableColumn::new("Action", 68.0, Align::Center),
-        TableColumn::new("Op Seq", 46.0, Align::Center),
-        TableColumn::new("Operation", 122.0, Align::Left),
-        TableColumn::new("Work Center", 92.0, Align::Left),
-        TableColumn::new("Setup / Run (min)", 88.0, Align::Right),
-        TableColumn::new("Note", 124.0, Align::Left),
-    ];
-    let rt_rows: Vec<TableRow> = if data.routing_deltas.is_empty() {
-        vec![TableRow::texts([
-            "-",
-            "-",
-            "No routing operation changes",
-            "-",
-            "-",
-            "-",
-        ])]
+    // 2. Redline Routing Deltas.
+    draw_eco_section_heading(
+        &mut doc,
+        &format!(
+            "Redline Routing Deltas ({} change{})",
+            data.routing_deltas.len(),
+            if data.routing_deltas.len() == 1 { "" } else { "s" }
+        ),
+    );
+    if data.routing_deltas.is_empty() {
+        draw_eco_notice_strip(&mut doc, "No routing operation changes.");
     } else {
-        data.routing_deltas
+        let rt_cols = vec![
+            TableColumn::new("Action", 68.0, Align::Center),
+            TableColumn::new("Op Seq", 46.0, Align::Center),
+            TableColumn::new("Operation", 122.0, Align::Left),
+            TableColumn::new("Work Center", 92.0, Align::Left),
+            TableColumn::new("Setup / Run (min)", 88.0, Align::Right),
+            TableColumn::new("Note", 124.0, Align::Left),
+        ];
+        let rt_rows: Vec<TableRow> = data
+            .routing_deltas
             .iter()
             .map(|r| {
                 let (act_lbl, act_style) = match r.action.trim().to_ascii_lowercase().as_str() {
@@ -386,81 +390,65 @@ pub fn render_eco_release_packet_pdf_with_signers(
                     CellContent::Text(r.note.clone().unwrap_or_else(|| "-".to_string())),
                 ])
             })
-            .collect()
-    };
-    doc.draw_table(&rt_cols, &rt_rows);
-    doc.advance_y(-4.0);
+            .collect();
+        draw_eco_table(&mut doc, &rt_cols, &rt_rows);
+    }
 
     // 3. Impact / Blast-Radius Analysis.
-    let mut impact_lines = Vec::new();
-    if data.impact.open_work_orders.is_empty()
-        && data.impact.open_purchase_orders.is_empty()
-        && data.impact.stale_nc_programs.is_empty()
-    {
-        impact_lines.push(
-            "Active Exposure: Open Work Orders (0): None · Open Purchase Orders (0): None · Stale NC/CAM Programs (0): None"
-                .to_string(),
-        );
+    let wo_txt = if data.impact.open_work_orders.is_empty() {
+        "None".to_string()
     } else {
-        impact_lines.push(format!(
-            "Open / Held Work Orders ({}): {}",
+        data.impact.open_work_orders.join(", ")
+    };
+    let po_txt = if data.impact.open_purchase_orders.is_empty() {
+        "None".to_string()
+    } else {
+        data.impact.open_purchase_orders.join(", ")
+    };
+    let nc_txt = if data.impact.stale_nc_programs.is_empty() {
+        "None".to_string()
+    } else {
+        data.impact.stale_nc_programs.join(", ")
+    };
+    let impact_lines = vec![
+        format!(
+            "Active Exposure: Open WOs ({}): {wo_txt} · Open POs ({}): {po_txt} · Stale NC ({}): {nc_txt}",
             data.impact.open_work_orders.len(),
-            if data.impact.open_work_orders.is_empty() {
-                "None impacted".to_string()
-            } else {
-                data.impact.open_work_orders.join(", ")
-            }
-        ));
-        impact_lines.push(format!(
-            "Open Purchase Orders ({}): {}",
             data.impact.open_purchase_orders.len(),
-            if data.impact.open_purchase_orders.is_empty() {
-                "None impacted".to_string()
-            } else {
-                data.impact.open_purchase_orders.join(", ")
-            }
-        ));
-        impact_lines.push(format!(
-            "Stale NC / CAM Programs ({}): {}",
             data.impact.stale_nc_programs.len(),
-            if data.impact.stale_nc_programs.is_empty() {
-                "None impacted".to_string()
-            } else {
-                data.impact.stale_nc_programs.join(", ")
-            }
-        ));
-    }
-    impact_lines.push(format!(
-        "Cost Impact Summary: {}",
-        data.impact
-            .cost_impact_summary
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Standard BOM cost rollup to be evaluated at implementation.")
-    ));
-    impact_lines.push(format!(
-        "Schedule Impact Summary: {}",
-        data.impact
-            .schedule_impact_summary
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Cutover planned per Effective Date; verify active shop-floor WIP.")
-    ));
-    doc.draw_callout_box(
+        ),
+        format!(
+            "Cost Impact Summary: {}",
+            data.impact
+                .cost_impact_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Standard BOM cost rollup to be evaluated at implementation.")
+        ),
+        format!(
+            "Schedule Impact Summary: {}",
+            data.impact
+                .schedule_impact_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Cutover planned per Effective Date; verify active shop-floor WIP.")
+        ),
+    ];
+    draw_eco_callout_box(
+        &mut doc,
         "Manufacturing & Supply-Chain Blast-Radius Impact",
         &impact_lines,
     );
-    doc.advance_y(-4.0);
 
     // 4. CCB Stage Approvals & Sign-Offs Table.
-    doc.draw_section_heading("Change Control Board (CCB) Stage Approvals & Sign-Offs");
+    draw_eco_section_heading(&mut doc, "Change Control Board (CCB) Stage Approvals & Sign-Offs");
     let app_cols = vec![
-        TableColumn::new("Stage", 108.0, Align::Left),
-        TableColumn::new("Role", 120.0, Align::Left),
-        TableColumn::new("Reviewer", 74.0, Align::Left),
-        TableColumn::new("Decision", 66.0, Align::Center),
-        TableColumn::new("Timestamp", 64.0, Align::Left),
-        TableColumn::new("Comment", 108.0, Align::Left),
+        TableColumn::new("Stage", 102.0, Align::Left),
+        TableColumn::new("Role", 94.0, Align::Left),
+        TableColumn::new("Reviewer", 78.0, Align::Left),
+        TableColumn::new("Decision", 74.0, Align::Center),
+        TableColumn::new("Timestamp", 80.0, Align::Left),
+        TableColumn::new("Comment", 112.0, Align::Left),
     ];
     let app_rows: Vec<TableRow> = if data.approvals.is_empty() {
         vec![TableRow::texts([
@@ -488,23 +476,22 @@ pub fn render_eco_release_packet_pdf_with_signers(
                     CellContent::Text(a.role.clone()),
                     CellContent::Text(reviewer),
                     CellContent::Badge(dec_upper, dec_style),
-                    CellContent::Monospace(a.timestamp.clone()),
+                    CellContent::Monospace(format_compact_timestamp(&a.timestamp)),
                     CellContent::Text(a.comment.clone().unwrap_or_else(|| "-".to_string())),
                 ])
             })
             .collect()
     };
-    doc.draw_table(&app_cols, &app_rows);
-    doc.advance_y(-4.0);
+    draw_eco_table(&mut doc, &app_cols, &app_rows);
 
     // 5. Release Checklist Verification Status.
-    doc.draw_section_heading("Release Checklist Verification");
+    draw_eco_section_heading(&mut doc, "Release Checklist Verification");
     let chk_cols = vec![
-        TableColumn::new("Checklist Requirement", 242.0, Align::Left),
-        TableColumn::new("Gate", 64.0, Align::Center),
-        TableColumn::new("Status", 72.0, Align::Center),
-        TableColumn::new("Verified By", 90.0, Align::Left),
-        TableColumn::new("Date", 72.0, Align::Left),
+        TableColumn::new("Checklist Requirement", 250.0, Align::Left),
+        TableColumn::new("Gate", 60.0, Align::Center),
+        TableColumn::new("Status", 68.0, Align::Center),
+        TableColumn::new("Verified By", 92.0, Align::Left),
+        TableColumn::new("Date", 70.0, Align::Left),
     ];
     let chk_rows: Vec<TableRow> = if data.checklist.is_empty() {
         vec![TableRow::texts([
@@ -545,8 +532,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
             })
             .collect()
     };
-    doc.draw_table(&chk_cols, &chk_rows);
-    doc.advance_y(-6.0);
+    draw_eco_table(&mut doc, &chk_cols, &chk_rows);
 
     let originator = data
         .drafted_by
@@ -597,13 +583,359 @@ pub fn render_eco_release_packet_pdf_with_signers(
                 None
             }
         });
-    doc.draw_signature_block(&[
-        ("Originating Engineer", originator),
-        ("Change Control Board Chair", ccb_chair),
-        ("Document Control Release", doc_control),
-    ]);
+    draw_eco_signature_block(
+        &mut doc,
+        &[
+            ("Originating Engineer", originator),
+            ("Change Control Board Chair", ccb_chair),
+            ("Document Control Release", doc_control),
+        ],
+    );
 
     doc.finish()
+}
+
+fn draw_eco_section_heading(doc: &mut PdfDocument, title: &str) {
+    doc.ensure_space(38.0);
+    let x = doc.margin_left();
+    let y = doc.cursor_y();
+    doc.draw_rect(x, y - 10.0, 3.0, 10.0, Some(TEAL_ACCENT), None);
+    doc.draw_text(
+        x + 7.0,
+        y - 8.2,
+        &title.to_ascii_uppercase(),
+        Font::HelveticaBold,
+        8.5,
+        SLATE_DARK,
+    );
+    doc.draw_line(x, y - 12.5, doc.margin_right(), y - 12.5, BORDER_LIGHT, 0.6);
+    doc.set_cursor_y(y - 16.5);
+}
+
+fn draw_eco_notice_strip(doc: &mut PdfDocument, text: &str) {
+    let h = 16.0;
+    doc.ensure_space(h + 6.0);
+    let x = doc.margin_left();
+    let cw = doc.content_width();
+    let y_bottom = doc.cursor_y() - h;
+    doc.draw_rect(
+        x,
+        y_bottom,
+        cw,
+        h,
+        Some(ZEBRA_BG),
+        Some((BORDER_LIGHT, 0.5)),
+    );
+    doc.draw_text(
+        x + 6.0,
+        y_bottom + 5.0,
+        &truncate_to_width(text, Font::Helvetica, 7.5, cw - 12.0),
+        Font::Helvetica,
+        7.5,
+        SLATE_MUTED,
+    );
+    doc.set_cursor_y(y_bottom - 6.0);
+}
+
+fn draw_eco_callout_box(doc: &mut PdfDocument, title: &str, paragraphs: &[String]) {
+    if paragraphs.is_empty() {
+        return;
+    }
+    let x = doc.margin_left();
+    let cw = doc.content_width();
+    let inner_w = cw - 16.0;
+    let font_size = 7.6;
+    let line_h = 9.6;
+    let mut lines = Vec::new();
+    for p in paragraphs {
+        lines.extend(wrap_text(p, Font::Helvetica, font_size, inner_w));
+    }
+    let h = 16.0 + lines.len() as f64 * line_h + 4.0;
+    doc.ensure_space(h + 6.0);
+
+    let y_top = doc.cursor_y();
+    let y_bottom = y_top - h;
+    doc.draw_rect(
+        x,
+        y_bottom,
+        cw,
+        h,
+        Some(ZEBRA_BG),
+        Some((BORDER_LIGHT, 0.6)),
+    );
+    doc.draw_rect(x, y_bottom, 3.0, h, Some(TEAL_ACCENT), None);
+    doc.draw_text(
+        x + 9.0,
+        y_top - 11.5,
+        &title.to_ascii_uppercase(),
+        Font::HelveticaBold,
+        7.3,
+        TEAL_ACCENT,
+    );
+    let mut ly = y_top - 22.0;
+    for l in &lines {
+        doc.draw_text(x + 9.0, ly, l, Font::Helvetica, font_size, SLATE_DARK);
+        ly -= line_h;
+    }
+    doc.set_cursor_y(y_bottom - 6.0);
+}
+
+fn draw_eco_table_header(
+    doc: &mut PdfDocument,
+    columns: &[TableColumn],
+    col_widths: &[f64],
+    header_h: f64,
+    pad_x: f64,
+) {
+    let x = doc.margin_left();
+    let y_top = doc.cursor_y();
+    let y_bottom = y_top - header_h;
+    doc.draw_rect(
+        x,
+        y_bottom,
+        doc.content_width(),
+        header_h,
+        Some(TEAL_LIGHT_BG),
+        None,
+    );
+    doc.draw_line(x, y_bottom, doc.margin_right(), y_bottom, TEAL_ACCENT, 1.1);
+
+    let mut cx = x;
+    for (col, &cw) in columns.iter().zip(col_widths.iter()) {
+        let fitted = truncate_to_width(
+            &col.header.to_ascii_uppercase(),
+            Font::HelveticaBold,
+            6.8,
+            cw - 2.0 * pad_x,
+        );
+        doc.draw_text_aligned(
+            cx + pad_x,
+            y_bottom + 4.8,
+            cw - 2.0 * pad_x,
+            &fitted,
+            Font::HelveticaBold,
+            6.8,
+            TEAL_ACCENT,
+            col.align,
+        );
+        cx += cw;
+    }
+    doc.set_cursor_y(y_bottom);
+}
+
+fn draw_eco_table(doc: &mut PdfDocument, columns: &[TableColumn], rows: &[TableRow]) {
+    if columns.is_empty() {
+        return;
+    }
+    let header_h = 16.0;
+    let pad_x = 4.0;
+    let pad_y = 3.0;
+    let font_size = 7.5;
+    let line_h = 9.2;
+
+    let sum_w: f64 = columns.iter().map(|c| c.width).sum();
+    let scale = if sum_w > 0.0 {
+        doc.content_width() / sum_w
+    } else {
+        1.0
+    };
+    let col_widths: Vec<f64> = columns.iter().map(|c| c.width * scale).collect();
+
+    doc.ensure_space(header_h + 20.0);
+    draw_eco_table_header(doc, columns, &col_widths, header_h, pad_x);
+
+    let x_left = doc.margin_left();
+    for (row_idx, row) in rows.iter().enumerate() {
+        let mut wrapped_cells: Vec<Vec<String>> = Vec::with_capacity(columns.len());
+        let mut max_lines = 1usize;
+
+        for (ci, col_w) in col_widths.iter().enumerate() {
+            let inner_w = (col_w - 2.0 * pad_x).max(12.0);
+            let cell = row.cells.get(ci);
+            let lines = match cell {
+                Some(CellContent::Text(t)) => wrap_text(t, Font::Helvetica, font_size, inner_w),
+                Some(CellContent::Bold(t)) => {
+                    wrap_text(t, Font::HelveticaBold, font_size, inner_w)
+                }
+                Some(CellContent::Monospace(t)) => {
+                    wrap_text(t, Font::Courier, font_size - 0.3, inner_w)
+                }
+                Some(CellContent::Badge(t, _)) => vec![t.clone()],
+                Some(CellContent::WriteBox { label, .. }) => vec![label.clone()],
+                None => vec![String::new()],
+            };
+            max_lines = max_lines.max(lines.len().max(1));
+            wrapped_cells.push(lines);
+        }
+
+        let has_badge = row
+            .cells
+            .iter()
+            .any(|c| matches!(c, CellContent::Badge(_, _)));
+        let min_row_h = if has_badge { 16.5 } else { 15.0 };
+        let row_h = (max_lines as f64 * line_h + 2.0 * pad_y).max(min_row_h);
+
+        if doc.ensure_space(row_h + 4.0) {
+            draw_eco_table_header(doc, columns, &col_widths, header_h, pad_x);
+        }
+
+        let y_top = doc.cursor_y();
+        let y_bottom = y_top - row_h;
+
+        let bg = row.highlight.or(if row_idx % 2 == 1 {
+            Some(ZEBRA_BG)
+        } else {
+            None
+        });
+        if let Some(fill) = bg {
+            doc.draw_rect(x_left, y_bottom, doc.content_width(), row_h, Some(fill), None);
+        }
+
+        let mut cx = x_left;
+        for (ci, col) in columns.iter().enumerate() {
+            let cw = col_widths[ci];
+            let cell = row.cells.get(ci);
+            match cell {
+                Some(CellContent::Badge(label, style)) => {
+                    let (bbg, bfg) = style.colors();
+                    let bfont = Font::HelveticaBold;
+                    let bsize = 6.5;
+                    let bw = (measure_text_width(label, bfont, bsize) + 7.0).min(cw - 4.0);
+                    let bh = 11.5;
+                    let bx = match col.align {
+                        Align::Left => cx + pad_x,
+                        Align::Center => cx + (cw - bw) * 0.5,
+                        Align::Right => cx + cw - pad_x - bw,
+                    };
+                    let by = y_bottom + (row_h - bh) * 0.5;
+                    doc.draw_rect(bx, by, bw, bh, Some(bbg), Some((bfg, 0.5)));
+                    doc.draw_text_aligned(
+                        bx,
+                        by + 3.2,
+                        bw,
+                        label,
+                        bfont,
+                        bsize,
+                        bfg,
+                        Align::Center,
+                    );
+                }
+                Some(CellContent::Bold(_)) => {
+                    let mut ly = y_top - pad_y - font_size;
+                    for line in &wrapped_cells[ci] {
+                        doc.draw_text_aligned(
+                            cx + pad_x,
+                            ly,
+                            cw - 2.0 * pad_x,
+                            line,
+                            Font::HelveticaBold,
+                            font_size,
+                            SLATE_DARK,
+                            col.align,
+                        );
+                        ly -= line_h;
+                    }
+                }
+                Some(CellContent::Monospace(_)) => {
+                    let mut ly = y_top - pad_y - (font_size - 0.3);
+                    for line in &wrapped_cells[ci] {
+                        doc.draw_text_aligned(
+                            cx + pad_x,
+                            ly,
+                            cw - 2.0 * pad_x,
+                            line,
+                            Font::Courier,
+                            font_size - 0.3,
+                            SLATE_DARK,
+                            col.align,
+                        );
+                        ly -= line_h;
+                    }
+                }
+                Some(CellContent::Text(_)) | Some(CellContent::WriteBox { .. }) | None => {
+                    let mut ly = y_top - pad_y - font_size;
+                    for line in &wrapped_cells[ci] {
+                        doc.draw_text_aligned(
+                            cx + pad_x,
+                            ly,
+                            cw - 2.0 * pad_x,
+                            line,
+                            Font::Helvetica,
+                            font_size,
+                            SLATE_DARK,
+                            col.align,
+                        );
+                        ly -= line_h;
+                    }
+                }
+            }
+            cx += cw;
+        }
+
+        doc.draw_line(
+            x_left,
+            y_bottom,
+            doc.margin_right(),
+            y_bottom,
+            BORDER_LIGHT,
+            0.4,
+        );
+        doc.set_cursor_y(y_bottom);
+    }
+
+    doc.advance_y(6.0);
+}
+
+fn draw_eco_signature_block(doc: &mut PdfDocument, slots: &[(&str, Option<String>)]) {
+    if slots.is_empty() {
+        return;
+    }
+    let block_h = 40.0;
+    doc.ensure_space(block_h + 4.0);
+    let x_left = doc.margin_left();
+    let gap = 16.0;
+    let n = slots.len() as f64;
+    let slot_w = (doc.content_width() - gap * (n - 1.0)) / n;
+    let y_top = doc.cursor_y();
+    let line_y = y_top - 23.0;
+
+    for (i, (label, value)) in slots.iter().enumerate() {
+        let x = x_left + i as f64 * (slot_w + gap);
+        if let Some(val) = value {
+            doc.draw_text(
+                x + 2.0,
+                line_y + 5.5,
+                &truncate_to_width(val, Font::Helvetica, 7.8, slot_w - 4.0),
+                Font::Helvetica,
+                7.8,
+                SLATE_DARK,
+            );
+        }
+        doc.draw_line(x, line_y, x + slot_w, line_y, SLATE_DARK, 0.7);
+        doc.draw_text(
+            x,
+            line_y - 10.5,
+            &label.to_ascii_uppercase(),
+            Font::HelveticaBold,
+            6.8,
+            SLATE_MUTED,
+        );
+    }
+    doc.set_cursor_y(y_top - block_h);
+}
+
+fn format_compact_timestamp(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 16
+        && t.as_bytes()[..16].is_ascii()
+        && t.as_bytes()[4] == b'-'
+        && t.as_bytes()[7] == b'-'
+        && matches!(t.as_bytes()[10], b'T' | b' ')
+    {
+        format!("{} {}", &t[..10], &t[11..16])
+    } else {
+        t.to_string()
+    }
 }
 
 fn clean_actor_label(raw: &str, fallback: &str) -> String {
@@ -903,5 +1235,127 @@ mod tests {
         let large_text = extract_pdf_text(&large_pdf);
         assert!(large_text.contains("Page 1 of 2"));
         assert!(large_text.contains("Page 2 of 2"));
+    }
+
+    fn count_pdf_pages(pdf: &[u8]) -> usize {
+        const MARKER: &[u8] = b"/Type /Page ";
+        pdf.windows(MARKER.len()).filter(|w| *w == MARKER).count()
+    }
+
+    #[test]
+    fn eco_packet_with_impacted_so_open_wo_four_ccb_stages_and_five_checklist_items_fits_page_one()
+    {
+        let mut doc = sample_eco_doc("pending_approval");
+        doc.bom_deltas = vec![EcoBomDeltaLine {
+            action: "replace_part".to_string(),
+            part_id: "SEAL-BUNA-214".to_string(),
+            replacement_part_id: Some("SEAL-VITON-214".to_string()),
+            qty_per: Some(Decimal::from(2)),
+            unit: Some("EA".to_string()),
+            note: Some("Upgrade to high-temp Viton elastomer".to_string()),
+        }];
+        doc.notes = vec![
+            "Impacted Special Order SO-2026-8001: Customer Northstar Heavy Equipment (CUST-01) · Qty 10 · Promised 2026-06-01 - Revised 2026-06-05 (+4d) · Cost Delta +$48.00 · Margin Delta -$48.00"
+                .to_string(),
+        ];
+        doc.impact = EcoImpactSummary {
+            open_work_orders: vec!["WO-2026-410".to_string()],
+            open_purchase_orders: Vec::new(),
+            stale_nc_programs: Vec::new(),
+            cost_impact_summary: Some(
+                "Material +$4.80/unit · Labor $0.00/unit · Setup $0.00/batch · Total Cost Delta (1 SO): +$48.00 · Margin Delta: -$48.00"
+                    .to_string(),
+            ),
+            schedule_impact_summary: Some(
+                "Max Delivery Slip: 4 day(s) (Material LT +4d, Routing +0d) · 1 open WO(s), 0 open PO(s), 1 impacted SO(s) (1 special-order), 0 stale NC program(s)."
+                    .to_string(),
+            ),
+        };
+        doc.approvals = vec![
+            EcoApprovalSignoff {
+                stage_name: "Engineering Review".to_string(),
+                role: "Engineering".to_string(),
+                reviewer: "Kelly Morales".to_string(),
+                decision: "approved".to_string(),
+                timestamp: "2026-05-18T14:20:00Z".to_string(),
+                comment: Some("Verified chamfer clearance".to_string()),
+            },
+            EcoApprovalSignoff {
+                stage_name: "Quality Review".to_string(),
+                role: "Quality".to_string(),
+                reviewer: "Quinn Patel".to_string(),
+                decision: "approved".to_string(),
+                timestamp: "2026-05-18T16:05:00Z".to_string(),
+                comment: Some("Inspection plan updated".to_string()),
+            },
+            EcoApprovalSignoff {
+                stage_name: "Manufacturing Review".to_string(),
+                role: "Manufacturing".to_string(),
+                reviewer: "-".to_string(),
+                decision: "pending".to_string(),
+                timestamp: "-".to_string(),
+                comment: Some("Awaiting CCB review".to_string()),
+            },
+            EcoApprovalSignoff {
+                stage_name: "Document Control".to_string(),
+                role: "Admin".to_string(),
+                reviewer: "-".to_string(),
+                decision: "pending".to_string(),
+                timestamp: "-".to_string(),
+                comment: Some("Final release sign-off".to_string()),
+            },
+        ];
+        doc.checklist = vec![
+            EcoChecklistEntry {
+                label: "3D CAD model and drawing revision updated".to_string(),
+                required: true,
+                completed: true,
+                completed_by: Some("Kelly Morales".to_string()),
+                completed_at: Some("2026-05-18".to_string()),
+            },
+            EcoChecklistEntry {
+                label: "BOM redlines and effectivity date (DATUV) verified".to_string(),
+                required: true,
+                completed: true,
+                completed_by: Some("Kelly Morales".to_string()),
+                completed_at: Some("2026-05-18".to_string()),
+            },
+            EcoChecklistEntry {
+                label: "Open work order and purchase order blast radius reviewed".to_string(),
+                required: true,
+                completed: true,
+                completed_by: Some("Quinn Patel".to_string()),
+                completed_at: Some("2026-05-18".to_string()),
+            },
+            EcoChecklistEntry {
+                label: "Customer delivery and margin impact reviewed".to_string(),
+                required: true,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            },
+            EcoChecklistEntry {
+                label: "Inspection plan / FAI impact assessed".to_string(),
+                required: false,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            },
+        ];
+
+        let pdf = render_eco_release_packet_pdf_with_signers(
+            &doc,
+            Some(&EcoPacketSigners::default()),
+        )
+        .expect("render impacted SO + WO ECO packet");
+        assert_eq!(count_pdf_pages(&pdf), 1, "expected single-page ECO packet");
+        let text = extract_pdf_text(&pdf);
+        assert!(text.contains("Page 1 of 1"));
+        assert!(!text.contains("Page 2 of 2"));
+        assert!(text.contains("SO-2026-8001"));
+        assert!(text.contains("WO-2026-410"));
+        assert!(text.contains("ORIGINATING ENGINEER"));
+        assert!(text.contains("CHANGE CONTROL BOARD CHAIR"));
+        assert!(text.contains("DOCUMENT CONTROL RELEASE"));
     }
 }

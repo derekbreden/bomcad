@@ -1288,6 +1288,67 @@ pub fn build_schedule_f_report_from_is(
     }
 }
 
+/// Attaches non-reversed IRC § 77 CCC forfeiture informational credits (`4153`) to Schedule F
+/// Line 5b while keeping Line 5c, Line 9, and Net Farm Profit aligned with Cash and Accrual P&L.
+pub(crate) fn apply_sec77_ccc_forfeited_memo(
+    ws: &BooksWorkspace,
+    engine: &bomcad_finance::FinanceEngine,
+    is: &IncomeStatement,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    report: &mut ScheduleFReport,
+) -> ErpResult<()> {
+    let memo_code = AccountCode::from(crate::ag_domain::CCC_SEC77_FORFEITED_MEMO_ACCOUNT);
+    if is
+        .account_balances
+        .get(&memo_code)
+        .is_some_and(|v| !v.is_zero())
+    {
+        return Ok(());
+    }
+    let entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    let opening_ids = load_opening_journal_ids(ws)?;
+    let reversed_ids: BTreeSet<&str> = entries
+        .iter()
+        .filter_map(|e| e.reverses_entry_id.as_deref())
+        .collect();
+    let mut total = Decimal::ZERO;
+    for entry in &entries {
+        if entry.posting_date < report.from
+            || entry.posting_date > report.to
+            || entry.reverses_entry_id.is_some()
+            || reversed_ids.contains(entry.id.as_str())
+            || is_opening_journal(entry, &opening_ids)
+        {
+            continue;
+        }
+        for line in &entry.lines {
+            if line.account == memo_code {
+                total += line.functional_credit - line.functional_debit;
+            }
+        }
+    }
+    let ccy = report.currency;
+    let total = norm_zero(total, ccy);
+    if total.is_zero() {
+        return Ok(());
+    }
+    if let Some(line_5b) = report.part_i_income.iter_mut().find(|l| l.line == "5b") {
+        let acct_name = catalog
+            .get(&memo_code)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| {
+                "CCC Loans Forfeited (Already Reported Under IRC § 77)".to_string()
+            });
+        line_5b.amount = norm_zero(line_5b.amount + total, ccy);
+        line_5b.accounts.push(ScheduleFAccountDetail {
+            account_code: memo_code,
+            account_name: acct_name,
+            amount: total,
+        });
+    }
+    Ok(())
+}
+
 /// Computes an on-screen IRS Schedule F (Form 1040) report for `[from, to]` under `basis`.
 pub fn build_schedule_f_report(
     ws: &BooksWorkspace,
@@ -1306,12 +1367,9 @@ pub fn build_schedule_f_report(
         AccountingBasis::Accrual => engine.income_statement(ws.store(), ws.company(), from, to)?,
         AccountingBasis::Cash => compute_cash_basis_income_statement(ws, from, to)?,
     };
-    Ok(build_schedule_f_report_from_is(
-        &is,
-        basis,
-        &catalog,
-        engine.coa(),
-    ))
+    let mut report = build_schedule_f_report_from_is(&is, basis, &catalog, engine.coa());
+    apply_sec77_ccc_forfeited_memo(ws, &engine, &is, &catalog, &mut report)?;
+    Ok(report)
 }
 
 /// Computes complete financial statements (Trial Balance, true Accrual OR Cash-Basis P&L, Balance
@@ -1457,12 +1515,9 @@ pub fn financial_statements(
     let (form_4797_dispositions, form_4797_net_total) =
         extract_form_4797_dispositions(&is, &catalog, engine.coa(), is_ag_farm);
     let schedule_f = if is_ag_farm {
-        Some(build_schedule_f_report_from_is(
-            &is,
-            basis,
-            &catalog,
-            engine.coa(),
-        ))
+        let mut sf = build_schedule_f_report_from_is(&is, basis, &catalog, engine.coa());
+        apply_sec77_ccc_forfeited_memo(ws, &engine, &is, &catalog, &mut sf)?;
+        Some(sf)
     } else {
         None
     };
@@ -1907,6 +1962,42 @@ pub(crate) fn collect_cash_basis_pnl_lines(
         }
     }
 
+    let reversed_entry_ids: BTreeSet<&str> = entries
+        .iter()
+        .filter_map(|e| e.reverses_entry_id.as_deref())
+        .collect();
+    let mut deferred_grain_basis_by_inv: BTreeMap<String, Vec<&JournalEntry>> = BTreeMap::new();
+    let mut deferred_grain_basis_je_ids: BTreeSet<String> = BTreeSet::new();
+    for entry in &entries {
+        if entry.reverses_entry_id.is_some()
+            || reversed_entry_ids.contains(entry.id.as_str())
+            || (!entry.id.starts_with("GRAIN-BASIS-")
+                && !entry.reference.starts_with("GRAIN-BASIS:"))
+        {
+            continue;
+        }
+        let linked_inv = entry
+            .reference
+            .split_once(":INV:")
+            .map(|(_, inv)| inv.trim().to_string())
+            .filter(|inv| !inv.is_empty())
+            .or_else(|| {
+                entry
+                    .id
+                    .strip_prefix("GRAIN-BASIS-")
+                    .map(|tid| format!("GRAIN-DEF-{tid}"))
+            });
+        if let Some(inv_id) = linked_inv
+            && ar_inv_meta.contains_key(&inv_id)
+        {
+            deferred_grain_basis_by_inv
+                .entry(inv_id)
+                .or_default()
+                .push(entry);
+            deferred_grain_basis_je_ids.insert(entry.id.clone());
+        }
+    }
+
     let mut ap_inv_meta: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
     let mut ap_inv_je_ids: BTreeSet<String> = BTreeSet::new();
     // Vec per journal_entry_id so a single check settling multiple AP bills traces EVERY paid bill!
@@ -2069,6 +2160,11 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                 && let Some(orig_je) = entries_by_id.get(orig_je_id)
             {
                 trace_originating(&mut out, orig_je, settled_amt, *orig_grand, sign);
+                if let Some(basis_entries) = deferred_grain_basis_by_inv.get(inv_id) {
+                    for basis_je in basis_entries {
+                        trace_originating(&mut out, basis_je, settled_amt, *orig_grand, sign);
+                    }
+                }
             }
             // Include direct realized FX gain/loss (6100) posted on the settlement itself.
             for l in &entry.lines {
@@ -2170,10 +2266,12 @@ pub(crate) fn collect_cash_basis_pnl_lines(
         // for cash/card settlement — never recognized directly on invoice/bill date under Cash Basis!
         if ar_inv_je_ids.contains(&entry.id)
             || ap_inv_je_ids.contains(&entry.id)
-            || entry
-                .reverses_entry_id
-                .as_ref()
-                .is_some_and(|orig| ar_inv_je_ids.contains(orig) || ap_inv_je_ids.contains(orig))
+            || deferred_grain_basis_je_ids.contains(&entry.id)
+            || entry.reverses_entry_id.as_ref().is_some_and(|orig| {
+                ar_inv_je_ids.contains(orig)
+                    || ap_inv_je_ids.contains(orig)
+                    || deferred_grain_basis_je_ids.contains(orig)
+            })
         {
             continue;
         }

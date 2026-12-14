@@ -434,6 +434,14 @@ struct SoInvoicedPayload {
     new_status: SalesOrderStatus,
 }
 
+/// Event payload for `so.lines_synced` when order lines are updated in master records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoLinesSyncedPayload {
+    pub lines: Vec<SalesOrderLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<SalesOrderStatus>,
+}
+
 impl SalesOrder {
     /// Converts an active, non-expired [`SalesQuote`] into a confirmed [`SalesOrder`] (`so.created`).
     #[allow(clippy::too_many_arguments)]
@@ -637,6 +645,152 @@ impl SalesOrder {
         Ok(so)
     }
 
+    /// Synchronizes order lines into the event-sourced aggregate and appends `so.lines_synced`.
+    /// Existing `shipped_qty` and `invoiced_qty` values on matching lines are preserved;
+    /// allocation metadata is preserved when `part_id` is unchanged and reset when swapped.
+    pub fn sync_lines(
+        &mut self,
+        synced_lines: Vec<SalesOrderLine>,
+        new_status: Option<SalesOrderStatus>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<()> {
+        Authorizer::check(actor, Permission::WriteDraft, &self.company, Some(&self.plant))?;
+        if synced_lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "sales order '{}' must contain at least one line",
+                self.id
+            )));
+        }
+
+        let mut seen = BTreeMap::new();
+        let mut subtotal = Decimal::ZERO;
+        for l in &synced_lines {
+            if l.ordered_qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "SO '{}' line {} ordered_qty must be positive",
+                    self.id, l.line_no
+                )));
+            }
+            if l.net_unit_price < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "SO '{}' line {} net_unit_price cannot be negative",
+                    self.id, l.line_no
+                )));
+            }
+            if l.line_total < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "SO '{}' line {} line_total cannot be negative",
+                    self.id, l.line_no
+                )));
+            }
+            if seen.insert(l.line_no, ()).is_some() {
+                return Err(ErpError::Validation(format!(
+                    "SO '{}' duplicate line_no {}",
+                    self.id, l.line_no
+                )));
+            }
+            if let Some(existing) = self.lines.iter().find(|cur| cur.line_no == l.line_no)
+                && l.ordered_qty < existing.shipped_qty
+            {
+                return Err(ErpError::Validation(format!(
+                    "SO '{}' line {} ordered_qty ({}) cannot be less than shipped_qty ({})",
+                    self.id, l.line_no, l.ordered_qty, existing.shipped_qty
+                )));
+            }
+            subtotal = subtotal.checked_add(l.line_total).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "SO '{}' subtotal numeric overflow at line {}",
+                    self.id, l.line_no
+                ))
+            })?;
+        }
+        for existing in &self.lines {
+            if existing.shipped_qty > Decimal::ZERO && !seen.contains_key(&existing.line_no) {
+                return Err(ErpError::Validation(format!(
+                    "SO '{}' line {} cannot be removed after {} units have shipped",
+                    self.id, existing.line_no, existing.shipped_qty
+                )));
+            }
+        }
+
+        let (next_lines, next_status, next_promised) =
+            self.compute_lines_sync(synced_lines, new_status);
+        let next_subtotal = round_money(subtotal, self.currency);
+
+        let payload = SoLinesSyncedPayload {
+            lines: next_lines.clone(),
+            status: new_status,
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "so",
+            &self.id,
+            "so.lines_synced",
+            serde_json::to_value(&payload)?,
+        );
+        store.append(&[env])?;
+
+        self.lines = next_lines;
+        self.subtotal = next_subtotal;
+        self.promised_delivery_date = next_promised;
+        self.status = next_status;
+        Ok(())
+    }
+
+    fn compute_lines_sync(
+        &self,
+        synced_lines: Vec<SalesOrderLine>,
+        new_status: Option<SalesOrderStatus>,
+    ) -> (Vec<SalesOrderLine>, SalesOrderStatus, Option<NaiveDate>) {
+        let mut next_lines = Vec::with_capacity(synced_lines.len());
+        for mut incoming in synced_lines {
+            if let Some(existing) = self.lines.iter().find(|cur| cur.line_no == incoming.line_no) {
+                incoming.shipped_qty = existing.shipped_qty;
+                incoming.invoiced_qty = existing.invoiced_qty;
+                if incoming.part_id == existing.part_id {
+                    incoming.allocated_qty = existing.allocated_qty.min(incoming.ordered_qty);
+                    if incoming.fulfillment_path.is_none() {
+                        incoming.fulfillment_path = existing.fulfillment_path;
+                    }
+                    if incoming.commodity_code.is_none() {
+                        incoming.commodity_code = existing.commodity_code.clone();
+                    }
+                } else {
+                    incoming.allocated_qty = Decimal::ZERO;
+                    incoming.fulfillment_path = None;
+                }
+                if incoming.source_plant.is_none() {
+                    incoming.source_plant = existing.source_plant.clone();
+                }
+            }
+            next_lines.push(incoming);
+        }
+
+        let next_status = if let Some(status) = new_status {
+            status
+        } else if self.status == SalesOrderStatus::PartiallyShipped
+            && !next_lines.is_empty()
+            && next_lines.iter().all(|l| l.open_to_ship().is_zero())
+        {
+            let all_invoiced = next_lines.iter().all(|l| l.invoiced_qty >= l.ordered_qty);
+            if all_invoiced {
+                SalesOrderStatus::Invoiced
+            } else {
+                SalesOrderStatus::Shipped
+            }
+        } else {
+            self.status
+        };
+
+        let next_promised = next_lines.iter().filter_map(|l| l.promised_date).max();
+        (next_lines, next_status, next_promised)
+    }
+
     /// Reconstructs a [`SalesOrder`] deterministically from `so.*` events in `EventStore` for `company`.
     pub fn replay_from_store_for_company(
         store: &dyn EventStore,
@@ -776,6 +930,36 @@ impl SalesOrder {
                         }
                         so.invoice_ids.push(p.invoice_id);
                         so.status = p.new_status;
+                    }
+                }
+                "so.lines_synced" => {
+                    let Ok(p) = serde_json::from_value::<SoLinesSyncedPayload>(ev.payload) else {
+                        continue;
+                    };
+                    if let Some(so) = so_opt.as_mut() {
+                        if ev.company != so.company
+                            || ev.aggregate_id != so.id
+                            || ev.plant.as_ref() != Some(&so.plant)
+                        {
+                            continue;
+                        }
+                        if p.lines.is_empty() {
+                            continue;
+                        }
+                        let (next_lines, next_status, next_promised) =
+                            so.compute_lines_sync(p.lines, p.status);
+                        let subtotal = next_lines
+                            .iter()
+                            .fold(Decimal::ZERO, |acc, l| acc + l.line_total);
+                        for l in &next_lines {
+                            if let Some(ref sp) = l.source_plant {
+                                allocated_plants.insert(sp.clone());
+                            }
+                        }
+                        so.lines = next_lines;
+                        so.subtotal = round_money(subtotal, so.currency);
+                        so.promised_delivery_date = next_promised;
+                        so.status = next_status;
                     }
                 }
                 _ => {}
@@ -1607,5 +1791,184 @@ mod tests {
                 .total_on_hand,
             Decimal::from(7)
         );
+    }
+
+    #[test]
+    fn sync_lines_preserves_shipped_qty_handles_sku_swap_transitions_status_and_blocks_overship() {
+        let store = InMemoryEventStore::new();
+        let actor = Actor::system_admin("warehouse-admin");
+        let company = CompanyCode::new("US01");
+        let plant = PlantId::new("P100");
+        let (part_a, part_b, part_c) = (
+            PartId::new("PART-A"),
+            PartId::new("PART-B"),
+            PartId::new("PART-C"),
+        );
+        let ship_date = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+
+        let make_line = |line_no: u32,
+                         part: &PartId,
+                         qty: i64,
+                         price: i64,
+                         alloc: i64,
+                         path: Option<FulfillmentPath>| SalesOrderLine {
+            line_no,
+            part_id: part.clone(),
+            description: part.as_str().to_string(),
+            ordered_qty: Decimal::from(qty),
+            allocated_qty: Decimal::from(alloc),
+            shipped_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            list_unit_price: Decimal::from(price),
+            discount_pct: Decimal::ZERO,
+            net_unit_price: Decimal::from(price),
+            line_total: Decimal::from(qty * price),
+            commodity_code: None,
+            wbs_id: None,
+            source_plant: Some(plant.clone()),
+            fulfillment_path: path,
+            promised_date: Some(ship_date),
+        };
+        let ship_req = |id: &str, line_no: u32, qty: i64| ShipmentRequest {
+            shipment_id: id.to_string(),
+            ship_date,
+            ship_from_plant: Some(plant.clone()),
+            carrier: "Freight".to_string(),
+            tracking_no: None,
+            lines: vec![ShipmentLineInput {
+                so_line_no: line_no,
+                quantity: Decimal::from(qty),
+                storage_location: StorageLocation::new("WH-A"),
+                lot_id: None,
+                serial_nos: Vec::new(),
+                source_bucket: None,
+                consume_reservation: false,
+            }],
+        };
+
+        let mut policy = LedgerPolicy::new(Currency::USD)
+            .with_writer("sd-order-test")
+            .with_company_currency("US01", Currency::USD);
+        for part in [&part_a, &part_b, &part_c] {
+            policy.register_part(PartValuationConfig::new(
+                part.clone(),
+                Unit::Ea,
+                ValuationMethod::Fifo,
+                InventoryClass::FinishedGoods,
+                Currency::USD,
+            ));
+            LedgerService::post_movement(
+                &store,
+                &actor,
+                &policy,
+                MovementRequest::goods_receipt_po(
+                    "US01",
+                    "P100",
+                    "WH-A",
+                    part.clone(),
+                    Qty::each(10),
+                    Decimal::from(25),
+                    ship_date,
+                    format!("GR-{}", part.as_str()),
+                ),
+            )
+            .expect("receive stock");
+        }
+
+        let mut so = SalesOrder::create(
+            "SO-SYNC-1",
+            company.clone(),
+            plant.clone(),
+            CustomerId::new("CUST-1"),
+            None,
+            None,
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            ship_date,
+            ship_date,
+            vec![
+                make_line(1, &part_a, 10, 50, 10, Some(FulfillmentPath::LocalStock)),
+                make_line(2, &part_b, 4, 75, 4, Some(FulfillmentPath::LocalStock)),
+            ],
+            None,
+            &actor,
+            &store,
+            "sd-order-test",
+        )
+        .expect("create sales order");
+
+        ship_sales_order(&mut so, ship_req("SHP-SYNC-1", 1, 5), &policy, &actor, &store, "sd-order-test")
+            .expect("ship 5 of 10 on line 1");
+        assert_eq!(so.status, SalesOrderStatus::PartiallyShipped);
+        assert_eq!(so.lines[0].shipped_qty, Decimal::from(5));
+
+        // Swap line 2 from PART-B to PART-C while keeping line 1 unchanged.
+        let l2_swapped = make_line(2, &part_c, 4, 80, 0, None);
+        so.sync_lines(
+            vec![make_line(1, &part_a, 10, 50, 0, None), l2_swapped.clone()],
+            None,
+            &actor,
+            &store,
+            "sd-order-test",
+        )
+        .expect("sync sku swap");
+        assert_eq!(so.lines[0].shipped_qty, Decimal::from(5));
+        assert_eq!(so.lines[0].allocated_qty, Decimal::from(10));
+        assert_eq!(so.lines[0].fulfillment_path, Some(FulfillmentPath::LocalStock));
+        assert_eq!(so.lines[1].part_id, part_c);
+        assert_eq!(so.lines[1].allocated_qty, Decimal::ZERO);
+        assert_eq!(so.lines[1].fulfillment_path, None);
+        assert_eq!(so.status, SalesOrderStatus::PartiallyShipped);
+        assert_eq!(
+            SalesOrder::replay_from_store_for_company(&store, &company, &so.id).expect("replay swap"),
+            so
+        );
+
+        let ship2 = ship_sales_order(&mut so, ship_req("SHP-SYNC-2", 2, 4), &policy, &actor, &store, "sd-order-test")
+            .expect("ship swapped line 2");
+        assert_eq!(ship2.lines[0].part_id, part_c);
+
+        // Reject reducing ordered_qty below already-shipped quantity.
+        assert!(
+            so.sync_lines(
+                vec![make_line(1, &part_a, 3, 50, 0, None), l2_swapped.clone()],
+                None,
+                &actor,
+                &store,
+                "sd-order-test",
+            )
+            .is_err()
+        );
+
+        // Reduce line 1 ordered_qty from 10 to 5; open qty reaches zero and status becomes Shipped.
+        so.sync_lines(
+            vec![make_line(1, &part_a, 5, 50, 0, None), l2_swapped],
+            None,
+            &actor,
+            &store,
+            "sd-order-test",
+        )
+        .expect("sync reduced qty");
+        assert_eq!(so.lines[0].ordered_qty, Decimal::from(5));
+        assert_eq!(so.lines[0].shipped_qty, Decimal::from(5));
+        assert_eq!(so.lines[0].open_to_ship(), Decimal::ZERO);
+        assert_eq!(so.lines[0].allocated_qty, Decimal::from(5));
+        assert_eq!(so.status, SalesOrderStatus::Shipped);
+        let replayed = SalesOrder::replay_from_store_for_company(&store, &company, &so.id)
+            .expect("replay after reduction");
+        assert_eq!(replayed, so);
+
+        let overship = ship_sales_order(
+            &mut so,
+            ship_req("SHP-SYNC-OVERSHIP", 1, 1),
+            &policy,
+            &actor,
+            &store,
+            "sd-order-test",
+        )
+        .expect_err("over-shipping beyond reduced ordered_qty should fail");
+        assert!(overship.to_string().contains("exceeds open unshipped qty (0)"), "{overship}");
     }
 }

@@ -54,6 +54,13 @@ struct TrackedReceipt {
     pulled_forward: bool,
 }
 
+#[derive(Debug, Clone)]
+struct TrackedFirmedOrder {
+    order: PlannedOrder,
+    effective_due_date: NaiveDate,
+    pulled_forward: bool,
+}
+
 /// Applies the part's [`LotSizingRule`] to a net requirement at `bucket_date`, returning
 /// the total combined lot quantity (backwards-compatible v1 signature).
 pub fn apply_lot_sizing(
@@ -1682,6 +1689,16 @@ fn plan_single_segment(
         })
         .collect();
 
+    let mut tracked_firmed: Vec<TrackedFirmedOrder> = firmed_orders
+        .iter()
+        .cloned()
+        .map(|order| TrackedFirmedOrder {
+            effective_due_date: order.due_date,
+            order,
+            pulled_forward: false,
+        })
+        .collect();
+
     let mut total_expired_batch_qty = Decimal::ZERO;
 
     // 4. SAP `VB` Manual Reorder Point Planning:
@@ -2013,7 +2030,17 @@ fn plan_single_segment(
                     })?;
                 }
             }
-            let sup_f = firmed_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
+            let mut sup_f = Decimal::ZERO;
+            for tf in &tracked_firmed {
+                if !tf.pulled_forward && tf.order.due_date == dt {
+                    sup_f = sup_f.checked_add(tf.order.qty).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "numeric overflow summing firmed orders on {} for '{}'",
+                            dt, part.part_id
+                        ))
+                    })?;
+                }
+            }
             let dem = demands_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
 
             // Consume FEFO batches first against demand on `dt`.
@@ -2154,7 +2181,82 @@ fn plan_single_segment(
                     }
                 }
 
-                // If expediting open PO(s) fully covered the deficit, suppress duplicate PlannedOrder!
+                // Credit future firmed planned orders arriving within the rescheduling horizon
+                // so rescheduled firmed supply covers earlier deficits without spawning duplicates.
+                if deficit > Decimal::ZERO && !tracked_firmed.is_empty() {
+                    let firmed_horizon_days = if plan.rescheduling_horizon_days > 0 {
+                        i64::from(plan.rescheduling_horizon_days).max(effective_lead_days)
+                    } else {
+                        effective_lead_days.max(14)
+                    };
+                    let firmed_horizon_end = cal.add_working_days(dt, firmed_horizon_days);
+                    for tf in &mut tracked_firmed {
+                        if deficit <= Decimal::ZERO {
+                            break;
+                        }
+                        if tf.pulled_forward {
+                            continue;
+                        }
+                        if tf.order.due_date > dt && tf.order.due_date <= firmed_horizon_end {
+                            tf.pulled_forward = true;
+                            tf.effective_due_date = dt;
+                            let orig_dt = tf.order.due_date;
+                            let f_qty = tf.order.qty;
+                            if let Some((_, net_delta)) =
+                                bucket_net_changes.iter_mut().find(|(d, _)| *d == orig_dt)
+                            {
+                                *net_delta = net_delta.saturating_sub(f_qty);
+                            }
+                            if tf.order.start_date > plan.planning_date {
+                                let earliest_feasible =
+                                    cal.add_working_days(plan.planning_date, effective_lead_days);
+                                let rec_date = dt.max(earliest_feasible);
+                                if rec_date < orig_dt {
+                                    part_exceptions.push(MrpException {
+                                        part_id: part.part_id.clone(),
+                                        kind: MrpExceptionKind::Expedite,
+                                        reference_id: tf.order.id.clone(),
+                                        date: orig_dt,
+                                        recommended_date: Some(rec_date),
+                                        qty: f_qty,
+                                        message: format!(
+                                            "Expedite firmed planned order '{}' from {} to {} to cover earlier deficit",
+                                            tf.order.id, orig_dt, rec_date
+                                        ),
+                                        plant: Some(part.plant.clone()),
+                                        segment: key.segment.clone(),
+                                        sap_exception_group: 4,
+                                    });
+                                }
+                            }
+                            projected = projected.checked_add(f_qty).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "numeric overflow applying firmed order supply for '{}'",
+                                    part.part_id
+                                ))
+                            })?;
+                            let next_eff =
+                                projected.checked_add(deferred_fence_supply).ok_or_else(|| {
+                                    ErpError::Validation(format!(
+                                        "numeric overflow recomputing effective balance for '{}'",
+                                        part.part_id
+                                    ))
+                                })?;
+                            deficit = if next_eff < seg_safety_stock {
+                                seg_safety_stock.checked_sub(next_eff).ok_or_else(|| {
+                                    ErpError::Validation(format!(
+                                        "numeric overflow recomputing remaining deficit for '{}'",
+                                        part.part_id
+                                    ))
+                                })?
+                            } else {
+                                Decimal::ZERO
+                            };
+                        }
+                    }
+                }
+
+                // If expediting open PO(s) or crediting firmed orders covered the deficit, skip emitting a new order.
                 if deficit <= Decimal::ZERO {
                     continue;
                 }
@@ -2379,6 +2481,7 @@ fn plan_single_segment(
             initial_on_hand,
             plan.planning_date,
             &tracked_receipts,
+            &tracked_firmed,
             &part_planned_orders,
             &demands,
             had_negative_projected_stock,
@@ -2389,7 +2492,7 @@ fn plan_single_segment(
 
     part_planned_orders.sort_by(|a, b| a.due_date.cmp(&b.due_date).then_with(|| a.id.cmp(&b.id)));
 
-    // 6. FIFO supply-to-demand pegging (across InitialStock, ScheduledReceipts, and PlannedOrders!).
+    // 6. FIFO supply-to-demand pegging (across InitialStock, ScheduledReceipts, and PlannedOrders).
     let pegging_initial_on_hand = if total_expired_batch_qty > Decimal::ZERO {
         (initial_on_hand - total_expired_batch_qty).max(Decimal::ZERO)
     } else {
@@ -2400,6 +2503,7 @@ fn plan_single_segment(
         &part.plant,
         pegging_initial_on_hand,
         &tracked_receipts,
+        &tracked_firmed,
         &part_planned_orders,
         &demands,
     )?;
@@ -3529,6 +3633,7 @@ fn analyze_defer_and_cancel(
     initial_on_hand: Decimal,
     planning_date: NaiveDate,
     tracked_receipts: &[TrackedReceipt],
+    tracked_firmed: &[TrackedFirmedOrder],
     planned_orders: &[PlannedOrder],
     demands: &[DemandSlot],
     suppress_defer: bool,
@@ -3539,13 +3644,23 @@ fn analyze_defer_and_cancel(
         return Ok(());
     }
 
+    let firmed_eff: BTreeMap<&str, NaiveDate> = tracked_firmed
+        .iter()
+        .filter(|tf| tf.pulled_forward)
+        .map(|tf| (tf.order.id.as_str(), tf.effective_due_date))
+        .collect();
+
     let mut dates: BTreeSet<NaiveDate> = BTreeSet::new();
     for tr in tracked_receipts {
         dates.insert(tr.effective_due_date);
         dates.insert(tr.receipt.due_date);
     }
     for plo in planned_orders {
-        dates.insert(plo.due_date);
+        let eff_due = firmed_eff
+            .get(plo.id.as_str())
+            .copied()
+            .unwrap_or(plo.due_date);
+        dates.insert(eff_due);
     }
     for d in demands {
         dates.insert(d.date);
@@ -3567,7 +3682,11 @@ fn analyze_defer_and_cancel(
 
     let mut plo_by_date: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
     for plo in planned_orders {
-        let entry = plo_by_date.entry(plo.due_date).or_default();
+        let eff_due = firmed_eff
+            .get(plo.id.as_str())
+            .copied()
+            .unwrap_or(plo.due_date);
+        let entry = plo_by_date.entry(eff_due).or_default();
         *entry = entry.checked_add(plo.qty).ok_or_else(|| {
             ErpError::Validation(format!(
                 "numeric overflow summing planned orders during defer/cancel analysis for '{}'",
@@ -3692,12 +3811,19 @@ fn compute_fifo_pegging(
     plant: &PlantId,
     initial_on_hand: Decimal,
     receipts: &[TrackedReceipt],
+    tracked_firmed: &[TrackedFirmedOrder],
     planned_orders: &[PlannedOrder],
     demands: &[DemandSlot],
 ) -> ErpResult<(Vec<PeggingLink>, Vec<SupplyPeggingLink>)> {
     if demands.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
+
+    let firmed_eff: BTreeMap<&str, NaiveDate> = tracked_firmed
+        .iter()
+        .filter(|tf| tf.pulled_forward)
+        .map(|tf| (tf.order.id.as_str(), tf.effective_due_date))
+        .collect();
 
     let mut supplies: Vec<(NaiveDate, u8, SupplySlot)> = Vec::new();
     if initial_on_hand > Decimal::ZERO {
@@ -3720,8 +3846,12 @@ fn compute_fifo_pegging(
         ));
     }
     for plo in planned_orders {
+        let eff_due = firmed_eff
+            .get(plo.id.as_str())
+            .copied()
+            .unwrap_or(plo.due_date);
         supplies.push((
-            plo.due_date,
+            eff_due,
             2,
             SupplySlot::PlannedOrder {
                 id: plo.id.clone(),
@@ -4104,5 +4234,180 @@ mod tests {
                 && e.kind == MrpExceptionKind::Defer
                 && e.sap_exception_group == 5
         }));
+    }
+
+    #[test]
+    fn rescheduled_firmed_order_covers_earlier_deficit_without_spawning_duplicate_plo() {
+        let cal = BusinessCalendar::standard_mon_fri("STD");
+        let planning_date = ymd(2026, 12, 14);
+        let firmed_due = ymd(2026, 12, 25);
+
+        let firmed = PlannedOrder {
+            id: "PLO-P100-MHC-BODY-01-2026-12-14-01".to_string(),
+            part_id: PartId::new("MHC-BODY-01"),
+            plant: PlantId::new("P100"),
+            kind: PlannedOrderKind::Transfer {
+                source_plant: PlantId::new("P200"),
+            },
+            llc: 0,
+            start_date: planning_date,
+            due_date: firmed_due,
+            qty: Decimal::from(9),
+            estimated_cost: Decimal::from(900),
+        };
+
+        let mut input = MrpV2Input::new(planning_date, cal)
+            .with_part(MrpPartV2::new(
+                "MHC-BODY-01",
+                "P100",
+                MakeOrBuyV2::Transfer {
+                    source_plant: PlantId::new("P200"),
+                    transit_days: 8,
+                },
+                8,
+                Decimal::from(100),
+            ))
+            .with_part(MrpPartV2::new(
+                "MHC-BODY-01",
+                "P200",
+                MakeOrBuyV2::Buy,
+                5,
+                Decimal::from(100),
+            ))
+            .with_firmed_planned_orders(vec![firmed.clone()]);
+        input.independent_demands = vec![IndependentDemand {
+            id: "WO-DEM-1".to_string(),
+            part_id: PartId::new("MHC-BODY-01"),
+            plant: PlantId::new("P100"),
+            source: DemandSource::SalesOrder,
+            due_date: planning_date,
+            qty: Decimal::from(9),
+        }];
+
+        let out = run_mrp_v2(&input).expect("run mrp");
+        let p100_orders: Vec<&PlannedOrder> = out
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("MHC-BODY-01") && o.plant == PlantId::new("P100"))
+            .collect();
+        assert_eq!(
+            p100_orders.len(),
+            1,
+            "rescheduled firmed transfer should cover the deficit without duplicating: {p100_orders:?}"
+        );
+        assert_eq!(p100_orders[0].id, firmed.id);
+        assert_eq!(p100_orders[0].qty, Decimal::from(9));
+        assert_eq!(p100_orders[0].start_date, planning_date);
+        assert_eq!(p100_orders[0].due_date, firmed_due);
+
+        // No bogus Expedite alert on a firmed order already starting on planning_date.
+        assert!(
+            !out.exceptions
+                .iter()
+                .any(|e| e.reference_id == firmed.id && e.kind == MrpExceptionKind::Expedite),
+            "firmed order already starting on planning_date should not emit Expedite: {:?}",
+            out.exceptions
+        );
+
+        // Source plant P200 receives dependent STO demand only once (9 ea, not 18 ea).
+        let p200_total: Decimal = out
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("MHC-BODY-01") && o.plant == PlantId::new("P200"))
+            .map(|o| o.qty)
+            .sum();
+        assert_eq!(p200_total, Decimal::from(9));
+    }
+
+    #[test]
+    fn partial_firmed_order_nets_remaining_deficit_and_future_slack_emits_expedite() {
+        let cal = BusinessCalendar::standard_mon_fri("STD");
+        let planning_date = ymd(2026, 12, 14);
+
+        let partial_firmed = PlannedOrder {
+            id: "PLO-PARTIAL-01".to_string(),
+            part_id: PartId::new("PART-PARTIAL"),
+            plant: PlantId::new("P100"),
+            kind: PlannedOrderKind::Buy,
+            llc: 0,
+            start_date: planning_date,
+            due_date: ymd(2026, 12, 23),
+            qty: Decimal::from(5),
+            estimated_cost: Decimal::from(250),
+        };
+        let slack_firmed = PlannedOrder {
+            id: "PLO-SLACK-01".to_string(),
+            part_id: PartId::new("PART-SLACK"),
+            plant: PlantId::new("P100"),
+            kind: PlannedOrderKind::Buy,
+            llc: 0,
+            start_date: ymd(2027, 1, 4),
+            due_date: ymd(2027, 1, 11),
+            qty: Decimal::from(6),
+            estimated_cost: Decimal::from(300),
+        };
+
+        let mut input = MrpV2Input::new(planning_date, cal)
+            .with_part(MrpPartV2::new(
+                "PART-PARTIAL",
+                "P100",
+                MakeOrBuyV2::Buy,
+                5,
+                Decimal::from(50),
+            ))
+            .with_part(MrpPartV2::new(
+                "PART-SLACK",
+                "P100",
+                MakeOrBuyV2::Buy,
+                5,
+                Decimal::from(50),
+            ))
+            .with_firmed_planned_orders(vec![partial_firmed.clone(), slack_firmed.clone()]);
+        input.independent_demands = vec![
+            IndependentDemand {
+                id: "SO-PARTIAL".to_string(),
+                part_id: PartId::new("PART-PARTIAL"),
+                plant: PlantId::new("P100"),
+                source: DemandSource::SalesOrder,
+                due_date: planning_date,
+                qty: Decimal::from(9),
+            },
+            IndependentDemand {
+                id: "SO-SLACK".to_string(),
+                part_id: PartId::new("PART-SLACK"),
+                plant: PlantId::new("P100"),
+                source: DemandSource::SalesOrder,
+                due_date: ymd(2026, 12, 23),
+                qty: Decimal::from(6),
+            },
+        ];
+
+        let out = run_mrp_v2(&input).expect("run mrp");
+
+        let partial_orders: Vec<&PlannedOrder> = out
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("PART-PARTIAL"))
+            .collect();
+        assert_eq!(partial_orders.len(), 2, "{partial_orders:?}");
+        let partial_total: Decimal = partial_orders.iter().map(|o| o.qty).sum();
+        assert_eq!(partial_total, Decimal::from(9));
+
+        let slack_orders: Vec<&PlannedOrder> = out
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("PART-SLACK"))
+            .collect();
+        assert_eq!(slack_orders.len(), 1, "{slack_orders:?}");
+        assert_eq!(slack_orders[0].id, slack_firmed.id);
+        assert!(
+            out.exceptions.iter().any(|e| {
+                e.reference_id == slack_firmed.id
+                    && e.kind == MrpExceptionKind::Expedite
+                    && e.recommended_date == Some(ymd(2026, 12, 23))
+            }),
+            "future firmed order with start slack should emit feasible Expedite: {:?}",
+            out.exceptions
+        );
     }
 }

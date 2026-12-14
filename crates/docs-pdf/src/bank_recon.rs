@@ -359,7 +359,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         TableRow::new(vec![
             CellContent::Text("Less: Cleared Checks & Payments".into()),
             CellContent::Monospace(data.cleared_payments.len().to_string()),
-            CellContent::Monospace(fmt_ccy(-cleared_pay)),
+            CellContent::Monospace(fmt_ccy(cleared_pay.abs())),
         ]),
         TableRow::new(vec![
             CellContent::Bold("Cleared Balance".into()),
@@ -390,7 +390,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         TableRow::new(vec![
             CellContent::Text("Less: Outstanding Checks & Withdrawals (Uncleared Outflows)".into()),
             CellContent::Monospace(outstanding_checks.len().to_string()),
-            CellContent::Monospace(fmt_ccy(-oc_total)),
+            CellContent::Monospace(fmt_ccy(oc_total.abs())),
         ]),
         TableRow::new(vec![
             CellContent::Text("Net Uncleared Book Items (Deposits in Transit - Outstanding Checks)".into()),
@@ -685,5 +685,83 @@ mod tests {
         assert!(text.contains("Van Wall Equipment"));
         assert!(text.contains("book activity is listed above."));
         assert!(!text.contains("listed below."));
+        assert!(
+            text.contains("(Less: Outstanding Checks & Withdrawals \\(Uncleared Outflows\\)) Tj"),
+            "{text}"
+        );
+        let summary_row_start = text
+            .find("Less: Outstanding Checks & Withdrawals")
+            .expect("summary row for outstanding checks");
+        let next_row_start = text[summary_row_start..]
+            .find("Net Uncleared Book Items")
+            .expect("summary row for net uncleared items");
+        let summary_row_slice = &text[summary_row_start..summary_row_start + next_row_start];
+        assert!(summary_row_slice.contains("($1,250.00)"), "{summary_row_slice}");
+        assert!(!summary_row_slice.contains("(-$1,250.00)"), "{summary_row_slice}");
+    }
+
+    #[test]
+    fn summary_less_rows_render_positive_magnitudes_without_double_negatives() {
+        let doc = BankReconPdfDoc {
+            report_id: "RECON-1100-2026-06".into(),
+            branding: CompanyBranding::minimal("Callahan Creek Farms LLC"),
+            account_code: "1100".into(),
+            account_name: "Farm Checking".into(),
+            statement_period_start: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            statement_period_end: NaiveDate::from_ymd_opt(2026, 6, 30).unwrap(),
+            currency: Currency::USD,
+            statement_beginning_balance: "10000.00".parse().unwrap(),
+            statement_ending_balance: "12050.00".parse().unwrap(),
+            cleared_deposits: vec![ReconLineItem {
+                date: NaiveDate::from_ymd_opt(2026, 6, 8).unwrap(),
+                reference: "DEP-100".into(),
+                payee_or_description: "ADM Grain".into(),
+                amount: "4500.00".parse().unwrap(),
+                check_number: None,
+            }],
+            cleared_payments: vec![ReconLineItem {
+                date: NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+                reference: "CHK-1042".into(),
+                payee_or_description: "Cedar Valley Co-op".into(),
+                amount: "-2450.00".parse().unwrap(),
+                check_number: Some("1042".into()),
+            }],
+            uncleared_items: vec![ReconLineItem {
+                date: NaiveDate::from_ymd_opt(2026, 6, 29).unwrap(),
+                reference: "CHK-1043".into(),
+                payee_or_description: "Midwest Implement Repair".into(),
+                amount: "-500.00".parse().unwrap(),
+                check_number: Some("1043".into()),
+            }],
+            register_balance: "11550.00".parse().unwrap(),
+            prepared_by: Some("Kari B.".into()),
+            reviewed_by: None,
+            reconciled_date: Some(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+            notes: vec![],
+            page_size_a4: false,
+        };
+
+        let pdf = render_bank_recon_pdf(&doc).expect("render reconciled bank recon");
+        let text = decompress_pdf_text(&pdf);
+
+        let cleared_pay_start = text
+            .find("Less: Cleared Checks & Payments")
+            .expect("cleared checks summary row");
+        let cleared_bal_rel = text[cleared_pay_start..]
+            .find("Cleared Balance")
+            .expect("cleared balance row");
+        let cleared_pay_slice = &text[cleared_pay_start..cleared_pay_start + cleared_bal_rel];
+        assert!(cleared_pay_slice.contains("($2,450.00)"), "{cleared_pay_slice}");
+        assert!(!cleared_pay_slice.contains("(-$2,450.00)"), "{cleared_pay_slice}");
+
+        let oc_start = text
+            .find("Less: Outstanding Checks & Withdrawals")
+            .expect("outstanding checks summary row");
+        let net_rel = text[oc_start..]
+            .find("Net Uncleared Book Items")
+            .expect("net uncleared row");
+        let oc_slice = &text[oc_start..oc_start + net_rel];
+        assert!(oc_slice.contains("($500.00)"), "{oc_slice}");
+        assert!(!oc_slice.contains("(-$500.00)"), "{oc_slice}");
     }
 }
