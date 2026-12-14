@@ -1,18 +1,24 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowUpRight,
   CheckCircle2,
   FolderKanban,
+  GitBranch,
   Lock,
   Plus,
   Snowflake,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, todayIsoDate } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type {
+  CompanyRecord,
+  EcoRecordDto,
   EtoBomLineInput,
   EtoProjectDto,
   EtoWbsInput,
@@ -27,11 +33,13 @@ function addDays(iso: string, days: number): string {
 
 export interface EcoEtoProjectsTabProps {
   liveItems: ItemRecord[];
+  ecos?: EcoRecordDto[];
+  onOpenEco?: (ecoId: string) => void;
 }
 
-export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
+export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjectsTabProps) {
   const queryClient = useQueryClient();
-  const { activeTenant, activeTenantObj, liveAuthenticated, inspect, pushToast, reportApiError } =
+  const { activeTenant, activeTenantObj, liveAuthenticated, inspect, navigate, pushToast, reportApiError } =
     useAppState();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
@@ -42,11 +50,54 @@ export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
     retry: false,
   });
 
+  const companiesQuery = useQuery({
+    queryKey: ["master", activeTenant, "companies"],
+    queryFn: () =>
+      bomcadApi.listMaster<CompanyRecord>(activeTenant, "companies", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const ecosFallbackQuery = useQuery({
+    queryKey: ["ecm-ecos", activeTenant],
+    queryFn: () => bomcadApi.listEcos(activeTenant, { company: activeCompany }),
+    enabled: liveAuthenticated && ecos === undefined,
+    retry: false,
+  });
+
+  const activeCurrency = useMemo(() => {
+    const companies = (companiesQuery.data?.items ?? [])
+      .filter((c) => !c.archived)
+      .map((c) => c.data);
+    const match = companies.find((c) => c.company_code === activeCompany) ?? companies[0];
+    const ccy = match?.base_currency?.trim().toUpperCase();
+    return ccy || "USD";
+  }, [activeCompany, companiesQuery.data]);
+
+  const allEcos: EcoRecordDto[] = useMemo(
+    () => (ecos !== undefined ? ecos : (ecosFallbackQuery.data?.ecos ?? [])),
+    [ecos, ecosFallbackQuery.data],
+  );
+
+  const specialOrderEcos = useMemo(
+    () =>
+      allEcos.filter((eco) => {
+        const lane = (eco.lane ?? "").trim().toLowerCase();
+        return Boolean(
+          (eco.sales_order_id && eco.sales_order_id.trim()) ||
+            lane.includes("fast") ||
+            lane === "special_order_fast_track",
+        );
+      }),
+    [allEcos],
+  );
+
   const projects: EtoProjectDto[] = projectsQuery.data?.projects ?? [];
 
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [busyProjectId, setBusyProjectId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [sourceEcoForProject, setSourceEcoForProject] = useState<EcoRecordDto | null>(null);
 
   // Create ETO Project form
   const [projName, setProjName] = useState("");
@@ -80,6 +131,44 @@ export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
     await queryClient.invalidateQueries({ queryKey: ["eto-projects", activeTenant] });
   };
 
+  const openCreateFromEco = (eco: EcoRecordDto) => {
+    setSourceEcoForProject(eco);
+    setProjName(
+      eco.title?.trim() ||
+        `Special Order ${eco.sales_order_id || eco.eco_id} (${eco.part_id})`,
+    );
+    setProjCustomerId(eco.customer_id?.trim() || "CUST-001");
+    setProjContractVal("25000.00");
+    setProjStart(todayIsoDate());
+    setProjFinish(eco.due_date || addDays(todayIsoDate(), 45));
+    const derivedBom: EtoBomLineInput[] = [
+      {
+        line_no: 1,
+        part_id: eco.part_id || liveItems[0]?.id || "PRT-CUSTOM-01",
+        description: eco.title || `Custom assembly for ${eco.sales_order_id || eco.eco_id}`,
+        wbs_id: "WBS-ENG",
+        qty: "1",
+        unit: "ea",
+        lead_days: 21,
+        maturity: "draft_engineering",
+      },
+      ...(eco.bom_changes ?? [])
+        .filter((ch) => String(ch.action ?? "").toLowerCase() !== "remove")
+        .map((ch, idx) => ({
+          line_no: idx + 2,
+          part_id: ch.replacement_part_id?.trim() || ch.part_id,
+          description: ch.note || `From ${eco.eco_id} (${ch.action})`,
+          wbs_id: "WBS-PROC",
+          qty: ch.qty_per !== undefined && ch.qty_per !== null ? String(ch.qty_per) : "1",
+          unit: ch.unit || "ea",
+          lead_days: 30,
+          maturity: "provisional_long_lead",
+        })),
+    ];
+    setBomDrafts(derivedBom);
+    setCreateOpen(true);
+  };
+
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!projName.trim()) {
@@ -92,7 +181,7 @@ export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
         company: activeCompany,
         name: projName.trim(),
         customer_id: projCustomerId.trim() || "CUST-001",
-        currency: "USD",
+        currency: activeCurrency,
         contract_value: projContractVal.trim() || "0.00",
         planned_start: projStart,
         planned_finish: projFinish,
@@ -101,14 +190,29 @@ export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
           .filter((b) => b.part_id.trim())
           .map((b, idx) => ({ ...b, line_no: idx + 1 })),
       });
+      if (
+        sourceEcoForProject &&
+        String(sourceEcoForProject.status ?? "").toLowerCase() !== "implemented"
+      ) {
+        try {
+          await bomcadApi.patchEco(activeTenant, sourceEcoForProject.eco_id, {
+            company: activeCompany,
+            wbs_id: res.project.root_wbs,
+          });
+          await queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] });
+        } catch {
+          // Non-fatal if ECO is already locked; project itself is persisted.
+        }
+      }
       await refreshProjects();
       setSelectedProjectId(res.project.project_id);
       setCreateOpen(false);
+      setSourceEcoForProject(null);
       setProjName("");
       pushToast({
         tone: "ok",
         title: `Created ETO Project ${res.project.project_id}`,
-        detail: `${res.project.name} · ${res.project.bom_maturity_summary.total_lines} progressive BOM line(s).`,
+        detail: `${res.project.name} (${res.project.currency}) · ${res.project.bom_maturity_summary.total_lines} progressive BOM line(s).`,
       });
     } catch (err) {
       reportApiError("Create ETO project", err);
@@ -173,6 +277,150 @@ export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
 
   return (
     <div data-testid="eto-projects-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+      {/* Sales-Requested Special Orders / ETO Queue (Shari -> Kelly handoff) */}
+      <div className="card" data-testid="eto-sales-requests-card">
+        <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          <h2 className="card-title">
+            <Sparkles size={14} style={{ color: "var(--accent)" }} />
+            <span>Sales-Requested Special Orders / ETO Queue</span>
+          </h2>
+          <span className="badge badge-teal mono">
+            {specialOrderEcos.length} special-order request(s)
+          </span>
+        </div>
+        {specialOrderEcos.length === 0 ? (
+          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+            No customer special-order ECO requests from Sales yet. Fast-track ECOs and Sales-Order-linked engineering requests appear here automatically for ETO triage.
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>ECO Request</th>
+                  <th>Sales Order &amp; Customer</th>
+                  <th>Part &amp; Rev</th>
+                  <th>Status / WBS</th>
+                  <th className="align-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {specialOrderEcos.map((eco) => {
+                  const stLower = String(eco.status ?? "draft").toLowerCase();
+                  return (
+                    <tr key={eco.eco_id} data-testid={`eto-sales-request-row-${eco.eco_id}`}>
+                      <td>
+                        <div className="mono" style={{ fontWeight: 700 }}>{eco.eco_id}</div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          {eco.title}
+                        </div>
+                      </td>
+                      <td>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                          {eco.sales_order_id ? (
+                            <button
+                              type="button"
+                              className="badge badge-blue mono"
+                              style={{ cursor: "pointer", border: "none" }}
+                              data-testid={`eto-req-so-link-${eco.eco_id}`}
+                              onClick={() => {
+                                emitNavHints({
+                                  "bomcad.sales.tab": "orders",
+                                  "bomcad.sales.focusOrderId": eco.sales_order_id!,
+                                });
+                                navigate("ops.sales");
+                              }}
+                            >
+                              SO {eco.sales_order_id} ↗
+                            </button>
+                          ) : (
+                            <span className="badge badge-neutral">Fast-Track Lane</span>
+                          )}
+                          {eco.customer_id && (
+                            <button
+                              type="button"
+                              className="badge badge-neutral mono"
+                              style={{ cursor: "pointer", border: "none" }}
+                              onClick={() => {
+                                emitNavHints({
+                                  "bomcad.sales.tab": "customer360",
+                                  "bomcad.sales.focusCustomerId": eco.customer_id!,
+                                });
+                                navigate("ops.sales");
+                              }}
+                            >
+                              {eco.customer_id} ↗
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                      <td className="mono">
+                        {eco.part_id} · Rev {eco.from_rev} → {eco.to_rev}
+                      </td>
+                      <td>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          <span
+                            className={`badge ${
+                              stLower === "implemented"
+                                ? "badge-green"
+                                : stLower === "approved"
+                                  ? "badge-teal"
+                                  : stLower === "in_review"
+                                    ? "badge-blue"
+                                    : stLower === "rejected"
+                                      ? "badge-red"
+                                      : "badge-amber"
+                            }`}
+                          >
+                            {stLower.replace(/_/g, " ")}
+                          </span>
+                          {eco.wbs_id && (
+                            <span className="badge badge-teal mono">WBS {eco.wbs_id}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="align-right">
+                        <div style={{ display: "inline-flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                            data-testid={`eto-open-eco-btn-${eco.eco_id}`}
+                            onClick={() => {
+                              if (onOpenEco) {
+                                onOpenEco(eco.eco_id);
+                              } else {
+                                emitNavHints({
+                                  "bomcad.eco.tab": "queue",
+                                  "bomcad.eco.focusEcoId": eco.eco_id,
+                                });
+                              }
+                            }}
+                          >
+                            <ArrowUpRight size={11} />
+                            <span>Open ECO</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                            data-testid={`eto-create-from-eco-btn-${eco.eco_id}`}
+                            onClick={() => openCreateFromEco(eco)}
+                          >
+                            <GitBranch size={11} />
+                            <span>Create ETO Project</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">
@@ -183,7 +431,10 @@ export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
             type="button"
             className="btn btn-primary"
             data-testid="eto-create-btn"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => {
+              setSourceEcoForProject(null);
+              setCreateOpen(true);
+            }}
           >
             <Plus size={13} />
             <span>New ETO Project</span>
@@ -508,7 +759,7 @@ export function EcoEtoProjectsTab({ liveItems }: EcoEtoProjectsTabProps) {
               <input className="input mono" value={projCustomerId} onChange={(e) => setProjCustomerId(e.target.value)} />
             </label>
             <label className="form-field">
-              <span>Contract Value</span>
+              <span>Contract Value ({activeCurrency})</span>
               <input className="input mono num" value={projContractVal} onChange={(e) => setProjContractVal(e.target.value)} />
             </label>
             <label className="form-field">

@@ -43,6 +43,7 @@ import {
   type HanaVbfaHop,
 } from "../../data/hanaSandboxData";
 import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
 import type {
@@ -58,6 +59,7 @@ import type {
   SalesOrderDiagnosticsResponse,
   SalesOrderLineAvailability,
   SalesOrderNoteRecord,
+  SalesPriceLookupResponse,
   StatusTone,
 } from "../../types/domain";
 import {
@@ -143,6 +145,12 @@ interface UnifiedQuoteRow {
     qty: string;
     unit: string;
     unit_price: string;
+    configuration_json?: Record<string, unknown> | null;
+    configured_sku?: string | null;
+    configured_file_id?: string | null;
+    is_configured_mto?: boolean;
+    configured_bom_json?: Record<string, unknown> | null;
+    configured_routing_json?: Record<string, unknown> | null;
   }>;
   notes?: string;
 }
@@ -409,6 +417,10 @@ function departmentBadgeClass(dept?: string): string {
       return "badge-blue";
     case "operations":
       return "badge-teal";
+    case "pricing":
+      return "badge-amber";
+    case "master data":
+      return "badge-green";
     case "sales":
     default:
       return "badge-neutral";
@@ -1352,6 +1364,7 @@ export function SalesCpqView() {
     buildPreviewSalesOrders(activeCompany),
   );
   const [selectedSoId, setSelectedSoId] = useState<string | null>(null);
+  const pendingFocusOrderRef = useRef<string | null>(null);
   const [ordersSearch, setOrdersSearch] = useState("");
   const [ordersFilter, setOrdersFilter] = useState<OrdersFilter>("all");
 
@@ -1404,11 +1417,20 @@ export function SalesCpqView() {
   const [togglingNoteId, setTogglingNoteId] = useState<string | null>(null);
   const noteFormRef = useRef<HTMLFormElement | null>(null);
 
-  // Staged Approval Banner (VKM3 202 Accepted) + Request Engineering ECO Drawer
+  // Staged Approval Banner (VKM3 / PricingApproval 202 Accepted), MTO WO Banner & Request Engineering ECO Drawer
   const [stagedApprovalBanner, setStagedApprovalBanner] = useState<{
     orderId: string;
     proposalId: string;
     message: string;
+  } | null>(null);
+  const [requestingPricingApproval, setRequestingPricingApproval] = useState(false);
+  const [releasingMtoLineKey, setReleasingMtoLineKey] = useState<string | null>(null);
+  const [releasedMtoWoBanner, setReleasedMtoWoBanner] = useState<{
+    orderId: string;
+    lineNo: number;
+    woId: string;
+    sku: string;
+    status: string;
   } | null>(null);
   const [ecoRequestTarget, setEcoRequestTarget] = useState<{
     orderId?: string;
@@ -1430,12 +1452,13 @@ export function SalesCpqView() {
     context: "order" | "configurator";
   } | null>(null);
 
-  // Multi-Plant ATP Modal (CO09), Price Lists Drawer (VK11), Custom Product Family Drawer, Customer 360 focus
+  // Multi-Plant ATP Modal (CO09), Price Lists Drawer (VK11), Custom Product Family Drawer, Customer 360 & Quote focus
   const [atpModalOpen, setAtpModalOpen] = useState(false);
   const [atpInitial, setAtpInitial] = useState<SalesAtpInitialContext | null>(null);
   const [priceListsOpen, setPriceListsOpen] = useState(false);
   const [customFamilyOpen, setCustomFamilyOpen] = useState(false);
   const [focusCustomerId, setFocusCustomerId] = useState<string | null>(null);
+  const [focusedQuoteId, setFocusedQuoteId] = useState<string | null>(null);
 
   // --------------------------------------------------------------------------
   // Tab 2: Quotes state (Standard Multi-Line OR CNC Quantity-Break)
@@ -1462,6 +1485,10 @@ export function SalesCpqView() {
       unit_price: "0.00",
     },
   ]);
+  const [stdLinePriceLookups, setStdLinePriceLookups] = useState<
+    Record<string, SalesPriceLookupResponse>
+  >({});
+  const stdPriceLookupSeqRef = useRef<Record<string, number>>({});
   const [savingStdQuote, setSavingStdQuote] = useState(false);
 
   // CNC Quantity-Break CPQ state (preserves all existing contracts & IDs!)
@@ -1522,6 +1549,7 @@ export function SalesCpqView() {
   const [selectedConfigSolid, setSelectedConfigSolid] = useState<string | null>(null);
   const [savingConfigQuote, setSavingConfigQuote] = useState(false);
   const [savedConfigQuote, setSavedConfigQuote] = useState<{ quoteId: string; sku: string } | null>(null);
+  const autoConfiguredFamilyRef = useRef<string | null>(null);
 
   // --------------------------------------------------------------------------
   // Tab 4: SAP SD Sandbox state (including selectedHanaLinePosnr fix!)
@@ -1533,41 +1561,41 @@ export function SalesCpqView() {
   const [selectedVbfaDoc, setSelectedVbfaDoc] = useState<string | null>(null);
   const [releasingId, setReleasingId] = useState<string | null>(null);
 
-  // Consume ⌘K sessionStorage hints on mount (`CU50`, `XD03`, `VK11`, `CO09`, `VA01`, focus IDs)
-  useEffect(() => {
-    try {
-      const hintTab = sessionStorage.getItem("bomcad.sales.tab");
-      const focusOrder = sessionStorage.getItem("bomcad.sales.focusOrderId");
-      const focusCust = sessionStorage.getItem("bomcad.sales.focusCustomerId");
-      if (hintTab) {
-        sessionStorage.removeItem("bomcad.sales.tab");
-        if (hintTab === "orders") setSubtab("orders");
-        else if (hintTab === "escalations") setSubtab("escalations");
-        else if (hintTab === "customers" || hintTab === "customer360") setSubtab("customers");
-        else if (hintTab === "quotes") setSubtab("quotes");
-        else if (hintTab === "price-lists") {
-          setSubtab("quotes");
-          setPriceListsOpen(true);
-        } else if (hintTab === "configurator") setSubtab("configurator");
-        else if (hintTab === "atp") {
-          setSubtab("orders");
-          setAtpInitial(null);
-          setAtpModalOpen(true);
-        }
+  // Reactively consume ⌘K navigation hints on mount AND while already on ops.sales
+  useNavHintListener(() => {
+    const hintTab = consumeNavHint("bomcad.sales.tab");
+    const focusOrder = consumeNavHint("bomcad.sales.focusOrderId");
+    const focusCust = consumeNavHint("bomcad.sales.focusCustomerId");
+    const focusQuote = consumeNavHint("bomcad.sales.focusQuoteId");
+
+    if (hintTab) {
+      if (hintTab === "orders") setSubtab("orders");
+      else if (hintTab === "escalations") setSubtab("escalations");
+      else if (hintTab === "customers" || hintTab === "customer360") setSubtab("customers");
+      else if (hintTab === "quotes") setSubtab("quotes");
+      else if (hintTab === "price-lists") {
+        setPriceListsOpen(true);
+      } else if (hintTab === "configurator") {
+        setSubtab("configurator");
+      } else if (hintTab === "atp") {
+        setAtpInitial(null);
+        setAtpModalOpen(true);
       }
-      if (focusOrder) {
-        sessionStorage.removeItem("bomcad.sales.focusOrderId");
-        setSelectedSoId(focusOrder);
-        setSubtab("orders");
-      }
-      if (focusCust) {
-        sessionStorage.removeItem("bomcad.sales.focusCustomerId");
-        setFocusCustomerId(focusCust);
-      }
-    } catch {
-      // ignore storage errors
     }
-  }, []);
+    if (focusOrder) {
+      pendingFocusOrderRef.current = focusOrder;
+      setSelectedSoId(focusOrder);
+      setSubtab("orders");
+    }
+    if (focusCust) {
+      setFocusCustomerId(focusCust);
+      setSubtab("customers");
+    }
+    if (focusQuote) {
+      setFocusedQuoteId(focusQuote);
+      setSubtab("quotes");
+    }
+  });
 
   // Reset tenant-scoped defaults ONLY when switching workspace / profile after mount
   const tenantKeyRef = useRef(
@@ -1584,9 +1612,14 @@ export function SalesCpqView() {
     setSubtab(wantHana ? "hana-sd" : "orders");
     setQuoteMode(activeTenantProfile === "cnc_job_shop" ? "cnc" : "standard");
     setLiveMatrixTiers(null);
+    pendingFocusOrderRef.current = null;
     setSelectedSoId(null);
+    setFocusedQuoteId(null);
+    setStdLinePriceLookups({});
+    autoConfiguredFamilyRef.current = null;
     setConfigResult(null);
     setStagedApprovalBanner(null);
+    setReleasedMtoWoBanner(null);
     setCreatedEcoBanner(null);
     setPreviewOrders(buildPreviewSalesOrders(activeCompany));
     setQtyBreaksInput(isLiveServerConnected ? "1, 10, 50, 250" : "10, 25, 50, 100");
@@ -1747,17 +1780,28 @@ export function SalesCpqView() {
     return (salesOrdersQuery.data?.items ?? []).filter((e) => !e.archived);
   }, [isLiveServerConnected, previewOrders, salesOrdersQuery.data]);
 
-  // Auto-select first open order (or first order) when orders list updates
+  // Auto-select first open order (or preserve pending ⌘K focusOrderId until live orders resolve)
   useEffect(() => {
     if (salesOrderEntries.length === 0) {
-      setSelectedSoId(null);
+      if (!salesOrdersQuery.isLoading && !pendingFocusOrderRef.current) {
+        setSelectedSoId(null);
+      }
       return;
+    }
+    if (pendingFocusOrderRef.current) {
+      const targetId = pendingFocusOrderRef.current;
+      pendingFocusOrderRef.current = null;
+      const match = salesOrderEntries.find((e) => e.id === targetId);
+      if (match) {
+        setSelectedSoId(match.id);
+        return;
+      }
     }
     if (!selectedSoId || !salesOrderEntries.some((e) => e.id === selectedSoId)) {
       const firstOpen = salesOrderEntries.find((e) => !isOrderClosedStatus(e.data.status));
       setSelectedSoId((firstOpen ?? salesOrderEntries[0]).id);
     }
-  }, [salesOrderEntries, selectedSoId]);
+  }, [salesOrderEntries, selectedSoId, salesOrdersQuery.isLoading]);
 
   const selectedSoEntry = useMemo(
     () => salesOrderEntries.find((e) => e.id === selectedSoId) ?? null,
@@ -2485,7 +2529,14 @@ export function SalesCpqView() {
 
   const handlePrefillEscalationFromBlocker = (blocker: ExtendedSalesOrderBlocker) => {
     setNoteKind("escalation");
-    const mappedDept = ["Finance", "Operations", "Engineering", "Sales"].includes(blocker.department)
+    const mappedDept = [
+      "Finance",
+      "Operations",
+      "Engineering",
+      "Sales",
+      "Master Data",
+      "Pricing",
+    ].includes(blocker.department)
       ? blocker.department
       : "Operations";
     setNoteDept(mappedDept);
@@ -2497,6 +2548,125 @@ export function SalesCpqView() {
     window.setTimeout(() => {
       noteFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 40);
+  };
+
+  const handleRequestPricingApproval = async (
+    order: ExtendedSalesOrderRecord,
+    blocker: ExtendedSalesOrderBlocker,
+  ) => {
+    const reason = `${blocker.title}: ${blocker.detail}`;
+    if (!isLiveServerConnected) {
+      const fakeProp = `PROP-${Date.now().toString().slice(-4)}`;
+      setStagedApprovalBanner({
+        orderId: order.id,
+        proposalId: fakeProp,
+        message: "Margin approval request staged in preview.",
+      });
+      pushToast({
+        tone: "info",
+        title: `Margin Approval Request ${fakeProp} Staged`,
+        detail: "Routed to Pending Review for Finance sign-off.",
+      });
+      return;
+    }
+    setRequestingPricingApproval(true);
+    try {
+      const matchedLine = blocker.target_id
+        ? (order.lines ?? []).find(
+            (l) =>
+              l.item_id.toLowerCase() === blocker.target_id!.toLowerCase() ||
+              String(l.line_no) === blocker.target_id,
+          )
+        : undefined;
+      const res = await bomcadApi.requestSalesOrderPricingApproval(activeTenant, order.id, {
+        company: activeCompany,
+        line_no: matchedLine?.line_no,
+        item_id: matchedLine?.item_id ?? blocker.target_id ?? undefined,
+        reason,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, order.id],
+        }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
+      ]);
+      const proposalId = String(
+        res.proposal_id ?? (res.proposal as Record<string, unknown> | undefined)?.id ?? "",
+      );
+      const message =
+        res.message ||
+        "Margin-floor approval request routed to Operations → Pending Review for Finance sign-off.";
+      setStagedApprovalBanner({
+        orderId: order.id,
+        proposalId,
+        message,
+      });
+      pushToast({
+        tone: "info",
+        title: proposalId
+          ? `Margin Approval ${proposalId} Staged`
+          : `Margin Approval Requested for ${order.id}`,
+        detail: `${message} Open Pending Review to approve and execute.`,
+      });
+    } catch (err) {
+      reportApiError(`Request margin approval for ${order.id}`, err);
+    } finally {
+      setRequestingPricingApproval(false);
+    }
+  };
+
+  const handleReleaseMtoWorkOrder = async (
+    order: ExtendedSalesOrderRecord,
+    line: ExtendedSalesOrderRecord["lines"][number],
+  ) => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: "Connect to your live workspace to release an MTO Work Order",
+      });
+      return;
+    }
+    const key = `${order.id}:${line.line_no}`;
+    setReleasingMtoLineKey(key);
+    try {
+      const res = await bomcadApi.releaseMtoWorkOrder(activeTenant, order.id, line.line_no, {
+        company: activeCompany,
+        auto_release: true,
+      });
+      const woObj = res.work_order ?? res.record;
+      const woId = String(woObj?.id ?? "");
+      const woStatus = String(woObj?.status ?? "released");
+      const sku = line.configured_sku || line.item_id;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({
+          queryKey: ["sales-order-diagnostics", activeTenant, order.id],
+        }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      setReleasedMtoWoBanner({
+        orderId: order.id,
+        lineNo: line.line_no,
+        woId: woId || "WO-MTO",
+        sku,
+        status: woStatus,
+      });
+      pushToast({
+        tone: "ok",
+        title: `Released MTO Work Order ${woId || ""}`.trim(),
+        detail: `Line ${line.line_no} (${sku}) hydrated with configured BOM & routing.`,
+      });
+    } catch (err) {
+      reportApiError(`Release MTO work order for ${order.id} line ${line.line_no}`, err);
+    } finally {
+      setReleasingMtoLineKey(null);
+    }
   };
 
   const openEcoRequestForOrder = (order: ExtendedSalesOrderRecord) => {
@@ -2545,7 +2715,8 @@ export function SalesCpqView() {
       });
       const ecoId = res.eco?.eco_id || "ECO";
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["ecos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["eto-projects", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-order-diagnostics", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
       ]);
@@ -2578,6 +2749,48 @@ export function SalesCpqView() {
       ),
     [stdLines],
   );
+
+  const lookupStandardQuoteLinePrice = async (
+    lineKey: string,
+    partCode: string,
+    qtyStr: string,
+    custId: string,
+    autoApplyNetPrice = true,
+    proposedPriceStr?: string,
+  ) => {
+    const cleanPart = partCode.trim();
+    const qtyNum = parseDecimal(qtyStr);
+    if (!isLiveServerConnected || !cleanPart || qtyNum <= 0) return;
+
+    const seq = (stdPriceLookupSeqRef.current[lineKey] ?? 0) + 1;
+    stdPriceLookupSeqRef.current[lineKey] = seq;
+
+    try {
+      const res = await bomcadApi.lookupSalesPrice(activeTenant, {
+        company: activeCompany,
+        customer_id: custId.trim() || undefined,
+        part_id: cleanPart,
+        qty: qtyNum,
+        proposed_unit_price:
+          !autoApplyNetPrice && proposedPriceStr !== undefined && proposedPriceStr.trim() !== ""
+            ? parseDecimal(proposedPriceStr).toFixed(2)
+            : undefined,
+      });
+      if (stdPriceLookupSeqRef.current[lineKey] !== seq) return;
+      setStdLinePriceLookups((prev) => ({ ...prev, [lineKey]: res }));
+      if (autoApplyNetPrice && parseDecimal(res.net_unit_price) > 0) {
+        setStdLines((prev) =>
+          prev.map((row) =>
+            row.key === lineKey
+              ? { ...row, unit_price: parseDecimal(res.net_unit_price).toFixed(2) }
+              : row,
+          ),
+        );
+      }
+    } catch {
+      // Custom/uncataloged items skip VK11 auto-pricing silently.
+    }
+  };
 
   const handleSaveStandardQuote = async () => {
     const cid = stdCustomerId.trim() || (liveCustomers.length === 0 ? "CUST-01" : "");
@@ -2944,6 +3157,21 @@ export function SalesCpqView() {
         qty: String(l.qty ?? "1"),
         unit: normalizeOrderUnit(l.unit ? String(l.unit) : "ea"),
         unit_price: String(l.unit_price ?? "0.00"),
+        configuration_json:
+          l.configuration_json && typeof l.configuration_json === "object"
+            ? (l.configuration_json as Record<string, unknown>)
+            : null,
+        configured_sku: l.configured_sku ? String(l.configured_sku) : null,
+        configured_file_id: l.configured_file_id ? String(l.configured_file_id) : null,
+        is_configured_mto: Boolean(l.is_configured_mto),
+        configured_bom_json:
+          l.configured_bom_json && typeof l.configured_bom_json === "object"
+            ? (l.configured_bom_json as Record<string, unknown>)
+            : null,
+        configured_routing_json:
+          l.configured_routing_json && typeof l.configured_routing_json === "object"
+            ? (l.configured_routing_json as Record<string, unknown>)
+            : null,
       }));
 
       const isQtyBreak =
@@ -3032,6 +3260,40 @@ export function SalesCpqView() {
     if (activeDiagnostics.order?.id !== activeSelectedOrder.id) return;
     inspectSalesOrder(activeSelectedOrder, activeDiagnostics);
   }, [subtab, activeSelectedOrder?.id, activeDiagnostics]);
+
+  // Sync Properties Inspector when a quote is focused via ⌘K or Customer 360 jump
+  useEffect(() => {
+    if (subtab !== "quotes" || !focusedQuoteId) return;
+    const q = unifiedQuotes.find((row) => row.id === focusedQuoteId);
+    if (!q) return;
+    const alreadyConverted = q.status === "converted" || Boolean(q.convertedSoId);
+    inspect({
+      id: q.id,
+      kind: q.source === "books_estimate" ? "Customer Estimate" : "Sales Quote",
+      area: "operations",
+      title: q.title,
+      subtitle: q.customerName,
+      status: {
+        label: q.status,
+        tone: alreadyConverted ? "green" : "teal",
+      },
+      deepLink: `bomcad://${activeTenant}/operations/sales/quotes/${q.id}`,
+      sections: [
+        {
+          title: "Quote Details",
+          items: [
+            { label: "Customer", value: q.customerName },
+            { label: "Quote Date", value: q.date || "—", mono: true },
+            { label: "Valid Until", value: q.validUntil || "—", mono: true },
+            { label: "Pricing", value: q.totalDisplay, mono: true },
+            ...(q.convertedSoId
+              ? [{ label: "Linked Sales Order", value: q.convertedSoId, mono: true }]
+              : []),
+          ],
+        },
+      ],
+    });
+  }, [subtab, focusedQuoteId, unifiedQuotes, activeTenant, inspect]);
 
   const handleAwardQuote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3229,59 +3491,72 @@ export function SalesCpqView() {
     setSavedConfigQuote(null);
   };
 
-  const handleRunConfigurator = async () => {
-    if (!activeFamily) return;
+  const handleRunConfigurator = async (opts?: {
+    silent?: boolean;
+    overrideFamily?: ConfiguratorFamilyInfo;
+    overrideSelections?: Record<string, string | number | boolean>;
+    overrideCustomerId?: string;
+  }) => {
+    const family = opts?.overrideFamily ?? activeFamily;
+    if (!family) return;
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: "Connect to your live workspace to run 3D variant configuration",
-      });
+      if (!opts?.silent) {
+        pushToast({
+          tone: "info",
+          title: "Connect to your live workspace to run 3D variant configuration",
+        });
+      }
       return;
     }
+    const selectionsToUse = opts?.overrideSelections ?? configSelections;
+    const customerIdToUse =
+      opts?.overrideCustomerId !== undefined ? opts.overrideCustomerId : configCustomerId;
     setConfiguringVariant(true);
     try {
       const res = await bomcadApi.configureVariant(activeTenant, {
         company: activeCompany,
-        family_id: activeFamily.family_id,
-        selections: configSelections,
+        family_id: family.family_id,
+        selections: selectionsToUse,
         qty: Math.max(1, configQty),
-        customer_id: configCustomerId || undefined,
+        customer_id: customerIdToUse || undefined,
       });
       setConfigResult(res);
       setSelectedConfigSolid(null);
 
-      if (res.status === "verified") {
-        pushToast({
-          tone: "ok",
-          title: `3D Fit Verified — ${res.configured_sku ?? activeFamily.family_id}`,
-          detail: `${fmtCcy(res.unit_price, res.currency)} / ea · ${res.lead_days ?? "—"} day lead time`,
-        });
-      } else if (res.status === "blocked_by_geometry") {
-        pushToast({
-          tone: "warn",
-          title: "3D fit check found interference or clearance issues",
-          detail: "Review the fit findings below and adjust options before ordering.",
-        });
-      } else {
-        pushToast({
-          tone: "warn",
-          title: "Option combination is not allowed by product rules",
-          detail: res.error ?? "Review the rule messages below and adjust selections.",
-        });
+      if (!opts?.silent) {
+        if (res.status === "verified") {
+          pushToast({
+            tone: "ok",
+            title: `3D Fit Verified — ${res.configured_sku ?? family.family_id}`,
+            detail: `${fmtCcy(res.unit_price, res.currency)} / ea · ${res.lead_days ?? "—"} day lead time`,
+          });
+        } else if (res.status === "blocked_by_geometry") {
+          pushToast({
+            tone: "warn",
+            title: "3D fit check found interference or clearance issues",
+            detail: "Review the fit findings below and adjust options before ordering.",
+          });
+        } else {
+          pushToast({
+            tone: "warn",
+            title: "Option combination is not allowed by product rules",
+            detail: res.error ?? "Review the rule messages below and adjust selections.",
+          });
+        }
       }
 
       inspect({
-        id: res.configured_sku ?? activeFamily.family_id,
+        id: res.configured_sku ?? family.family_id,
         kind: "3D Configured Variant",
         area: "operations",
-        title: `${activeFamily.name} (${res.configured_sku ?? "Unverified"})`,
+        title: `${family.name} (${res.configured_sku ?? "Unverified"})`,
         status:
           res.status === "verified"
             ? { label: "3D Fit Verified", tone: "green" }
             : res.status === "blocked_by_geometry"
               ? { label: "3D Fit Issue", tone: "red" }
               : { label: "Rule Conflict", tone: "amber" },
-        deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${activeFamily.family_id}`,
+        deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${family.family_id}`,
         sections: [
           {
             title: "Configuration Pricing & Delivery",
@@ -3303,11 +3578,49 @@ export function SalesCpqView() {
         ],
       });
     } catch (err) {
-      reportApiError("Configure 3D variant", err);
+      if (!opts?.silent) {
+        reportApiError("Configure 3D variant", err);
+      }
     } finally {
       setConfiguringVariant(false);
     }
   };
+
+  // Auto-run default 3D render once per family when opening the 3D Configurator tab (zero blank gray box!)
+  useEffect(() => {
+    if (
+      subtab !== "configurator" ||
+      !isLiveServerConnected ||
+      !liveAuthenticated ||
+      !activeFamily ||
+      configResult !== null ||
+      configuringVariant
+    ) {
+      return;
+    }
+    const runKey = `${activeTenant}|${activeCompany}|${activeFamily.family_id}`;
+    if (autoConfiguredFamilyRef.current === runKey) return;
+    autoConfiguredFamilyRef.current = runKey;
+    const selectionsToRun =
+      Object.keys(configSelections).length > 0
+        ? configSelections
+        : buildInitialSelections(activeFamily);
+    void handleRunConfigurator({
+      silent: true,
+      overrideFamily: activeFamily,
+      overrideSelections: selectionsToRun,
+    });
+  }, [
+    subtab,
+    isLiveServerConnected,
+    liveAuthenticated,
+    activeTenant,
+    activeCompany,
+    activeFamily,
+    configResult,
+    configuringVariant,
+    configSelections,
+  ]);
 
   const handleCreateOrderFromConfig = () => {
     if (!configResult || !configResult.configured_sku) return;
@@ -3334,6 +3647,8 @@ export function SalesCpqView() {
           configured_sku: configResult.configured_sku,
           configured_file_id: configResult.file_id ?? null,
           is_configured_mto: true,
+          configured_bom_json: configResult.bom ?? null,
+          configured_routing_json: configResult.routing ?? null,
         },
       ],
     });
@@ -3376,6 +3691,16 @@ export function SalesCpqView() {
             unit_price: unitPriceNum.toFixed(2),
             line_total: extPriceNum.toFixed(2),
             taxable: true,
+            configuration_json: {
+              family_id: configResult.family_id,
+              selections: configSelections,
+              ...(configResult.configuration ?? {}),
+            },
+            configured_sku: configResult.configured_sku,
+            configured_file_id: configResult.file_id ?? null,
+            is_configured_mto: true,
+            configured_bom_json: configResult.bom ?? null,
+            configured_routing_json: configResult.routing ?? null,
           },
         ],
         notes: `Configured 3D Variant · Lead ${configResult.lead_days ?? "—"}d · Options: ${selSummary}`,
@@ -4086,7 +4411,7 @@ export function SalesCpqView() {
                             </div>
                           </td>
                           <td className="align-right mono num">{(ord.lines ?? []).length}</td>
-                          <td className="mono nowrap">{ord.requested_date ?? "—"}</td>
+                          <td className="mono date-cell">{ord.requested_date ?? "—"}</td>
                           <td className="align-right money" style={{ fontWeight: 650 }}>
                             {formatMoney(total, ord.currency)}
                           </td>
@@ -4353,15 +4678,46 @@ export function SalesCpqView() {
                         type="button"
                         className="btn btn-primary"
                         onClick={() => {
-                          try {
-                            sessionStorage.setItem("bomcad.eco.focusEcoId", createdEcoBanner.ecoId);
-                          } catch {
-                            // ignore
-                          }
+                          emitNavHints({ "bomcad.eco.focusEcoId": createdEcoBanner.ecoId });
                           navigate("eng.eco");
                         }}
                       >
                         <span>Open in Engineering ECO</span>
+                        <ArrowRight size={13} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {releasedMtoWoBanner && releasedMtoWoBanner.orderId === activeSelectedOrder.id && (
+                  <div
+                    className="blocker-banner blocker-banner--ok"
+                    data-testid="so-released-mto-wo-banner"
+                  >
+                    <div style={{ flex: "1 1 280px" }}>
+                      <div className="blocker-banner-title">
+                        MTO Work Order <span className="mono">{releasedMtoWoBanner.woId}</span>{" "}
+                        Created ({releasedMtoWoBanner.status})
+                      </div>
+                      <div className="blocker-banner-detail">
+                        Line {releasedMtoWoBanner.lineNo} ({releasedMtoWoBanner.sku}) hydrated with
+                        configured BOM &amp; shop routing.
+                      </div>
+                    </div>
+                    <div className="blocker-banner-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        data-testid="so-open-mto-wo-mes-btn"
+                        onClick={() => {
+                          emitNavHints({
+                            "bomcad.mes.focusWoId": releasedMtoWoBanner.woId,
+                            "bomcad.mes.focusWorkOrderId": releasedMtoWoBanner.woId,
+                          });
+                          navigate("ops.mes");
+                        }}
+                      >
+                        <span>Open in Work Orders &amp; Shop</span>
                         <ArrowRight size={13} />
                       </button>
                     </div>
@@ -4417,11 +4773,7 @@ export function SalesCpqView() {
                               label: "Open ECO",
                               run: () => {
                                 if (blocker.target_id) {
-                                  try {
-                                    sessionStorage.setItem("bomcad.eco.focusEcoId", blocker.target_id);
-                                  } catch {
-                                    // ignore
-                                  }
+                                  emitNavHints({ "bomcad.eco.focusEcoId": blocker.target_id });
                                 }
                                 navigate("eng.eco");
                               },
@@ -4580,10 +4932,30 @@ export function SalesCpqView() {
                               </div>
                             </div>
                             <div className="blocker-banner-actions">
-                              {primaryAction && (
+                              {code === "BELOW_MARGIN_FLOOR" && (
                                 <button
                                   type="button"
                                   className="btn btn-primary"
+                                  data-testid="so-blocker-request-pricing-approval"
+                                  disabled={requestingPricingApproval}
+                                  onClick={() =>
+                                    void handleRequestPricingApproval(activeSelectedOrder, blocker)
+                                  }
+                                >
+                                  <Send size={12} />
+                                  <span>
+                                    {requestingPricingApproval
+                                      ? "Staging…"
+                                      : "Request Margin Approval"}
+                                  </span>
+                                </button>
+                              )}
+                              {primaryAction && (
+                                <button
+                                  type="button"
+                                  className={
+                                    code === "BELOW_MARGIN_FLOOR" ? "btn" : "btn btn-primary"
+                                  }
                                   data-testid={`so-blocker-action-${blocker.code}`}
                                   onClick={primaryAction.run}
                                 >
@@ -4620,19 +4992,47 @@ export function SalesCpqView() {
                     </span>
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table" data-testid="so-lines-availability-table">
+                    <table
+                      className="data-table"
+                      data-testid="so-lines-availability-table"
+                      style={{ tableLayout: "fixed", width: "100%" }}
+                    >
+                      <colgroup>
+                        <col style={{ width: 34 }} />
+                        <col />
+                        <col style={{ width: 58 }} />
+                        <col style={{ width: 42 }} />
+                        <col style={{ width: 62 }} />
+                        <col style={{ width: 84 }} />
+                        <col style={{ width: 78 }} />
+                        <col style={{ width: 86 }} />
+                        <col style={{ width: 116 }} />
+                      </colgroup>
                       <thead>
                         <tr>
-                          <th>Line</th>
-                          <th>Part &amp; Description</th>
-                          <th className="align-right">Ordered</th>
-                          <th className="align-right">Shipped</th>
-                          <th className="align-right">On Hand</th>
-                          <th className="align-right">Available</th>
-                          <th className="align-right">Unit Price</th>
-                          <th className="align-right">Extended</th>
-                          <th>Availability</th>
-                          <th className="align-right">ATP (CO09)</th>
+                          <th style={{ padding: "5px 6px" }}>#</th>
+                          <th style={{ padding: "5px 6px" }}>Part / Description</th>
+                          <th className="align-right" style={{ padding: "5px 6px" }}>
+                            Ord
+                          </th>
+                          <th className="align-right" style={{ padding: "5px 6px" }}>
+                            Ship
+                          </th>
+                          <th className="align-right" style={{ padding: "5px 6px" }}>
+                            On Hand
+                          </th>
+                          <th className="align-right" style={{ padding: "5px 6px" }}>
+                            Avail
+                          </th>
+                          <th className="align-right" style={{ padding: "5px 6px" }}>
+                            Unit
+                          </th>
+                          <th className="align-right" style={{ padding: "5px 6px" }}>
+                            Ext
+                          </th>
+                          <th className="align-right" style={{ padding: "5px 6px" }}>
+                            ATP
+                          </th>
                         </tr>
                       </thead>
                       <tbody>
@@ -4649,6 +5049,11 @@ export function SalesCpqView() {
                               : stockStatus === "partial"
                                 ? { label: "Partial", cls: "badge-amber" }
                                 : { label: "Short", cls: "badge-red" };
+                          const isConfiguredMto = Boolean(
+                            line.is_configured_mto || line.configured_sku,
+                          );
+                          const mtoKey = `${activeSelectedOrder.id}:${line.line_no}`;
+                          const isReleasingMto = releasingMtoLineKey === mtoKey;
 
                           return (
                             <tr
@@ -4657,81 +5062,195 @@ export function SalesCpqView() {
                                 inspectSalesOrderLine(activeSelectedOrder, line, avail)
                               }
                             >
-                              <td className="mono">{line.line_no}</td>
-                              <td>
-                                <div className="mono" style={{ fontWeight: 650 }}>
-                                  {line.item_id}
-                                  {line.is_configured_mto && (
-                                    <span className="badge badge-blue" style={{ marginLeft: 6 }}>
+                              <td className="mono" style={{ padding: "5px 6px" }}>
+                                {line.line_no}
+                              </td>
+                              <td style={{ padding: "5px 6px", overflow: "hidden" }}>
+                                <div
+                                  className="mono"
+                                  title={line.item_id}
+                                  style={{
+                                    fontWeight: 650,
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {line.item_id}
+                                  </span>
+                                  {isConfiguredMto && (
+                                    <span
+                                      className="badge badge-blue"
+                                      style={{
+                                        fontSize: "10px",
+                                        padding: "1px 5px",
+                                        flexShrink: 0,
+                                      }}
+                                    >
                                       3D MTO
                                     </span>
                                   )}
                                 </div>
                                 <div
+                                  title={line.description}
                                   style={{
                                     fontSize: "var(--text-xs)",
                                     color: "var(--text-secondary)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
                                   }}
                                 >
                                   {line.description}
                                 </div>
                               </td>
-                              <td className="align-right mono num">
+                              <td
+                                className="align-right mono num"
+                                title={`${line.qty_ordered} ${line.unit.toUpperCase()}`}
+                                style={{
+                                  padding: "5px 6px",
+                                  fontSize: "var(--text-xs)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
                                 {line.qty_ordered} {line.unit.toUpperCase()}
                               </td>
-                              <td className="align-right mono num">
+                              <td
+                                className="align-right mono num"
+                                style={{ padding: "5px 6px", fontSize: "var(--text-xs)" }}
+                              >
                                 {line.qty_shipped ?? "0"}
                               </td>
-                              <td className="align-right mono num">
+                              <td
+                                className="align-right mono num"
+                                style={{ padding: "5px 6px", fontSize: "var(--text-xs)" }}
+                              >
                                 {avail ? avail.on_hand : "—"}
                               </td>
-                              <td className="align-right mono num" style={{ fontWeight: 650 }}>
-                                {avail ? avail.available : "—"}
-                              </td>
-                              <td className="align-right money">
-                                {formatMoney(line.unit_price, activeSelectedOrder.currency)}
-                              </td>
-                              <td className="align-right money" style={{ fontWeight: 650 }}>
-                                {formatMoney(ext, activeSelectedOrder.currency)}
-                              </td>
-                              <td>
-                                <span className={`badge ${stockBadge.cls}`}>
-                                  {stockBadge.label}
-                                </span>
+                              <td
+                                className="align-right"
+                                style={{ padding: "5px 6px" }}
+                              >
+                                <div
+                                  className="mono num"
+                                  style={{ fontWeight: 650, fontSize: "var(--text-xs)" }}
+                                >
+                                  {avail ? avail.available : "—"}
+                                </div>
+                                <div style={{ marginTop: 2 }}>
+                                  <span
+                                    className={`badge ${stockBadge.cls}`}
+                                    style={{ fontSize: "10px", padding: "1px 5px" }}
+                                  >
+                                    {stockBadge.label}
+                                  </span>
+                                </div>
                                 {avail && parseDecimal(avail.shortfall) > 0 && (
                                   <div
                                     className="mono"
                                     style={{
-                                      fontSize: "var(--text-xs)",
+                                      fontSize: "10px",
                                       color: "var(--status-red)",
-                                      marginTop: 2,
+                                      marginTop: 1,
                                     }}
                                   >
                                     Short {avail.shortfall}
                                   </div>
                                 )}
                               </td>
-                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  data-testid={`so-line-atp-${line.line_no}`}
-                                  style={{ fontSize: "var(--text-xs)", padding: "3px 8px" }}
-                                  onClick={() => {
-                                    setAtpInitial({
-                                      partId: line.item_id,
-                                      description: line.description,
-                                      requestedPlant: activeSelectedOrder.plant_id,
-                                      qtyRequested: avail?.qty_open || line.qty_ordered,
-                                      requestedDate:
-                                        line.requested_date || activeSelectedOrder.requested_date,
-                                      salesOrderId: activeSelectedOrder.id,
-                                    });
-                                    setAtpModalOpen(true);
+                              <td
+                                className="align-right money"
+                                style={{
+                                  padding: "5px 6px",
+                                  fontSize: "var(--text-xs)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                }}
+                              >
+                                {formatMoney(line.unit_price, activeSelectedOrder.currency)}
+                              </td>
+                              <td
+                                className="align-right money"
+                                style={{
+                                  padding: "5px 6px",
+                                  fontWeight: 650,
+                                  fontSize: "var(--text-xs)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                }}
+                              >
+                                {formatMoney(ext, activeSelectedOrder.currency)}
+                              </td>
+                              <td
+                                className="align-right"
+                                style={{ padding: "5px 6px" }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    alignItems: "flex-end",
+                                    gap: 4,
                                   }}
                                 >
-                                  Check ATP (CO09)
-                                </button>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    data-testid={`so-line-atp-${line.line_no}`}
+                                    style={{
+                                      fontSize: "11px",
+                                      padding: "2px 7px",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                    onClick={() => {
+                                      setAtpInitial({
+                                        partId: line.item_id,
+                                        description: line.description,
+                                        requestedPlant: activeSelectedOrder.plant_id,
+                                        qtyRequested: avail?.qty_open || line.qty_ordered,
+                                        requestedDate:
+                                          line.requested_date ||
+                                          activeSelectedOrder.requested_date,
+                                        salesOrderId: activeSelectedOrder.id,
+                                      });
+                                      setAtpModalOpen(true);
+                                    }}
+                                  >
+                                    ATP (CO09)
+                                  </button>
+                                  {isConfiguredMto && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary"
+                                      data-testid={`so-line-release-mto-${line.line_no}`}
+                                      disabled={
+                                        isOrderClosedStatus(activeSelectedOrder.status) ||
+                                        isReleasingMto
+                                      }
+                                      style={{
+                                        fontSize: "10.5px",
+                                        padding: "2px 6px",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                      onClick={() =>
+                                        void handleReleaseMtoWorkOrder(activeSelectedOrder, line)
+                                      }
+                                    >
+                                      {isReleasingMto ? "Releasing…" : "Release MTO WO"}
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           );
@@ -5075,6 +5594,8 @@ export function SalesCpqView() {
                             <option value="Operations">Operations</option>
                             <option value="Finance">Finance</option>
                             <option value="Engineering">Engineering</option>
+                            <option value="Master Data">Master Data</option>
+                            <option value="Pricing">Pricing</option>
                           </select>
                           <select
                             className="select inline-select"
@@ -5196,7 +5717,10 @@ export function SalesCpqView() {
             setSelectedSoId(orderId);
             setSubtab("orders");
           }}
-          onOpenQuote={() => setSubtab("quotes")}
+          onOpenQuote={(quoteId) => {
+            setFocusedQuoteId(quoteId);
+            setSubtab("quotes");
+          }}
           onCreateOrderForCustomer={(custId) => {
             setEditingOrderEntry(null);
             setSoPrefill({ customerId: custId, lines: [] });
@@ -5295,18 +5819,34 @@ export function SalesCpqView() {
                     {liveCustomers.length > 0 ? (
                       <select
                         id="std-quote-customer"
+                        data-testid="std-quote-customer-select"
                         className="select"
                         value={stdCustomerId}
                         onChange={(e) => {
-                          setStdCustomerId(e.target.value);
-                          const c = customerMap.get(e.target.value);
+                          const nextCustId = e.target.value;
+                          setStdCustomerId(nextCustId);
+                          const c = customerMap.get(nextCustId);
                           if (c) setStdCustomerName(c.name);
+                          if (isLiveServerConnected) {
+                            for (const row of stdLines) {
+                              if (row.item_id.trim()) {
+                                void lookupStandardQuoteLinePrice(
+                                  row.key,
+                                  row.item_id,
+                                  row.qty,
+                                  nextCustId,
+                                  true,
+                                );
+                              }
+                            }
+                          }
                         }}
                       >
                         <option value="">Select customer…</option>
                         {liveCustomers.map((c) => (
                           <option key={c.id} value={c.id}>
                             {c.data.name} ({c.data.code || c.id})
+                            {c.data.customer_tier ? ` · ${c.data.customer_tier}` : ""}
                           </option>
                         ))}
                       </select>
@@ -5361,6 +5901,21 @@ export function SalesCpqView() {
                     <tbody>
                       {stdLines.map((l, idx) => {
                         const ext = parseDecimal(l.qty) * parseDecimal(l.unit_price);
+                        const lookup = stdLinePriceLookups[l.key];
+                        const enteredPriceNum = parseDecimal(l.unit_price);
+                        const floorNum = lookup ? parseDecimal(lookup.floor_unit_price) : 0;
+                        const breachesFloor =
+                          Boolean(lookup) &&
+                          (lookup.below_margin_floor ||
+                            lookup.requires_pricing_approval ||
+                            (floorNum > 0 && enteredPriceNum > 0 && enteredPriceNum < floorNum));
+                        const appliedDiscPct = lookup
+                          ? parseDecimal(lookup.applied_discount_pct)
+                          : 0;
+                        const selectedStdCustomer = stdCustomerId
+                          ? customerMap.get(stdCustomerId)
+                          : undefined;
+
                         return (
                           <tr key={l.key} style={{ cursor: "default" }}>
                             <td>
@@ -5368,12 +5923,14 @@ export function SalesCpqView() {
                                 <select
                                   className="select"
                                   aria-label={`Quote line ${idx + 1} part`}
+                                  data-testid={`std-quote-line-item-${idx}`}
                                   value={l.item_id}
                                   onChange={(e) => {
                                     const val = e.target.value;
                                     const found = liveItems.find(
                                       (it) => it.id === val || it.data.sku === val,
                                     );
+                                    const nextPartId = found ? found.data.id || found.id : val;
                                     setStdLines((prev) =>
                                       prev.map((row) =>
                                         row.key !== l.key
@@ -5381,7 +5938,7 @@ export function SalesCpqView() {
                                           : found
                                             ? {
                                                 ...row,
-                                                item_id: found.data.id || found.id,
+                                                item_id: nextPartId,
                                                 description: found.data.name || found.data.sku,
                                                 unit: normalizeOrderUnit(found.data.base_unit),
                                                 unit_price:
@@ -5394,6 +5951,21 @@ export function SalesCpqView() {
                                             : { ...row, item_id: val },
                                       ),
                                     );
+                                    if (nextPartId && isLiveServerConnected) {
+                                      void lookupStandardQuoteLinePrice(
+                                        l.key,
+                                        nextPartId,
+                                        l.qty,
+                                        stdCustomerId,
+                                        true,
+                                      );
+                                    } else {
+                                      setStdLinePriceLookups((prev) => {
+                                        const next = { ...prev };
+                                        delete next[l.key];
+                                        return next;
+                                      });
+                                    }
                                   }}
                                 >
                                   <option value="">Custom item…</option>
@@ -5442,14 +6014,25 @@ export function SalesCpqView() {
                                 min={1}
                                 step="any"
                                 className="input mono num"
+                                data-testid={`std-quote-line-qty-${idx}`}
                                 value={l.qty}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  const nextQty = e.target.value;
                                   setStdLines((prev) =>
                                     prev.map((row) =>
-                                      row.key === l.key ? { ...row, qty: e.target.value } : row,
+                                      row.key === l.key ? { ...row, qty: nextQty } : row,
                                     ),
-                                  )
-                                }
+                                  );
+                                  if (l.item_id.trim() && isLiveServerConnected) {
+                                    void lookupStandardQuoteLinePrice(
+                                      l.key,
+                                      l.item_id,
+                                      nextQty,
+                                      stdCustomerId,
+                                      true,
+                                    );
+                                  }
+                                }}
                               />
                             </td>
                             <td>
@@ -5471,17 +6054,104 @@ export function SalesCpqView() {
                                 min={0}
                                 step="0.01"
                                 className="input mono num"
+                                data-testid={`std-quote-line-price-${idx}`}
                                 value={l.unit_price}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  const nextPrice = e.target.value;
                                   setStdLines((prev) =>
                                     prev.map((row) =>
                                       row.key === l.key
-                                        ? { ...row, unit_price: e.target.value }
+                                        ? { ...row, unit_price: nextPrice }
                                         : row,
                                     ),
-                                  )
-                                }
+                                  );
+                                  if (l.item_id.trim() && isLiveServerConnected) {
+                                    void lookupStandardQuoteLinePrice(
+                                      l.key,
+                                      l.item_id,
+                                      l.qty,
+                                      stdCustomerId,
+                                      false,
+                                      nextPrice,
+                                    );
+                                  }
+                                }}
                               />
+                              {lookup && (
+                                <div style={{ marginTop: 4, textAlign: "right" }}>
+                                  {breachesFloor ? (
+                                    <div
+                                      data-testid={`std-quote-line-margin-alert-${idx}`}
+                                      style={{
+                                        display: "inline-flex",
+                                        flexDirection: "column",
+                                        alignItems: "flex-end",
+                                        gap: 2,
+                                      }}
+                                    >
+                                      <span className="badge badge-red mono">
+                                        Below floor (
+                                        {formatMoney(lookup.floor_unit_price, lookup.currency)})
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="btn btn-ghost"
+                                        style={{ fontSize: "11px", padding: "1px 4px" }}
+                                        onClick={() =>
+                                          setStdLines((prev) =>
+                                            prev.map((row) =>
+                                              row.key === l.key
+                                                ? {
+                                                    ...row,
+                                                    unit_price: parseDecimal(
+                                                      lookup.net_unit_price,
+                                                    ).toFixed(2),
+                                                  }
+                                                : row,
+                                            ),
+                                          )
+                                        }
+                                      >
+                                        Use {formatMoney(lookup.net_unit_price, lookup.currency)}
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <span
+                                      className={`badge ${
+                                        appliedDiscPct > 0 || lookup.price_list_id
+                                          ? "badge-teal"
+                                          : "badge-neutral"
+                                      } mono`}
+                                      data-testid={`std-quote-line-vk11-${idx}`}
+                                      style={{ fontSize: "10.5px", padding: "1px 6px" }}
+                                      title={
+                                        lookup.applied_rules.length > 0
+                                          ? `VK11 Applied: ${lookup.applied_rules.join(", ")}`
+                                          : lookup.price_list_id
+                                            ? `Price List ${lookup.price_list_id}`
+                                            : "VK11 Pricing Lookup"
+                                      }
+                                    >
+                                      <Tag size={9} />
+                                      <span>
+                                        {[
+                                          lookup.price_list_id || "VK11",
+                                          selectedStdCustomer?.customer_tier || "",
+                                          appliedDiscPct > 0
+                                            ? `-${lookup.applied_discount_pct}%`
+                                            : "",
+                                          lookup.applied_rules[0] && appliedDiscPct === 0
+                                            ? lookup.applied_rules[0]
+                                            : "",
+                                          `${parseDecimal(lookup.margin_pct).toFixed(0)}% GM`,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" · ")}
+                                      </span>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </td>
                             <td className="align-right money" style={{ fontWeight: 650 }}>
                               {formatMoney(ext)}
@@ -5925,7 +6595,10 @@ export function SalesCpqView() {
                       return (
                         <tr
                           key={q.id}
-                          onClick={() =>
+                          className={q.id === focusedQuoteId ? "selected" : undefined}
+                          data-testid={`quote-row-${q.id}`}
+                          onClick={() => {
+                            setFocusedQuoteId(q.id);
                             inspect({
                               id: q.id,
                               kind:
@@ -5954,8 +6627,8 @@ export function SalesCpqView() {
                                   ],
                                 },
                               ],
-                            })
-                          }
+                            });
+                          }}
                         >
                           <td className="mono" style={{ fontWeight: 700 }}>
                             {q.id}
@@ -5964,7 +6637,12 @@ export function SalesCpqView() {
                             <div style={{ fontWeight: 600 }}>{q.title}</div>
                             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                               {q.customerName}
-                              {q.date ? ` · ${q.date}` : ""}
+                              {q.date ? (
+                                <>
+                                  {" · "}
+                                  <span className="date-cell">{q.date}</span>
+                                </>
+                              ) : null}
                               {q.convertedSoId ? ` · Order ${q.convertedSoId}` : ""}
                             </div>
                           </td>
@@ -6389,14 +7067,25 @@ export function SalesCpqView() {
                               <label htmlFor="cfg-customer">Customer</label>
                               <select
                                 id="cfg-customer"
+                                data-testid="configurator-customer-select"
                                 className="select"
                                 value={configCustomerId}
-                                onChange={(e) => setConfigCustomerId(e.target.value)}
+                                onChange={(e) => {
+                                  const nextCustId = e.target.value;
+                                  setConfigCustomerId(nextCustId);
+                                  if (activeFamily && configResult && isLiveServerConnected) {
+                                    void handleRunConfigurator({
+                                      silent: true,
+                                      overrideCustomerId: nextCustId,
+                                    });
+                                  }
+                                }}
                               >
                                 <option value="">Select later…</option>
                                 {liveCustomers.map((c) => (
                                   <option key={c.id} value={c.id}>
                                     {c.data.name}
+                                    {c.data.customer_tier ? ` · ${c.data.customer_tier}` : ""}
                                   </option>
                                 ))}
                               </select>
@@ -6563,11 +7252,7 @@ export function SalesCpqView() {
                                 type="button"
                                 className="btn btn-primary"
                                 onClick={() => {
-                                  try {
-                                    sessionStorage.setItem("bomcad.eco.focusEcoId", createdEcoBanner.ecoId);
-                                  } catch {
-                                    // ignore
-                                  }
+                                  emitNavHints({ "bomcad.eco.focusEcoId": createdEcoBanner.ecoId });
                                   navigate("eng.eco");
                                 }}
                               >
@@ -6653,9 +7338,11 @@ export function SalesCpqView() {
                               >
                                 <Box size={28} style={{ opacity: 0.45 }} />
                                 <div>
-                                  {configResult
-                                    ? "No 3D mesh generated for this option combination (adjust conflicting options or request an ETO exception)."
-                                    : `Choose options on the left and click Configure & Check 3D Fit to generate the live 3D ${activeFamily.name} assembly.`}
+                                  {configuringVariant
+                                    ? `Generating live 3D ${activeFamily.name} assembly & checking clearances…`
+                                    : configResult
+                                      ? "No 3D mesh generated for this option combination (adjust conflicting options or request an ETO exception)."
+                                      : `Choose options on the left and click Configure & Check 3D Fit to generate the live 3D ${activeFamily.name} assembly.`}
                                 </div>
                               </div>
                             )}
@@ -6673,7 +7360,22 @@ export function SalesCpqView() {
                                   : "—"}
                               </span>
                               <span className="kpi-sub">
-                                Qty {configResult.qty} {configResult.currency}
+                                {parseDecimal(String(configResult.applied_discount_pct ?? "0")) > 0 ? (
+                                  <span
+                                    className="badge badge-green mono"
+                                    data-testid="configurator-vk11-badge"
+                                  >
+                                    VK11{" "}
+                                    {typeof configResult.customer_tier === "string"
+                                      ? `${configResult.customer_tier} `
+                                      : ""}
+                                    -{String(configResult.applied_discount_pct)}%
+                                  </span>
+                                ) : (
+                                  <>
+                                    Qty {configResult.qty} {configResult.currency}
+                                  </>
+                                )}
                               </span>
                             </div>
                             <div className="kpi-card" style={{ cursor: "default" }}>
@@ -6722,6 +7424,33 @@ export function SalesCpqView() {
                         : Array.isArray(pricingObj?.lines)
                           ? (pricingObj!.lines as Array<Record<string, unknown>>)
                           : [];
+                      const vk11PriceListId =
+                        typeof configResult.price_list_id === "string"
+                          ? configResult.price_list_id
+                          : null;
+                      const vk11PriceListName =
+                        typeof configResult.price_list_name === "string"
+                          ? configResult.price_list_name
+                          : null;
+                      const vk11CustomerTier =
+                        typeof configResult.customer_tier === "string"
+                          ? configResult.customer_tier
+                          : null;
+                      const vk11DiscountPct = parseDecimal(
+                        String(configResult.applied_discount_pct ?? "0"),
+                      );
+                      const vk11DiscountAmt = parseDecimal(
+                        String(configResult.discount_amount ?? "0"),
+                      );
+                      const vk11Rules = Array.isArray(configResult.applied_discount_rules)
+                        ? (configResult.applied_discount_rules as unknown[]).map((r) => String(r))
+                        : [];
+                      const hasVk11Discount = vk11DiscountPct > 0 || vk11DiscountAmt > 0;
+                      const breakdownHasVk11Row = rawPricingLines.some((pl) =>
+                        String(pl.rule_id ?? "")
+                          .toUpperCase()
+                          .startsWith("VK11:"),
+                      );
                       const routingObj = (configResult.routing ?? null) as Record<string, unknown> | null;
                       const rawRoutingOps = Array.isArray(routingObj?.operations)
                         ? (routingObj!.operations as Array<Record<string, unknown>>)
@@ -6797,9 +7526,22 @@ export function SalesCpqView() {
                                       <Calculator size={13} />
                                       <span>Option Pricing Surcharges &amp; Cost Roll-Up</span>
                                     </h3>
-                                    <span className="badge badge-teal mono">
-                                      {rawPricingLines.length} surcharge{rawPricingLines.length === 1 ? "" : "s"}
-                                    </span>
+                                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                      {vk11PriceListId && (
+                                        <span
+                                          className="badge badge-green mono"
+                                          data-testid="configurator-vk11-pricing-badge"
+                                        >
+                                          VK11 {vk11PriceListId}
+                                          {vk11CustomerTier ? ` · ${vk11CustomerTier}` : ""}
+                                          {vk11DiscountPct > 0 ? ` (-${vk11DiscountPct}%)` : ""}
+                                        </span>
+                                      )}
+                                      <span className="badge badge-teal mono">
+                                        {rawPricingLines.length} line
+                                        {rawPricingLines.length === 1 ? "" : "s"}
+                                      </span>
+                                    </div>
                                   </div>
                                   <div className="table-wrap">
                                     <table className="data-table">
@@ -6818,18 +7560,79 @@ export function SalesCpqView() {
                                             {fmtCcy(pricingObj.base_price, configResult.currency)}
                                           </td>
                                         </tr>
-                                        {rawPricingLines.map((pl, idx) => (
-                                          <tr key={`${String(pl.rule_id ?? idx)}`} style={{ cursor: "default" }}>
-                                            <td className="mono">{String(pl.rule_id ?? `OPT-${idx + 1}`)}</td>
-                                            <td>{String(pl.description ?? pl.label ?? "Option Surcharge")}</td>
-                                            <td className="align-right money">
-                                              {fmtCcy(pl.amount, configResult.currency, true)}
+                                        {rawPricingLines.map((pl, idx) => {
+                                          const ruleCode = String(pl.rule_id ?? `OPT-${idx + 1}`);
+                                          const isVk11Line = ruleCode.toUpperCase().startsWith("VK11:");
+                                          return (
+                                            <tr
+                                              key={`${ruleCode}-${idx}`}
+                                              data-testid={
+                                                isVk11Line
+                                                  ? "configurator-vk11-discount-row"
+                                                  : undefined
+                                              }
+                                              style={{ cursor: "default" }}
+                                            >
+                                              <td className="mono">
+                                                {isVk11Line ? (
+                                                  <span className="badge badge-green mono">
+                                                    {ruleCode}
+                                                  </span>
+                                                ) : (
+                                                  ruleCode
+                                                )}
+                                              </td>
+                                              <td>
+                                                {String(
+                                                  pl.description ?? pl.label ?? "Option Surcharge",
+                                                )}
+                                              </td>
+                                              <td
+                                                className="align-right money"
+                                                style={
+                                                  isVk11Line
+                                                    ? { color: "var(--status-green)", fontWeight: 650 }
+                                                    : undefined
+                                                }
+                                              >
+                                                {fmtCcy(pl.amount, configResult.currency, !isVk11Line)}
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
+                                        {hasVk11Discount && !breakdownHasVk11Row && (
+                                          <tr
+                                            data-testid="configurator-vk11-discount-row"
+                                            style={{ cursor: "default" }}
+                                          >
+                                            <td className="mono">
+                                              <span className="badge badge-green mono">
+                                                VK11:{vk11PriceListId || "TIER"}
+                                              </span>
+                                            </td>
+                                            <td>
+                                              Price list {vk11PriceListName || vk11PriceListId || "VK11"}{" "}
+                                              discount ({vk11DiscountPct}% —{" "}
+                                              {vk11Rules.length > 0
+                                                ? vk11Rules.join(", ")
+                                                : `${vk11CustomerTier || "Customer"} tier`}
+                                              )
+                                            </td>
+                                            <td
+                                              className="align-right money"
+                                              style={{ color: "var(--status-green)", fontWeight: 650 }}
+                                            >
+                                              {fmtCcy(-Math.abs(vk11DiscountAmt), configResult.currency)}
                                             </td>
                                           </tr>
-                                        ))}
+                                        )}
                                         <tr className="stmt-grand-row" style={{ cursor: "default" }}>
-                                          <td className="mono">LIST</td>
-                                          <td>Configured Unit Selling Price</td>
+                                          <td className="mono">{hasVk11Discount ? "NET" : "LIST"}</td>
+                                          <td>
+                                            {hasVk11Discount
+                                              ? "Net Configured Unit Selling Price"
+                                              : "Configured Unit Selling Price"}
+                                          </td>
                                           <td className="align-right money" style={{ fontWeight: 700 }}>
                                             {fmtCcy(
                                               pricingObj.list_price ?? configResult.unit_price,
@@ -7537,7 +8340,7 @@ export function SalesCpqView() {
                                 <td className="mono">
                                   {sl.posnr} / {sl.etenr}
                                 </td>
-                                <td className="mono">{sl.edatu}</td>
+                                <td className="mono date-cell">{sl.edatu}</td>
                                 <td className="align-right mono num">{sl.wmeng}</td>
                                 <td className="align-right mono num">{sl.bmeng}</td>
                                 <td className="align-right mono num">{sl.shippedQty}</td>
@@ -7580,7 +8383,7 @@ export function SalesCpqView() {
                                   {b.vbeln}
                                 </td>
                                 <td>VBRK {b.fkart}</td>
-                                <td className="mono">{b.fkdat}</td>
+                                <td className="mono date-cell">{b.fkdat}</td>
                                 <td className="align-right money">{b.netwr}</td>
                                 <td>
                                   <span className="badge badge-green">{b.status}</span>
@@ -7595,7 +8398,7 @@ export function SalesCpqView() {
                                 <td>
                                   {m.description} ({m.pct})
                                 </td>
-                                <td className="mono">{m.afdat}</td>
+                                <td className="mono date-cell">{m.afdat}</td>
                                 <td className="align-right money">{m.amount}</td>
                                 <td>
                                   <span className="badge badge-teal">{m.status}</span>
@@ -7938,6 +8741,8 @@ export function SalesCpqView() {
               <option value="Operations">Operations</option>
               <option value="Sales">Sales</option>
               <option value="Engineering">Engineering</option>
+              <option value="Master Data">Master Data</option>
+              <option value="Pricing">Pricing</option>
             </select>
           </div>
 

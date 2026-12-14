@@ -4,6 +4,7 @@ import { AlertTriangle, CheckCircle2, Play, ShoppingCart } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import type {
   DestinationId,
   WorkOrderAvailabilityReport,
@@ -109,22 +110,17 @@ export function WoReleaseModal({
 
   const handleOrderMissingParts = () => {
     if (!report || report.missing_parts.length === 0) return;
-    try {
-      sessionStorage.setItem("bomcad.inventory.tab", "purchasing");
-      sessionStorage.setItem(
-        "bomcad.inventory.orderMissingParts",
-        JSON.stringify(
-          report.missing_parts.map((mp) => ({
-            part_id: mp.part_id,
-            description: mp.description,
-            shortfall: mp.shortfall,
-            unit: mp.unit,
-          })),
-        ),
-      );
-    } catch {
-      // Ignore restricted storage contexts.
-    }
+    emitNavHints({
+      "bomcad.inventory.tab": "purchasing",
+      "bomcad.inventory.orderMissingParts": JSON.stringify(
+        report.missing_parts.map((mp) => ({
+          part_id: mp.part_id,
+          description: mp.description,
+          shortfall: mp.shortfall,
+          unit: mp.unit,
+        })),
+      ),
+    });
     onClose();
     navigate("ops.inventory");
   };

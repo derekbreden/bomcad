@@ -91,7 +91,7 @@ textarea {
 }
 
 [data-embed="native"] .toast-stack {
-  top: 12px;
+  bottom: 14px;
 }
 
 /* Top Toolbar */
@@ -938,8 +938,13 @@ textarea {
   -webkit-overflow-scrolling: touch;
 }
 
-.nowrap {
+.nowrap,
+.date-cell {
   white-space: nowrap;
+}
+
+.date-cell {
+  font-variant-numeric: tabular-nums;
 }
 
 .data-table {
@@ -1001,6 +1006,7 @@ textarea {
 }
 
 .data-table tbody td.nowrap,
+.data-table tbody td.date-cell,
 .data-table tbody td.money {
   white-space: nowrap;
 }
@@ -1454,17 +1460,21 @@ textarea {
   white-space: pre;
 }
 
-/* Toast Stack — Top-Right Below Topbar (never covers bottom totals or Inspector deep link) */
+/* Toast Stack — Bottom-Right of Main Workspace (never overlaps Properties Inspector) */
 .toast-stack {
   position: fixed;
-  top: calc(var(--topbar-height) + 12px);
-  right: 16px;
-  bottom: auto;
+  top: auto;
+  bottom: 16px;
+  right: 20px;
   z-index: 120;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   gap: 8px;
-  max-width: min(340px, calc(100vw - 32px));
+  max-width: min(360px, calc(100vw - 32px));
+}
+
+.toast-stack.toast-stack--inspector-open {
+  right: calc(var(--inspector-width) + 16px);
 }
 
 .toast {
@@ -1534,6 +1544,9 @@ textarea {
   .grid-3,
   .welcome-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .toast-stack.toast-stack--inspector-open {
+    right: 16px;
   }
 }
 

@@ -36,6 +36,8 @@ import type {
   AgSettleCccLoanRequest,
   ApproveEcoRequest,
   AwardSalesQuoteRequest,
+  BackupRestoreResponse,
+  BankReconciliationPdfRequest,
   BatchApproveAndExecuteRequest,
   BatchConvertPlannedOrdersRequest,
   BooksAccountDto,
@@ -59,6 +61,7 @@ import type {
   ConfigureVariantRequest,
   ConfigureVariantResponse,
   ConvertRequisitionToPoRequest,
+  ConvertSingleRequisitionToPoRequest,
   CreateEcoRequest,
   CreateEtoProjectRequest,
   CreateQualityCapaRequest,
@@ -81,6 +84,7 @@ import type {
   EcoDetailResponse,
   EcoRecordDto,
   EcoWorkflowDto,
+  EnterpriseAcresRecord,
   EtoPhaseTransitionResponse,
   EtoProjectDto,
   EtoProjectsListResponse,
@@ -92,6 +96,8 @@ import type {
   FileCheckinRequest,
   FileHistoryResponse,
   FilePdmMutationResponse,
+  Finance1099IrisRequest,
+  Finance1099IrisResponse,
   FinanceJournalQuery,
   FinanceJournalResponse,
   HanaChangeAuditResponse,
@@ -114,6 +120,7 @@ import type {
   LedgerMovementsResponse,
   LedgerReconcileResponse,
   ListTenantMembersResponse,
+  LockTaxYearReport,
   MasterEntitySlug,
   MesExecutionDto,
   MrpCm25Response,
@@ -123,11 +130,14 @@ import type {
   OutsideProcessReceiveRequest,
   OutsideProcessSendRequest,
   PaperReconcileCompleteRequest,
+  PaperReconcileHistoryItem,
   PaperReconcileStatusReport,
   PaperReconcileStatusRequest,
   PaperReconcileToggleRequest,
   PaperReconcileToggleResult,
   PatchEcoRequest,
+  PatchPurchaseOrderLineRequest,
+  PatchPurchaseOrderLineResponse,
   PatchSalesOrderNoteRequest,
   PayrollFilingSummaryResponse,
   PcMarsMigrationReport,
@@ -145,13 +155,19 @@ import type {
   ReceivePurchaseOrderRequest,
   ReceiveRemnantRequest,
   RejectEcoRequest,
+  ReleaseMtoWorkOrderRequest,
+  ReleaseMtoWorkOrderResponse,
   ReleaseWorkOrderRequest,
   ReleaseWorkOrderResponse,
   RemnantReturnRequest,
   RemoveTenantMemberResponse,
   RequestEcoChangesRequest,
+  RequestSalesOrderPricingApprovalRequest,
+  RequestSalesOrderPricingApprovalResponse,
   RescheduleOrderRequest,
   ResolveSalesOrderNoteRequest,
+  ReviseTenantFileRequest,
+  ReviseTenantFileResponse,
   RunCadFitRulesRequest,
   RunCadFitRulesResponse,
   RunMrpRequest,
@@ -178,6 +194,8 @@ import type {
   SpawnNcrEcoResponse,
   SpawnQualityEcoRequest,
   SplitPlannedOrderRequest,
+  SplitWorkOrderRequest,
+  SplitWorkOrderResponse,
   StageRescueStoRequest,
   StageRescueStoResponse,
   SubmitEcoRequest,
@@ -795,7 +813,7 @@ export interface HanaCompareSourceResponse {
 export interface HanaValidatePlantOrderRequest {
   material: string;
   plant: string;
-  order_type?: "PO" | "WO";
+  order_type?: "PO" | "WO" | "SO";
   qty?: string;
 }
 
@@ -961,6 +979,17 @@ export const bomcadApi = {
     const blob = new Blob([bytes], { type: contentType });
     return { blob, bytes, filename, contentType, sha256 };
   },
+  restoreTenantBackup: (tenant: string, file: File) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return apiRequest<BackupRestoreResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/backups/restore`,
+      {
+        method: "POST",
+        rawBody: formData,
+      },
+    );
+  },
 
   // Master Data (21 entity kinds + Chart of Accounts)
   listMaster: <T = Record<string, unknown>>(
@@ -1097,6 +1126,72 @@ export const bomcadApi = {
     apiRequest<PaperReconcileStatusReport>(
       `/tenants/${encodeURIComponent(tenant)}/books/op/books.reconcile.paper_complete`,
       { method: "POST", body },
+    ),
+  getPaperReconcileHistory: (tenant: string, accountCode?: string, company?: string) =>
+    apiRequest<PaperReconcileHistoryItem[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.reconcile.paper_history`,
+      {
+        method: "POST",
+        body: {
+          ...(accountCode ? { account_code: accountCode } : {}),
+          ...(company ? { company } : {}),
+        },
+      },
+    ),
+  reopenPaperReconcile: (
+    tenant: string,
+    reconciliationId: string,
+    reason?: string,
+    company?: string,
+  ) =>
+    apiRequest<PaperReconcileHistoryItem>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.reconcile.paper_reopen`,
+      {
+        method: "POST",
+        body: {
+          reconciliation_id: reconciliationId,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(company ? { company } : {}),
+        },
+      },
+    ),
+  listEnterpriseAcres: (tenant: string, company?: string) =>
+    apiRequest<EnterpriseAcresRecord[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.enterprise_acres.list`,
+      { method: "POST", body: company ? { company } : {} },
+    ),
+  setEnterpriseAcres: (
+    tenant: string,
+    enterprise: string,
+    acres: string | number,
+    company?: string,
+  ) =>
+    apiRequest<EnterpriseAcresRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.ag.enterprise_acres.set`,
+      {
+        method: "POST",
+        body: {
+          enterprise,
+          acres,
+          ...(company ? { company } : {}),
+        },
+      },
+    ),
+  listClosedPeriods: (tenant: string, company?: string) =>
+    apiRequest<string[]>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.periods.list_closed`,
+      { method: "POST", body: company ? { company } : {} },
+    ),
+  lockTaxYear: (tenant: string, year: number, company?: string) =>
+    apiRequest<LockTaxYearReport>(
+      `/tenants/${encodeURIComponent(tenant)}/books/op/books.periods.lock_year`,
+      {
+        method: "POST",
+        body: {
+          year,
+          ...(company ? { company } : {}),
+        },
+      },
     ),
   listAgGrainBins: (tenant: string, company?: string) =>
     apiRequest<AgGrainBinSummary[]>(
@@ -1253,6 +1348,14 @@ export const bomcadApi = {
     apiRequest<PayrollFilingSummaryResponse>(
       `/tenants/${encodeURIComponent(tenant)}/finance/payroll-filing-summary`,
       { query },
+    ),
+  export1099IrisFinance: (
+    tenant: string,
+    payload: Finance1099IrisRequest | Record<string, unknown> = {},
+  ) =>
+    apiRequest<Finance1099IrisResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/finance/1099-iris`,
+      { method: "POST", body: payload },
     ),
 
   // MRP / APS / Planning / Maintenance
@@ -1515,6 +1618,25 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(id)}/cancel`,
       { method: "POST", body: payload },
     ),
+  splitWorkOrder: (
+    tenant: string,
+    woId: string,
+    payload: SplitWorkOrderRequest | Record<string, unknown>,
+  ) =>
+    apiRequest<SplitWorkOrderResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(woId)}/split`,
+      { method: "POST", body: payload },
+    ),
+  releaseMtoWorkOrder: (
+    tenant: string,
+    soId: string,
+    lineNo: number,
+    payload: ReleaseMtoWorkOrderRequest | Record<string, unknown> = {},
+  ) =>
+    apiRequest<ReleaseMtoWorkOrderResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/sales-orders/${encodeURIComponent(soId)}/lines/${encodeURIComponent(String(lineNo))}/release-mto-wo`,
+      { method: "POST", body: payload },
+    ),
   postLandedCost: (tenant: string, payload: LandedCostRequest | Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/procure/landed-cost`,
@@ -1537,6 +1659,16 @@ export const bomcadApi = {
     apiRequest<ExpeditePurchaseOrderResponse>(
       `/tenants/${encodeURIComponent(tenant)}/procure/purchase-orders/${encodeURIComponent(poId)}/expedite`,
       { method: "POST", body },
+    ),
+  patchPurchaseOrderLine: (
+    tenant: string,
+    poId: string,
+    lineNo: number,
+    payload: PatchPurchaseOrderLineRequest | Record<string, unknown>,
+  ) =>
+    apiRequest<PatchPurchaseOrderLineResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/purchase-orders/${encodeURIComponent(poId)}/lines/${encodeURIComponent(String(lineNo))}`,
+      { method: "PATCH", body: payload },
     ),
   receivePurchaseOrder: (
     tenant: string,
@@ -1571,6 +1703,15 @@ export const bomcadApi = {
   ) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/procure/requisitions/convert-to-po`,
+      { method: "POST", body: payload },
+    ),
+  convertSingleRequisitionToPo: (
+    tenant: string,
+    reqId: string,
+    payload: ConvertSingleRequisitionToPoRequest | Record<string, unknown> = {},
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/requisitions/${encodeURIComponent(reqId)}/convert-to-po`,
       { method: "POST", body: payload },
     ),
   shipSalesOrder: (
@@ -1618,6 +1759,15 @@ export const bomcadApi = {
     apiRequest<UpdateSalesOrderBlocksResponse>(
       `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/blocks`,
       { method: "POST", body },
+    ),
+  requestSalesOrderPricingApproval: (
+    tenant: string,
+    soId: string,
+    payload: RequestSalesOrderPricingApprovalRequest | Record<string, unknown> = {},
+  ) =>
+    apiRequest<RequestSalesOrderPricingApprovalResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(soId)}/request-pricing-approval`,
+      { method: "POST", body: payload },
     ),
   addSalesOrderNote: (tenant: string, orderId: string, body: AddSalesOrderNoteRequest) =>
     apiRequest<SalesOrderNoteMutationResponse>(
@@ -1887,6 +2037,15 @@ export const bomcadApi = {
       body,
       accept: "application/pdf",
     }),
+  downloadBankReconciliationPdf: (
+    tenant: string,
+    payload: BankReconciliationPdfRequest | Record<string, unknown>,
+  ) =>
+    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/bank-reconciliation`, {
+      method: "POST",
+      body: payload,
+      accept: "application/pdf",
+    }),
   downloadFaiPdf: (tenant: string, payload: Record<string, unknown>) =>
     apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/fai`, {
       method: "POST",
@@ -1922,6 +2081,15 @@ export const bomcadApi = {
   ) =>
     apiDownloadBinary(
       `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(workOrderId)}/cert-packet.pdf`,
+      { method: "GET", query, accept: "application/pdf" },
+    ),
+  downloadWorkOrderPickListPdf: (
+    tenant: string,
+    woId: string,
+    query?: { company?: string },
+  ) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(woId)}/pick-list.pdf`,
       { method: "GET", query, accept: "application/pdf" },
     ),
 
@@ -1963,6 +2131,15 @@ export const bomcadApi = {
     apiRequest<TransitionFilePdmResponse>(
       `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/transition`,
       { method: "POST", body },
+    ),
+  reviseTenantFile: (
+    tenant: string,
+    fileId: string,
+    payload: ReviseTenantFileRequest | Record<string, unknown> = {},
+  ) =>
+    apiRequest<ReviseTenantFileResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/revise`,
+      { method: "POST", body: payload },
     ),
   getFileHistory: (tenant: string, fileId: string, company?: string) =>
     apiRequest<FileHistoryResponse>(

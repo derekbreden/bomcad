@@ -264,14 +264,14 @@ export function PoExpediteDrawer({
           <div className="kpi-grid">
             <div className="kpi-card">
               <span className="kpi-label">Required Date</span>
-              <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
+              <span className="kpi-value mono date-cell" style={{ fontSize: "var(--text-md)" }}>
                 {requiredDate || "Not set"}
               </span>
               <span className="kpi-sub">MRP / Shop need date</span>
             </div>
             <div className="kpi-card">
               <span className="kpi-label">Vendor Confirmed</span>
-              <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
+              <span className="kpi-value mono date-cell" style={{ fontSize: "var(--text-md)" }}>
                 {confirmedDate || "Pending"}
               </span>
               <span className="kpi-sub">

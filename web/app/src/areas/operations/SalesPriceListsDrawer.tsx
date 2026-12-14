@@ -13,6 +13,7 @@ import {
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type {
   ItemRecord,
   SalesDiscountRule,
@@ -772,8 +773,10 @@ export function SalesPriceListsDrawer({
                           }
                           placeholder="Rule name"
                         />
-                        <input
-                          className="input"
+                        <select
+                          className="select"
+                          aria-label="Customer tier"
+                          data-testid={`vk11-rule-tier-${rule.key}`}
                           value={rule.customer_tier}
                           onChange={(e) =>
                             setDiscountRules((prev) =>
@@ -782,8 +785,18 @@ export function SalesPriceListsDrawer({
                               ),
                             )
                           }
-                          placeholder="Tier (e.g. Gold)"
-                        />
+                        >
+                          <option value="">All Tiers</option>
+                          {CUSTOMER_TIER_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                          {rule.customer_tier &&
+                            !CUSTOMER_TIER_OPTIONS.some((opt) => opt.value === rule.customer_tier) && (
+                              <option value={rule.customer_tier}>{rule.customer_tier}</option>
+                            )}
+                        </select>
                         <input
                           type="number"
                           className="input mono num"
@@ -887,7 +900,7 @@ export function SalesPriceListsDrawer({
                             </div>
                           </td>
                           <td className="mono">{pl.currency}</td>
-                          <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                          <td className="mono date-cell" style={{ fontSize: "var(--text-xs)" }}>
                             {pl.valid_from || "Always"} → {pl.valid_to || "Open"}
                           </td>
                           <td className="align-right mono num">{Object.keys(pl.entries ?? {}).length}</td>

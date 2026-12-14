@@ -6,6 +6,7 @@ import {
   Download,
   Eye,
   FileText,
+  GitBranch,
   History,
   Lock,
   LockOpen,
@@ -37,8 +38,8 @@ function isPdfFile(f: TenantFileMeta): boolean {
 function formatPdmState(state?: string | null): { label: string; badgeClass: string; norm: string } {
   const k = (state ?? "in_work").trim().toLowerCase();
   if (k === "released") return { label: "Released", badgeClass: "badge-green", norm: "released" };
-  if (k === "pending_approval") {
-    return { label: "Pending Approval", badgeClass: "badge-blue", norm: "pending_approval" };
+  if (k === "pending_approval" || k === "in_review" || k === "under_review") {
+    return { label: "In Review", badgeClass: "badge-blue", norm: "pending_approval" };
   }
   if (k === "obsolete") return { label: "Obsolete", badgeClass: "badge-neutral", norm: "obsolete" };
   return { label: "In Work", badgeClass: "badge-amber", norm: "in_work" };
@@ -203,6 +204,25 @@ export function PdmVaultPanel({
       });
     } catch (err) {
       reportApiError(`Transition ${file.filename}`, err);
+    } finally {
+      setBusyFileId(null);
+    }
+  };
+
+  const handleReviseFile = async (file: TenantFileMeta) => {
+    setBusyFileId(file.file_id);
+    try {
+      const res = await bomcadApi.reviseTenantFile(activeTenant, file.file_id, {
+        company: activeCompany,
+      });
+      await refreshFiles();
+      pushToast({
+        tone: "ok",
+        title: `Created Rev ${res.file.revision || "Next"} for ${res.file.filename}`,
+        detail: `New editable In Work revision (${res.file.file_id}) — released Rev ${file.revision || "—"} remains immutable.`,
+      });
+    } catch (err) {
+      reportApiError(`Revise ${file.filename}`, err);
     } finally {
       setBusyFileId(null);
     }
@@ -436,7 +456,7 @@ export function PdmVaultPanel({
                               <span>View &amp; Balloon PDF</span>
                             </button>
                           )}
-                          {!isCheckedOut && st.norm !== "obsolete" && (
+                          {!isCheckedOut && st.norm !== "released" && st.norm !== "obsolete" && (
                             <button
                               type="button"
                               className="btn"
@@ -449,7 +469,7 @@ export function PdmVaultPanel({
                               <span>Check Out</span>
                             </button>
                           )}
-                          {isCheckedOut && (
+                          {isCheckedOut && st.norm !== "released" && (
                             <button
                               type="button"
                               className="btn btn-primary"
@@ -463,37 +483,29 @@ export function PdmVaultPanel({
                             </button>
                           )}
                           {st.norm === "in_work" && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={isBusy}
-                                data-testid={`pdm-transition-pending_approval-${f.file_id}`}
-                                onClick={() => void handleTransition(f, "pending_approval")}
-                              >
-                                <Send size={11} />
-                                <span>Submit</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={isBusy}
-                                data-testid={`pdm-transition-released-${f.file_id}`}
-                                onClick={() => void handleTransition(f, "released")}
-                              >
-                                <CheckCircle2 size={11} />
-                                <span>Release</span>
-                              </button>
-                            </>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                              disabled={isBusy}
+                              data-testid={`pdm-transition-pending_approval-${f.file_id}`}
+                              onClick={() => void handleTransition(f, "pending_approval")}
+                            >
+                              <Send size={11} />
+                              <span>Submit for Review</span>
+                            </button>
                           )}
                           {st.norm === "pending_approval" && (
                             <button
                               type="button"
                               className="btn btn-primary"
                               style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              disabled={isBusy}
+                              disabled={isBusy || isCheckedOut}
+                              title={
+                                isCheckedOut
+                                  ? "Check in file before releasing"
+                                  : "Release controlled revision"
+                              }
                               data-testid={`pdm-transition-released-${f.file_id}`}
                               onClick={() => void handleTransition(f, "released")}
                             >
@@ -502,15 +514,41 @@ export function PdmVaultPanel({
                             </button>
                           )}
                           {st.norm === "released" && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                                disabled={isBusy}
+                                data-testid={`pdm-revise-btn-${f.file_id}`}
+                                onClick={() => void handleReviseFile(f)}
+                              >
+                                <GitBranch size={11} />
+                                <span>Revise to Next Rev</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                                disabled={isBusy}
+                                data-testid={`pdm-transition-obsolete-${f.file_id}`}
+                                onClick={() => void handleTransition(f, "obsolete")}
+                              >
+                                <span>Obsolete</span>
+                              </button>
+                            </>
+                          )}
+                          {st.norm === "obsolete" && (
                             <button
                               type="button"
                               className="btn"
                               style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
                               disabled={isBusy}
-                              data-testid={`pdm-transition-obsolete-${f.file_id}`}
-                              onClick={() => void handleTransition(f, "obsolete")}
+                              data-testid={`pdm-revise-btn-${f.file_id}`}
+                              onClick={() => void handleReviseFile(f)}
                             >
-                              <span>Obsolete</span>
+                              <GitBranch size={11} />
+                              <span>Revise to Next Rev</span>
                             </button>
                           )}
                           <button

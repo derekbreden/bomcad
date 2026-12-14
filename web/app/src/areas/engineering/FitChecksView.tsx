@@ -741,14 +741,17 @@ export function FitChecksView() {
       const res = await bomcadApi.runCadFitRules(activeTenant, {
         company: activeCompany,
         file_id: selectedFileId,
-        part_id: targetPartId.trim() || undefined,
+        rule_ids: savedFitRules.map((r) => r.rule_id),
       });
       setRulesRunResult(res);
       await queryClient.invalidateQueries({ queryKey: ["cad-fit-runs", activeTenant] });
       pushToast({
         tone: res.passed ? "ok" : "error",
         title: `Fit Rules Run: ${res.passed_count}/${res.rules_evaluated} Passed`,
-        detail: res.failed_count > 0 ? `${res.failed_count} rule(s) failed clearance checks.` : "All saved fit rules passed.",
+        detail:
+          res.failed_count > 0
+            ? `${res.failed_count} rule(s) failed clearance checks.`
+            : `All ${res.rules_evaluated} saved fit rule(s) passed.`,
       });
     } catch (err) {
       reportApiError("Run saved fit rules", err);
@@ -1051,15 +1054,19 @@ export function FitChecksView() {
               No solid pairs found in this model (at least 2 solids are needed for pairwise clash scanning).
             </div>
           ) : (
-            <div className="table-wrap" data-testid="clash-scan-pairs-table">
+            <div
+              className="table-wrap"
+              data-testid="clash-scan-pairs-table"
+              style={{ ["--cell-py" as string]: "5px", ["--cell-px" as string]: "6px" }}
+            >
               <table className="data-table">
                 <thead>
                   <tr>
                     <th>Solid A</th>
                     <th>Solid B</th>
                     <th>Verdict</th>
-                    <th className="align-right">Clearance (mm)</th>
-                    <th className="align-right">Overlap Volume (mm³)</th>
+                    <th className="align-right">Gap (mm)</th>
+                    <th className="align-right">Overlap (mm³)</th>
                     <th className="align-right">Rule</th>
                   </tr>
                 </thead>
@@ -1073,8 +1080,32 @@ export function FitChecksView() {
                         onClick={() => inspectClashPair(pair)}
                         style={{ cursor: "pointer" }}
                       >
-                        <td className="mono" style={{ fontWeight: 650 }}>{pair.solid_a}</td>
-                        <td className="mono" style={{ fontWeight: 650 }}>{pair.solid_b}</td>
+                        <td
+                          className="mono"
+                          style={{
+                            fontWeight: 650,
+                            maxWidth: 165,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={pair.solid_a}
+                        >
+                          {pair.solid_a}
+                        </td>
+                        <td
+                          className="mono"
+                          style={{
+                            fontWeight: 650,
+                            maxWidth: 165,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={pair.solid_b}
+                        >
+                          {pair.solid_b}
+                        </td>
                         <td>
                           <span
                             className={`badge ${
@@ -1084,24 +1115,24 @@ export function FitChecksView() {
                             {isClash ? "Clash" : isTight ? "Tight" : "Pass"}
                           </span>
                         </td>
-                        <td className="align-right mono num">
-                          {pair.clearance_mm !== null ? `${pair.clearance_mm.toFixed(3)} mm` : "—"}
+                        <td className="align-right mono num nowrap">
+                          {pair.clearance_mm !== null ? pair.clearance_mm.toFixed(3) : "—"}
                         </td>
-                        <td className="align-right mono num">
+                        <td className="align-right mono num nowrap">
                           {pair.intersection_volume_mm3 !== null
-                            ? `${pair.intersection_volume_mm3.toFixed(3)} mm³`
-                            : "0.000 mm³"}
+                            ? pair.intersection_volume_mm3.toFixed(3)
+                            : "0.000"}
                         </td>
-                        <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                        <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
                             className="btn"
-                            style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                            style={{ padding: "2px 6px", fontSize: "var(--text-xs)", whiteSpace: "nowrap" }}
                             onClick={() =>
                               openSaveRuleDrawer({ solidA: pair.solid_a, solidB: pair.solid_b })
                             }
                           >
-                            <Plus size={11} />
+                            <Plus size={10} />
                             <span>Save Rule</span>
                           </button>
                         </td>
@@ -1169,7 +1200,10 @@ export function FitChecksView() {
               No saved clearance rules yet. Click <strong>Save Fit Rule</strong> to persist required solid-to-solid clearance tolerances and optionally gate ECO approvals.
             </div>
           ) : (
-            <div className="table-wrap">
+            <div
+              className="table-wrap"
+              style={{ ["--cell-py" as string]: "5px", ["--cell-px" as string]: "6px" }}
+            >
               <table className="data-table">
                 <thead>
                   <tr>
@@ -1184,7 +1218,27 @@ export function FitChecksView() {
                 </thead>
                 <tbody>
                   {savedFitRules.map((rule) => {
-                    const latest = rulesRunResult?.results.find((r) => r.rule_id === rule.rule_id);
+                    const persistedResult = (() => {
+                      for (const run of fitRunHistory) {
+                        const arr =
+                          run.results && Array.isArray((run.results as Record<string, unknown>).results)
+                            ? ((run.results as Record<string, unknown>).results as Array<Record<string, unknown>>)
+                            : null;
+                        const hit = arr?.find((item) => item.rule_id === rule.rule_id);
+                        if (hit) {
+                          return {
+                            passed: Boolean(hit.passed),
+                            least_clearance_mm:
+                              typeof hit.least_clearance_mm === "number" ? hit.least_clearance_mm : null,
+                            summary: typeof hit.summary === "string" ? hit.summary : undefined,
+                            error: typeof hit.error === "string" ? hit.error : undefined,
+                          };
+                        }
+                      }
+                      return undefined;
+                    })();
+                    const latest =
+                      rulesRunResult?.results.find((r) => r.rule_id === rule.rule_id) ?? persistedResult;
                     return (
                       <tr key={rule.rule_id} data-testid={`fit-rule-row-${rule.rule_id}`}>
                         <td style={{ fontWeight: 650 }}>{rule.name}</td>

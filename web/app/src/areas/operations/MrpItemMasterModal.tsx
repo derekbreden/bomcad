@@ -40,6 +40,7 @@ interface PlantMrpDraft {
   bwd_consumption_days: string;
   availability_check: string;
   individual_collective: string;
+  bom_selection_method: string;
   discontinuation_date: string;
   followup_item_id: string;
   assembly_scrap_pct: string;
@@ -130,6 +131,7 @@ function createDefaultPlantMrp(kind: ItemKind = "manufactured"): PlantMrpDraft {
     bwd_consumption_days: "30",
     availability_check: "02",
     individual_collective: "",
+    bom_selection_method: "",
     discontinuation_date: "",
     followup_item_id: "",
     assembly_scrap_pct: "0",
@@ -212,6 +214,7 @@ function hydratePlantMrp(
     bwd_consumption_days: String(raw.bwd_consumption_days ?? def.bwd_consumption_days),
     availability_check: String(raw.availability_check ?? def.availability_check),
     individual_collective: String(raw.individual_collective ?? ""),
+    bom_selection_method: String(raw.bom_selection_method ?? ""),
     discontinuation_date: String(raw.discontinuation_date ?? ""),
     followup_item_id: String(raw.followup_item_id ?? raw.follow_up_material ?? ""),
     assembly_scrap_pct: String(raw.assembly_scrap_pct ?? raw.scrap_pct ?? "0"),
@@ -468,6 +471,7 @@ export function MrpItemMasterModal({
         ["procurement_type", draft.procurement_type],
         ["material_status", draft.material_status],
         ["individual_collective", draft.individual_collective],
+        ["bom_selection_method", draft.bom_selection_method],
       ];
       for (const [k, rawV] of optStrFields) {
         const cleaned = cleanOptStr(rawV);
@@ -1309,6 +1313,21 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
+                  <label htmlFor="mm02-bom-selection">BOM Selection Method (ALTSL)</label>
+                  <select
+                    id="mm02-bom-selection"
+                    className="select"
+                    data-testid="mm02-bom-selection-method"
+                    value={currentPlantDraft.bom_selection_method}
+                    onChange={(e) => updateCurrentPlant({ bom_selection_method: e.target.value })}
+                  >
+                    <option value="">Default</option>
+                    <option value="1">1 — Selection by Order Quantity</option>
+                    <option value="2">2 — Selection by Explosion Date</option>
+                    <option value="3">3 — Selection by Production Version</option>
+                  </select>
+                </div>
+                <div className="field">
                   <label htmlFor="mm02-disc-date">Discontinuation Date (AUSDT)</label>
                   <input
                     id="mm02-disc-date"
@@ -1418,6 +1437,7 @@ export function MrpItemMasterModal({
                   <select
                     id="mm02-plant-status"
                     className="select"
+                    data-testid="mm02-plant-material-status"
                     value={currentPlantDraft.material_status}
                     onChange={(e) => updateCurrentPlant({ material_status: e.target.value })}
                   >

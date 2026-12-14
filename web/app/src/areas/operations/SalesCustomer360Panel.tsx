@@ -22,6 +22,7 @@ import {
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, parseDecimal } from "../../lib/format";
+import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type {
   CustomerContactRecord,
   CustomerRecord,
@@ -334,7 +335,7 @@ export function SalesCustomer360Panel({
     setCBillingBlock(c.billing_block ?? "");
     setCTaxExempt(Boolean(c.tax_exempt));
     setCExemptionCert(c.exemption_cert_no ?? "");
-    setCTier(c.customer_tier ?? "");
+    setCTier(c.customer_tier || "Standard");
     setCPriceListId(c.price_list_id ?? "");
     setCBillingAddr(toDraftAddr(c.billing_address));
     setCShippingAddr(toDraftAddr(c.shipping_address));
@@ -875,7 +876,7 @@ export function SalesCustomer360Panel({
                                 <td className="mono" style={{ fontWeight: 650 }}>
                                   {o.id}
                                 </td>
-                                <td className="mono">{o.order_date}</td>
+                                <td className="mono date-cell">{o.order_date}</td>
                                 <td className="align-right money">{formatMoney(tot, o.currency)}</td>
                                 <td>
                                   <span className="badge badge-teal">{o.status ?? "confirmed"}</span>
@@ -922,7 +923,7 @@ export function SalesCustomer360Panel({
                                 {q.id}
                               </td>
                               <td>{q.title}</td>
-                              <td className="mono">{q.quote_date}</td>
+                              <td className="mono date-cell">{q.quote_date}</td>
                               <td>
                                 <span className="badge badge-neutral">{q.status ?? "draft"}</span>
                               </td>
@@ -968,7 +969,7 @@ export function SalesCustomer360Panel({
                                 <td className="mono" style={{ fontWeight: 650 }}>
                                   {asStr(inv.invoice_id)}
                                 </td>
-                                <td className="mono">{asStr(inv.due_date ?? inv.date)}</td>
+                                <td className="mono date-cell">{asStr(inv.due_date ?? inv.date)}</td>
                                 <td className="align-right money" style={{ fontWeight: 650 }}>
                                   {formatMoney(asStr(inv.open_amount, "0"), asStr(inv.currency, "USD"))}
                                 </td>
@@ -1016,7 +1017,7 @@ export function SalesCustomer360Panel({
                         >
                           <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
                             <strong className="mono">{asStr(ev.aggregate_id)}</strong>
-                            <span style={{ color: "var(--text-muted)" }}>
+                            <span className="date-cell" style={{ color: "var(--text-muted)" }}>
                               {formatShortDate(asStr(ev.occurred_at, ""))}
                             </span>
                           </div>
@@ -1133,22 +1134,22 @@ export function SalesCustomer360Panel({
             </div>
             <div className="field">
               <label htmlFor="cust-ed-tier">Customer Tier</label>
-              <input
+              <select
                 id="cust-ed-tier"
                 data-testid="customer-editor-tier"
-                list="customer-tier-options"
-                className="input"
-                value={cTier}
+                className="select"
+                value={cTier || "Standard"}
                 onChange={(e) => setCTier(e.target.value)}
-                placeholder="e.g. Standard, Gold, Strategic OEM"
-              />
-              <datalist id="customer-tier-options">
-                <option value="Standard" />
-                <option value="Silver" />
-                <option value="Gold" />
-                <option value="Platinum" />
-                <option value="OEM" />
-              </datalist>
+              >
+                {CUSTOMER_TIER_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+                {cTier && !CUSTOMER_TIER_OPTIONS.some((opt) => opt.value === cTier) && (
+                  <option value={cTier}>{cTier}</option>
+                )}
+              </select>
             </div>
             <div className="field">
               <label htmlFor="cust-ed-pl">Assigned Price List</label>

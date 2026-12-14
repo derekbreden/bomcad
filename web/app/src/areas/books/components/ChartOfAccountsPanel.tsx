@@ -851,6 +851,9 @@ export function ChartOfAccountsPanel({
                               value={metaRole}
                               onChange={(e) => setMetaRole(e.target.value)}
                             >
+                              {metaRole && !ACCOUNT_ROLE_OPTIONS.some((opt) => opt.value === metaRole) && (
+                                <option value={metaRole}>{metaRole}</option>
+                              )}
                               {ACCOUNT_ROLE_OPTIONS.map((opt) => (
                                 <option key={opt.value} value={opt.value}>
                                   {opt.label}

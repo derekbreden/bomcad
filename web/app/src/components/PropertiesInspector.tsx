@@ -240,6 +240,7 @@ export function PropertiesInspector() {
     isLiveServerConnected,
     liveAuthenticated,
     hanaMeta,
+    showAllWorkspaces,
   } = useAppState();
   const [copied, setCopied] = useState(false);
   const [rawColumnsExpanded, setRawColumnsExpanded] = useState(false);
@@ -329,6 +330,9 @@ export function PropertiesInspector() {
     : `${area}/${destination.includes(".") ? destination.split(".")[1] : destination}`;
   const deepLink = inspected?.deepLink ?? `bomcad://${activeTenant}/${fallbackRoute}`;
   const companyDisplayName = activeTenantObj?.legal_name || activeTenant;
+  const isCalmBooksOnly =
+    (activeTenantProfile === "ag_farm" || activeTenantProfile === "local_service") &&
+    !showAllWorkspaces;
 
   const handleCopyDeepLink = async () => {
     try {
@@ -399,8 +403,9 @@ export function PropertiesInspector() {
             <div className="inspector-record-id">{companyDisplayName}</div>
             <div className="inspector-title">Select any record to inspect</div>
             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              Click any table row, 3D solid, planned order, bank feed line, check, remnant, or
-              proposal to display exact IDs, GL accounts, dimensions, and verification status.
+              {isCalmBooksOnly
+                ? "Click any check, deposit, invoice, bill, or account row to inspect its journal lines, Schedule F category, and balance."
+                : "Click any table row, 3D solid, planned order, bank feed line, check, remnant, or proposal to display exact IDs, GL accounts, dimensions, and verification status."}
             </div>
           </>
         )}

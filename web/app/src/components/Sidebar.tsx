@@ -339,48 +339,55 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
 
         {hasProfileHiddenRoutes && (
           <div style={{ marginTop: "auto", paddingTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
-            <button
-              type="button"
-              className="nav-item"
-              data-testid="toggle-all-workspaces-btn"
-              aria-pressed={showAllWorkspaces}
-              onClick={() => setShowAllWorkspaces(!showAllWorkspaces)}
-              title={
-                showAllWorkspaces
-                  ? "Return to modules tailored for this business profile"
-                  : "Reveal engineering, planning, and manufacturing modules"
-              }
-              style={{
-                border: "1px dashed var(--border-hairline)",
-                fontSize: "var(--text-xs)",
-                color: showAllWorkspaces ? "var(--accent)" : "var(--text-muted)",
-              }}
-            >
-              <span className="nav-item-label">
-                {showAllWorkspaces ? <EyeOff size={13} /> : <Eye size={13} />}
-                <span>
-                  {showAllWorkspaces
-                    ? "Hide extra modules"
-                    : isCalmBooksFirstLive
-                      ? "Show all modules"
-                      : "More modules"}
-                </span>
-              </span>
-              {!showAllWorkspaces && (
-                <span className="nav-badge">
-                  +{hiddenCountInArea > 0 ? hiddenCountInArea : baseProfileConfig.hiddenByDefaultRoutes.length}
-                </span>
-              )}
-            </button>
-            {isCalmBooksFirstLive && (
+            {isCalmBooksFirstLive ? (
               <button
                 type="button"
-                className="sidebar-calm-expand-link"
+                className="nav-item"
                 data-testid="sidebar-show-eng-ops-link"
+                aria-pressed={false}
                 onClick={() => setShowAllWorkspaces(true)}
                 title="Show Engineering, Planning, Inventory, and Work Orders"
+                style={{
+                  border: "1px dashed var(--border-hairline)",
+                  fontSize: "var(--text-xs)",
+                  color: "var(--text-muted)",
+                }}
               >
-                Show Engineering &amp; Operations
+                <span className="nav-item-label">
+                  <Eye size={13} />
+                  <span>Show Engineering &amp; Operations</span>
+                </span>
+                <span className="nav-badge">
+                  +{baseProfileConfig.hiddenByDefaultRoutes.length}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="nav-item"
+                data-testid="toggle-all-workspaces-btn"
+                aria-pressed={showAllWorkspaces}
+                onClick={() => setShowAllWorkspaces(!showAllWorkspaces)}
+                title={
+                  showAllWorkspaces
+                    ? "Return to modules tailored for this business profile"
+                    : "Reveal engineering, planning, and manufacturing modules"
+                }
+                style={{
+                  border: "1px dashed var(--border-hairline)",
+                  fontSize: "var(--text-xs)",
+                  color: showAllWorkspaces ? "var(--accent)" : "var(--text-muted)",
+                }}
+              >
+                <span className="nav-item-label">
+                  {showAllWorkspaces ? <EyeOff size={13} /> : <Eye size={13} />}
+                  <span>{showAllWorkspaces ? "Hide extra modules" : "More modules"}</span>
+                </span>
+                {!showAllWorkspaces && (
+                  <span className="nav-badge">
+                    +{hiddenCountInArea > 0 ? hiddenCountInArea : baseProfileConfig.hiddenByDefaultRoutes.length}
+                  </span>
+                )}
               </button>
             )}
           </div>

@@ -28,6 +28,7 @@ import {
   triggerBlobDownload,
   yearStartIsoDate,
 } from "../../lib/format";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
 import { CompanyTaxInfoModal, OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
@@ -69,16 +70,11 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     setBasis(isAgFarm ? "cash" : "accrual");
   }, [activeTenant, isAgFarm]);
 
-  useEffect(() => {
-    try {
-      if (sessionStorage.getItem("bomcad.books.openQuickBooksImport") === "1") {
-        sessionStorage.removeItem("bomcad.books.openQuickBooksImport");
-        setQbImportOpen(true);
-      }
-    } catch {
-      // Ignore storage restrictions
+  useNavHintListener(() => {
+    if (consumeNavHint("bomcad.books.openQuickBooksImport") === "1") {
+      setQbImportOpen(true);
     }
-  }, []);
+  });
 
   const overviewQuery = useQuery({
     queryKey: ["overview", activeTenant, "books"],
@@ -278,11 +274,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   };
 
   const openChartOfAccounts = () => {
-    try {
-      sessionStorage.setItem("bomcad.books.reportsTab", "chart-of-accounts");
-    } catch {
-      // Ignore storage restrictions
-    }
+    emitNavHints({ "bomcad.books.reportsTab": "chart-of-accounts" });
     navigate("books.reports");
   };
 
@@ -508,7 +500,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           className="card-body"
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
             gap: 10,
           }}
         >

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   Plus,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Users,
   Wrench,
@@ -27,6 +28,7 @@ import {
 import { DrawerModal } from "../../components/DrawerModal";
 import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type {
   BomRecord,
@@ -609,6 +611,7 @@ export function ChangesEcoView() {
     theme,
     hanaMeta,
     inspect,
+    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -675,7 +678,28 @@ export function ChangesEcoView() {
   // Multi-ECO HANA selector
   const [selectedHanaIdx, setSelectedHanaIdx] = useState(0);
 
+  // Reactive ⌘K & cross-view navigation hints (works on mount AND when already on eng.eco!)
+  useNavHintListener(() => {
+    const tabHint = consumeNavHint("bomcad.eco.tab");
+    if (tabHint === "eto") {
+      setSubtab("eto");
+    } else if (tabHint === "queue" || tabHint === "cnc-eco") {
+      setSubtab("cnc-eco");
+    } else if (tabHint === "hana-ecm" && showHanaEcm) {
+      setSubtab("hana-ecm");
+    }
+    const focusEcoId = consumeNavHint("bomcad.eco.focusEcoId");
+    if (focusEcoId) {
+      setSubtab("cnc-eco");
+      setDetailEcoId(focusEcoId);
+    }
+  });
+
+  const prevResetKeyRef = useRef<string>(`${activeTenant}|${isLiveServerConnected}|${showHanaEcm}`);
   useEffect(() => {
+    const resetKey = `${activeTenant}|${isLiveServerConnected}|${showHanaEcm}`;
+    if (prevResetKeyRef.current === resetKey) return;
+    prevResetKeyRef.current = resetKey;
     setSubtab(showHanaEcm ? "hana-ecm" : "cnc-eco");
     setCompareResult(null);
     setCompareBomOnlyNote(false);
@@ -787,15 +811,53 @@ export function ChangesEcoView() {
 
   const todayStr = todayIsoDate();
 
-  const isEcoOverdue = (eco: EcoRecordDto): boolean => {
+  const getEcoSlaStatus = (
+    eco: EcoRecordDto,
+  ): { overdue: boolean; slaHours: number | null; hasSla: boolean } => {
     const st = String(eco.status ?? "draft").toLowerCase();
-    if (st === "implemented" || st === "rejected") return false;
-    return Boolean(eco.due_date && eco.due_date < todayStr);
+    if (st === "implemented" || st === "rejected") {
+      return { overdue: false, slaHours: null, hasSla: false };
+    }
+    const wf =
+      (eco.workflow_id
+        ? liveWorkflows.find((w) => w.workflow_id === eco.workflow_id)
+        : undefined) ??
+      liveWorkflows.find(
+        (w) => normalizeLaneKey(w.lane) === normalizeLaneKey(eco.lane) && w.is_default,
+      ) ??
+      liveWorkflows.find((w) => normalizeLaneKey(w.lane) === normalizeLaneKey(eco.lane)) ??
+      liveWorkflows.find((w) => w.is_default);
+    const stageSlaSum = (wf?.stages ?? []).reduce(
+      (acc, s) => acc + (typeof s.sla_hours === "number" && s.sla_hours > 0 ? s.sla_hours : 0),
+      0,
+    );
+    const wfSlaHours =
+      typeof wf?.sla_hours === "number" && wf.sla_hours > 0
+        ? wf.sla_hours
+        : stageSlaSum > 0
+          ? stageSlaSum
+          : null;
+    const dueOverdue = Boolean(eco.due_date && eco.due_date < todayStr);
+    let hoursOverdue = false;
+    if (wfSlaHours && eco.created_at) {
+      const createdMs = Date.parse(eco.created_at);
+      if (Number.isFinite(createdMs)) {
+        const elapsedHours = (Date.now() - createdMs) / 3_600_000;
+        if (elapsedHours > wfSlaHours) hoursOverdue = true;
+      }
+    }
+    return {
+      overdue: dueOverdue || hoursOverdue,
+      slaHours: wfSlaHours,
+      hasSla: Boolean(wfSlaHours || eco.due_date),
+    };
   };
+
+  const isEcoOverdue = (eco: EcoRecordDto): boolean => getEcoSlaStatus(eco).overdue;
 
   const overdueEcoCount = useMemo(
     () => persistedEcos.filter((eco) => isEcoOverdue(eco)).length,
-    [persistedEcos, todayStr],
+    [liveWorkflows, persistedEcos, todayStr],
   );
 
   const assigneeOptions = useMemo(() => {
@@ -1239,12 +1301,18 @@ export function ChangesEcoView() {
       ]);
       pushToast({ tone: "ok", title: `Approved ECO ${id}` });
     } catch (err) {
-      if (err instanceof BomcadApiError && err.status === 403) {
+      if (err instanceof BomcadApiError && (err.status === 403 || err.status === 422)) {
         setDetailEcoId(id);
         pushToast({
           tone: "warn",
-          title: "Independent reviewer required",
-          detail: "Opened review drawer — assign another reviewer or apply Single-Owner Admin Override.",
+          title:
+            err.status === 403
+              ? "Independent reviewer required"
+              : "Review stages or checklist required",
+          detail:
+            err.status === 403
+              ? "Opened review drawer — assign another reviewer or apply Single-Owner Admin Override."
+              : err.message,
         });
       } else {
         reportApiError(`Approve ECO ${id}`, err);
@@ -1749,7 +1817,7 @@ export function ChangesEcoView() {
 
   const beforeCadFile = liveCadFiles.find((f) => f.file_id === beforeFileId) ?? null;
   const afterCadFile = liveCadFiles.find((f) => f.file_id === afterFileId) ?? null;
-  const hasReal3dCompareFiles = isLiveServerConnected && Boolean(beforeCadFile || afterCadFile);
+  const hasBoth3dCompareFiles = isLiveServerConnected && Boolean(beforeCadFile && afterCadFile);
   const displayPartLabel =
     compareResult?.partId || (isLiveServerConnected ? partId || liveItems[0]?.id || "Selected Part" : offlineBlastRadius.partId);
   const displayFromRev = compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : offlineBlastRadius.fromRev;
@@ -1848,7 +1916,7 @@ export function ChangesEcoView() {
                     onClick={() => setCreateOpen(true)}
                   >
                     <Plus size={13} />
-                    <span>+ New ECO</span>
+                    <span>New ECO</span>
                   </button>
                 </>
               )}
@@ -1927,7 +1995,14 @@ export function ChangesEcoView() {
       )}
 
       {subtab === "eto" && isLiveServerConnected && (
-        <EcoEtoProjectsTab liveItems={liveItems} />
+        <EcoEtoProjectsTab
+          liveItems={liveItems}
+          ecos={persistedEcos}
+          onOpenEco={(id) => {
+            setSubtab("cnc-eco");
+            setDetailEcoId(id);
+          }}
+        />
       )}
 
       {subtab === "cnc-eco" && (
@@ -2046,7 +2121,7 @@ export function ChangesEcoView() {
                 {filteredEcos.length === 0 ? (
                   <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
                     {persistedEcos.length === 0
-                      ? "No Engineering Change Orders in this workspace yet. Click + New ECO to create a change order with CCB sign-offs, BOM/routing redlines, and shop-floor release controls."
+                      ? "No Engineering Change Orders in this workspace yet. Click New ECO to create a change order with CCB sign-offs, BOM/routing redlines, and shop-floor release controls."
                       : "No Engineering Change Orders match the active queue filters."}
                   </div>
                 ) : (
@@ -2066,7 +2141,9 @@ export function ChangesEcoView() {
                         {filteredEcos.map((eco) => {
                           const statusLower = String(eco.status ?? "draft").toLowerCase();
                           const isBusy = busyEcoId === eco.eco_id;
-                          const overdue = isEcoOverdue(eco);
+                          const sla = getEcoSlaStatus(eco);
+                          const overdue = sla.overdue;
+                          const isWorkflowGoverned = Boolean(eco.workflow_id) || statusLower === "in_review";
                           return (
                             <tr
                               key={eco.eco_id}
@@ -2103,8 +2180,11 @@ export function ChangesEcoView() {
                                         { label: "Revision", value: `${eco.from_rev} → ${eco.to_rev}`, mono: true },
                                         { label: "Lane", value: formatLaneLabel(eco.lane) },
                                         { label: "Process", value: formatProcessKind(eco.process_kind) },
+                                        ...(eco.sales_order_id ? [{ label: "Sales Order", value: eco.sales_order_id, mono: true }] : []),
+                                        ...(eco.customer_id ? [{ label: "Customer", value: eco.customer_id, mono: true }] : []),
                                         ...(eco.assignee ? [{ label: "Assignee", value: eco.assignee }] : []),
                                         ...(eco.due_date ? [{ label: "Due Date (SLA)", value: eco.due_date, mono: true }] : []),
+                                        ...(sla.slaHours ? [{ label: "Workflow SLA", value: `${sla.slaHours}h (${overdue ? "Overdue" : "Within SLA"})`, mono: true }] : []),
                                         ...(eco.effective_date ? [{ label: "Effective Date (DATUV)", value: eco.effective_date, mono: true }] : []),
                                         ...(eco.external_issue_key ? [{ label: "JIRA Key", value: eco.external_issue_key, mono: true }] : []),
                                         ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
@@ -2150,6 +2230,44 @@ export function ChangesEcoView() {
                                   <span className="badge badge-neutral" style={{ fontSize: 10 }}>
                                     {formatLaneLabel(eco.lane)}
                                   </span>
+                                  {eco.sales_order_id && (
+                                    <button
+                                      type="button"
+                                      className="badge badge-blue mono"
+                                      style={{ fontSize: 10, cursor: "pointer", border: "none" }}
+                                      title={`Open Sales Order ${eco.sales_order_id}`}
+                                      data-testid={`eco-sales-order-badge-${eco.eco_id}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        emitNavHints({
+                                          "bomcad.sales.tab": "orders",
+                                          "bomcad.sales.focusOrderId": eco.sales_order_id!,
+                                        });
+                                        navigate("ops.sales");
+                                      }}
+                                    >
+                                      SO {eco.sales_order_id} ↗
+                                    </button>
+                                  )}
+                                  {eco.customer_id && (
+                                    <button
+                                      type="button"
+                                      className="badge badge-neutral mono"
+                                      style={{ fontSize: 10, cursor: "pointer", border: "none" }}
+                                      title={`Open Customer 360 for ${eco.customer_id}`}
+                                      data-testid={`eco-customer-badge-${eco.eco_id}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        emitNavHints({
+                                          "bomcad.sales.tab": "customer360",
+                                          "bomcad.sales.focusCustomerId": eco.customer_id!,
+                                        });
+                                        navigate("ops.sales");
+                                      }}
+                                    >
+                                      {eco.customer_id} ↗
+                                    </button>
+                                  )}
                                   {eco.external_issue_key && (
                                     <span className="badge badge-teal mono" style={{ fontSize: 10 }}>
                                       {eco.external_issue_key}
@@ -2207,22 +2325,28 @@ export function ChangesEcoView() {
                                 <div style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
                                   {eco.assignee || "Unassigned"}
                                 </div>
-                                {eco.due_date && (
-                                  <div style={{ marginTop: 2 }}>
-                                    {overdue ? (
-                                      <span
-                                        className="badge badge-red mono"
-                                        data-testid={`eco-overdue-badge-${eco.eco_id}`}
-                                      >
-                                        Overdue {eco.due_date}
-                                      </span>
-                                    ) : (
-                                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                        Due {eco.due_date}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3, alignItems: "center" }}>
+                                  {sla.hasSla && (
+                                    <span
+                                      className={`badge ${overdue ? "badge-red" : "badge-green"} mono`}
+                                      style={{ fontSize: 10 }}
+                                      data-testid={
+                                        overdue
+                                          ? `eco-overdue-badge-${eco.eco_id}`
+                                          : `eco-sla-badge-${eco.eco_id}`
+                                      }
+                                    >
+                                      {overdue
+                                        ? `Overdue SLA${sla.slaHours ? ` (${sla.slaHours}h)` : ""}`
+                                        : `Within SLA${sla.slaHours ? ` (${sla.slaHours}h)` : ""}`}
+                                    </span>
+                                  )}
+                                  {eco.due_date && (
+                                    <span className="mono nowrap" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                      Due {eco.due_date}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                               <td>
                                 <span className={`badge ${ecoStatusBadgeClass(eco.status)}`}>
@@ -2231,27 +2355,45 @@ export function ChangesEcoView() {
                               </td>
                               <td className="align-right" onClick={(e) => e.stopPropagation()}>
                                 <div style={{ display: "inline-flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                    data-testid={`eco-open-detail-btn-${eco.eco_id}`}
-                                    onClick={() => setDetailEcoId(eco.eco_id)}
-                                  >
-                                    Review
-                                  </button>
-                                  {(statusLower === "draft" || statusLower === "in_review") && (
+                                  {isWorkflowGoverned &&
+                                  (statusLower === "draft" ||
+                                    statusLower === "in_review" ||
+                                    statusLower === "changes_requested") ? (
                                     <button
                                       type="button"
-                                      className="btn"
+                                      className="btn btn-primary"
                                       style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                      data-testid={`eco-approve-btn-${eco.eco_id}`}
-                                      disabled={isBusy}
-                                      onClick={() => void handleApproveEco(eco.eco_id)}
+                                      data-testid={`eco-open-detail-btn-${eco.eco_id}`}
+                                      onClick={() => setDetailEcoId(eco.eco_id)}
                                     >
-                                      <CheckCircle2 size={12} />
-                                      <span>Approve</span>
+                                      <ShieldCheck size={12} />
+                                      <span>Review &amp; Sign Off</span>
                                     </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn"
+                                        style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                        data-testid={`eco-open-detail-btn-${eco.eco_id}`}
+                                        onClick={() => setDetailEcoId(eco.eco_id)}
+                                      >
+                                        Review
+                                      </button>
+                                      {statusLower === "draft" && (
+                                        <button
+                                          type="button"
+                                          className="btn"
+                                          style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                          data-testid={`eco-approve-btn-${eco.eco_id}`}
+                                          disabled={isBusy}
+                                          onClick={() => void handleApproveEco(eco.eco_id)}
+                                        >
+                                          <CheckCircle2 size={12} />
+                                          <span>Approve</span>
+                                        </button>
+                                      )}
+                                    </>
                                   )}
                                   {statusLower !== "implemented" && statusLower !== "rejected" && (() => {
                                     const canImplement = statusLower === "approved";
@@ -2597,7 +2739,7 @@ export function ChangesEcoView() {
                     <span className="badge badge-orange">Removed: {displayedRemovedMm3.toFixed(1)} mm³</span>
                   </>
                 )}
-                {!bomOnlyEco && hasReal3dCompareFiles && (
+                {!bomOnlyEco && hasBoth3dCompareFiles && (
                   <div className="segmented" role="group" aria-label="Revision compare display mode">
                     <button
                       type="button"
@@ -2625,14 +2767,14 @@ export function ChangesEcoView() {
                     <strong>Geometry Delta: N/A (BOM/Routing change only).</strong> 3D model comparison is skipped — BOM redlines, routing operations, and open work order impacts are tracked directly on the ECO.
                   </span>
                 </div>
-              ) : isLiveServerConnected && !hasReal3dCompareFiles ? (
+              ) : isLiveServerConnected && !hasBoth3dCompareFiles ? (
                 <div className="banner banner-info" data-testid="eco-require-two-cad-banner">
                   <span>
-                    Upload and select two real 3D CAD files (<strong>Baseline</strong> + <strong>Proposed</strong>) in Parts &amp; 3D to run volumetric revision compare, or enable <strong>BOM / Routing-Only ECO (No 3D Compare)</strong> above.
+                    Pick both Baseline and Proposed CAD files to launch 3D comparison, or check BOM / Routing-Only ECO above.
                   </span>
                 </div>
-              ) : hasReal3dCompareFiles && compareViewMode === "3d" ? (
-                beforeCadFile && afterCadFile && beforeCadFile.file_id !== afterCadFile.file_id ? (
+              ) : hasBoth3dCompareFiles && compareViewMode === "3d" && beforeCadFile && afterCadFile ? (
+                beforeCadFile.file_id !== afterCadFile.file_id ? (
                   <div className="grid-2" data-testid="eco-3d-side-by-side">
                     <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
                       <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
@@ -2664,12 +2806,12 @@ export function ChangesEcoView() {
                 ) : (
                   <div data-testid="eco-3d-viewer-stage" style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
                     <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
-                      <strong className="mono">{afterCadFile ? `Rev ${displayToRev} (Proposed)` : `Rev ${displayFromRev} (Baseline)`}</strong> ·{" "}
-                      <span className="mono">{(afterCadFile ?? beforeCadFile)!.filename}</span>
+                      <strong className="mono">Rev {displayToRev} (Proposed)</strong> ·{" "}
+                      <span className="mono">{afterCadFile.filename}</span>
                     </div>
                     <BomcadViewer3D
-                      src={bomcadApi.getCadModelUrl(activeTenant, (afterCadFile ?? beforeCadFile)!.file_id)}
-                      fileName={(afterCadFile ?? beforeCadFile)!.filename}
+                      src={bomcadApi.getCadModelUrl(activeTenant, afterCadFile.file_id)}
+                      fileName={afterCadFile.filename}
                       theme={theme}
                       hideBuiltinToolbar
                       height={320}

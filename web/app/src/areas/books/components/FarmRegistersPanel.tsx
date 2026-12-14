@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -172,6 +172,50 @@ export function FarmRegistersPanel() {
     retry: false,
   });
 
+  const coaQuery = useQuery({
+    queryKey: ["books-accounts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const liveCoaAccounts = useMemo<Array<{ code: string; name: string; accountType: string; role: string }>>(() => {
+    const raw = coaQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+        ? ((raw as Record<string, unknown>).accounts as unknown[])
+        : [];
+    return (list as Array<Record<string, unknown>>)
+      .filter((a) => a && typeof a.code === "string" && a.active !== false)
+      .map((a) => ({
+        code: String(a.code),
+        name: String(a.name ?? `GL ${String(a.code)}`),
+        accountType: String(a.account_type ?? "").toLowerCase(),
+        role: String(a.role ?? "").toLowerCase(),
+      }));
+  }, [coaQuery.data]);
+
+  const defaultCropRevenueAcct = useMemo(() => {
+    for (const code of ["4120", "4000", "4125"]) {
+      if (liveCoaAccounts.some((a) => a.code === code)) return code;
+    }
+    const firstRev = liveCoaAccounts.find(
+      (a) => a.accountType.includes("revenue") || a.role === "revenue" || a.code.startsWith("4"),
+    );
+    return firstRev?.code ?? "4120";
+  }, [liveCoaAccounts]);
+
+  const defaultSharedInputAcct = useMemo(() => {
+    for (const code of ["6170", "6260", "6280", "6100"]) {
+      if (liveCoaAccounts.some((a) => a.code === code)) return code;
+    }
+    const firstExp = liveCoaAccounts.find(
+      (a) => a.accountType.includes("expense") || a.role === "expense" || a.code.startsWith("6"),
+    );
+    return firstExp?.code ?? "6170";
+  }, [liveCoaAccounts]);
+
   const tickets = useMemo(
     () => asArray<AgGrainScaleTicketRecord>(ticketsQuery.data, "tickets"),
     [ticketsQuery.data],
@@ -325,10 +369,25 @@ export function FarmRegistersPanel() {
   const [splitKind, setSplitKind] = useState<AgCropShareEntryKind>("grain_sale");
   const [splitDesc, setSplitDesc] = useState("");
   const [splitTotal, setSplitTotal] = useState("12000.00");
-  const [splitOpAcct, setSplitOpAcct] = useState("4100");
+  const [splitOpAcct, setSplitOpAcct] = useState("4120");
   const [splitSettleAcct, setSplitSettleAcct] = useState("1100");
   const [splitPostGl, setSplitPostGl] = useState(true);
   const [splitEnterprise, setSplitEnterprise] = useState("corn-2026");
+
+  // Deferred Payment Receipt modal state (for IRC §451(d) deferred contracts)
+  const [deferredPayContract, setDeferredPayContract] = useState<AgGrainContractRecord | null>(null);
+  const [deferredPayInvoiceId, setDeferredPayInvoiceId] = useState("");
+  const [deferredPayDate, setDeferredPayDate] = useState(todayIsoDate);
+  const [deferredPayAmount, setDeferredPayAmount] = useState("0.00");
+  const [deferredPayBank, setDeferredPayBank] = useState("1100");
+  const [deferredPayMemo, setDeferredPayMemo] = useState("");
+
+  useEffect(() => {
+    if (liveCoaAccounts.length === 0) return;
+    if (!liveCoaAccounts.some((a) => a.code === splitOpAcct)) {
+      setSplitOpAcct(splitKind === "grain_sale" ? defaultCropRevenueAcct : defaultSharedInputAcct);
+    }
+  }, [liveCoaAccounts, splitKind, defaultCropRevenueAcct, defaultSharedInputAcct]);
 
   const invalidateAllFarm = async () => {
     await Promise.all([
@@ -365,13 +424,124 @@ export function FarmRegistersPanel() {
     setTicketModalOpen(true);
   };
 
+  const openHaulFromBin = (bin: AgGrainBinSummary) => {
+    setTktId(`TKT-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+    setTktDate(todayIsoDate());
+    setTktBinId(bin.bin_id);
+    setTktCommodity(bin.commodity);
+    setTktCropYear(String(bin.crop_year));
+    setTktContractId("");
+    setTktGrossBu(bin.on_hand_bushels || bin.total_deposited_bushels || "1000");
+    setTktMoisture(bin.weighted_moisture_pct || "15.00");
+    setTktShrinkBu("0.00");
+    setTktDeferredDate("");
+    setTktEnterprise(`${bin.commodity}-${bin.crop_year}`);
+    setTktNotes(`Hauled / sold from on-farm bin ${bin.bin_id}`);
+    setTicketModalOpen(true);
+  };
+
+  const openRecordDeferredPayment = (ctr: AgGrainContractRecord) => {
+    const matchingTicket = tickets.find(
+      (t) => t.contract_id === ctr.contract_id && t.is_deferred_payment && t.invoice_id,
+    );
+    const estAmount = matchingTicket
+      ? matchingTicket.net_settlement_amount
+      : (
+          parseDecimal(ctr.delivered_bushels || ctr.contracted_bushels) *
+          parseDecimal(ctr.cash_price || "4.45")
+        ).toFixed(2);
+    setDeferredPayContract(ctr);
+    setDeferredPayInvoiceId(matchingTicket?.invoice_id ?? "");
+    setDeferredPayDate(ctr.deferred_payment_date || todayIsoDate());
+    setDeferredPayAmount(estAmount);
+    setDeferredPayBank("1100");
+    setDeferredPayMemo(
+      `IRC §451(d) deferred settlement — ${ctr.buyer_name} (${ctr.contract_id})`,
+    );
+  };
+
+  const handleRecordDeferredPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deferredPayContract) return;
+    const amt = parseDecimal(deferredPayAmount);
+    if (amt <= 0) {
+      pushToast({ tone: "warn", title: "Enter a positive payment amount" });
+      return;
+    }
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Recorded Deferred Payment ${formatMoney(amt)} (${deferredPayContract.contract_id})`,
+      });
+      setDeferredPayContract(null);
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const invId = deferredPayInvoiceId.trim();
+      if (invId) {
+        await bomcadApi.booksOp(activeTenant, "books.invoices.receive_payment", {
+          payment_id: `DEFPAY-${deferredPayContract.contract_id}-${Date.now().toString().slice(-5)}`,
+          invoice_id: invId,
+          date: deferredPayDate,
+          amount: amt.toFixed(2),
+          deposit_account: deferredPayBank,
+          method: "check",
+          memo: deferredPayMemo.trim(),
+        });
+      } else {
+        await bomcadApi.booksOp(activeTenant, "books.journal.post", {
+          entry_id: `DEFPAY-${deferredPayContract.contract_id}-${Date.now().toString().slice(-5)}`,
+          date: deferredPayDate,
+          reference: `DEF-PAY:${deferredPayContract.contract_id}`,
+          memo: deferredPayMemo.trim() || `Deferred payment ${deferredPayContract.contract_id}`,
+          lines: [
+            {
+              account: deferredPayBank,
+              debit: amt.toFixed(2),
+              memo: deferredPayMemo.trim(),
+            },
+            {
+              account: defaultCropRevenueAcct,
+              credit: amt.toFixed(2),
+              memo: deferredPayMemo.trim(),
+              ...(deferredPayContract.enterprise_tag
+                ? { dimensions: { enterprise: deferredPayContract.enterprise_tag } }
+                : {}),
+            },
+          ],
+        });
+      }
+      await Promise.all([
+        invalidateAllFarm(),
+        queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Recorded Deferred Payment (${formatMoney(amt)})`,
+        detail: invId
+          ? `Settled deferred invoice ${invId} into GL ${deferredPayBank} on ${deferredPayDate}.`
+          : `Posted deferred grain proceeds into GL ${deferredPayBank} / ${defaultCropRevenueAcct}.`,
+      });
+      setDeferredPayContract(null);
+    } catch (err) {
+      reportApiError(`Record deferred payment for ${deferredPayContract.contract_id}`, err);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const openSettleCccLoan = (loan: AgCccLoanRecord) => {
+    const defaultPrincipal =
+      parseDecimal(loan.remaining_principal) > 0
+        ? loan.remaining_principal
+        : loan.principal_amount;
     setSettleLoanTarget(loan);
     setSettleId(`CCCSET-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setSettleDate(todayIsoDate());
     setSettleKind("cash_repayment");
-    setSettlePrincipal(loan.remaining_principal);
-    setSettleCash(loan.remaining_principal);
+    setSettlePrincipal(defaultPrincipal);
+    setSettleCash(defaultPrincipal);
     setSettleInterest("0.00");
     setSettleBank("1100");
     setSettleNotes("");
@@ -716,7 +886,9 @@ export function FarmRegistersPanel() {
         entry_kind: splitKind,
         item_description: splitDesc.trim() || `${splitKind.replace("_", " ")} (${splitModalLease.field_tract})`,
         total_amount: parseDecimal(splitTotal).toFixed(2),
-        operator_account: splitOpAcct.trim() || (splitKind === "grain_sale" ? "4100" : "5110"),
+        operator_account:
+          splitOpAcct.trim() ||
+          (splitKind === "grain_sale" ? defaultCropRevenueAcct : defaultSharedInputAcct),
         settlement_account: splitSettleAcct,
         post_operator_share_to_ledger: splitPostGl,
         enterprise_tag: splitEnterprise.trim() || undefined,
@@ -1014,15 +1186,28 @@ export function FarmRegistersPanel() {
                         )}
                       </td>
                       <td className="align-right">
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => openDeliverAgainstContract(c)}
-                          data-testid={`deliver-contract-${c.contract_id}`}
-                        >
-                          <Truck size={12} />
-                          <span>Deliver Against Contract</span>
-                        </button>
+                        <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => openDeliverAgainstContract(c)}
+                            data-testid={`deliver-contract-${c.contract_id}`}
+                          >
+                            <Truck size={12} />
+                            <span>Deliver</span>
+                          </button>
+                          {(c.contract_kind === "deferred_payment_sec451d" ||
+                            Boolean(c.deferred_payment_date)) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => openRecordDeferredPayment(c)}
+                              data-testid={`record-deferred-payment-${c.contract_id}`}
+                            >
+                              <span>Record Deferred Payment</span>
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1062,12 +1247,13 @@ export function FarmRegistersPanel() {
                   <th className="align-right">Sold / Hauled Bu</th>
                   <th className="align-right">On-Hand Bu</th>
                   <th className="align-right">Avg Moisture</th>
+                  <th className="align-right">Action</th>
                 </tr>
               </thead>
               <tbody>
                 {bins.length === 0 ? (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
+                    <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
                       No grain bins tracked yet — record a harvest deposit to start tracking on-hand bushels.
                     </td>
                   </tr>
@@ -1084,6 +1270,17 @@ export function FarmRegistersPanel() {
                       </td>
                       <td className="align-right mono">
                         {b.weighted_moisture_pct ? `${b.weighted_moisture_pct}%` : "—"}
+                      </td>
+                      <td className="align-right">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => openHaulFromBin(b)}
+                          data-testid={`haul-from-bin-${b.bin_id}`}
+                        >
+                          <Truck size={12} />
+                          <span>Haul / Sell from Bin</span>
+                        </button>
                       </td>
                     </tr>
                   ))
@@ -1269,7 +1466,8 @@ export function FarmRegistersPanel() {
                         </td>
                         <td className="mono" style={{ whiteSpace: "nowrap" }}>{l.maturity_date}</td>
                         <td className="align-right">
-                          {parseDecimal(l.remaining_principal) > 0 ? (
+                          {l.status === "active" ||
+                          (!l.status && parseDecimal(l.remaining_principal) > 0) ? (
                             <button
                               type="button"
                               className="btn btn-primary"
@@ -1403,7 +1601,7 @@ export function FarmRegistersPanel() {
                                 setSplitModalLease(lease);
                                 setSplitId(`CSS-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
                                 setSplitKind("grain_sale");
-                                setSplitOpAcct("4100");
+                                setSplitOpAcct(defaultCropRevenueAcct);
                                 setSplitDesc("");
                               }}
                               data-testid={`record-crop-split-${lease.lease_id}`}
@@ -2152,7 +2350,9 @@ export function FarmRegistersPanel() {
                 onChange={(e) => {
                   const k = e.target.value as AgCropShareEntryKind;
                   setSplitKind(k);
-                  setSplitOpAcct(k === "grain_sale" ? "4100" : "5110");
+                  setSplitOpAcct(
+                    k === "grain_sale" ? defaultCropRevenueAcct : defaultSharedInputAcct,
+                  );
                 }}
               >
                 <option value="grain_sale">Grain Sale Proceeds</option>
@@ -2167,7 +2367,22 @@ export function FarmRegistersPanel() {
           <div className="form-grid">
             <div className="field">
               <label htmlFor="fsp-acct">Operator Account</label>
-              <input id="fsp-acct" className="input mono" value={splitOpAcct} onChange={(e) => setSplitOpAcct(e.target.value)} required />
+              <input
+                id="fsp-acct"
+                list="farm-crop-share-coa-options"
+                className="input mono"
+                value={splitOpAcct}
+                onChange={(e) => setSplitOpAcct(e.target.value)}
+                required
+                data-testid="crop-share-operator-account"
+              />
+              <datalist id="farm-crop-share-coa-options">
+                {liveCoaAccounts.map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.code} — {a.name}
+                  </option>
+                ))}
+              </datalist>
             </div>
             <div className="field">
               <label htmlFor="fsp-bank">Bank / Settlement Account</label>
@@ -2189,6 +2404,94 @@ export function FarmRegistersPanel() {
             <input type="checkbox" checked={splitPostGl} onChange={(e) => setSplitPostGl(e.target.checked)} />
             <span>Post operator share directly to books ledger</span>
           </label>
+        </form>
+      </DrawerModal>
+
+      {/* Record Deferred Payment Modal (IRC §451(d)) */}
+      <DrawerModal
+        open={Boolean(deferredPayContract)}
+        onClose={() => setDeferredPayContract(null)}
+        title={`Record Deferred Payment — ${deferredPayContract?.contract_id ?? ""}`}
+        subtitle="Posts cash receipt into the chosen bank account for an IRC §451(d) deferred grain contract."
+        width="md"
+        testId="farm-deferred-payment-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setDeferredPayContract(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="farm-deferred-pay-form"
+              className="btn btn-primary"
+              disabled={submitting}
+              data-testid="farm-deferred-pay-submit"
+            >
+              {submitting ? "Posting…" : "Record Payment Receipt"}
+            </button>
+          </>
+        }
+      >
+        <form
+          id="farm-deferred-pay-form"
+          onSubmit={(e) => void handleRecordDeferredPayment(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        >
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="fdp-date">Payment Receipt Date</label>
+              <input
+                id="fdp-date"
+                type="date"
+                className="input mono"
+                value={deferredPayDate}
+                onChange={(e) => setDeferredPayDate(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="fdp-amount">Payment Received ($)</label>
+              <input
+                id="fdp-amount"
+                className="input mono num"
+                value={deferredPayAmount}
+                onChange={(e) => setDeferredPayAmount(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="fdp-bank">Deposit Account</label>
+              <select
+                id="fdp-bank"
+                className="select mono"
+                value={deferredPayBank}
+                onChange={(e) => setDeferredPayBank(e.target.value)}
+              >
+                <option value="1100">1100 — Operating Checking</option>
+                <option value="1110">1110 — Reserve / Savings</option>
+                <option value="1120">1120 — Undeposited Funds</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="fdp-inv">Linked Deferred Invoice (Optional)</label>
+              <input
+                id="fdp-inv"
+                className="input mono"
+                placeholder="Auto-filled from delivered scale ticket"
+                value={deferredPayInvoiceId}
+                onChange={(e) => setDeferredPayInvoiceId(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="fdp-memo">Memo</label>
+            <input
+              id="fdp-memo"
+              className="input"
+              value={deferredPayMemo}
+              onChange={(e) => setDeferredPayMemo(e.target.value)}
+            />
+          </div>
         </form>
       </DrawerModal>
     </div>

@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ColumnDef } from "@tanstack/react-table";
 import { ArrowUpRight, GitBranch, Layers, Pencil, ShoppingCart, Sparkles } from "lucide-react";
-import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type {
   BomRecord,
@@ -103,6 +102,7 @@ export function MaterialsBomView() {
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const [buildQty, setBuildQty] = useState(15);
+  const [datuv, setDatuv] = useState<string>(() => todayIsoDate());
   const [selectedBomId, setSelectedBomId] = useState<string>("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [poModalOpen, setPoModalOpen] = useState(false);
@@ -193,17 +193,12 @@ export function MaterialsBomView() {
     setAnalyzerResult(null);
   }, [activeTenant]);
 
-  useEffect(() => {
-    try {
-      const tabHint = sessionStorage.getItem("bomcad.materials.tab");
-      if (tabHint === "where-used") {
-        sessionStorage.removeItem("bomcad.materials.tab");
-        setWhereUsedOpen(true);
-      }
-    } catch {
-      // Ignore storage access restrictions.
+  useNavHintListener(() => {
+    const tabHint = consumeNavHint("bomcad.materials.tab");
+    if (tabHint === "where-used") {
+      setWhereUsedOpen(true);
     }
-  }, [activeTenant]);
+  });
 
   useEffect(() => {
     if (liveBoms.length === 0) {
@@ -234,14 +229,18 @@ export function MaterialsBomView() {
   }, [liveItems]);
 
   const bomByParent = useMemo(() => {
+    const effDate = datuv || todayIsoDate();
+    const isBomEffective = (b: BomRecord) =>
+      (!b.valid_from || b.valid_from <= effDate) && (!b.valid_to || b.valid_to >= effDate);
     const map = new Map<string, BomRecord>();
     for (const b of liveBoms) {
-      if (!map.has(b.parent_item_id)) {
+      const existing = map.get(b.parent_item_id);
+      if (!existing || (!isBomEffective(existing) && isBomEffective(b))) {
         map.set(b.parent_item_id, b);
       }
     }
     return map;
-  }, [liveBoms]);
+  }, [liveBoms, datuv]);
 
   // Combine GET /ledger/stock and GET /cad/materials-stock-overlay stock counts
   const freeStockByPart = useMemo(() => {
@@ -305,39 +304,59 @@ export function MaterialsBomView() {
     [liveBoms, selectedBomId],
   );
 
-  const lines = useMemo<BomExplosionLine[]>(() => {
+  const { lines, inactiveDatuvCount } = useMemo<{
+    lines: BomExplosionLine[];
+    inactiveDatuvCount: number;
+  }>(() => {
     if (!isLiveServerConnected) {
       const qtyPer = [1, 1, 1, 2];
-      return DEMO_ENGINEERING_PARTS.map((p, idx) => {
-        const per = qtyPer[idx] ?? 1;
-        const req = per * buildQty;
-        const avail = Math.max(0, p.stockOnHand - p.stockReserved);
-        const shortage = Math.max(0, req - avail);
-        const unitCost = parseDecimal(p.unitCost);
-        return {
-          id: p.id,
-          name: `${p.name} (Rev ${p.revision})`,
-          level: 1,
-          makeOrBuy: p.category === "Purchased" ? "Buy" : "Make",
-          unit: "ea",
-          qtyPerAssembly: per,
-          scrapPct: 0,
-          requiredQty: req,
-          availableStock: avail,
-          onOrderQty: p.stockOnOrder,
-          shortageQty: shortage,
-          moqRoundedOrderQty: shortage,
-          unitCost,
-          extendedCost: unitCost * req,
-          material: p.material,
-        };
-      });
+      return {
+        inactiveDatuvCount: 0,
+        lines: DEMO_ENGINEERING_PARTS.map((p, idx) => {
+          const per = qtyPer[idx] ?? 1;
+          const req = per * buildQty;
+          const avail = Math.max(0, p.stockOnHand - p.stockReserved);
+          const shortage = Math.max(0, req - avail);
+          const unitCost = parseDecimal(p.unitCost);
+          return {
+            id: p.id,
+            name: `${p.name} (Rev ${p.revision})`,
+            level: 1,
+            makeOrBuy: p.category === "Purchased" ? "Buy" : "Make",
+            unit: "ea",
+            qtyPerAssembly: per,
+            scrapPct: 0,
+            requiredQty: req,
+            availableStock: avail,
+            onOrderQty: p.stockOnOrder,
+            shortageQty: shortage,
+            moqRoundedOrderQty: shortage,
+            unitCost,
+            extendedCost: unitCost * req,
+            material: p.material,
+          };
+        }),
+      };
     }
 
-    // Live Mode Path A: Multi-level explosion from active MasterStore BomRecord
+    // Live Mode Path A: Multi-level explosion from active MasterStore BomRecord (filtered by DATUV)
     if (activeBom && activeBom.lines.length > 0) {
       const aggregated = new Map<string, BomExplosionLine>();
       const baseQty = Math.max(0.0001, parseDecimal(activeBom.base_qty) || 1);
+      const effDate = datuv || todayIsoDate();
+      let inactiveCount = 0;
+
+      const isLineEffectiveOn = (line: BomRecord["lines"][number]): boolean => {
+        const ext = line as BomRecord["lines"][number] & {
+          effective_from?: string | null;
+          effective_to?: string | null;
+        };
+        const from = String(ext.effective_from ?? line.valid_from ?? "").trim();
+        const to = String(ext.effective_to ?? line.valid_to ?? "").trim();
+        if (from && from > effDate) return false;
+        if (to && to < effDate) return false;
+        return true;
+      };
 
       const explode = (
         bom: BomRecord,
@@ -348,6 +367,10 @@ export function MaterialsBomView() {
         const bBase = Math.max(0.0001, parseDecimal(bom.base_qty) || 1);
         for (const line of bom.lines) {
           if (line.is_by_product) continue;
+          if (!isLineEffectiveOn(line)) {
+            inactiveCount += 1;
+            continue;
+          }
           const rawQtyPer = parseDecimal(line.qty_per) / bBase;
           if (rawQtyPer <= 0) continue;
           const scrapPct = parseDecimal(line.component_scrap_pct ?? "0");
@@ -410,7 +433,7 @@ export function MaterialsBomView() {
 
       const visited = new Set<string>([activeBom.parent_item_id]);
       explode(activeBom, 1 / (baseQty / baseQty), 1, visited);
-      return Array.from(aggregated.values());
+      return { lines: Array.from(aggregated.values()), inactiveDatuvCount: inactiveCount };
     }
 
     // Live Mode Path B: CAD Materials Stock Overlay parts if returned
@@ -418,25 +441,59 @@ export function MaterialsBomView() {
       ? (cadOverlayQuery.data.parts as Array<Record<string, unknown>>)
       : [];
     if (overlayParts.length > 0) {
-      return overlayParts.map((p, idx) => {
-        const id = String(p.part_id ?? p.item_id ?? p.id ?? `PART-${idx + 1}`);
-        const item = itemById.get(id);
-        const per = Math.max(1, parseDecimal(String(p.qty_per ?? "1")));
+      return {
+        inactiveDatuvCount: 0,
+        lines: overlayParts.map((p, idx) => {
+          const id = String(p.part_id ?? p.item_id ?? p.id ?? `PART-${idx + 1}`);
+          const item = itemById.get(id);
+          const per = Math.max(1, parseDecimal(String(p.qty_per ?? "1")));
+          const req = per * buildQty;
+          const avail =
+            freeStockByPart.get(id) ??
+            parseDecimal(String(p.available ?? p.free_stock ?? p.on_hand ?? "0"));
+          const onOrder = onOrderByPart.get(id) ?? 0;
+          const shortage = Math.max(0, req - avail);
+          const unitCost = parseDecimal(
+            String(p.unit_cost ?? item?.standard_unit_cost_6dp ?? "0"),
+          );
+          return {
+            id,
+            name: String(p.name ?? item?.name ?? id),
+            level: 1,
+            makeOrBuy: item?.kind === "purchased" || item?.kind === "raw_bar_stock" ? "Buy" : "Make",
+            unit: normalizeRustUnit(item?.base_unit),
+            qtyPerAssembly: per,
+            scrapPct: 0,
+            requiredQty: req,
+            availableStock: avail,
+            onOrderQty: onOrder,
+            shortageQty: shortage,
+            moqRoundedOrderQty: shortage,
+            unitCost,
+            extendedCost: unitCost * req,
+            material: String(p.material ?? item?.description ?? item?.kind ?? "CAD Part"),
+          };
+        }),
+      };
+    }
+
+    // Live Mode Path C: Flat catalog preview from live Master Data items
+    return {
+      inactiveDatuvCount: 0,
+      lines: liveItems.map((it) => {
+        const per = 1;
         const req = per * buildQty;
-        const avail =
-          freeStockByPart.get(id) ??
-          parseDecimal(String(p.available ?? p.free_stock ?? p.on_hand ?? "0"));
-        const onOrder = onOrderByPart.get(id) ?? 0;
+        const avail = freeStockByPart.get(it.id) ?? 0;
+        const onOrder = onOrderByPart.get(it.id) ?? 0;
         const shortage = Math.max(0, req - avail);
-        const unitCost = parseDecimal(
-          String(p.unit_cost ?? item?.standard_unit_cost_6dp ?? "0"),
-        );
+        const unitCost = parseDecimal(it.standard_unit_cost_6dp);
+        const isBuy = it.kind === "purchased" || it.kind === "raw_bar_stock" || it.kind === "service";
         return {
-          id,
-          name: String(p.name ?? item?.name ?? id),
+          id: it.id,
+          name: it.name,
           level: 1,
-          makeOrBuy: item?.kind === "purchased" || item?.kind === "raw_bar_stock" ? "Buy" : "Make",
-          unit: normalizeRustUnit(item?.base_unit),
+          makeOrBuy: isBuy ? "Buy" : "Make",
+          unit: normalizeRustUnit(it.base_unit),
           qtyPerAssembly: per,
           scrapPct: 0,
           requiredQty: req,
@@ -446,43 +503,16 @@ export function MaterialsBomView() {
           moqRoundedOrderQty: shortage,
           unitCost,
           extendedCost: unitCost * req,
-          material: String(p.material ?? item?.description ?? item?.kind ?? "CAD Part"),
+          material: it.description || it.kind,
         };
-      });
-    }
-
-    // Live Mode Path C: Flat catalog preview from live Master Data items
-    return liveItems.map((it) => {
-      const per = 1;
-      const req = per * buildQty;
-      const avail = freeStockByPart.get(it.id) ?? 0;
-      const onOrder = onOrderByPart.get(it.id) ?? 0;
-      const shortage = Math.max(0, req - avail);
-      const unitCost = parseDecimal(it.standard_unit_cost_6dp);
-      const isBuy = it.kind === "purchased" || it.kind === "raw_bar_stock" || it.kind === "service";
-      return {
-        id: it.id,
-        name: it.name,
-        level: 1,
-        makeOrBuy: isBuy ? "Buy" : "Make",
-        unit: normalizeRustUnit(it.base_unit),
-        qtyPerAssembly: per,
-        scrapPct: 0,
-        requiredQty: req,
-        availableStock: avail,
-        onOrderQty: onOrder,
-        shortageQty: shortage,
-        moqRoundedOrderQty: shortage,
-        unitCost,
-        extendedCost: unitCost * req,
-        material: it.description || it.kind,
-      };
-    });
+      }),
+    };
   }, [
     activeBom,
     bomByParent,
     buildQty,
     cadOverlayQuery.data,
+    datuv,
     freeStockByPart,
     isLiveServerConnected,
     itemById,
@@ -675,14 +705,11 @@ export function MaterialsBomView() {
   };
 
   const handleOpenEditBom = () => {
-    try {
-      sessionStorage.setItem("bomcad.master.kind", "boms");
-      if (activeBom?.id) {
-        sessionStorage.setItem("bomcad.master.focusId", activeBom.id);
-      }
-    } catch {
-      // Ignore storage access restrictions.
+    const hints: Record<string, string> = { "bomcad.master.kind": "boms" };
+    if (activeBom?.id) {
+      hints["bomcad.master.focusId"] = activeBom.id;
     }
+    emitNavHints(hints);
     navigate("ops.master");
   };
 
@@ -761,97 +788,53 @@ export function MaterialsBomView() {
     };
   }, [whereUsedParents]);
 
-  const columns = useMemo<ColumnDef<BomExplosionLine, unknown>[]>(
-    () => [
-      {
-        accessorKey: "id",
-        header: "Component",
-        cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 650, paddingLeft: (row.original.level - 1) * 12 }}>
-            {row.original.level > 1 ? `↳ ${row.original.id}` : row.original.id}
-          </span>
-        ),
+  const handleInspectBomLine = (line: BomExplosionLine) => {
+    setSelectedId(line.id);
+    inspect({
+      id: line.id,
+      kind: `BOM ${line.makeOrBuy} Line`,
+      area: "engineering",
+      title: line.name,
+      status: {
+        label: line.shortageQty > 0 ? `Short ${line.shortageQty}` : "Stock Covered",
+        tone: line.shortageQty > 0 ? "red" : "green",
       },
-      { accessorKey: "name", header: "Description" },
-      {
-        accessorKey: "makeOrBuy",
-        header: "Source",
-        cell: ({ row }) => (
-          <span className={`badge ${row.original.makeOrBuy === "Make" ? "badge-teal" : "badge-blue"}`}>
-            {row.original.makeOrBuy}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "qtyPerAssembly",
-        header: "Qty/Asm",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="mono num">
-            {row.original.qtyPerAssembly}
-            {row.original.scrapPct > 0 ? ` (+${row.original.scrapPct}%)` : ""}
-          </span>
-        ),
-      },
-      { accessorKey: "requiredQty", header: "Need", meta: { align: "right" } },
-      { accessorKey: "availableStock", header: "Free Stock", meta: { align: "right" } },
-      {
-        accessorKey: "onOrderQty",
-        header: "On Order",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="mono num" style={{ color: row.original.onOrderQty > 0 ? "var(--accent)" : "var(--text-muted)" }}>
-            {row.original.onOrderQty > 0 ? `+${row.original.onOrderQty}` : "0"}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "shortageQty",
-        header: "Shortage",
-        meta: { align: "right" },
-        cell: ({ row }) =>
-          row.original.shortageQty > 0 ? (
-            <span className="badge badge-red num">-{row.original.shortageQty}</span>
-          ) : (
-            <span className="badge badge-green">Covered</span>
-          ),
-      },
-      {
-        accessorKey: "unitCost",
-        header: "Unit Cost",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="money">{formatMoney(row.original.unitCost)}</span>,
-      },
-      {
-        accessorKey: "extendedCost",
-        header: "Ext Cost",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="money">{formatMoney(row.original.extendedCost)}</span>,
-      },
-      {
-        id: "whereUsed",
-        header: "Impact",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            data-testid={`bom-row-where-used-${row.original.id}`}
-            style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
-            title={`Show multi-level Where Used (CS15) for ${row.original.id}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              openWhereUsedForPart(row.original.id);
-            }}
-          >
-            <GitBranch size={11} />
-            <span>Where Used</span>
-          </button>
-        ),
-      },
-    ],
-    [],
-  );
+      deepLink: `bomcad://${activeTenant}/engineering/materials/${line.id}`,
+      sections: [
+        {
+          title: "Requirement & Cost",
+          items: [
+            { label: "Effective Date (DATUV)", value: datuv, mono: true },
+            { label: "BOM Level", value: `Level ${line.level}`, mono: true },
+            { label: "Qty / Assembly", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
+            ...(line.scrapPct > 0
+              ? [{ label: "Component Scrap", value: `${line.scrapPct}%`, mono: true }]
+              : []),
+            { label: "Total Required", value: `${line.requiredQty} ${line.unit}`, mono: true },
+            { label: "Free Stock", value: `${line.availableStock} ${line.unit}`, mono: true },
+            { label: "On Order (Open PO)", value: `${line.onOrderQty} ${line.unit}`, mono: true },
+            {
+              label: "Net Shortage",
+              value: `${line.shortageQty} ${line.unit}`,
+              mono: true,
+              tone: line.shortageQty > 0 ? "red" : "green",
+            },
+            ...(line.moqRoundedOrderQty > line.shortageQty
+              ? [
+                  {
+                    label: "MOQ / Pack Order Qty",
+                    value: `${line.moqRoundedOrderQty} ${line.unit}`,
+                    mono: true,
+                  },
+                ]
+              : []),
+            { label: "Unit Cost", value: formatMoney(line.unitCost), mono: true },
+            { label: "Extended Cost", value: formatMoney(line.extendedCost), mono: true },
+          ],
+        },
+      ],
+    });
+  };
 
   const activeAssemblySubtitle = !isLiveServerConnected
     ? "ASM-PUMP-400 Rev C"
@@ -906,12 +889,25 @@ export function MaterialsBomView() {
               min={1}
               max={100000}
               className="input mono num"
-              style={{ width: 96 }}
+              style={{ width: 84 }}
               value={buildQty}
               onChange={(e) => {
                 const n = Number(e.target.value);
                 setBuildQty(Math.max(1, Math.min(100000, Number.isFinite(n) ? Math.floor(n) : 1)));
               }}
+            />
+          </label>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
+            <span>Effective (DATUV):</span>
+            <input
+              type="date"
+              className="input mono"
+              data-testid="bom-datuv-picker"
+              aria-label="Effective Date (DATUV)"
+              style={{ width: 132 }}
+              value={datuv}
+              onChange={(e) => setDatuv(e.target.value || todayIsoDate())}
             />
           </label>
 
@@ -1059,18 +1055,36 @@ export function MaterialsBomView() {
             <Layers size={14} />
             <span>Exploded BOM · Build {buildQty} Units</span>
           </h2>
-          {isLiveServerConnected && (
-            <span className="badge badge-teal mono">
-              {bomsQuery.isLoading || itemsQuery.isLoading
-                ? "Loading live BOM…"
-                : `${lines.length} component lines`}
-            </span>
-          )}
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span className="badge badge-neutral mono date-cell">DATUV {datuv}</span>
+            {inactiveDatuvCount > 0 && (
+              <span
+                className="badge badge-amber mono"
+                data-testid="bom-datuv-filtered-badge"
+                title="BOM lines whose effective_from/effective_to window excludes the selected DATUV date are hidden"
+              >
+                {inactiveDatuvCount} expired/future hidden
+              </span>
+            )}
+            {isLiveServerConnected && (
+              <span className="badge badge-teal mono">
+                {bomsQuery.isLoading || itemsQuery.isLoading
+                  ? "Loading live BOM…"
+                  : `${lines.length} component lines`}
+              </span>
+            )}
+          </div>
         </div>
         {isLiveServerConnected && !bomsQuery.isLoading && !itemsQuery.isLoading && lines.length === 0 ? (
           <div className="card-body" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
             <span style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No BOMs or items found in <strong className="mono">{activeTenant}</strong> yet. Add items and BOM structures in Master Data or sync a CAD project.
+              {inactiveDatuvCount > 0
+                ? `All ${inactiveDatuvCount} BOM line(s) are outside the selected Effective Date (${datuv}). Choose another date or update effectivity in Master Data.`
+                : (
+                  <>
+                    No BOMs or items found in <strong className="mono">{activeTenant}</strong> yet. Add items and BOM structures in Master Data or sync a CAD project.
+                  </>
+                )}
             </span>
             <button type="button" className="btn btn-primary" onClick={() => navigate("ops.master")}>
               <ArrowUpRight size={13} />
@@ -1078,58 +1092,172 @@ export function MaterialsBomView() {
             </button>
           </div>
         ) : (
-          <DataTable
-            data={lines}
-            columns={columns}
-            getRowId={(r) => r.id}
-            selectedId={selectedId}
-            onSelectRow={(line) => {
-              setSelectedId(line.id);
-              inspect({
-                id: line.id,
-                kind: `BOM ${line.makeOrBuy} Line`,
-                area: "engineering",
-                title: line.name,
-                status: {
-                  label: line.shortageQty > 0 ? `Short ${line.shortageQty}` : "Stock Covered",
-                  tone: line.shortageQty > 0 ? "red" : "green",
-                },
-                deepLink: `bomcad://${activeTenant}/engineering/materials/${line.id}`,
-                sections: [
-                  {
-                    title: "Requirement & Cost",
-                    items: [
-                      { label: "BOM Level", value: `Level ${line.level}`, mono: true },
-                      { label: "Qty / Assembly", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
-                      ...(line.scrapPct > 0
-                        ? [{ label: "Component Scrap", value: `${line.scrapPct}%`, mono: true }]
-                        : []),
-                      { label: "Total Required", value: `${line.requiredQty} ${line.unit}`, mono: true },
-                      { label: "Free Stock", value: `${line.availableStock} ${line.unit}`, mono: true },
-                      { label: "On Order (Open PO)", value: `${line.onOrderQty} ${line.unit}`, mono: true },
-                      {
-                        label: "Net Shortage",
-                        value: `${line.shortageQty} ${line.unit}`,
-                        mono: true,
-                        tone: line.shortageQty > 0 ? "red" : "green",
-                      },
-                      ...(line.moqRoundedOrderQty > line.shortageQty
-                        ? [
-                            {
-                              label: "MOQ / Pack Order Qty",
-                              value: `${line.moqRoundedOrderQty} ${line.unit}`,
-                              mono: true,
-                            },
-                          ]
-                        : []),
-                      { label: "Unit Cost", value: formatMoney(line.unitCost), mono: true },
-                      { label: "Extended Cost", value: formatMoney(line.extendedCost), mono: true },
-                    ],
-                  },
-                ],
-              });
-            }}
-          />
+          <div className="table-wrap">
+            <table
+              className="data-table"
+              data-testid="bom-explosion-table"
+              style={{ tableLayout: "fixed", width: "100%" }}
+            >
+              <colgroup>
+                <col style={{ width: "14.5%" }} />
+                <col style={{ width: "18.5%" }} />
+                <col style={{ width: "6.5%" }} />
+                <col style={{ width: "6%" }} />
+                <col style={{ width: "6.5%" }} />
+                <col style={{ width: "8%" }} />
+                <col style={{ width: "8.5%" }} />
+                <col style={{ width: "10%" }} />
+                <col style={{ width: "11%" }} />
+                <col style={{ width: "10.5%" }} />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th style={{ padding: "6px 5px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Component</th>
+                  <th style={{ padding: "6px 5px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Description</th>
+                  <th style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Src</th>
+                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Qty</th>
+                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Need</th>
+                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Stock</th>
+                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Short</th>
+                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Unit $</th>
+                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Ext $</th>
+                  <th className="align-right" style={{ padding: "6px 5px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.map((line) => (
+                  <tr
+                    key={line.id}
+                    className={selectedId === line.id ? "selected" : undefined}
+                    onClick={() => handleInspectBomLine(line)}
+                  >
+                    <td
+                      className="mono"
+                      title={line.id}
+                      style={{
+                        padding: "5px 5px",
+                        fontSize: "11.5px",
+                        fontWeight: 650,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        paddingLeft: 5 + (line.level - 1) * 10,
+                      }}
+                    >
+                      {line.level > 1 ? `↳ ${line.id}` : line.id}
+                    </td>
+                    <td
+                      title={line.name}
+                      style={{
+                        padding: "5px 5px",
+                        fontSize: "11.5px",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {line.name}
+                    </td>
+                    <td style={{ padding: "5px 4px", overflow: "hidden" }}>
+                      <span
+                        className={`badge ${line.makeOrBuy === "Make" ? "badge-teal" : "badge-blue"}`}
+                        style={{ padding: "1px 5px", fontSize: "10px" }}
+                      >
+                        {line.makeOrBuy}
+                      </span>
+                    </td>
+                    <td
+                      className="align-right mono num"
+                      title={
+                        line.scrapPct > 0
+                          ? `${line.qtyPerAssembly} (+${line.scrapPct}% scrap)`
+                          : `${line.qtyPerAssembly} ${line.unit}`
+                      }
+                      style={{ padding: "5px 4px", fontSize: "11.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      {line.qtyPerAssembly}
+                    </td>
+                    <td
+                      className="align-right mono num"
+                      style={{ padding: "5px 4px", fontSize: "11.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      {line.requiredQty}
+                    </td>
+                    <td
+                      className="align-right mono num"
+                      title={`Free Stock: ${line.availableStock} · On Order: ${line.onOrderQty}`}
+                      style={{ padding: "5px 4px", fontSize: "11.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      <div>{line.availableStock}</div>
+                      {line.onOrderQty > 0 && (
+                        <div style={{ fontSize: "9.5px", color: "var(--accent)", lineHeight: 1.1 }}>
+                          +{line.onOrderQty} ord
+                        </div>
+                      )}
+                    </td>
+                    <td className="align-right" style={{ padding: "5px 4px", whiteSpace: "nowrap", overflow: "hidden" }}>
+                      {line.shortageQty > 0 ? (
+                        <span
+                          className="badge badge-red num"
+                          style={{ padding: "1px 5px", fontSize: "10px" }}
+                        >
+                          -{line.shortageQty}
+                        </span>
+                      ) : (
+                        <span
+                          className="badge badge-green"
+                          style={{ padding: "1px 5px", fontSize: "10px" }}
+                        >
+                          OK
+                        </span>
+                      )}
+                    </td>
+                    <td
+                      className="align-right money"
+                      title={formatMoney(line.unitCost)}
+                      style={{
+                        padding: "5px 4px",
+                        fontSize: "11.5px",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {formatMoney(line.unitCost)}
+                    </td>
+                    <td
+                      className="align-right money"
+                      title={formatMoney(line.extendedCost)}
+                      style={{
+                        padding: "5px 4px",
+                        fontSize: "11.5px",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {formatMoney(line.extendedCost)}
+                    </td>
+                    <td
+                      className="align-right"
+                      style={{ padding: "5px 4px", whiteSpace: "nowrap", overflow: "hidden" }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        data-testid={`bom-row-where-used-${line.id}`}
+                        style={{ padding: "2px 5px", fontSize: "10.5px", height: 22, gap: 3 }}
+                        title={`Show multi-level Where Used (CS15) for ${line.id}`}
+                        onClick={() => openWhereUsedForPart(line.id)}
+                      >
+                        <GitBranch size={10} />
+                        <span>Impact</span>
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 

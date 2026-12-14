@@ -41,8 +41,21 @@ export function NewVendorBillModal({
   coaAccounts,
   defaultPayeePlaceholder,
 }: NewVendorBillModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const { activeTenant, activeTenantProfile, isLiveServerConnected, pushToast, reportApiError } =
+    useAppState();
   const queryClient = useQueryClient();
+  const isAgFarm = activeTenantProfile === "ag_farm";
+
+  const defaultExpenseAccount = useMemo(() => {
+    const preferred = isAgFarm
+      ? ["6280", "6170", "6300", "6100"]
+      : ["6300", "6100", "6280", "6200"];
+    for (const code of preferred) {
+      if (coaAccounts.some((a) => a.code === code)) return code;
+    }
+    const firstExp = coaAccounts.find((a) => a.code.startsWith("6") || a.code.startsWith("5"));
+    return firstExp?.code ?? (isAgFarm ? "6280" : "6300");
+  }, [coaAccounts, isAgFarm]);
 
   const today = useMemo(() => todayIsoDate(), []);
   const [billId, setBillId] = useState(() => `BILL-${today.replace(/-/g, "")}-01`);
@@ -55,7 +68,7 @@ export function NewVendorBillModal({
   const [description, setDescription] = useState("");
   const [finalReceiptMatch, setFinalReceiptMatch] = useState(false);
   const [lines, setLines] = useState<BillDraftLine[]>([
-    { id: "bl-1", account_code: "6320", amount: "0.00", memo: "", enterprise: "" },
+    { id: "bl-1", account_code: isAgFarm ? "6280" : "6300", amount: "0.00", memo: "", enterprise: "" },
   ]);
   const [submitting, setSubmitting] = useState(false);
 
@@ -65,7 +78,12 @@ export function NewVendorBillModal({
     setBillId(`BILL-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setDate(nowIso);
     setDueDate(addDaysIso(nowIso, 30));
-  }, [open]);
+    setLines((prev) =>
+      prev.length === 1 && parseDecimal(prev[0].amount) === 0
+        ? [{ ...prev[0], account_code: defaultExpenseAccount }]
+        : prev,
+    );
+  }, [open, defaultExpenseAccount]);
 
   const totalAmount = useMemo(
     () => lines.reduce((sum, l) => sum + parseDecimal(l.amount), 0),
@@ -141,7 +159,11 @@ export function NewVendorBillModal({
       open={open}
       onClose={onClose}
       title="Enter Vendor Bill (Cr 2100 AP)"
-      subtitle="Multi-line supplier bill supporting GR/IR 2110 clearing, rebates, and enterprise tags"
+      subtitle={
+        isAgFarm
+          ? "Multi-line farm supplier bill supporting Schedule F categories and enterprise tags"
+          : "Multi-line supplier bill supporting GR/IR 2110 clearing, rebates, and enterprise tags"
+      }
       width="lg"
       testId="new-vendor-bill-drawer"
       footer={
@@ -259,16 +281,18 @@ export function NewVendorBillModal({
               required
             />
           </div>
-          <div className="field">
-            <label htmlFor="vb-gr-id">Goods Receipt ID (Clears 2110, Optional)</label>
-            <input
-              id="vb-gr-id"
-              className="input mono"
-              placeholder="e.g. GR-2026-01"
-              value={receiptId}
-              onChange={(e) => setReceiptId(e.target.value)}
-            />
-          </div>
+          {!isAgFarm && (
+            <div className="field">
+              <label htmlFor="vb-gr-id">Goods Receipt ID (Clears 2110, Optional)</label>
+              <input
+                id="vb-gr-id"
+                className="input mono"
+                placeholder="e.g. GR-2026-01"
+                value={receiptId}
+                onChange={(e) => setReceiptId(e.target.value)}
+              />
+            </div>
+          )}
           <div className="field">
             <label htmlFor="vb-desc">Summary Memo</label>
             <input
@@ -280,7 +304,7 @@ export function NewVendorBillModal({
           </div>
         </div>
 
-        {receiptId.trim() && (
+        {!isAgFarm && receiptId.trim() && (
           <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <input
               type="checkbox"
@@ -302,7 +326,7 @@ export function NewVendorBillModal({
                   ...prev,
                   {
                     id: `bl-${Date.now()}-${prev.length + 1}`,
-                    account_code: "6320",
+                    account_code: defaultExpenseAccount,
                     amount: "0.00",
                     memo: "",
                     enterprise: "",
@@ -575,7 +599,9 @@ export function PurchaseOrderModal({
   mode,
   defaultPoId,
 }: PurchaseOrderModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const { activeTenant, activeTenantProfile, isLiveServerConnected, pushToast, reportApiError } =
+    useAppState();
+  const isAgFarm = activeTenantProfile === "ag_farm";
   const queryClient = useQueryClient();
 
   const [poId, setPoId] = useState(() => defaultPoId || `PO-${todayIsoDate().replace(/-/g, "")}`);
@@ -656,7 +682,9 @@ export function PurchaseOrderModal({
         detail:
           mode === "create"
             ? "Purchase order saved and ready for receiving."
-            : "Dr 1300 Inventory / Cr 2110 GR/IR Clearing.",
+            : isAgFarm
+              ? "Recorded received supplies and updated inventory."
+              : "Dr 1300 Inventory / Cr 2110 GR/IR Clearing.",
       });
       onClose();
     } catch (err) {
@@ -673,8 +701,10 @@ export function PurchaseOrderModal({
       title={mode === "create" ? "Create Purchase Order" : "Receive Purchase Order Goods"}
       subtitle={
         mode === "create"
-          ? "6-dp unit cost PO persisted to Books vault"
-          : "Creates FIFO stock layer (Dr 1300 / Cr 2110 GR/IR) ready for landed cost allocation"
+          ? "Purchase order saved directly to your workspace"
+          : isAgFarm
+            ? "Records received supplies and updates on-hand inventory"
+            : "Creates FIFO stock layer (Dr 1300 / Cr 2110 GR/IR) ready for landed cost allocation"
       }
       width="md"
       testId={mode === "create" ? "create-po-drawer" : "receive-po-drawer"}

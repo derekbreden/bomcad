@@ -50,6 +50,20 @@ function asText(val: unknown, fallback = "—"): string {
   return fallback;
 }
 
+function formatReceiptSource(raw: unknown): string {
+  const text = asText(raw, "Scheduled Receipt");
+  switch (text.toLowerCase()) {
+    case "purchase_order":
+      return "Purchase Order";
+    case "work_order":
+      return "Work Order";
+    case "stock_transfer_order":
+      return "Stock Transfer (STO)";
+    default:
+      return text.replace(/_/g, " ");
+  }
+}
+
 function describeLegKind(leg: Record<string, unknown>): { label: string; detail: string; badge: string } {
   const kind = leg.kind;
   if (typeof kind === "string") {
@@ -751,7 +765,7 @@ export function SalesAtpModal({
                               <td className="align-right mono num" style={{ fontWeight: 650 }}>
                                 {asText(leg.qty, "0")}
                               </td>
-                              <td className="mono">{asText(leg.available_date)}</td>
+                              <td className="mono date-cell">{asText(leg.available_date)}</td>
                             </tr>
                           );
                         })}
@@ -775,7 +789,7 @@ export function SalesAtpModal({
                   </span>
                 </div>
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table" data-testid="atp-scheduled-receipts-table">
                     <thead>
                       <tr>
                         <th>Receipt / Order</th>
@@ -793,14 +807,18 @@ export function SalesAtpModal({
                           </td>
                           <td>
                             <span className="badge badge-neutral">
-                              {asText(rcpt.source_kind ?? rcpt.kind ?? "Scheduled Receipt")}
+                              {formatReceiptSource(
+                                rcpt.source ?? rcpt.source_kind ?? rcpt.kind ?? "Scheduled Receipt",
+                              )}
                             </span>
                           </td>
                           <td className="mono">{asText(rcpt.plant)}</td>
                           <td className="align-right mono num" style={{ fontWeight: 650 }}>
                             {asText(rcpt.qty)}
                           </td>
-                          <td className="mono">{asText(rcpt.available_date ?? rcpt.date)}</td>
+                          <td className="mono date-cell">
+                            {asText(rcpt.due_date ?? rcpt.available_date ?? rcpt.date)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

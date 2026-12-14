@@ -12,6 +12,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Scale,
   Users,
 } from "lucide-react";
@@ -314,9 +315,12 @@ export function AssetsLoansTaxView() {
   const [costCenter, setCostCenter] = useState(() => (isAgFarm ? "FARM-OPS" : "OPS-MAIN"));
   const [payrollForm, setPayrollForm] = useState<"941" | "943">(() => (isAgFarm ? "943" : "941"));
   const [grossWages, setGrossWages] = useState("14800.00");
+  const [h2aExemptWages, setH2aExemptWages] = useState("0.00");
   const [employerTax2230, setEmployerTax2230] = useState("1132.20");
   const [employeeWithholdings, setEmployeeWithholdings] = useState("2960.00");
   const [submittingPayroll, setSubmittingPayroll] = useState(false);
+  const [reversingBatchId, setReversingBatchId] = useState<string | null>(null);
+  const [reversedBatchIds, setReversedBatchIds] = useState<Set<string>>(() => new Set());
 
   const [nexusSummary, setNexusSummary] = useState<string | null>(null);
 
@@ -371,6 +375,25 @@ export function AssetsLoansTaxView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const payrollBatchesQuery = useQuery({
+    queryKey: ["books-payroll-list", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.payroll.list", {}),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const payrollBatches = useMemo<Array<Record<string, unknown>>>(() => {
+    const raw = payrollBatchesQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).batches)
+        ? ((raw as Record<string, unknown>).batches as unknown[])
+        : [];
+    return (list as Array<Record<string, unknown>>).filter(
+      (b) => b && typeof b.batch_id === "string",
+    );
+  }, [payrollBatchesQuery.data]);
 
   const nexusSummaryQuery = useQuery({
     queryKey: ["nexus-summary", activeTenant, payrollTaxYear],
@@ -469,6 +492,7 @@ export function AssetsLoansTaxView() {
 
   // Exact penny-balanced net_pay so Rust `gross_wages == employee_withholdings + net_pay` always holds
   const grossCents = Math.round(parseDecimal(grossWages) * 100);
+  const h2aCents = Math.round(parseDecimal(h2aExemptWages) * 100);
   const empTaxCents = Math.round(parseDecimal(employerTax2230) * 100);
   const withholdingsCents = Math.round(parseDecimal(employeeWithholdings) * 100);
   const netPayCents = grossCents - withholdingsCents;
@@ -484,8 +508,16 @@ export function AssetsLoansTaxView() {
       });
       return;
     }
+    if (h2aCents < 0 || h2aCents > grossCents) {
+      pushToast({
+        tone: "error",
+        title: "Invalid H-2A exempt wages",
+        detail: "H-2A FICA-exempt wages must be between $0.00 and Gross Wages.",
+      });
+      return;
+    }
 
-    const isForm943 = payrollForm === "943";
+    const isForm943 = payrollForm === "943" || h2aCents > 0;
     const payload: PayrollRegisterImportV2Request = {
       batch_id: batchId.trim() || `PR-${postingDate}`,
       provider_name: providerName.trim() || "Gusto",
@@ -502,6 +534,12 @@ export function AssetsLoansTaxView() {
           employer_taxes: (empTaxCents / 100).toFixed(2),
           employee_withholdings: (withholdingsCents / 100).toFixed(2),
           net_pay: (netPayCents / 100).toFixed(2),
+          ...(h2aCents > 0
+            ? {
+                is_h2a_exempt: h2aCents >= grossCents,
+                h2a_exempt_wages: (h2aCents / 100).toFixed(2),
+              }
+            : {}),
         },
       ],
     };
@@ -514,13 +552,18 @@ export function AssetsLoansTaxView() {
           "books.payroll.import",
           payload as unknown as Record<string, unknown>,
         );
-        await queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] });
-        await queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["payroll-filing-summary", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-payroll-list", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+        ]);
         pushToast({
           tone: "ok",
           title: `Posted Form ${payload.payroll_form} Payroll Batch ${payload.batch_id}`,
-          detail: `Gross ${formatMoney(grossCents / 100)} · Net ${formatMoney(netPayCents / 100)} · Cr 2230 ${formatMoney(empTaxCents / 100)}.`,
+          detail: `Gross ${formatMoney(grossCents / 100)}${h2aCents > 0 ? ` · H-2A Exempt ${formatMoney(h2aCents / 100)}` : ""} · Net ${formatMoney(netPayCents / 100)} · Cr 2230 ${formatMoney(empTaxCents / 100)}.`,
         });
       } catch (err) {
         reportApiError("Payroll register import", err);
@@ -533,8 +576,58 @@ export function AssetsLoansTaxView() {
     pushToast({
       tone: "ok",
       title: `Posted Payroll Register (Gross ${formatMoney(grossCents / 100)})`,
-      detail: `Form ${payload.payroll_form} · Credited GL 2230 Employer Payroll Tax Liability for ${formatMoney(empTaxCents / 100)}.`,
+      detail: `Form ${payload.payroll_form}${h2aCents > 0 ? ` · H-2A Exempt ${formatMoney(h2aCents / 100)}` : ""} · Credited GL 2230 Employer Payroll Tax Liability for ${formatMoney(empTaxCents / 100)}.`,
     });
+  };
+
+  const handleReversePayrollBatch = async (batch: Record<string, unknown>) => {
+    const bId = String(batch.batch_id ?? "");
+    const jeId = String(batch.payroll_journal_id ?? "");
+    const taxJeId =
+      typeof batch.tax_remittance_journal_id === "string"
+        ? batch.tax_remittance_journal_id
+        : "";
+    if (!bId || !jeId) return;
+
+    if (!isLiveServerConnected) {
+      setReversedBatchIds((prev) => new Set(prev).add(bId));
+      pushToast({ tone: "warn", title: `Reversed payroll batch ${bId}` });
+      return;
+    }
+
+    setReversingBatchId(bId);
+    try {
+      await bomcadApi.booksOp(activeTenant, "books.journal.reverse", {
+        entry_id: jeId,
+        date: todayIsoDate(),
+        reason: `Reversed payroll batch ${bId}`,
+      });
+      if (taxJeId) {
+        await bomcadApi.booksOp(activeTenant, "books.journal.reverse", {
+          entry_id: taxJeId,
+          date: todayIsoDate(),
+          reason: `Reversed payroll tax remittance for batch ${bId}`,
+        });
+      }
+      setReversedBatchIds((prev) => new Set(prev).add(bId));
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["payroll-filing-summary", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-payroll-list", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "warn",
+        title: `Reversed Payroll Batch ${bId}`,
+        detail: `Posted balanced reversal for ${jeId}; Form 941/943 totals updated.`,
+      });
+    } catch (err) {
+      reportApiError(`Reverse payroll batch ${bId}`, err);
+    } finally {
+      setReversingBatchId(null);
+    }
   };
 
   const handleEvaluateNexus = async () => {
@@ -1185,6 +1278,17 @@ export function AssetsLoansTaxView() {
                 />
               </div>
               <div className="field">
+                <label htmlFor="pr-h2a-exempt">H-2A Exempt Wages (IRC §3121)</label>
+                <input
+                  id="pr-h2a-exempt"
+                  className="input mono num"
+                  placeholder="0.00"
+                  value={h2aExemptWages}
+                  onChange={(e) => setH2aExemptWages(e.target.value)}
+                  data-testid="payroll-h2a-exempt-input"
+                />
+              </div>
+              <div className="field">
                 <label htmlFor="pr-withholdings">Employee Withholdings (2220)</label>
                 <input
                   id="pr-withholdings"
@@ -1368,31 +1472,127 @@ export function AssetsLoansTaxView() {
                 testId="tax-year-943-select"
               />
               <span className="badge badge-teal mono">
-                941: {Number((payrollSummaryQuery.data.totals as Record<string, unknown> | undefined)?.form_941_batch_count ?? payrollSummaryQuery.data.form_941_batch_count ?? 0)} ·
-                943: {Number((payrollSummaryQuery.data.totals as Record<string, unknown> | undefined)?.form_943_batch_count ?? payrollSummaryQuery.data.form_943_batch_count ?? 0)}
+                941:{" "}
+                {Number(
+                  (payrollSummaryQuery.data.form_941 as Record<string, unknown> | undefined)
+                    ?.batch_count ??
+                    payrollSummaryQuery.data.form_941_batch_count ??
+                    0,
+                )}{" "}
+                · 943:{" "}
+                {Number(
+                  (payrollSummaryQuery.data.form_943 as Record<string, unknown> | undefined)
+                    ?.batch_count ??
+                    payrollSummaryQuery.data.form_943_batch_count ??
+                    0,
+                )}
               </span>
             </div>
           </div>
-          <div className="card-body">
+          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {(() => {
-              const s = (payrollSummaryQuery.data.totals ?? payrollSummaryQuery.data) as Record<string, unknown>;
+              const d = payrollSummaryQuery.data as Record<string, unknown>;
+              const s = (
+                d.totals && typeof d.totals === "object" ? d.totals : d
+              ) as Record<string, unknown>;
               return (
                 <div className="inspector-kv">
                   <span className="inspector-k">Total Gross Wages</span>
-                  <span className="inspector-v money">{formatMoney(String(s.total_gross_wages ?? "0"))}</span>
+                  <span className="inspector-v money" data-testid="payroll-summary-gross">
+                    {formatMoney(String(s.gross_wages ?? d.total_gross_wages ?? "0"))}
+                  </span>
                   <span className="inspector-k">FICA-Subject Wages</span>
-                  <span className="inspector-v money">{formatMoney(String(s.total_fica_subject_wages ?? "0"))}</span>
+                  <span className="inspector-v money" data-testid="payroll-summary-fica">
+                    {formatMoney(String(s.fica_subject_wages ?? d.total_fica_subject_wages ?? "0"))}
+                  </span>
                   <span className="inspector-k">H-2A FICA-Exempt Wages</span>
-                  <span className="inspector-v money">{formatMoney(String(s.total_h2a_exempt_wages ?? "0"))}</span>
+                  <span className="inspector-v money" data-testid="payroll-summary-h2a">
+                    {formatMoney(String(s.h2a_exempt_wages ?? d.total_h2a_exempt_wages ?? "0"))}
+                  </span>
                   <span className="inspector-k">Employer Taxes (GL 2230)</span>
-                  <span className="inspector-v money">{formatMoney(String(s.total_employer_taxes ?? "0"))}</span>
+                  <span className="inspector-v money" data-testid="payroll-summary-employer-tax">
+                    {formatMoney(String(s.employer_taxes ?? d.total_employer_taxes ?? "0"))}
+                  </span>
                   <span className="inspector-k">Employee Withholdings (GL 2220)</span>
-                  <span className="inspector-v money">{formatMoney(String(s.total_employee_withholdings ?? "0"))}</span>
+                  <span className="inspector-v money" data-testid="payroll-summary-withholdings">
+                    {formatMoney(
+                      String(s.employee_withholdings ?? d.total_employee_withholdings ?? "0"),
+                    )}
+                  </span>
                   <span className="inspector-k">Net Pay Disbursed</span>
-                  <span className="inspector-v money" style={{ fontWeight: 700 }}>{formatMoney(String(s.total_net_pay ?? "0"))}</span>
+                  <span
+                    className="inspector-v money"
+                    style={{ fontWeight: 700 }}
+                    data-testid="payroll-summary-net"
+                  >
+                    {formatMoney(String(s.net_pay ?? d.total_net_pay ?? "0"))}
+                  </span>
                 </div>
               );
             })()}
+
+            {/* Posted Payroll Batches Register with Reverse / Void */}
+            {payrollBatches.length > 0 && (
+              <div className="table-wrap" data-testid="payroll-batches-register">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Batch ID</th>
+                      <th>Form</th>
+                      <th>Provider</th>
+                      <th className="align-right">Gross Wages</th>
+                      <th className="align-right">H-2A Exempt</th>
+                      <th className="align-right">Net Pay</th>
+                      <th className="align-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {payrollBatches.map((b) => {
+                      const bId = String(b.batch_id ?? "");
+                      const isReversed = reversedBatchIds.has(bId);
+                      const busy = reversingBatchId === bId;
+                      return (
+                        <tr key={bId} style={{ opacity: isReversed ? 0.6 : 1 }}>
+                          <td className="mono">{bId}</td>
+                          <td>
+                            <span className="badge badge-teal mono">
+                              Form {String(b.payroll_form ?? "941")}
+                            </span>
+                          </td>
+                          <td>{String(b.provider_name ?? "Payroll")}</td>
+                          <td className="align-right money">
+                            {formatMoney(String(b.total_gross_wages ?? "0"))}
+                          </td>
+                          <td className="align-right money">
+                            {formatMoney(String(b.total_h2a_exempt_wages ?? "0"))}
+                          </td>
+                          <td className="align-right money">
+                            {formatMoney(String(b.total_net_pay ?? "0"))}
+                          </td>
+                          <td className="align-right">
+                            {isReversed ? (
+                              <span className="badge badge-orange">Reversed</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
+                                disabled={busy}
+                                onClick={() => void handleReversePayrollBatch(b)}
+                                data-testid={`payroll-reverse-btn-${bId}`}
+                              >
+                                <RotateCcw size={11} />
+                                <span>{busy ? "Reversing…" : "Reverse / Void"}</span>
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

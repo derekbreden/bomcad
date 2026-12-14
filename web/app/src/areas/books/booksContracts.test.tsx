@@ -10,8 +10,13 @@ import { MoneyOutView } from "./MoneyOutView";
 import { MoneyInView } from "./MoneyInView";
 import { AssetsLoansTaxView } from "./AssetsLoansTaxView";
 import { ReportsCpaView } from "./ReportsCpaView";
-import { AgDomainQuickPanel, CustomerDepositModal } from "./components/InvoiceModals";
-import { DisposeAssetModal } from "./components/AssetLoanFuelModals";
+import { emitNavHints } from "../../lib/navHints";
+import { ACCOUNT_ROLE_OPTIONS } from "./components/booksExportUtils";
+import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
+import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
+import { AgDomainQuickPanel, CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
+import { DisposeAssetModal, RegisterFixedAssetModal } from "./components/AssetLoanFuelModals";
+import { NewVendorBillModal } from "./components/VendorBillCheckModals";
 import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
 import { ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
@@ -718,8 +723,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     const pnl = screen.getByTestId("pnl-statement");
     // C12: 5300 is placed in OpEx (2 accounts: 5300 + 6010 = $30,000.00), NOT COGS (1 account: 5010)
-    expect(pnl.textContent).toContain("Cost of Goods Sold (1 accounts)");
-    expect(pnl.textContent).toContain("Operating Expenses (2 accounts");
+    expect(pnl.textContent).toContain("Cost of Goods Sold (1 Account)");
+    expect(pnl.textContent).toContain("Operating Expenses (2 Accounts)");
+    expect(pnl.textContent).not.toContain("rendered line-by-line");
     expect(screen.getByTestId("pnl-total-variances")).toHaveTextContent("$2,500.00");
     expect(screen.getByTestId("pnl-total-fx")).toHaveTextContent("$750.00");
     expect(screen.getByTestId("pnl-net-income")).toHaveTextContent("$38,250.00");
@@ -1040,12 +1046,28 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
       requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
 
-      if (url.pathname.endsWith("/integrations/1099/iris")) {
+      if (url.pathname.endsWith("/books/op/books.company.branding")) {
+        return jsonResp({
+          ok: true,
+          data: { legal_name: "Callahan Farms LLC", tax_id: "47-1234567" },
+        });
+      }
+      if (url.pathname.endsWith("/finance/1099-iris")) {
         return jsonResp({
           ok: true,
           data: {
+            format: "csv",
+            tax_year: new Date().getFullYear(),
+            payer_legal_name: "Callahan Farms LLC",
+            payer_tin: "47-1234567",
+            nec_count: 2,
+            misc_count: 0,
+            total_1099_nec: "4200.00",
+            total_1099_misc_rent: "0.00",
             content: "TIN,NAME,AMOUNT\n",
-            reportable_count: 2,
+            csv_content: "TIN,NAME,AMOUNT\n",
+            xml_content: "<iris/>",
+            rows: [],
             missing_w9_vendor_ids: ["V-LANDLORD-9"],
           },
         });
@@ -1140,18 +1162,32 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(dispReq.body as Record<string, unknown>).not.toHaveProperty("head_count_disposed");
     dispView.unmount();
 
-    // 3. MoneyOutView 1099 IRIS Mode 2 -> zero hardcoded Omaha strings + missing_w9_vendor_ids toast
+    // 3. MoneyOutView 1099 IRIS -> calls /finance/1099-iris with zero hardcoded Omaha strings + missing_w9_vendor_ids toast
     renderLiveView("callahan-farm", "ag_farm", <MoneyOutView />);
     fireEvent.click(screen.getByRole("button", { name: /1099-NEC Summary/i }));
-    fireEvent.click(screen.getByRole("button", { name: /IRIS CSV/i }));
     await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/integrations/1099/iris"))).toBe(true);
+      expect(screen.getByTestId("download-1099-iris-csv-btn")).not.toBeDisabled();
     });
-    const irisReq = requests.find((r) => r.path.endsWith("/integrations/1099/iris"))!;
+    fireEvent.click(screen.getByTestId("download-1099-iris-csv-btn"));
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) =>
+            r.path.endsWith("/finance/1099-iris") &&
+            (r.body as Record<string, unknown> | undefined)?.preview === false,
+        ),
+      ).toBe(true);
+    });
+    const irisReq = requests.find(
+      (r) =>
+        r.path.endsWith("/finance/1099-iris") &&
+        (r.body as Record<string, unknown> | undefined)?.preview === false,
+    )!;
     expect(irisReq.body).toEqual({
       company: "US01",
       format: "csv",
       tax_year: new Date().getFullYear(),
+      preview: false,
     });
     expect(JSON.stringify(irisReq.body)).not.toContain("Omaha");
     expect(JSON.stringify(irisReq.body)).not.toContain("12-3456789");
@@ -1738,7 +1774,600 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.attachments.read"))).toBe(true);
     });
     expect(screen.getByTestId("receipt-preview-pane")).toBeInTheDocument();
-    expect(screen.getByTestId("receipt-ocr-status")).toHaveTextContent("Manual entry ready (local OCR optional)");
+    expect(screen.getByTestId("receipt-ocr-status")).toHaveTextContent(
+      "Photo attached — review side-by-side and enter vendor & total",
+    );
     expect(screen.getByLabelText(/Enterprise \/ Field/i)).toBeInTheDocument();
+  });
+
+  it("Round 3 Track 1 & Track 3 #6: Checkbook liability quick-entry & opening balance, Paper Reconcile PDF/history/reopen, Form 943 keys + H-2A + reverse, CoA roles, Farm/Invoice/Bill defaults, 1099 EIN fail-closed, Estimate->SO real plant, Reports $/Acre + year-lock + backup restore + live nav hints", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      let parsedBody: unknown = undefined;
+      if (typeof init?.body === "string" && init.body.length > 0) {
+        parsedBody = JSON.parse(init.body);
+      } else if (init?.body instanceof FormData) {
+        parsedBody = { formData: true };
+      }
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.accounts.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            { code: "1100", name: "Operating Checking", account_type: "asset", role: "bank", balance: "42800.00", active: true },
+            { code: "1500", name: "Farm Machinery & Equipment", account_type: "asset", role: "fixed_asset", balance: "85000.00", active: true },
+            { code: "1510", name: "Barns & Grain Bins", account_type: "asset", role: "fixed_asset", balance: "40000.00", active: true },
+            { code: "1520", name: "Breeding Livestock", account_type: "asset", role: "fixed_asset", balance: "32000.00", active: true },
+            { code: "2050", name: "Farm Credit Card", account_type: "liability", role: "credit_card", balance: "1200.00", active: true },
+            { code: "2510", name: "Operating LOC", account_type: "liability", role: "operating_loc", balance: "15000.00", active: true },
+            { code: "4120", name: "Grain & Crop Sales", account_type: "revenue", role: "revenue", balance: "120000.00", active: true },
+            { code: "6170", name: "Fertilizers & Lime", account_type: "expense", role: "expense", balance: "18000.00", active: true },
+            { code: "6280", name: "Farm Supplies", account_type: "expense", role: "expense", balance: "4200.00", active: true },
+            { code: "6550", name: "Interest Expense", account_type: "expense", role: "custom_legacy_role", balance: "1100.00", active: true },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/finance/journal")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            account: "1100",
+            opening_balance: "42800.00",
+            closing_balance: "45100.00",
+            total: 1,
+            entries: [
+              {
+                id: "AP-PAY-PAY-BILL-CRO-2000",
+                date: "2026-12-13",
+                reference: "CHK-1042",
+                description: "V-COOP::BILL-CRO-2000",
+                display_description: "Prairie Co-op — Seed & Fertilizer",
+                account_delta: "-1250.00",
+                running_balance: "45100.00",
+                is_reversed: false,
+                lines: [
+                  { account: "6170", account_name: "Fertilizers & Lime", debit: "1250.00", credit: "0.00", memo: "Fertilizer" },
+                  { account: "1100", account_name: "Operating Checking", debit: "0.00", credit: "1250.00", memo: "Check" },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.reconcile.paper_status")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            account_code: "1100",
+            account_name: "Operating Checking",
+            statement_date: "2026-12-13",
+            opening_cleared_balance: "42800.00",
+            ending_balance: "41550.00",
+            cleared_entries_total: "-1250.00",
+            cleared_balance: "41550.00",
+            difference: "0.00",
+            books_balance: "41550.00",
+            cleared_entry_ids: ["JE-1"],
+            uncleared_entries: [],
+            all_entries: [
+              {
+                journal_entry_id: "JE-1",
+                date: "2026-12-13",
+                reference: "CHK-1042",
+                description: "V-COOP::BILL-CRO-2000",
+                display_description: "Prairie Co-op Bill Payment",
+                amount: "-1250.00",
+                cleared: true,
+              },
+            ],
+            is_balanced: true,
+            is_completed: false,
+            status: "ready",
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.reconcile.paper_history")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              reconciliation_id: "PAPER-1100-20261130",
+              account_code: "1100",
+              account_name: "Operating Checking",
+              statement_date: "2026-11-30",
+              opening_cleared_balance: "40000.00",
+              ending_balance: "42800.00",
+              cleared_balance: "42800.00",
+              cleared_count: 14,
+              cleared_entry_ids: ["JE-0"],
+              status: "completed",
+              completed_by: "jerry",
+              completed_at: "2026-12-01T12:00:00Z",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/docs/bank-reconciliation")) {
+        return new Response(new Uint8Array([37, 80, 68, 70]), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": 'attachment; filename="recon-1100.pdf"',
+          },
+        });
+      }
+      if (url.pathname.endsWith("/finance/payroll-filing-summary")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            year: 2026,
+            form_941: { batch_count: 0 },
+            form_943: { batch_count: 1, h2a_exempt_wages: "4000.00" },
+            totals: {
+              batch_count: 1,
+              gross_wages: "14800.00",
+              fica_subject_wages: "10800.00",
+              h2a_exempt_wages: "4000.00",
+              employer_taxes: "826.20",
+              employee_withholdings: "2200.00",
+              net_pay: "12600.00",
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.payroll.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              batch_id: "PR-2026-H2A",
+              provider_name: "Gusto",
+              payroll_form: "943",
+              payroll_journal_id: "JE-PR-943-1",
+              total_gross_wages: "14800.00",
+              total_h2a_exempt_wages: "4000.00",
+              total_net_pay: "12600.00",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.ag.ccc_loan.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              loan_id: "CCC-77-1",
+              date: "2026-11-01",
+              maturity_date: "2027-08-01",
+              commodity: "corn",
+              crop_year: 2026,
+              pledged_bushels: "10000",
+              loan_rate_per_bushel: "2.20",
+              principal_amount: "22000.00",
+              remaining_principal: "0.00",
+              apr_percent: "5.25",
+              tax_election: "section77_income",
+              credit_account: "4135",
+              origination_journal_id: "JE-CCC-1",
+              total_marketing_loan_gain: "0.00",
+              notes: "",
+              status: "active",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.ag.grain.bins.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              bin_id: "BIN-NORTH-1",
+              commodity: "corn",
+              crop_year: 2026,
+              total_deposited_bushels: "12000",
+              total_sold_bushels: "2000",
+              on_hand_bushels: "10000",
+              weighted_moisture_pct: "14.8",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.ag.grain.contracts.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              contract_id: "CTR-DEF-2026",
+              buyer_name: "Cargill",
+              commodity: "corn",
+              crop_year: 2026,
+              contract_kind: "deferred_payment_sec451d",
+              contracted_bushels: "5000",
+              delivered_bushels: "5000",
+              remaining_bushels: "0",
+              cash_price: "4.50",
+              delivery_start: "2026-10-01",
+              delivery_end: "2026-12-01",
+              deferred_payment_date: "2027-01-15",
+              notes: "",
+              status: "open",
+            },
+          ],
+        });
+      }
+      if (
+        url.pathname.endsWith("/books/op/books.ag.crop_share.list") ||
+        url.pathname.endsWith("/books/op/books.ag.crop_share.leases.list")
+      ) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              lease_id: "CSL-R3",
+              landlord_name: "Miller Family Trust",
+              field_tract: "North 160",
+              acres: "160",
+              operator_share_pct: "50",
+              landlord_share_pct: "50",
+              share_inputs: true,
+              tax_reporting_form: "Form 4835",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.1099.summary")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            nec_vendors: [
+              { vendor_id: "V-1", legal_name: "Bob Custom Harvesting", tin_or_ein: "12-3456789", w9_on_file: true, reportable_amount: "4500.00", box_label: "1099-NEC Box 1" },
+              { vendor_id: "V-2", legal_name: "Missing W9 Welder", tin_or_ein: "", w9_on_file: false, reportable_amount: "900.00", box_label: "1099-NEC Box 1" },
+            ],
+            misc_rent_vendors: [],
+            below_threshold_vendors: [
+              { vendor_id: "V-LOW", legal_name: "Small Repair Shop", w9_on_file: true, reportable_amount: "420.00", excluded_card_or_pse_amount: "650.00" },
+            ],
+            excluded_corporate_vendors: [
+              { vendor_id: "V-CORP", legal_name: "Prairie Seed Corp", entity_type: "c_corp", reportable_amount: "18500.00", exclusion_reason: "C-Corp exempt" },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.company.branding")) {
+        return jsonResp({ ok: true, data: { legal_name: "Callahan Farms LLC", tax_id: "" } });
+      }
+      if (url.pathname.endsWith("/finance/1099-iris")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            format: "csv",
+            tax_year: 2026,
+            payer_legal_name: "Callahan Farms LLC",
+            payer_tin: "",
+            nec_count: 2,
+            misc_count: 0,
+            total_1099_nec: "5400.00",
+            total_1099_misc_rent: "0.00",
+            missing_w9_vendor_ids: ["V-2"],
+            rows: [],
+            content: "",
+            csv_content: "",
+            xml_content: "",
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/plants")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "P200", version: 1, archived: false, data: { id: "P200" } }], total: 1 } });
+      }
+      if (url.pathname.endsWith("/master/companies")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "FARM01", version: 1, archived: false, data: { currency: "CAD" } }], total: 1 } });
+      }
+      if (url.pathname.endsWith("/master/quotes")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "EST-R3", version: 2, archived: false, data: { id: "EST-R3", status: "sent" } }], total: 1 } });
+      }
+      if (url.pathname.endsWith("/books/op/books.estimates.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              estimate_id: "EST-R3",
+              customer_id: "CUST-1",
+              customer_name: "Valley Grain",
+              date: "2026-12-10",
+              valid_until: "2027-01-10",
+              total: "6500.00",
+              status: "open",
+              lines: [{ part_id: "CORN-BU", description: "Shelled Corn", quantity: "1000", unit_price: "6.50" }],
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/finance/dimension-pnl")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            columns: [
+              {
+                dimension_value: "Row Crops — Corn",
+                total_revenue: "83000.00",
+                total_cogs: "35000.00",
+                gross_margin: "48000.00",
+                total_operating_expenses: "12000.00",
+                net_income: "36000.00",
+                physical_qty: "18000",
+                physical_unit: "bu",
+                avg_price_per_unit: "4.61",
+                acres: "160",
+                revenue_per_acre: "518.75",
+                net_per_acre: "225.00",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.ag.enterprise_acres.list")) {
+        return jsonResp({ ok: true, data: [{ enterprise: "Row Crops — Corn", acres: "160", updated_at: "2026-12-13" }] });
+      }
+      if (url.pathname.endsWith("/books/op/books.ag.enterprise_acres.set")) {
+        return jsonResp({ ok: true, data: { enterprise: "Row Crops — Corn", acres: "200", updated_at: "2026-12-13" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.periods.list_closed")) {
+        return jsonResp({ ok: true, data: ["2025-11", "2025-12"] });
+      }
+      if (url.pathname.endsWith("/books/op/books.periods.lock_year")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            year: new Date().getFullYear() - 1,
+            locked_periods: ["2025-01"],
+            already_closed_periods: ["2025-11", "2025-12"],
+            closed_periods: ["2025-01", "2025-11", "2025-12"],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/backups/restore")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenant: "callahan-farm",
+            restored: true,
+            integrity_check: "ok",
+            event_count: 142,
+            last_seq: 142,
+            companies: ["US01"],
+            business_profile: "ag_farm",
+            restored_attachments: 4,
+            pre_restore_snapshot: { filename: "pre-restore.tar.gz", sha256: "abc", bytes: 4096 },
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    // 1. Checkbook Register: Opening Balance KPI ($42,800), no raw ID in table, Liability (2050) quick-entry uses books.journal.post
+    const bankView = renderLiveView("callahan-farm", "ag_farm", <BankingReconView />);
+    await waitFor(() => {
+      expect(screen.getByTestId("checkbook-opening-balance")).toHaveTextContent("$42,800.00");
+    });
+    const regTable = screen.getByTestId("checkbook-register-table");
+    expect(regTable.textContent).toContain("Prairie Co-op — Seed & Fertilizer");
+    expect(regTable.textContent).not.toContain("AP-PAY-PAY-BILL-CRO-2000");
+
+    // Switch to Credit Card 2050 and post quick-entry charge -> MUST call books.journal.post (NOT books.checks.write!)
+    fireEvent.change(screen.getByTestId("banking-account-select"), { target: { value: "2050" } });
+    fireEvent.change(screen.getByTestId("quick-entry-payee"), { target: { value: "Tractor Supply Parts" } });
+    fireEvent.change(screen.getByTestId("quick-entry-category"), { target: { value: "6280" } });
+    fireEvent.change(screen.getByTestId("quick-entry-payment"), { target: { value: "189.50" } });
+    fireEvent.click(screen.getByTestId("quick-entry-submit-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.journal.post"))).toBe(true);
+    });
+    expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(false);
+    bankView.unmount();
+
+    // 2. PaperReconcilePanel: display_description, PDF download, history + Reopen
+    const paperView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <PaperReconcilePanel accountCode="1100" accountName="Operating Checking" />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("paper-reconcile-panel")).toHaveTextContent("Prairie Co-op Bill Payment");
+      expect(screen.getByTestId("paper-reconcile-history-card")).toHaveTextContent("PAPER-1100-20261130");
+    });
+    fireEvent.click(screen.getByTestId("paper-reconcile-pdf-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/docs/bank-reconciliation"))).toBe(true);
+    });
+    fireEvent.click(screen.getByTestId("paper-recon-reopen-PAPER-1100-20261130"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.reconcile.paper_reopen"))).toBe(true);
+    });
+    paperView.unmount();
+
+    // 3. Form 943 / 941 non-zero totals + H-2A input + posted payroll batches reverse + Asset GL auto-default
+    const assetsView = renderLiveView("callahan-farm", "ag_farm", <AssetsLoansTaxView />);
+    await waitFor(() => {
+      expect(screen.getByTestId("payroll-summary-gross")).toHaveTextContent("$14,800.00");
+      expect(screen.getByTestId("payroll-summary-h2a")).toHaveTextContent("$4,000.00");
+      expect(screen.getByTestId("payroll-summary-net")).toHaveTextContent("$12,600.00");
+      expect(screen.getByTestId("payroll-batches-register")).toHaveTextContent("PR-2026-H2A");
+    });
+    fireEvent.change(screen.getByTestId("payroll-h2a-exempt-input"), { target: { value: "4000.00" } });
+    fireEvent.click(screen.getByTestId("payroll-reverse-btn-PR-2026-H2A"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.journal.reverse"))).toBe(true);
+    });
+    assetsView.unmount();
+
+    const assetModal = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <RegisterFixedAssetModal open={true} onClose={() => {}} existingAssets={[]} isAgFarm={true} />,
+    );
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Fixed Asset GL Account/i) as HTMLInputElement).value).toBe("1500");
+    });
+    fireEvent.change(screen.getByLabelText(/Asset Category/i), { target: { value: "livestock" } });
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Fixed Asset GL Account/i) as HTMLInputElement).value).toBe("1520");
+    });
+    assetModal.unmount();
+
+    // 4. CoA Roles match Rust AccountRole + fallback option preserves unknown roles
+    expect(ACCOUNT_ROLE_OPTIONS.some((o) => o.value === "contra_asset")).toBe(true);
+    expect(ACCOUNT_ROLE_OPTIONS.some((o) => o.value === "tax_payable")).toBe(true);
+    expect(ACCOUNT_ROLE_OPTIONS.some((o) => o.value === "accum_depreciation")).toBe(false);
+    expect(ACCOUNT_ROLE_OPTIONS.some((o) => o.value === "sales_tax_payable")).toBe(false);
+    const coaView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <ChartOfAccountsPanel onViewRegister={() => {}} />,
+    );
+    const editBtn = await screen.findByTestId("coa-edit-meta-btn-6550");
+    fireEvent.click(editBtn);
+    const roleSelect = screen.getByLabelText(/Account Role/i) as HTMLSelectElement;
+    expect(roleSelect.value).toBe("custom_legacy_role");
+    coaView.unmount();
+
+    // 5. InvoiceModals dynamic GL 4120, hidden 50-state tax on ag_farm, wires deposit_credit_applied + deferred_revenue_account
+    const invModal = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <CreateInvoiceModal open={true} onClose={() => {}} />,
+    );
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Default Revenue GL/i) as HTMLInputElement).value).toBe("4120");
+    });
+    expect(screen.queryByTestId("invoice-ship-to-tax-section")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Customer Name/i), { target: { value: "Valley Grain Elevator" } });
+    fireEvent.change(screen.getByLabelText(/^Description$/i), { target: { value: "Corn Sales" } });
+    fireEvent.change(screen.getByLabelText(/Unit Price/i), { target: { value: "500.00" } });
+    fireEvent.change(screen.getByLabelText(/Apply Deposit Credit/i), { target: { value: "100.00" } });
+    fireEvent.click(screen.getByTestId("submit-create-invoice-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.invoices.create"))).toBe(true);
+    });
+    const invReq = requests.find((r) => r.path.endsWith("/books/op/books.invoices.create"))!;
+    expect(invReq.body).toMatchObject({
+      revenue_account: "4120",
+      deposit_credit_applied: "100.00",
+      deferred_revenue_account: "2400",
+    });
+    invModal.unmount();
+
+    // VendorBillCheckModals hides GR/IR 2110 on ag_farm and defaults to 6280
+    const billModal = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <NewVendorBillModal
+        open={true}
+        onClose={() => {}}
+        coaAccounts={[{ code: "6280", name: "Farm Supplies" }]}
+        defaultPayeePlaceholder="Prairie Co-op"
+      />,
+    );
+    expect(screen.queryByLabelText(/Goods Receipt ID/i)).not.toBeInTheDocument();
+    expect((screen.getByLabelText(/GL Account/i) as HTMLInputElement).value).toBe("6280");
+    billModal.unmount();
+
+    // 6. MoneyOutView 1099-IRIS fail-closed EIN disables CSV & XML + renders below-threshold/excluded/W-9 badges
+    const moView = renderLiveView("callahan-farm", "ag_farm", <MoneyOutView />);
+    fireEvent.click(screen.getByRole("button", { name: /1099-NEC Summary/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("download-1099-iris-csv-btn")).toBeDisabled();
+      expect(screen.getByTestId("download-1099-iris-xml-btn")).toBeDisabled();
+      expect(screen.getByTestId("w9-status-V-1")).toHaveTextContent("W-9 On File");
+      expect(screen.getByTestId("w9-status-V-2")).toHaveTextContent("Missing W-9");
+      expect(screen.getByTestId("1099-below-threshold-table")).toHaveTextContent("Small Repair Shop");
+      expect(screen.getByTestId("1099-excluded-corporate-table")).toHaveTextContent("Prairie Seed Corp");
+    });
+    moView.unmount();
+
+    // MoneyInView: Estimate -> Sales Order uses real plant P200 & CAD currency + marks Converted; Farm Registers IRC §77 Active + Bin Haul + Deferred Payment
+    const miView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <MoneyInView offlineSync={makeMockOfflineSync()} />,
+    );
+    const estBtn = await screen.findByTestId("convert-est-so-EST-R3");
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/master/plants"))).toBe(true);
+    });
+    fireEvent.click(estBtn);
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/master/sales-orders") && r.method === "POST")).toBe(true);
+    });
+    const soReq = requests.find((r) => r.path.endsWith("/master/sales-orders") && r.method === "POST")!;
+    expect(soReq.body).toMatchObject({ plant_id: "P200", currency: "CAD", company: "FARM01" });
+    await waitFor(() => {
+      expect(screen.getByTestId("estimate-status-EST-R3")).toHaveTextContent("Converted");
+    });
+
+    fireEvent.click(screen.getByTestId("tab-farm-registers"));
+    fireEvent.click(screen.getByTestId("farm-tab-ccc"));
+    await waitFor(() => {
+      expect(screen.getByTestId("settle-ccc-CCC-77-1")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("farm-tab-bins"));
+    await waitFor(() => {
+      expect(screen.getByTestId("haul-from-bin-BIN-NORTH-1")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("farm-tab-contracts"));
+    await waitFor(() => {
+      expect(screen.getByTestId("record-deferred-payment-CTR-DEF-2026")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("farm-tab-crop-share"));
+    fireEvent.click(await screen.findByTestId("record-crop-split-CSL-R3"));
+    expect((screen.getByTestId("crop-share-operator-account") as HTMLInputElement).value).toBe("4120");
+    miView.unmount();
+
+    // 7. ReportsCpaView: live nav hints, Export CSV/Print, Acres + $/Acre, Closed Periods + Lock Prior Tax Year + Restore Backup confirmation modal
+    const repView = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    expect(screen.getByTestId("pnl-export-csv-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("pnl-print-btn")).toBeInTheDocument();
+
+    emitNavHints({ "bomcad.books.reportsTab": "dimension" });
+    await waitFor(() => {
+      expect(screen.getByTestId("dimension-basis-pill")).toHaveTextContent("By Enterprise · Cash Basis");
+      expect(screen.getByTestId("enterprise-per-acre-Row Crops — Corn")).toHaveTextContent("$225.00/ac");
+    });
+    fireEvent.click(screen.getByTestId("enterprise-acres-btn-Row Crops — Corn"));
+    fireEvent.change(screen.getByTestId("enterprise-acres-input-Row Crops — Corn"), { target: { value: "200" } });
+    fireEvent.click(screen.getByTestId("enterprise-acres-save-Row Crops — Corn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.enterprise_acres.set"))).toBe(true);
+    });
+
+    emitNavHints({ "bomcad.books.reportsTab": "OB52" });
+    await waitFor(() => {
+      expect(screen.getByTestId("closed-periods-list")).toHaveTextContent("2025-12");
+    });
+    fireEvent.click(screen.getByTestId("lock-prior-tax-year-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.periods.lock_year"))).toBe(true);
+    });
+
+    const restoreInput = screen.getByTestId("restore-backup-file-input") as HTMLInputElement;
+    const backupFile = new File(["fake-tar-gz"], "callahan-backup.tar.gz", { type: "application/gzip" });
+    fireEvent.change(restoreInput, { target: { files: [backupFile] } });
+    await waitFor(() => {
+      expect(screen.getByTestId("restore-backup-confirm-modal")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("confirm-restore-backup-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/backups/restore"))).toBe(true);
+    });
+    repView.unmount();
+
+    // BooksOverviewView reacts live to bomcad.books.openQuickBooksImport
+    renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
+    emitNavHints({ "bomcad.books.openQuickBooksImport": "1" });
+    await waitFor(() => {
+      expect(screen.getByTestId("books-qb-file-input")).toBeInTheDocument();
+    });
   });
 });

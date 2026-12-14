@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
@@ -13,6 +13,7 @@ import {
   Layers,
   PackageCheck,
   PackagePlus,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -46,8 +47,10 @@ import {
 } from "../../data/hanaSandboxData";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
+import { MrpItemMasterModal } from "./MrpItemMasterModal";
 import {
   PoExpediteDrawer,
   computePoDeliveryDelta,
@@ -637,6 +640,33 @@ export function InventoryRemnantsView() {
   // Modal: + New Purchase Requisition (`POST /master/requisitions`)
   const [newReqOpen, setNewReqOpen] = useState(false);
 
+  // Modal: Edit PO Line Cost / Qty / Cost Center / WO (`PATCH /procure/purchase-orders/{id}/lines/{line_no}`)
+  const [editingPoLinesPo, setEditingPoLinesPo] = useState<ExtendedPoRecord | null>(null);
+  const [editPoLineDrafts, setEditPoLineDrafts] = useState<
+    Array<{
+      line_no: number;
+      item_id: string;
+      description: string;
+      unit: string;
+      item_category: string;
+      qty_ordered: string;
+      qty_received: string;
+      unit_cost: string;
+      cost_center: string;
+      work_order_id: string;
+    }>
+  >([]);
+  const [submittingEditPoLines, setSubmittingEditPoLines] = useState(false);
+
+  // Drawer: Direct MM02 Material Master editor right from Parts & Stock on Shelf
+  const [mm02Modal, setMm02Modal] = useState<{
+    open: boolean;
+    row: { id: string; code: string; name: string; version: number; rawData?: Record<string, unknown> } | null;
+  }>({ open: false, row: null });
+
+  // Track pending Missing Parts pre-fill so unit_cost & preferred vendor hydrate as soon as itemsList loads
+  const [needsMissingPrefillHydration, setNeedsMissingPrefillHydration] = useState(false);
+
   // Modal: Cancel Purchase Order (`POST /procure/purchase-orders/{id}/cancel`)
   const [cancellingPo, setCancellingPo] = useState<ExtendedPoRecord | null>(null);
   const [cancelPoReason, setCancelPoReason] = useState("Order no longer needed");
@@ -646,37 +676,39 @@ export function InventoryRemnantsView() {
   const [reqVendorOverride, setReqVendorOverride] = useState<Record<string, string>>({});
   const [convertingReqId, setConvertingReqId] = useState<string | null>(null);
 
-  useEffect(() => {
+  const applyInventoryNavHints = (): boolean => {
     let hintedTab: InvSubtab | null = null;
-    try {
-      const rawTab = sessionStorage.getItem("bomcad.inventory.tab");
-      if (rawTab) {
-        sessionStorage.removeItem("bomcad.inventory.tab");
-        if (rawTab === "purchasing") hintedTab = "purchasing";
-        else if (rawTab === "stock" || rawTab === "movements") hintedTab = "movements";
-        else if (rawTab === "remnants") hintedTab = "remnants";
-        else if (rawTab === "reconcile") hintedTab = "reconcile";
-        else if (rawTab === "shelf") hintedTab = "shelf";
-      }
-      const focusPo = sessionStorage.getItem("bomcad.inventory.focusPoId");
-      if (focusPo) {
-        sessionStorage.removeItem("bomcad.inventory.focusPoId");
-        setSelectedId(focusPo);
-        if (!hintedTab) hintedTab = "purchasing";
-      }
-      const rawMissing = sessionStorage.getItem("bomcad.inventory.orderMissingParts");
-      if (rawMissing) {
-        sessionStorage.removeItem("bomcad.inventory.orderMissingParts");
+    const rawTab = consumeNavHint("bomcad.inventory.tab");
+    if (rawTab) {
+      if (rawTab === "purchasing") hintedTab = "purchasing";
+      else if (rawTab === "shelf") hintedTab = "shelf";
+      else if (rawTab === "stock" || rawTab === "movements") hintedTab = "movements";
+      else if (rawTab === "remnants") hintedTab = "remnants";
+      else if (rawTab === "reconcile") hintedTab = "reconcile";
+      else if (rawTab === "hana-mmbe") hintedTab = "hana-mmbe";
+    }
+    const focusPo = consumeNavHint("bomcad.inventory.focusPoId");
+    if (focusPo) {
+      setSelectedId(focusPo);
+      if (!hintedTab) hintedTab = "purchasing";
+    }
+    const rawMissing = consumeNavHint("bomcad.inventory.orderMissingParts");
+    if (rawMissing) {
+      try {
         const parsed = JSON.parse(rawMissing) as Array<{
           part_id?: string;
           description?: string;
           shortfall?: string;
           unit?: string;
+          required_date?: string;
         }>;
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const defaultExp = addDaysIso(todayIsoDate(), 7);
+          const earliestReqDate =
+            parsed.find((p) => p.required_date && /^\d{4}-\d{2}-\d{2}$/.test(p.required_date))
+              ?.required_date ?? addDaysIso(todayIsoDate(), 7);
           setNewPoId(`PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`);
-          setNewPoExpectedDate(defaultExp);
+          setNewPoExpectedDate(earliestReqDate);
+          setNewPoVendorId("");
           setNewPoLines(
             parsed.map((p) => ({
               item_category: "stock" as PoItemCategory,
@@ -688,21 +720,45 @@ export function InventoryRemnantsView() {
               expense_account: "6320",
               cost_center: "",
               work_order_id: "",
-              vendor_promise_date: defaultExp,
+              vendor_promise_date: p.required_date || earliestReqDate,
             })),
           );
+          setNeedsMissingPrefillHydration(true);
           setNewPoOpen(true);
           hintedTab = "purchasing";
         }
+      } catch {
+        // Ignore malformed handoff payload.
       }
-    } catch {
-      // Ignore storage access or parse issues.
     }
+    if (hintedTab) {
+      setSubtab(hintedTab);
+      return true;
+    }
+    return false;
+  };
 
+  useNavHintListener(() => {
+    applyInventoryNavHints();
+  });
+
+  const mountedTenantKeyRef = useRef<string | null>(null);
+  useEffect(() => {
     const wantHana =
       (!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
       (isLiveServerConnected && hanaMeta.active);
-    setSubtab(hintedTab ?? (wantHana ? "hana-mmbe" : "shelf"));
+    const key = `${activeTenant}|${wantHana ? "1" : "0"}`;
+    if (mountedTenantKeyRef.current === null) {
+      mountedTenantKeyRef.current = key;
+      return;
+    }
+    if (mountedTenantKeyRef.current === key) return;
+    mountedTenantKeyRef.current = key;
+
+    const consumed = applyInventoryNavHints();
+    if (!consumed) {
+      setSubtab(wantHana ? "hana-mmbe" : "shelf");
+    }
     setMmbeFilter("all");
     setShelfSearch("");
     setShelfFilter("all");
@@ -823,6 +879,18 @@ export function InventoryRemnantsView() {
   useQueryErrorToast("Inventory GL proof", reconcileQuery.error, liveAuthenticated && subtab === "reconcile");
   useQueryErrorToast("HANA special stock", hanaSpecialStockQuery.error, liveAuthenticated && subtab === "hana-mmbe");
 
+  const itemEntryById = useMemo(() => {
+    const map = new Map<string, { id: string; version: number; data: ItemRecord }>();
+    for (const entry of itemsQuery.data?.items ?? []) {
+      if (entry.archived) continue;
+      map.set(entry.id, { id: entry.id, version: entry.version, data: entry.data });
+      if (entry.data.sku && !map.has(entry.data.sku)) {
+        map.set(entry.data.sku, { id: entry.id, version: entry.version, data: entry.data });
+      }
+    }
+    return map;
+  }, [itemsQuery.data]);
+
   const itemsList = useMemo<ItemRecord[]>(() => {
     if (isLiveServerConnected) {
       return (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data);
@@ -878,16 +946,48 @@ export function InventoryRemnantsView() {
 
   const defaultPlantId = plantsList[0]?.plant_id ?? `${activeCompany}-01`;
 
+  // Hydrate Order Missing Parts handoff lines with ItemRecord.standard_unit_cost_6dp & preferred vendor
+  useEffect(() => {
+    if (!newPoOpen || !needsMissingPrefillHydration || itemsList.length === 0) return;
+    let preferredVendor: string | undefined;
+    setNewPoLines((prev) =>
+      prev.map((line) => {
+        const matched = itemsList.find(
+          (it) => it.id === line.item_id || (it.sku && it.sku === line.item_id),
+        );
+        if (!matched) return line;
+        if (!preferredVendor && matched.plant_mrp) {
+          const mrpEntries = Object.values(matched.plant_mrp);
+          const foundVendor = mrpEntries.find((m) => m.preferred_vendor_id?.trim())?.preferred_vendor_id?.trim();
+          if (foundVendor) preferredVendor = foundVendor;
+        }
+        const stdCost = parseDecimal(matched.standard_unit_cost_6dp);
+        const curCost = parseDecimal(line.unit_cost);
+        return {
+          ...line,
+          description:
+            !line.description || line.description === line.item_id ? matched.name : line.description,
+          unit: matched.base_unit || line.unit,
+          unit_cost: curCost <= 0 && stdCost > 0 ? matched.standard_unit_cost_6dp : line.unit_cost,
+        };
+      }),
+    );
+    if (preferredVendor) {
+      setNewPoVendorId(preferredVendor);
+    }
+    setNeedsMissingPrefillHydration(false);
+  }, [newPoOpen, needsMissingPrefillHydration, itemsList]);
+
   useEffect(() => {
     if (newPoOpen) {
-      if (!newPoVendorId && vendorsList.length > 0) {
+      if (!newPoVendorId && !needsMissingPrefillHydration && vendorsList.length > 0) {
         setNewPoVendorId(vendorsList[0].id);
       }
       if (!newPoPlantId && defaultPlantId) {
         setNewPoPlantId(defaultPlantId);
       }
     }
-  }, [newPoOpen, newPoVendorId, newPoPlantId, vendorsList, defaultPlantId]);
+  }, [newPoOpen, newPoVendorId, needsMissingPrefillHydration, newPoPlantId, vendorsList, defaultPlantId]);
 
   const companyCurrency = useMemo(() => {
     const companies = (companiesQuery.data?.items ?? []).filter((c) => !c.archived).map((c) => c.data);
@@ -1285,9 +1385,16 @@ export function InventoryRemnantsView() {
         )
       : 10;
     setNewPoId(`PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`);
-    setNewPoVendorId(vendorsList[0]?.id ?? "");
+    const matchedItem = prefillPart
+      ? itemsList.find((it) => it.id === prefillPart.partId || it.sku === prefillPart.partId)
+      : undefined;
+    const prefVendor = matchedItem?.plant_mrp
+      ? Object.values(matchedItem.plant_mrp).find((m) => m.preferred_vendor_id?.trim())?.preferred_vendor_id?.trim()
+      : undefined;
+    setNewPoVendorId(prefVendor || vendorsList[0]?.id || "");
     setNewPoPlantId(defaultPlantId);
     setNewPoExpectedDate(defaultExpected);
+    setNeedsMissingPrefillHydration(false);
     setNewPoLines([
       prefillPart
         ? {
@@ -1305,6 +1412,165 @@ export function InventoryRemnantsView() {
         : createEmptyPoLine(defaultExpected),
     ]);
     setNewPoOpen(true);
+  };
+
+  const openShelfMm02 = (row: ShelfPartRow) => {
+    const entry = itemEntryById.get(row.partId);
+    if (entry) {
+      setMm02Modal({
+        open: true,
+        row: {
+          id: entry.id,
+          code: entry.data.sku || entry.id,
+          name: entry.data.name || entry.id,
+          version: entry.version,
+          rawData: entry.data as unknown as Record<string, unknown>,
+        },
+      });
+      return;
+    }
+    const fallbackItem = itemsList.find((it) => it.id === row.partId || it.sku === row.partId);
+    setMm02Modal({
+      open: true,
+      row: {
+        id: row.partId,
+        code: row.sku || row.partId,
+        name: row.name || row.partId,
+        version: 1,
+        rawData: fallbackItem
+          ? (fallbackItem as unknown as Record<string, unknown>)
+          : {
+              id: row.partId,
+              company: activeCompany,
+              sku: row.sku || row.partId,
+              name: row.name,
+              kind: "purchased",
+              base_unit: row.unit || "ea",
+              standard_unit_cost_6dp: row.unitCost || "0.000000",
+              default_sell_price: "0.00",
+            },
+      },
+    });
+  };
+
+  const handleSubmitShelfMm02 = async (payload: Record<string, unknown>, _mode: "create" | "edit") => {
+    const target = mm02Modal.row;
+    if (!target) return;
+    if (isLiveServerConnected) {
+      try {
+        const entry = itemEntryById.get(target.id);
+        if (entry) {
+          await bomcadApi.updateMaster(activeTenant, "items", entry.id, entry.version, payload);
+        } else {
+          await bomcadApi.createMaster(activeTenant, "items", payload);
+        }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
+          invalidateInventoryQueries(),
+        ]);
+        pushToast({
+          tone: "ok",
+          title: `Saved Material Master (MM02) for ${target.id}`,
+          detail: "MRP 1–4 and purchasing settings updated across planning & inventory.",
+        });
+        setMm02Modal({ open: false, row: null });
+      } catch (err) {
+        reportApiError(`Save Material Master ${target.id}`, err);
+        throw err;
+      }
+      return;
+    }
+    pushToast({
+      tone: "ok",
+      title: `Saved Material Master (MM02) for ${target.id}`,
+      detail: "Preview material master updated.",
+    });
+    setMm02Modal({ open: false, row: null });
+  };
+
+  const openEditPoLineModal = (po: ExtendedPoRecord) => {
+    setEditingPoLinesPo(po);
+    setEditPoLineDrafts(
+      (po.lines ?? []).map((l) => ({
+        line_no: l.line_no,
+        item_id: l.item_id,
+        description: l.description || l.item_id,
+        unit: l.unit || "ea",
+        item_category: String(l.item_category ?? "stock"),
+        qty_ordered: String(l.qty_ordered ?? "1"),
+        qty_received: String(l.qty_received ?? "0"),
+        unit_cost: String(l.unit_cost ?? "0.00"),
+        cost_center: String(l.cost_center ?? ""),
+        work_order_id: String(l.work_order_id ?? ""),
+      })),
+    );
+  };
+
+  const handleSaveEditPoLines = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPoLinesPo) return;
+    setSubmittingEditPoLines(true);
+    try {
+      if (isLiveServerConnected) {
+        for (const draft of editPoLineDrafts) {
+          const qtyNum = parseDecimal(draft.qty_ordered);
+          const recNum = parseDecimal(draft.qty_received);
+          const costNum = Math.max(0, parseDecimal(draft.unit_cost));
+          if (qtyNum <= 0) {
+            pushToast({ tone: "error", title: `Line #${draft.line_no} quantity must be positive` });
+            setSubmittingEditPoLines(false);
+            return;
+          }
+          const payload: Record<string, unknown> = {
+            company: activeCompany,
+            qty_ordered: String(qtyNum),
+            cost_center: draft.cost_center.trim(),
+            work_order_id: draft.work_order_id.trim(),
+          };
+          if (recNum <= 0) {
+            payload.unit_cost = costNum.toFixed(6).replace(/0+$/, "").replace(/\.$/, ".00");
+          }
+          await bomcadApi.patchPurchaseOrderLine(
+            activeTenant,
+            editingPoLinesPo.id,
+            draft.line_no,
+            payload,
+          );
+        }
+        await invalidateInventoryQueries();
+      } else {
+        setPreviewPos((prev) =>
+          prev.map((po) =>
+            po.id === editingPoLinesPo.id
+              ? {
+                  ...po,
+                  lines: po.lines.map((l) => {
+                    const d = editPoLineDrafts.find((x) => x.line_no === l.line_no);
+                    if (!d) return l;
+                    return {
+                      ...l,
+                      qty_ordered: String(Math.max(1, parseDecimal(d.qty_ordered))),
+                      unit_cost: parseDecimal(d.qty_received) <= 0 ? d.unit_cost : l.unit_cost,
+                      cost_center: d.cost_center.trim() || undefined,
+                      work_order_id: d.work_order_id.trim() || undefined,
+                    };
+                  }),
+                }
+              : po,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: `Updated lines on Purchase Order ${editingPoLinesPo.id}`,
+        detail: `${editPoLineDrafts.length} line(s) saved.`,
+      });
+      setEditingPoLinesPo(null);
+    } catch (err) {
+      reportApiError(`Edit lines on ${editingPoLinesPo.id}`, err);
+    } finally {
+      setSubmittingEditPoLines(false);
+    }
   };
 
   const openReceivePoModal = (po: ExtendedPoRecord) => {
@@ -1422,16 +1688,52 @@ export function InventoryRemnantsView() {
         });
         await invalidateInventoryQueries();
         const nonStockExpensed = Boolean(res.non_stock_expensed);
+        const resWipMap =
+          res.work_order_wip_charged && typeof res.work_order_wip_charged === "object"
+            ? (res.work_order_wip_charged as Record<string, unknown>)
+            : null;
+        const wipWoIdsFromRes = resWipMap ? Object.keys(resWipMap).filter((k) => k.trim().length > 0) : [];
+        const receivedLineNos = new Set(linesToReceive.map((l) => l.po_line_no));
+        const wipWoIdsFromLines = Array.from(
+          new Set(
+            (receivingPo.lines ?? [])
+              .filter((l) => {
+                if (!receivedLineNos.has(l.line_no)) return false;
+                const cat = String(l.item_category ?? "stock").toLowerCase();
+                return (cat === "non_stock" || cat === "service") && Boolean(l.work_order_id?.trim());
+              })
+              .map((l) => l.work_order_id!.trim()),
+          ),
+        );
+        const wipWoIds = wipWoIdsFromRes.length > 0 ? wipWoIdsFromRes : wipWoIdsFromLines;
         pushToast({
           tone: "ok",
-          title: nonStockExpensed
-            ? `Received ${receivingPo.id} — Non-stock expensed directly`
-            : `Received ${receivingPo.id} into shelf stock`,
-          detail: nonStockExpensed
-            ? "Expense posted directly to your books with no shelf inventory added."
-            : `${linesToReceive.length} line(s) added to available inventory.`,
+          title:
+            wipWoIds.length > 0
+              ? `Received & posted directly to Work Order ${wipWoIds.join(", ")} WIP (1310)`
+              : nonStockExpensed
+                ? `Received ${receivingPo.id} — Non-stock expensed directly`
+                : `Received ${receivingPo.id} into shelf stock`,
+          detail:
+            wipWoIds.length > 0
+              ? `Direct material/service cost charged to Work Order ${wipWoIds.join(", ")} WIP (1310) with no shelf inventory added.`
+              : nonStockExpensed
+                ? "Expense posted directly to your books with no shelf inventory added."
+                : `${linesToReceive.length} line(s) added to available inventory.`,
         });
       } else {
+        const receivedLineNos = new Set(linesToReceive.map((l) => l.po_line_no));
+        const wipWoIds = Array.from(
+          new Set(
+            (receivingPo.lines ?? [])
+              .filter((l) => {
+                if (!receivedLineNos.has(l.line_no)) return false;
+                const cat = String(l.item_category ?? "stock").toLowerCase();
+                return (cat === "non_stock" || cat === "service") && Boolean(l.work_order_id?.trim());
+              })
+              .map((l) => l.work_order_id!.trim()),
+          ),
+        );
         const hasNonStock = (receivingPo.lines ?? []).some((l) => {
           const cat = String(l.item_category ?? "stock").toLowerCase();
           return cat === "non_stock" || cat === "service";
@@ -1452,9 +1754,12 @@ export function InventoryRemnantsView() {
         );
         pushToast({
           tone: "ok",
-          title: hasNonStock
-            ? `Received ${receivingPo.id} — Non-stock expensed directly`
-            : `Received ${receivingPo.id} into shelf stock`,
+          title:
+            wipWoIds.length > 0
+              ? `Received & posted directly to Work Order ${wipWoIds.join(", ")} WIP (1310)`
+              : hasNonStock
+                ? `Received ${receivingPo.id} — Non-stock expensed directly`
+                : `Received ${receivingPo.id} into shelf stock`,
         });
       }
       setReceivingPo(null);
@@ -1545,16 +1850,19 @@ export function InventoryRemnantsView() {
       return;
     }
     const vendorCurrency =
-      vendorsList.find((v) => v.id === resolvedVendor)?.currency?.trim().toUpperCase() || companyCurrency || "USD";
+      req.currency?.trim().toUpperCase() ||
+      vendorsList.find((v) => v.id === resolvedVendor)?.currency?.trim().toUpperCase() ||
+      companyCurrency ||
+      "USD";
     setConvertingReqId(req.id);
     try {
       if (isLiveServerConnected) {
-        const res = await bomcadApi.convertRequisitionToPo(activeTenant, {
+        const res = await bomcadApi.convertSingleRequisitionToPo(activeTenant, req.id, {
           company: activeCompany,
-          requisition_ids: [req.id],
           vendor_id: resolvedVendor,
           order_date: todayIsoDate(),
           expected_date: req.needed_date || addDaysIso(todayIsoDate(), 7),
+          currency: vendorCurrency,
         });
         await invalidateInventoryQueries();
         const createdPoId = String(
@@ -1567,6 +1875,13 @@ export function InventoryRemnantsView() {
         });
       } else {
         const poId = `PO-2026-${String(Date.now()).slice(-4)}`;
+        const matchedItem = itemsList.find((it) => it.id === req.item_id || it.sku === req.item_id);
+        const resolvedUnitCost =
+          req.estimated_unit_cost && parseDecimal(req.estimated_unit_cost) > 0
+            ? req.estimated_unit_cost
+            : matchedItem && parseDecimal(matchedItem.standard_unit_cost_6dp) > 0
+              ? matchedItem.standard_unit_cost_6dp
+              : "11.40";
         setPreviewReqs((prev) =>
           prev.map((r) => (r.id === req.id ? { ...r, status: "converted", converted_po_id: poId } : r)),
         );
@@ -1589,7 +1904,7 @@ export function InventoryRemnantsView() {
                 qty_ordered: req.qty,
                 qty_received: "0",
                 unit: req.unit,
-                unit_cost: "11.40",
+                unit_cost: resolvedUnitCost,
                 item_category: req.item_category || "stock",
                 expense_account: req.expense_account,
                 cost_center: req.cost_center,
@@ -2455,33 +2770,47 @@ export function InventoryRemnantsView() {
                           </div>
                         </td>
                         <td className="align-right" onClick={(e) => e.stopPropagation()} style={{ whiteSpace: "nowrap" }}>
-                          <div style={{ display: "inline-flex", gap: 4, justifyContent: "flex-end" }}>
+                          <div style={{ display: "inline-flex", gap: 4, justifyContent: "flex-end", flexWrap: "wrap" }}>
                             <button
                               type="button"
                               className="btn"
                               data-testid={`shelf-receive-${row.partId}`}
+                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
                               onClick={() => openQuickMovementModal("receive", row)}
                             >
-                              <PackagePlus size={12} />
+                              <PackagePlus size={11} />
                               <span>Receive</span>
                             </button>
                             <button
                               type="button"
                               className="btn"
                               data-testid={`shelf-adjust-${row.partId}`}
+                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
                               onClick={() => openQuickMovementModal("adjust", row)}
                             >
-                              <SlidersHorizontal size={12} />
+                              <SlidersHorizontal size={11} />
                               <span>Adjust</span>
                             </button>
                             <button
                               type="button"
                               className={`btn ${row.status !== "in_stock" ? "btn-primary" : ""}`}
                               data-testid={`shelf-order-more-${row.partId}`}
+                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
                               onClick={() => openNewPoModal(row)}
                             >
-                              <ShoppingCart size={12} />
+                              <ShoppingCart size={11} />
                               <span>Order</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid={`shelf-mm02-btn-${row.partId}`}
+                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                              title="Edit Material Master & MRP 1–4 settings (MM02)"
+                              onClick={() => openShelfMm02(row)}
+                            >
+                              <Pencil size={11} />
+                              <span>MRP / MM02</span>
                             </button>
                           </div>
                         </td>
@@ -2682,7 +3011,7 @@ export function InventoryRemnantsView() {
                           </td>
                           <td>
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span className="mono" style={{ fontWeight: 600 }}>
+                              <span className="mono date-cell" style={{ fontWeight: 600 }}>
                                 {displayDate}
                               </span>
                               {isOpen && (
@@ -2752,6 +3081,18 @@ export function InventoryRemnantsView() {
                                 >
                                   <PackageCheck size={12} />
                                   <span>Receive</span>
+                                </button>
+                              )}
+                              {isOpen && lines.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid={`po-edit-line-btn-${po.id}`}
+                                  title="Edit line unit cost, quantity, cost center, or work order"
+                                  onClick={() => openEditPoLineModal(po)}
+                                >
+                                  <Pencil size={12} />
+                                  <span>Edit Lines</span>
                                 </button>
                               )}
                               {isOpen && (
@@ -2868,13 +3209,23 @@ export function InventoryRemnantsView() {
                               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
                                 {req.description}
                                 {req.expense_account ? ` · Acct ${req.expense_account}` : ""}
+                                {req.estimated_unit_cost && parseDecimal(req.estimated_unit_cost) > 0
+                                  ? ` · Est ${formatMoney(req.estimated_unit_cost, req.currency || companyCurrency)}/${req.unit}`
+                                  : ""}
                               </div>
                             )}
+                            {(!req.description || req.description === req.item_id) &&
+                              req.estimated_unit_cost &&
+                              parseDecimal(req.estimated_unit_cost) > 0 && (
+                                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+                                  Est {formatMoney(req.estimated_unit_cost, req.currency || companyCurrency)}/{req.unit}
+                                </div>
+                              )}
                           </td>
                           <td className="align-right mono num">
                             {req.qty} {req.unit}
                           </td>
-                          <td className="mono">{req.needed_date}</td>
+                          <td className="mono date-cell">{req.needed_date}</td>
                           <td onClick={(e) => e.stopPropagation()}>
                             {req.preferred_vendor_id ? (
                               <span>{vendorNameById.get(req.preferred_vendor_id) ?? req.preferred_vendor_id}</span>
@@ -3110,7 +3461,7 @@ export function InventoryRemnantsView() {
                           });
                         }}
                       >
-                        <td className="mono">{m.date}</td>
+                        <td className="mono date-cell">{m.date}</td>
                         <td>
                           <span className={`badge ${qtyNum >= 0 ? "badge-green" : "badge-orange"}`}>
                             {formatMovementLabel(m.sap_code || m.movement_type)}
@@ -3968,7 +4319,7 @@ export function InventoryRemnantsView() {
         open={Boolean(receivingPo)}
         onClose={() => setReceivingPo(null)}
         title={receivingPo ? `Receive Delivery · ${receivingPo.id}` : "Receive Delivery"}
-        subtitle="Stock lines are added to shelf inventory. Non-stock and service lines are expensed directly."
+        subtitle="Stock lines are added to shelf inventory. Work-order non-stock/service lines post directly to WIP (1310); overhead lines expense directly."
         variant="modal"
         width="md"
         testId="receive-po-modal"
@@ -4037,7 +4388,11 @@ export function InventoryRemnantsView() {
                           </div>
                         </td>
                         <td>
-                          {cat === "non_stock" ? (
+                          {cat === "non_stock" && line.work_order_id ? (
+                            <span className="badge badge-teal mono">WO WIP (1310) · {line.work_order_id}</span>
+                          ) : cat === "service" && line.work_order_id ? (
+                            <span className="badge badge-teal mono">Service WIP · {line.work_order_id}</span>
+                          ) : cat === "non_stock" ? (
                             <span className="badge badge-amber">Non-Stock Expense</span>
                           ) : cat === "service" ? (
                             <span className="badge badge-blue">Service</span>
@@ -4100,6 +4455,7 @@ export function InventoryRemnantsView() {
         activeTenant={activeTenant}
         activeCompany={activeCompany}
         defaultPlantId={defaultPlantId}
+        defaultCurrency={companyCurrency}
         isLiveServerConnected={isLiveServerConnected}
         itemsList={itemsList}
         vendorsList={vendorsList}
@@ -4109,6 +4465,166 @@ export function InventoryRemnantsView() {
         onInvalidate={invalidateInventoryQueries}
         pushToast={pushToast}
         reportApiError={reportApiError}
+      />
+
+      {/* ===================================================================== */}
+      {/* MODAL: Edit PO Line Cost / Qty (`PATCH /procure/purchase-orders/{id}/lines/{line_no}`) */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(editingPoLinesPo)}
+        onClose={() => setEditingPoLinesPo(null)}
+        title={editingPoLinesPo ? `Edit PO Lines · ${editingPoLinesPo.id}` : "Edit PO Lines"}
+        subtitle={
+          editingPoLinesPo
+            ? `Adjust unit cost, quantity, cost center, or Work Order assignment before goods receipt (${editingPoLinesPo.currency}).`
+            : undefined
+        }
+        variant="drawer"
+        width="lg"
+        testId="po-edit-line-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setEditingPoLinesPo(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="po-edit-line-form"
+              className="btn btn-primary"
+              data-testid="po-edit-line-save-btn"
+              disabled={submittingEditPoLines}
+            >
+              <Pencil size={13} />
+              <span>{submittingEditPoLines ? "Saving…" : "Save Line Changes"}</span>
+            </button>
+          </div>
+        }
+      >
+        {editingPoLinesPo && (
+          <form
+            id="po-edit-line-form"
+            onSubmit={(e) => void handleSaveEditPoLines(e)}
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            {editPoLineDrafts.map((line, idx) => {
+              const alreadyReceived = parseDecimal(line.qty_received) > 0;
+              const lineTotal = Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_cost));
+              return (
+                <div
+                  key={line.line_no}
+                  style={{
+                    padding: 12,
+                    borderRadius: "var(--radius-md)",
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-panel)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <span className="badge badge-neutral mono">Line #{line.line_no}</span>
+                      <strong className="mono">{line.item_id}</strong>
+                      <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        {line.description}
+                      </span>
+                    </div>
+                    <span className="money" style={{ fontWeight: 700 }}>
+                      {formatMoney(lineTotal, editingPoLinesPo.currency)}
+                    </span>
+                  </div>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor={`po-edit-cost-${line.line_no}`}>
+                        Unit Cost ({editingPoLinesPo.currency})
+                      </label>
+                      <input
+                        id={`po-edit-cost-${line.line_no}`}
+                        className="input mono num"
+                        data-testid={`po-edit-line-cost-${line.line_no}`}
+                        disabled={alreadyReceived}
+                        value={line.unit_cost}
+                        onChange={(e) =>
+                          setEditPoLineDrafts((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, unit_cost: e.target.value } : l)),
+                          )
+                        }
+                      />
+                      {alreadyReceived && (
+                        <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          Price locked after partial receipt ({line.qty_received} received)
+                        </span>
+                      )}
+                    </div>
+                    <div className="field">
+                      <label htmlFor={`po-edit-qty-${line.line_no}`}>Qty Ordered ({line.unit})</label>
+                      <input
+                        id={`po-edit-qty-${line.line_no}`}
+                        className="input mono num"
+                        data-testid={`po-edit-line-qty-${line.line_no}`}
+                        required
+                        value={line.qty_ordered}
+                        onChange={(e) =>
+                          setEditPoLineDrafts((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, qty_ordered: e.target.value } : l)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor={`po-edit-cc-${line.line_no}`}>Cost Center</label>
+                      <input
+                        id={`po-edit-cc-${line.line_no}`}
+                        className="input mono"
+                        data-testid={`po-edit-line-cc-${line.line_no}`}
+                        placeholder="e.g. SHOP-CNC"
+                        value={line.cost_center}
+                        onChange={(e) =>
+                          setEditPoLineDrafts((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, cost_center: e.target.value } : l)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor={`po-edit-wo-${line.line_no}`}>Work Order (Account F)</label>
+                      <input
+                        id={`po-edit-wo-${line.line_no}`}
+                        className="input mono"
+                        data-testid={`po-edit-line-wo-${line.line_no}`}
+                        placeholder="Optional WO #"
+                        value={line.work_order_id}
+                        onChange={(e) =>
+                          setEditPoLineDrafts((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, work_order_id: e.target.value } : l)),
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </form>
+        )}
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* DRAWER: Direct MM02 Material Master Editor from Parts & Stock         */}
+      {/* ===================================================================== */}
+      <MrpItemMasterModal
+        open={mm02Modal.open}
+        mode="edit"
+        existingRow={mm02Modal.row}
+        activeCompany={activeCompany}
+        defaultPlant={defaultPlantId}
+        plantsList={plantsList}
+        vendorsList={vendorsList}
+        catalogItems={itemsList}
+        onClose={() => setMm02Modal({ open: false, row: null })}
+        onSubmitPayload={handleSubmitShelfMm02}
+        pushToast={pushToast}
       />
 
       {/* ===================================================================== */}

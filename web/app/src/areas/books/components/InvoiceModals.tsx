@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CreditCard,
   ExternalLink,
@@ -88,10 +88,47 @@ export function CreateInvoiceModal({
     activeTenant,
     activeTenantProfile,
     isLiveServerConnected,
+    liveAuthenticated,
     pushToast,
     reportApiError,
   } = useAppState();
   const queryClient = useQueryClient();
+  const isAgFarm = activeTenantProfile === "ag_farm";
+
+  const coaQuery = useQuery({
+    queryKey: ["books-accounts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
+    enabled: liveAuthenticated && open,
+    retry: false,
+  });
+
+  const liveRevenueAccounts = useMemo<Array<{ code: string; name: string }>>(() => {
+    const raw = coaQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+        ? ((raw as Record<string, unknown>).accounts as unknown[])
+        : [];
+    return (list as Array<Record<string, unknown>>)
+      .filter((a) => {
+        if (!a || typeof a.code !== "string" || a.active === false) return false;
+        const type = String(a.account_type ?? "").toLowerCase();
+        const role = String(a.role ?? "").toLowerCase();
+        return type.includes("revenue") || role === "revenue" || a.code.startsWith("4");
+      })
+      .map((a) => ({ code: String(a.code), name: String(a.name ?? `GL ${String(a.code)}`) }));
+  }, [coaQuery.data]);
+
+  const resolvedDefaultRevenueAccount = useMemo(() => {
+    const preferred = isAgFarm ? ["4120", "4000", "4125"] : ["4000", "4010", "4120"];
+    if (liveRevenueAccounts.length > 0) {
+      for (const code of preferred) {
+        if (liveRevenueAccounts.some((a) => a.code === code)) return code;
+      }
+      return liveRevenueAccounts[0].code;
+    }
+    return isAgFarm ? "4120" : "4000";
+  }, [liveRevenueAccounts, isAgFarm]);
 
   const today = useMemo(() => todayIsoDate(), []);
   const [invoiceId, setInvoiceId] = useState(() => `INV-${today.replace(/-/g, "")}-01`);
@@ -101,13 +138,8 @@ export function CreateInvoiceModal({
   const [customerName, setCustomerName] = useState("");
   const [customerPo, setCustomerPo] = useState("");
   const [estimateId, setEstimateId] = useState("");
-  const [revenueAccount, setRevenueAccount] = useState(() =>
-    activeTenantProfile === "ag_farm"
-      ? "4100"
-      : activeTenantProfile === "local_service"
-        ? "4050"
-        : "4000",
-  );
+  const [revenueAccount, setRevenueAccount] = useState(() => (isAgFarm ? "4120" : "4000"));
+  const [revenueAccountTouched, setRevenueAccountTouched] = useState(false);
   const [enterpriseTag, setEnterpriseTag] = useState("");
   const [shipToState, setShipToState] = useState("NE");
   const [shipToCity, setShipToCity] = useState("");
@@ -137,6 +169,8 @@ export function CreateInvoiceModal({
     setInvoiceId(`INV-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setDate(nowIso);
     setDueDate(addDaysIso(nowIso, 30));
+    setRevenueAccountTouched(false);
+    setRevenueAccount(resolvedDefaultRevenueAccount);
     if (prefill) {
       setEstimateId(prefill.estimateId);
       setCustomerId(prefill.customerId || "CUST-001");
@@ -171,6 +205,11 @@ export function CreateInvoiceModal({
       setEstimateId("");
     }
   }, [open, prefill]);
+
+  useEffect(() => {
+    if (!open || revenueAccountTouched) return;
+    setRevenueAccount(resolvedDefaultRevenueAccount);
+  }, [open, revenueAccountTouched, resolvedDefaultRevenueAccount]);
 
   const subtotal = useMemo(
     () =>
@@ -279,18 +318,25 @@ export function CreateInvoiceModal({
       due_date: dueDate || undefined,
       customer_id: customerId.trim() || "CUST-001",
       customer_name: customerName.trim() || customerId.trim() || "Customer",
-      revenue_account: revenueAccount.trim() || undefined,
+      revenue_account: revenueAccount.trim() || resolvedDefaultRevenueAccount,
       lines: cleanedLines,
-      tax_amount: parseDecimal(taxAmount).toFixed(2),
+      tax_amount: isAgFarm ? "0.00" : parseDecimal(taxAmount).toFixed(2),
       tax_note: taxNote.trim(),
-      ship_to_state: stateInfo.code,
-      ship_to_city: shipToCity.trim() || undefined,
-      ship_to_postal_code: shipToPostal.trim() || undefined,
-      ship_to_country: "US",
+      ...(!isAgFarm
+        ? {
+            ship_to_state: stateInfo.code,
+            ship_to_city: shipToCity.trim() || undefined,
+            ship_to_postal_code: shipToPostal.trim() || undefined,
+            ship_to_country: "US",
+          }
+        : {}),
       ...(customerPo.trim() ? { customer_po: customerPo.trim() } : {}),
       ...(estimateId.trim() ? { estimate_id: estimateId.trim() } : {}),
       ...(depositAppliedNum > 0
-        ? { deposit_credit_applied: depositAppliedNum.toFixed(2) }
+        ? {
+            deposit_credit_applied: depositAppliedNum.toFixed(2),
+            deferred_revenue_account: "2400",
+          }
         : {}),
       ...(enterpriseTag.trim()
         ? { dimensions: { enterprise: enterpriseTag.trim() } }
@@ -346,7 +392,11 @@ export function CreateInvoiceModal({
       open={open}
       onClose={onClose}
       title="New Customer Invoice"
-      subtitle="Multi-line AR invoice with 50-state destination tax, grain deductions, and 2400 deposit application"
+      subtitle={
+        isAgFarm
+          ? "Multi-line farm sales invoice with grain deductions, enterprise tags, and 2400 deposit application"
+          : "Multi-line AR invoice with 50-state destination tax, grain deductions, and 2400 deposit application"
+      }
       width="lg"
       testId="create-invoice-drawer"
       footer={
@@ -407,11 +457,22 @@ export function CreateInvoiceModal({
             <label htmlFor="inv-rev-acct">Default Revenue GL</label>
             <input
               id="inv-rev-acct"
+              list="invoice-revenue-coa-options"
               className="input mono"
               value={revenueAccount}
-              onChange={(e) => setRevenueAccount(e.target.value)}
-              placeholder="4000 / 4050 / 4100"
+              onChange={(e) => {
+                setRevenueAccountTouched(true);
+                setRevenueAccount(e.target.value);
+              }}
+              placeholder={isAgFarm ? "4120 / 4000" : "4000"}
             />
+            <datalist id="invoice-revenue-coa-options">
+              {liveRevenueAccounts.map((a) => (
+                <option key={a.code} value={a.code}>
+                  {a.code} — {a.name}
+                </option>
+              ))}
+            </datalist>
           </div>
         </div>
 
@@ -606,94 +667,98 @@ export function CreateInvoiceModal({
           </div>
         </div>
 
-        {/* Ship-To Destination & 50-State Sales Tax */}
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="inv-ship-state">Ship-To State (50 States + DC)</label>
-            <select
-              id="inv-ship-state"
-              className="select"
-              value={shipToState}
-              onChange={(e) => {
-                setShipToState(e.target.value);
-                setLocalPresetId("");
-              }}
-            >
-              {US_STATES_TAX_TABLE.map((s) => (
-                <option key={s.code} value={s.code}>
-                  {s.code} — {s.name} ({s.defaultRatePct.toFixed(2)}%)
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="inv-ship-city">Ship-To City</label>
-            <input
-              id="inv-ship-city"
-              className="input"
-              placeholder="e.g. Overland Park"
-              value={shipToCity}
-              onChange={(e) => setShipToCity(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="inv-ship-zip">Ship-To ZIP</label>
-            <input
-              id="inv-ship-zip"
-              className="input mono"
-              placeholder="e.g. 66210"
-              value={shipToPostal}
-              onChange={(e) => setShipToPostal(e.target.value)}
-            />
-          </div>
-          {statePresets.length > 0 && (
+        {/* Ship-To Destination & 50-State Sales Tax (hidden on ag_farm) */}
+        {!isAgFarm && (
+          <div className="form-grid" data-testid="invoice-ship-to-tax-section">
             <div className="field">
-              <label htmlFor="inv-local-preset">Local Jurisdiction</label>
+              <label htmlFor="inv-ship-state">Ship-To State (50 States + DC)</label>
               <select
-                id="inv-local-preset"
+                id="inv-ship-state"
                 className="select"
-                value={localPresetId}
+                value={shipToState}
                 onChange={(e) => {
-                  const id = e.target.value;
-                  setLocalPresetId(id);
-                  const found = statePresets.find((p) => p.id === id);
-                  if (found) {
-                    setShipToCity(found.city);
-                    if (found.zipPrefix) setShipToPostal(found.zipPrefix);
-                  }
+                  setShipToState(e.target.value);
+                  setLocalPresetId("");
                 }}
               >
-                <option value="">Statewide Baseline</option>
-                {statePresets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.city} ({p.combinedRatePct.toFixed(3)}%)
+                {US_STATES_TAX_TABLE.map((s) => (
+                  <option key={s.code} value={s.code}>
+                    {s.code} — {s.name} ({s.defaultRatePct.toFixed(2)}%)
                   </option>
                 ))}
               </select>
             </div>
-          )}
-        </div>
+            <div className="field">
+              <label htmlFor="inv-ship-city">Ship-To City</label>
+              <input
+                id="inv-ship-city"
+                className="input"
+                placeholder="e.g. Overland Park"
+                value={shipToCity}
+                onChange={(e) => setShipToCity(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="inv-ship-zip">Ship-To ZIP</label>
+              <input
+                id="inv-ship-zip"
+                className="input mono"
+                placeholder="e.g. 66210"
+                value={shipToPostal}
+                onChange={(e) => setShipToPostal(e.target.value)}
+              />
+            </div>
+            {statePresets.length > 0 && (
+              <div className="field">
+                <label htmlFor="inv-local-preset">Local Jurisdiction</label>
+                <select
+                  id="inv-local-preset"
+                  className="select"
+                  value={localPresetId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setLocalPresetId(id);
+                    const found = statePresets.find((p) => p.id === id);
+                    if (found) {
+                      setShipToCity(found.city);
+                      if (found.zipPrefix) setShipToPostal(found.zipPrefix);
+                    }
+                  }}
+                >
+                  <option value="">Statewide Baseline</option>
+                  {statePresets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.city} ({p.combinedRatePct.toFixed(3)}%)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="inv-tax-amt">Sales Tax Amount ($)</label>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                id="inv-tax-amt"
-                className="input mono num"
-                value={taxAmount}
-                onChange={(e) => setTaxAmount(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn"
-                disabled={quotingTax}
-                onClick={() => void handleQuoteDestinationTax()}
-              >
-                {quotingTax ? "Quoting…" : "Quote Tax"}
-              </button>
+          {!isAgFarm && (
+            <div className="field">
+              <label htmlFor="inv-tax-amt">Sales Tax Amount ($)</label>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  id="inv-tax-amt"
+                  className="input mono num"
+                  value={taxAmount}
+                  onChange={(e) => setTaxAmount(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={quotingTax}
+                  onClick={() => void handleQuoteDestinationTax()}
+                >
+                  {quotingTax ? "Quoting…" : "Quote Tax"}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
           <div className="field">
             <label htmlFor="inv-deposit-apply">Apply Deposit Credit (GL 2400)</label>
             <input
@@ -704,11 +769,17 @@ export function CreateInvoiceModal({
             />
           </div>
           <div className="field">
-            <label htmlFor="inv-tax-note">Tax Note / Exemption</label>
+            <label htmlFor="inv-tax-note">
+              {isAgFarm ? "Settlement Note (Optional)" : "Tax Note / Exemption"}
+            </label>
             <input
               id="inv-tax-note"
               className="input"
-              placeholder="e.g. NE Form 13 Exempt / KS Turf 9.35%"
+              placeholder={
+                isAgFarm
+                  ? "e.g. Direct farm commodity sale — exempt"
+                  : "e.g. NE Form 13 Exempt / KS Turf 9.35%"
+              }
               value={taxNote}
               onChange={(e) => setTaxNote(e.target.value)}
             />

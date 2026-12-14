@@ -35,6 +35,10 @@ import type {
   WriteCheckV2Request,
 } from "../../types/domain";
 import {
+  CheckbookWriteCheckModal,
+  type CheckbookAccountOption,
+} from "./components/CheckbookActionModals";
+import {
   CompanyTaxInfoModal,
   defaultTaxYear,
   TaxYearSelect,
@@ -64,6 +68,10 @@ interface Vendor1099Row {
   category: string;
   amount: string;
   boxLabel: string;
+  w9OnFile: boolean;
+  entityType?: string;
+  excludedCardAmount?: string;
+  exclusionReason?: string;
 }
 
 interface LiveCheckRow {
@@ -122,23 +130,44 @@ function extractLiveBills(raw: unknown): RichBillRow[] | null {
   });
 }
 
-function extractLive1099(raw: unknown): Vendor1099Row[] | null {
-  if (!raw || typeof raw !== "object") return null;
-  const rec = raw as Record<string, unknown>;
-  const nec = Array.isArray(rec.nec_vendors)
-    ? (rec.nec_vendors as Array<Record<string, unknown>>)
-    : [];
-  const misc = Array.isArray(rec.misc_rent_vendors)
-    ? (rec.misc_rent_vendors as Array<Record<string, unknown>>)
-    : [];
-  return [...nec, ...misc].map((v, idx) => ({
+function mapVendor1099List(
+  rawList: unknown,
+  defaultBoxLabel: string,
+): Vendor1099Row[] {
+  if (!Array.isArray(rawList)) return [];
+  return (rawList as Array<Record<string, unknown>>).map((v, idx) => ({
     id: String(v.vendor_id ?? `V1099-${idx + 1}`),
     vendor: String(v.legal_name ?? v.vendor_id ?? "Contractor"),
-    tin: typeof v.tin_or_ein === "string" ? v.tin_or_ein : undefined,
-    category: String(v.box_label ?? v.form_1099_type ?? "1099-NEC"),
+    tin: typeof v.tin_or_ein === "string" && v.tin_or_ein.trim() ? v.tin_or_ein.trim() : undefined,
+    category: String(v.box_label ?? v.form_1099_type ?? defaultBoxLabel),
     amount: String(v.reportable_amount ?? "0.00"),
-    boxLabel: String(v.box_label ?? "1099-NEC Required"),
+    boxLabel: String(v.box_label ?? defaultBoxLabel),
+    w9OnFile: Boolean(v.w9_on_file) || (typeof v.tin_or_ein === "string" && v.tin_or_ein.trim().length > 0),
+    entityType: typeof v.entity_type === "string" ? v.entity_type : undefined,
+    excludedCardAmount:
+      v.excluded_card_or_pse_amount !== undefined
+        ? String(v.excluded_card_or_pse_amount)
+        : undefined,
+    exclusionReason:
+      typeof v.exclusion_reason === "string" ? v.exclusion_reason : undefined,
   }));
+}
+
+function extractLive1099Summary(raw: unknown): {
+  reportable: Vendor1099Row[];
+  belowThreshold: Vendor1099Row[];
+  excludedCorporate: Vendor1099Row[];
+} | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  return {
+    reportable: [
+      ...mapVendor1099List(rec.nec_vendors, "1099-NEC Required"),
+      ...mapVendor1099List(rec.misc_rent_vendors, "1099-MISC Rent"),
+    ],
+    belowThreshold: mapVendor1099List(rec.below_threshold_vendors, "Below $600 Threshold"),
+    excludedCorporate: mapVendor1099List(rec.excluded_corporate_vendors, "Corporate Exempt"),
+  };
 }
 
 function extractLiveChecks(raw: unknown): LiveCheckRow[] {
@@ -251,6 +280,7 @@ export function MoneyOutView() {
   const [poModalMode, setPoModalMode] = useState<null | "create" | "receive">(null);
   const [w9ModalOpen, setW9ModalOpen] = useState(false);
   const [nachaModalOpen, setNachaModalOpen] = useState(false);
+  const [writeCheckModalOpen, setWriteCheckModalOpen] = useState(false);
 
   // Check Writer State (C6 unified WriteCheckV2 + PDF)
   const [checkBankAccount, setCheckBankAccount] = useState("1100");
@@ -259,7 +289,9 @@ export function MoneyOutView() {
   );
   const [checkNumber, setCheckNumber] = useState("1048");
   const [checkDate, setCheckDate] = useState(todayIsoDate);
-  const [checkExpenseAccount, setCheckExpenseAccount] = useState("6320");
+  const [checkExpenseAccount, setCheckExpenseAccount] = useState(() =>
+    isAgFarm ? "6280" : "6300",
+  );
   const [checkAmount, setCheckAmount] = useState(() => (isLiveServerConnected ? "" : "3850.00"));
   const [checkMemo, setCheckMemo] = useState(() =>
     isLiveServerConnected ? "" : "PO-4415 Type III Hard Anodize",
@@ -305,10 +337,29 @@ export function MoneyOutView() {
     retry: false,
   });
 
+  const irisPreviewQuery = useQuery({
+    queryKey: ["finance-1099-iris-preview", activeTenant, taxYear1099],
+    queryFn: () =>
+      bomcadApi.export1099IrisFinance(activeTenant, {
+        company: activeTenantObj?.companies?.[0],
+        tax_year: taxYear1099,
+        format: "csv",
+        preview: true,
+      }),
+    enabled: liveAuthenticated && subtab === "1099",
+    retry: false,
+  });
+
+  const resolvedPayerTin = (
+    brandingQuery.data?.tax_id ||
+    irisPreviewQuery.data?.payer_tin ||
+    ""
+  ).trim();
+
   const payerEinMissing =
     liveAuthenticated &&
     !brandingQuery.isLoading &&
-    (!brandingQuery.data?.tax_id || brandingQuery.data.tax_id.trim().length === 0);
+    resolvedPayerTin.length === 0;
 
   const checksQuery = useQuery({
     queryKey: ["books-checks", activeTenant],
@@ -390,9 +441,13 @@ export function MoneyOutView() {
     }
   }, [liveAuthenticated, livePos, liveGrs, landedPo, landedGrId]);
 
+  const parsed1099Summary = useMemo(
+    () => extractLive1099Summary(summary1099Query.data),
+    [summary1099Query.data],
+  );
+
   const vendors1099 = useMemo<Vendor1099Row[]>(() => {
-    const live = extractLive1099(summary1099Query.data);
-    if (live) return live;
+    if (parsed1099Summary) return parsed1099Summary.reportable;
     if (liveAuthenticated) return [];
     return DEMO_BILLS.filter((b) => b.is1099).map((b) => ({
       id: b.id,
@@ -400,8 +455,51 @@ export function MoneyOutView() {
       category: b.category,
       amount: b.amount,
       boxLabel: "1099-NEC Required",
+      w9OnFile: true,
     }));
-  }, [summary1099Query.data, liveAuthenticated]);
+  }, [parsed1099Summary, liveAuthenticated]);
+
+  const belowThreshold1099 = parsed1099Summary?.belowThreshold ?? [];
+  const excludedCorporate1099 = parsed1099Summary?.excludedCorporate ?? [];
+
+  const checkbookCoaOptions = useMemo<CheckbookAccountOption[]>(() => {
+    const raw = accountsQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+        ? ((raw as Record<string, unknown>).accounts as unknown[])
+        : [];
+    return (list as Array<Record<string, unknown>>)
+      .filter((a) => typeof a?.code === "string" && a.active !== false)
+      .map((a) => ({
+        code: String(a.code),
+        name: String(a.name ?? a.code),
+        role: String(a.role ?? "other").toLowerCase(),
+        accountType: String(a.account_type ?? ""),
+        balance: String(a.balance ?? "0.00"),
+        active: a.active !== false,
+      }));
+  }, [accountsQuery.data]);
+
+  const bankAccountOptions = useMemo<CheckbookAccountOption[]>(() => {
+    const filtered = checkbookCoaOptions.filter(
+      (a) =>
+        a.role === "bank" ||
+        (a.accountType.toLowerCase().includes("asset") && a.code.startsWith("11")),
+    );
+    return filtered.length > 0
+      ? filtered
+      : [
+          {
+            code: "1100",
+            name: "Operating Checking",
+            role: "bank",
+            accountType: "Asset",
+            balance: "0.00",
+            active: true,
+          },
+        ];
+  }, [checkbookCoaOptions]);
 
   // Proper binary receipt upload using ArrayBuffer -> base64 (supports single or multi-file batch!)
   const handleReceiptFilesUpload = async (fileList: FileList | File[] | null) => {
@@ -729,6 +827,15 @@ export function MoneyOutView() {
 
   const handleDownload1099Iris = async (format: "csv" | "xml") => {
     const taxYear = taxYear1099;
+    if (payerEinMissing) {
+      pushToast({
+        tone: "warn",
+        title: "Federal EIN required before downloading IRS 1099-IRIS files",
+        detail: "Open Company Tax Info to enter your Payer EIN and mailing address.",
+      });
+      setCompanyTaxModalOpen(true);
+      return;
+    }
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
@@ -739,19 +846,22 @@ export function MoneyOutView() {
     }
     setExportingIris(true);
     try {
-      const payload = {
+      const res = await bomcadApi.export1099IrisFinance(activeTenant, {
         company: activeTenantObj?.companies?.[0],
-        format,
         tax_year: taxYear,
-      };
-      const res = await bomcadApi.export1099Iris(activeTenant, payload, {
-        company: activeTenantObj?.companies?.[0],
         format,
+        preview: false,
       });
-      const content = String(res.content ?? "");
+      const content = String(
+        format === "xml"
+          ? (res.xml_content || res.content || "")
+          : (res.csv_content || res.content || ""),
+      );
       const mime = format === "xml" ? "application/xml" : "text/csv";
       triggerBlobDownload(new Blob([content], { type: mime }), `iris-1099-${taxYear}.${format}`);
-      const reportableCount = Number(res.reportable_count ?? 0);
+      const reportableCount = Number(
+        res.reportable_count ?? Number(res.nec_count ?? 0) + Number(res.misc_count ?? 0),
+      );
       const missingW9Ids = Array.isArray(res.missing_w9_vendor_ids)
         ? (res.missing_w9_vendor_ids as unknown[]).map((id) => String(id)).filter(Boolean)
         : [];
@@ -800,7 +910,7 @@ export function MoneyOutView() {
       {
         accessorKey: "dueDate",
         header: "Due Date",
-        cell: ({ row }) => <span className="mono">{row.original.dueDate}</span>,
+        cell: ({ row }) => <span className="mono date-cell">{row.original.dueDate}</span>,
       },
       {
         accessorKey: "is1099",
@@ -1019,7 +1129,18 @@ export function MoneyOutView() {
                 <Printer size={14} />
                 <span>Write & Print 3-Part US Letter Laser Voucher Check</span>
               </h2>
-              <span className="badge badge-teal mono">Check #{checkNumber}</span>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <span className="badge badge-teal mono">Check #{checkNumber}</span>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setWriteCheckModalOpen(true)}
+                  data-testid="checks-tab-write-check-btn"
+                >
+                  <Plus size={12} />
+                  <span>+ Write Check (Multi-Line Splits)</span>
+                </button>
+              </div>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="form-grid">
@@ -1211,7 +1332,7 @@ export function MoneyOutView() {
                           <td className="mono" style={{ fontWeight: 700 }}>
                             #{c.check_number}
                           </td>
-                          <td className="mono">{c.date}</td>
+                          <td className="mono date-cell">{c.date}</td>
                           <td>{c.payee_name}</td>
                           <td className="mono">{c.bank_account_code}</td>
                           <td className="align-right money">{formatMoney(c.total_amount)}</td>
@@ -1522,7 +1643,12 @@ export function MoneyOutView() {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={exportingIris}
+                  disabled={exportingIris || payerEinMissing}
+                  title={
+                    payerEinMissing
+                      ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS CSV."
+                      : undefined
+                  }
                   onClick={() => void handleDownload1099Iris("csv")}
                   data-testid="download-1099-iris-csv-btn"
                 >
@@ -1532,8 +1658,14 @@ export function MoneyOutView() {
                 <button
                   type="button"
                   className="btn"
-                  disabled={exportingIris}
+                  disabled={exportingIris || payerEinMissing}
+                  title={
+                    payerEinMissing
+                      ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS XML."
+                      : undefined
+                  }
                   onClick={() => void handleDownload1099Iris("xml")}
+                  data-testid="download-1099-iris-xml-btn"
                 >
                   <Download size={12} />
                   <span>IRIS XML</span>
@@ -1546,6 +1678,7 @@ export function MoneyOutView() {
                   <tr>
                     <th>Vendor</th>
                     <th>Category</th>
+                    <th>W-9 Status</th>
                     <th className="align-right">YTD Reportable</th>
                     <th>Filing Status</th>
                   </tr>
@@ -1554,7 +1687,7 @@ export function MoneyOutView() {
                   {vendors1099.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={4}
+                        colSpan={5}
                         style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}
                       >
                         No reportable 1099 contractors recorded for tax year {taxYear1099}.
@@ -1563,8 +1696,23 @@ export function MoneyOutView() {
                   ) : (
                     vendors1099.map((v) => (
                       <tr key={v.id}>
-                        <td style={{ fontWeight: 600 }}>{v.vendor}</td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{v.vendor}</div>
+                          {v.tin && (
+                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              TIN/EIN: {v.tin}
+                            </div>
+                          )}
+                        </td>
                         <td className="mono">{v.category}</td>
+                        <td>
+                          <span
+                            className={`badge ${v.w9OnFile ? "badge-green" : "badge-red"}`}
+                            data-testid={`w9-status-${v.id}`}
+                          >
+                            {v.w9OnFile ? "W-9 On File" : "Missing W-9"}
+                          </span>
+                        </td>
                         <td className="align-right money">{formatMoney(v.amount)}</td>
                         <td>
                           <span className="badge badge-amber">{v.boxLabel}</span>
@@ -1576,6 +1724,80 @@ export function MoneyOutView() {
               </table>
             </div>
           </div>
+
+          {belowThreshold1099.length > 0 && (
+            <div className="card" data-testid="1099-below-threshold-table">
+              <div className="card-header">
+                <h2 className="card-title">
+                  Below $600 Reporting Threshold ({belowThreshold1099.length})
+                </h2>
+                <span className="badge badge-neutral">Tracked · No Filing Required</span>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Vendor</th>
+                      <th>W-9 Status</th>
+                      <th className="align-right">Cash / Check / ACH</th>
+                      <th className="align-right">Card / 1099-K Excluded</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {belowThreshold1099.map((v) => (
+                      <tr key={`below-${v.id}`}>
+                        <td style={{ fontWeight: 550 }}>{v.vendor}</td>
+                        <td>
+                          <span className={`badge ${v.w9OnFile ? "badge-green" : "badge-amber"}`}>
+                            {v.w9OnFile ? "W-9 On File" : "Missing W-9"}
+                          </span>
+                        </td>
+                        <td className="align-right money">{formatMoney(v.amount)}</td>
+                        <td className="align-right money">
+                          {formatMoney(v.excludedCardAmount ?? "0.00")}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {excludedCorporate1099.length > 0 && (
+            <div className="card" data-testid="1099-excluded-corporate-table">
+              <div className="card-header">
+                <h2 className="card-title">
+                  Excluded Corporate Vendors ({excludedCorporate1099.length})
+                </h2>
+                <span className="badge badge-neutral">IRS C-Corp / S-Corp Exempt</span>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Vendor</th>
+                      <th>Entity Type</th>
+                      <th className="align-right">YTD Paid</th>
+                      <th>Exemption Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {excludedCorporate1099.map((v) => (
+                      <tr key={`corp-${v.id}`}>
+                        <td style={{ fontWeight: 550 }}>{v.vendor}</td>
+                        <td className="mono">{v.entityType ?? "Corporation"}</td>
+                        <td className="align-right money">{formatMoney(v.amount)}</td>
+                        <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          {v.exclusionReason || "Exempt corporate entity (non-attorney / non-medical)"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1609,8 +1831,21 @@ export function MoneyOutView() {
 
       <CompanyTaxInfoModal
         open={companyTaxModalOpen}
-        onClose={() => setCompanyTaxModalOpen(false)}
+        onClose={() => {
+          setCompanyTaxModalOpen(false);
+          void queryClient.invalidateQueries({
+            queryKey: ["finance-1099-iris-preview", activeTenant],
+          });
+        }}
         isFarm={isAgFarm}
+      />
+
+      <CheckbookWriteCheckModal
+        open={writeCheckModalOpen}
+        onClose={() => setWriteCheckModalOpen(false)}
+        defaultBankAccount={checkBankAccount}
+        bankAccounts={bankAccountOptions}
+        allAccounts={checkbookCoaOptions}
       />
     </>
   );

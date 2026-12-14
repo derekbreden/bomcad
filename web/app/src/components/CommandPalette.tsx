@@ -13,6 +13,7 @@ import { useAppState } from "../state/AppStateContext";
 import { DESTINATIONS, type DestinationId } from "../types/domain";
 import { DEMO_ENGINEERING_PARTS, DEMO_INVOICES, DEMO_PROPOSALS } from "../data/demoWorkspace";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
+import { emitNavHints } from "../lib/navHints";
 import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
 
 interface CommandEntry {
@@ -44,13 +45,13 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
   {
     id: "tcode-va01",
     code: "VA01",
-    aliases: ["VA02", "V.02"],
+    aliases: ["VA02", "VA03", "V.02"],
     group: "SALES",
     label: "Sales Orders & Readiness Checks",
-    detail: "Create, edit, and clear incomplete sales orders (VA01 / VA02 / V.02)",
+    detail: "Create, edit, display, and clear incomplete sales orders (VA01 / VA02 / VA03 / V.02)",
     destination: "ops.sales",
     sessionHints: { "bomcad.sales.tab": "orders" },
-    extraKeywords: "sales order incomplete va01 va02 v.02 v02 backlog ship",
+    extraKeywords: "sales order incomplete va01 va02 va03 v.02 v02 backlog ship",
   },
   {
     id: "tcode-vkm3",
@@ -166,12 +167,22 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
   {
     id: "tcode-co01",
     code: "CO01",
-    aliases: ["CO02", "COHV"],
+    aliases: ["CO02"],
     group: "OPERATIONS",
     label: "Work Orders & Shop Floor",
-    detail: "Create, release, kit, clock, and monitor production work orders (CO01 / CO02 / COHV)",
+    detail: "Create, release, kit, clock, and monitor production work orders (CO01 / CO02)",
     destination: "ops.mes",
-    extraKeywords: "co01 co02 cohv work orders production shop floor release mes",
+    extraKeywords: "co01 co02 work orders production shop floor release mes",
+  },
+  {
+    id: "tcode-cohv",
+    code: "COHV",
+    group: "OPERATIONS",
+    label: "Work Order Control Table (COHV)",
+    detail: "Mass-process, filter missing parts, prioritize rush jobs, and release work orders (COHV)",
+    destination: "ops.mes",
+    sessionHints: { "bomcad.mes.viewMode": "table" },
+    extraKeywords: "cohv mass processing work order control table missing parts rush mes",
   },
   {
     id: "tcode-me21n",
@@ -251,7 +262,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     label: "Parts & Stock on Shelf Overview",
     detail: "Inspect on-hand stock by warehouse, lot, and reorder level (MMBE)",
     destination: "ops.inventory",
-    sessionHints: { "bomcad.inventory.tab": "stock" },
+    sessionHints: { "bomcad.inventory.tab": "shelf" },
     extraKeywords: "mmbe stock overview shelf inventory warehouse on hand",
   },
   {
@@ -271,7 +282,18 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     label: "ETO Projects & WBS Milestones",
     detail: "Manage Engineer-to-Order projects, WBS trees, and milestone phases (CJ20N)",
     destination: "eng.eco",
+    sessionHints: { "bomcad.eco.tab": "eto" },
     extraKeywords: "cj20n eto project wbs milestone engineering",
+  },
+  {
+    id: "tcode-cv03n",
+    code: "CV03N",
+    group: "ENGINEERING",
+    label: "PDM Controlled Drawings & Vault",
+    detail: "Browse controlled revisions, check-out/check-in CAD & drawings, and inspect file history (CV03N)",
+    destination: "eng.parts",
+    sessionHints: { "bomcad.parts.focusPdm": "1" },
+    extraKeywords: "cv03n cv01n cv02n pdm vault controlled drawings document management revision dms",
   },
   {
     id: "tcode-fbl1n",
@@ -308,17 +330,6 @@ function asStr(val: unknown, fallback = ""): string {
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean") return String(val);
   return fallback;
-}
-
-function writeSessionHints(hints?: Record<string, string>): void {
-  if (!hints) return;
-  try {
-    for (const [k, v] of Object.entries(hints)) {
-      sessionStorage.setItem(k, v);
-    }
-  } catch {
-    // Ignore restricted storage contexts.
-  }
 }
 
 export function CommandPalette() {
@@ -459,7 +470,9 @@ export function CommandPalette() {
   // Selecting a route currently collapsed under `hiddenByDefaultRoutes` automatically switches cleanly.
   const navigateClean = useCallback(
     (dest: DestinationId, sessionHints?: Record<string, string>) => {
-      writeSessionHints(sessionHints);
+      if (sessionHints) {
+        emitNavHints(sessionHints);
+      }
       if (
         isLiveServerConnected &&
         !showAllWorkspaces &&
@@ -540,11 +553,15 @@ export function CommandPalette() {
     if (isLiveServerConnected) {
       // Strictly live records — NEVER merge DEMO_* arrays when connected to a live server.
       const rawItems = Array.isArray(liveItemsQuery.data?.items) ? liveItemsQuery.data.items : [];
-      const itemDest: DestinationId = profileConfig.primaryDestinationsByArea.engineering.includes(
-        "eng.parts",
-      )
-        ? "eng.parts"
-        : "ops.master";
+      const jumpToMm02 =
+        activeTenantProfile === "hardware_d2c" ||
+        activeTenantProfile === "cnc_job_shop" ||
+        activeTenantProfile === "enterprise_mfg";
+      const itemDest: DestinationId = jumpToMm02
+        ? "ops.master"
+        : profileConfig.primaryDestinationsByArea.engineering.includes("eng.parts")
+          ? "eng.parts"
+          : "ops.master";
       itemEntries = rawItems.map((entry) => {
         const data = (entry.data ?? {}) as Record<string, unknown>;
         const id = asStr(entry.id || data.id, "ITEM");
@@ -559,7 +576,7 @@ export function CommandPalette() {
           group: "ITEMS",
           label: `${sku} · ${name}`,
           detail: `${kind} · ${baseUnit} · Cost ${stdCost} · Sell ${sellPrice}`,
-          keywords: `${id} ${sku} ${name} ${kind} ${baseUnit} item part master`.toLowerCase(),
+          keywords: `${id} ${sku} ${name} ${kind} ${baseUnit} item part master mm02`.toLowerCase(),
           showWhenEmpty: true,
           run: () => {
             inspect({
@@ -584,7 +601,19 @@ export function CommandPalette() {
                 },
               ],
             });
-            navigateClean(itemDest, { "bomcad.master.kind": "items" });
+            navigateClean(
+              itemDest,
+              jumpToMm02
+                ? {
+                    "bomcad.master.kind": "items",
+                    "bomcad.master.focusId": id,
+                    "bomcad.master.openMm02": "1",
+                  }
+                : {
+                    "bomcad.master.kind": "items",
+                    "bomcad.master.focusId": id,
+                  },
+            );
           },
         };
       });

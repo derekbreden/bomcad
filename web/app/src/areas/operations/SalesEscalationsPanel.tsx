@@ -25,7 +25,15 @@ export interface SalesEscalationsPanelProps {
   onError: (context: string, err: unknown) => void;
 }
 
-const DEPARTMENTS = ["All", "Finance", "Operations", "Engineering", "Sales"] as const;
+const DEPARTMENTS = [
+  "All",
+  "Finance",
+  "Operations",
+  "Engineering",
+  "Sales",
+  "Master Data",
+  "Pricing",
+] as const;
 
 function deptBadgeClass(dept?: string): string {
   switch ((dept ?? "").toLowerCase()) {
@@ -35,6 +43,10 @@ function deptBadgeClass(dept?: string): string {
       return "badge-blue";
     case "operations":
       return "badge-teal";
+    case "pricing":
+      return "badge-amber";
+    case "master data":
+      return "badge-green";
     default:
       return "badge-neutral";
   }
@@ -227,7 +239,7 @@ export function SalesEscalationsPanel({
                   key={dept}
                   type="button"
                   className={`btn${active ? " btn-primary" : ""}`}
-                  data-testid={`escalations-dept-${dept.toLowerCase()}`}
+                  data-testid={`escalations-dept-${dept.toLowerCase().replace(/\s+/g, "-")}`}
                   onClick={() => setDepartment(dept)}
                 >
                   <span>{dept}</span>

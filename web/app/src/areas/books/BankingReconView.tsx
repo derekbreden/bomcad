@@ -294,6 +294,7 @@ function extractLiveBankLines(raw: unknown, fallbackAccount: string): BankFeedLi
 export function BankingReconView() {
   const {
     activeTenant,
+    activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
     authUser,
@@ -333,7 +334,9 @@ export function BankingReconView() {
   const [qeDate, setQeDate] = useState(todayIsoDate);
   const [qeRef, setQeRef] = useState("");
   const [qePayee, setQePayee] = useState("");
-  const [qeCategory, setQeCategory] = useState("6320");
+  const [qeCategory, setQeCategory] = useState(() =>
+    activeTenantProfile === "ag_farm" ? "6280" : "6300",
+  );
   const [qeEnterprise, setQeEnterprise] = useState("");
   const [qePayment, setQePayment] = useState("");
   const [qeDeposit, setQeDeposit] = useState("");
@@ -355,7 +358,9 @@ export function BankingReconView() {
 
   // Wave 2: Create & Match (Categorize) drawer state
   const [createMatchLine, setCreateMatchLine] = useState<BankFeedLine | null>(null);
-  const [createMatchCategory, setCreateMatchCategory] = useState("6320");
+  const [createMatchCategory, setCreateMatchCategory] = useState(() =>
+    activeTenantProfile === "ag_farm" ? "6280" : "6300",
+  );
   const [createMatchMemo, setCreateMatchMemo] = useState("");
   const [saveAsPayeeRule, setSaveAsPayeeRule] = useState(false);
 
@@ -363,7 +368,9 @@ export function BankingReconView() {
   const [rulesDrawerOpen, setRulesDrawerOpen] = useState(false);
   const [rulePattern, setRulePattern] = useState("");
   const [ruleMatchKind, setRuleMatchKind] = useState<"contains" | "regex">("contains");
-  const [ruleTargetAcct, setRuleTargetAcct] = useState("6320");
+  const [ruleTargetAcct, setRuleTargetAcct] = useState(() =>
+    activeTenantProfile === "ag_farm" ? "6280" : "6300",
+  );
   const [ruleMemoTemplate, setRuleMemoTemplate] = useState("");
 
   // Wave 2: Statement Reconciliation Close / Lock state
@@ -390,6 +397,44 @@ export function BankingReconView() {
   const allCoaAccounts = useMemo<CoaAccountOption[]>(() => {
     return extractCoaAccounts(accountsQuery.data);
   }, [accountsQuery.data]);
+
+  const defaultExpenseCode = useMemo(() => {
+    const preferred =
+      activeTenantProfile === "ag_farm"
+        ? ["6280", "6170", "6300", "6100"]
+        : ["6300", "6100", "6280", "6200"];
+    for (const code of preferred) {
+      if (allCoaAccounts.some((a) => a.code === code)) return code;
+    }
+    const firstExp = allCoaAccounts.find(
+      (a) =>
+        a.accountType.toLowerCase().includes("expense") ||
+        a.role === "expense" ||
+        a.code.startsWith("6"),
+    );
+    return firstExp?.code ?? (activeTenantProfile === "ag_farm" ? "6280" : "6300");
+  }, [allCoaAccounts, activeTenantProfile]);
+
+  const defaultRevenueCode = useMemo(() => {
+    const preferred =
+      activeTenantProfile === "ag_farm" ? ["4120", "4000", "4125"] : ["4000", "4010", "4120"];
+    for (const code of preferred) {
+      if (allCoaAccounts.some((a) => a.code === code)) return code;
+    }
+    const firstRev = allCoaAccounts.find(
+      (a) =>
+        a.accountType.toLowerCase().includes("revenue") ||
+        a.role === "revenue" ||
+        a.code.startsWith("4"),
+    );
+    return firstRev?.code ?? "4000";
+  }, [allCoaAccounts, activeTenantProfile]);
+
+  useEffect(() => {
+    if (allCoaAccounts.length > 0 && !allCoaAccounts.some((a) => a.code === qeCategory)) {
+      setQeCategory(defaultExpenseCode);
+    }
+  }, [allCoaAccounts, defaultExpenseCode, qeCategory]);
 
   const reconcilableAccounts = useMemo<CoaAccountOption[]>(() => {
     const byCode = new Map<string, CoaAccountOption>();
@@ -603,20 +648,33 @@ export function BankingReconView() {
 
   const selectedAccountMeta = reconcilableAccounts.find((a) => a.code === activeAccountCode);
   const registerAccountMeta = reconcilableAccounts.find((a) => a.code === registerAccountCode);
+  const isLiabilityRegister = Boolean(
+    registerAccountCode === "2050" ||
+      registerAccountCode === "2310" ||
+      registerAccountCode === "2510" ||
+      registerAccountMeta?.accountType.toLowerCase().includes("liability") ||
+      registerAccountMeta?.role === "credit_card" ||
+      registerAccountMeta?.role === "operating_loc" ||
+      registerAccountMeta?.role === "loc" ||
+      registerAccountMeta?.role === "line_of_credit",
+  );
 
   const registerModel = useMemo(() => {
     if (liveAuthenticated) {
-      const data = registerQuery.data;
-      const firstPage = (data?.entries ?? []) as JournalEntryWithHumanDesc[];
+      const reg = registerQuery.data;
+      const firstPage = (reg?.entries ?? []) as JournalEntryWithHumanDesc[];
       const seen = new Set(firstPage.map((e) => e.id));
       const entries = [
         ...firstPage,
         ...extraRegisterEntries.filter((e) => !seen.has(e.id)),
       ];
-      const total = data?.total ?? entries.length;
-      const opening = data?.opening_balance ?? "0.00";
+      const total = reg?.total ?? entries.length;
+      const opening =
+        reg?.opening_balance !== undefined && reg?.opening_balance !== null && String(reg.opening_balance).trim() !== ""
+          ? String(reg.opening_balance)
+          : "0.00";
       const closing =
-        data?.closing_balance ??
+        reg?.closing_balance ??
         registerAccountMeta?.balance ??
         (entries[0]?.running_balance ?? "0.00");
       return { entries, total, opening, closing };
@@ -710,6 +768,7 @@ export function BankingReconView() {
           items: [
             { label: "Date", value: entry.date, mono: true },
             { label: "Reference / Check #", value: entry.reference || "—", mono: true },
+            { label: "Journal Entry ID", value: entry.id, mono: true },
             { label: "Account", value: `${registerAccountCode}${registerAccountMeta ? ` — ${registerAccountMeta.name}` : ""}` },
             {
               label: "Account Change",
@@ -925,10 +984,13 @@ export function BankingReconView() {
       pushToast({ tone: "warn", title: "Enter a payee or description" });
       return;
     }
-    const cat = qeCategory.trim() || (depAmt > 0 ? "4000" : "6320");
     const isDeposit = depAmt > 0 && payAmt <= 0;
+    const cat = qeCategory.trim() || (isDeposit ? defaultRevenueCode : defaultExpenseCode);
     const amt = isDeposit ? depAmt : payAmt;
-    const dims = qeEnterprise.trim() ? { enterprise: qeEnterprise.trim() } : undefined;
+    const dims: Record<string, unknown> = {
+      ...(qeEnterprise.trim() ? { enterprise: qeEnterprise.trim() } : {}),
+      custom: { payee },
+    };
 
     if (!isLiveServerConnected) {
       const catName = allCoaAccounts.find((a) => a.code === cat)?.name ?? `Account ${cat}`;
@@ -937,7 +999,7 @@ export function BankingReconView() {
         id: `JE-QE-${Date.now().toString().slice(-5)}`,
         date: qeDate,
         description: payee,
-        reference: qeRef.trim() || (isDeposit ? "DEPOSIT" : "CHK"),
+        reference: qeRef.trim() || (isDeposit ? "DEPOSIT" : isLiabilityRegister ? "CHARGE" : "CHK"),
         is_reversed: false,
         total_debit: amt.toFixed(2),
         total_credit: amt.toFixed(2),
@@ -963,7 +1025,40 @@ export function BankingReconView() {
 
     setQePosting(true);
     try {
-      if (isDeposit) {
+      if (isLiabilityRegister) {
+        if (isDeposit) {
+          const catMeta = allCoaAccounts.find((a) => a.code === cat);
+          const isExpenseLike =
+            !qeCategory.trim() ||
+            catMeta?.accountType.toLowerCase().includes("expense") ||
+            cat.startsWith("5") ||
+            cat.startsWith("6");
+          const paydownOffset = isExpenseLike
+            ? (allCoaAccounts.find((a) => a.role === "bank")?.code ?? "1100")
+            : cat;
+          await bomcadApi.booksOp(activeTenant, "books.journal.post", {
+            entry_id: `QE-PAY-${qeDate.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
+            date: qeDate,
+            reference: qeRef.trim() || "PAYMENT",
+            memo: payee,
+            lines: [
+              { account: registerAccountCode, debit: amt.toFixed(2), memo: payee, dimensions: dims },
+              { account: paydownOffset, credit: amt.toFixed(2), memo: payee },
+            ],
+          });
+        } else {
+          await bomcadApi.booksOp(activeTenant, "books.journal.post", {
+            entry_id: `QE-CHG-${qeDate.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
+            date: qeDate,
+            reference: qeRef.trim() || "CHARGE",
+            memo: payee,
+            lines: [
+              { account: cat, debit: amt.toFixed(2), memo: payee, dimensions: dims },
+              { account: registerAccountCode, credit: amt.toFixed(2), memo: payee },
+            ],
+          });
+        }
+      } else if (isDeposit) {
         await bomcadApi.booksOp(activeTenant, "books.journal.post", {
           entry_id: `QE-DEP-${qeDate.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`,
           date: qeDate,
@@ -971,7 +1066,7 @@ export function BankingReconView() {
           memo: payee,
           lines: [
             { account: registerAccountCode, debit: amt.toFixed(2), memo: payee },
-            { account: cat, credit: amt.toFixed(2), memo: payee, ...(dims ? { dimensions: dims } : {}) },
+            { account: cat, credit: amt.toFixed(2), memo: payee, dimensions: dims },
           ],
         });
       } else {
@@ -986,7 +1081,7 @@ export function BankingReconView() {
               account_code: cat,
               amount: amt.toFixed(2),
               memo: payee,
-              ...(dims ? { dimensions: dims } : {}),
+              ...(qeEnterprise.trim() ? { dimensions: { enterprise: qeEnterprise.trim() } } : {}),
             },
           ],
         });
@@ -998,7 +1093,9 @@ export function BankingReconView() {
       setQeDeposit("");
       pushToast({
         tone: "ok",
-        title: `Posted ${isDeposit ? "Deposit" : "Check"}: ${payee} (${formatMoney(amt)})`,
+        title: `Posted ${
+          isLiabilityRegister ? (isDeposit ? "Payment" : "Charge") : isDeposit ? "Deposit" : "Check"
+        }: ${payee} (${formatMoney(amt)})`,
       });
     } catch (err) {
       reportApiError("Quick-entry checkbook posting", err);
@@ -1013,7 +1110,7 @@ export function BankingReconView() {
       suggestion?.account ??
       allCoaAccounts.find((a) => a.code !== line.account && (a.code.startsWith("6") || a.code.startsWith("5")))
         ?.code ??
-      "6320";
+      defaultExpenseCode;
     setCreateMatchLine(line);
     setCreateMatchCategory(defaultAcct);
     setCreateMatchMemo(suggestion?.memo || line.payee);
@@ -1209,7 +1306,7 @@ export function BankingReconView() {
     const absAmt = Math.abs(parseDecimal(line.amount));
     const defaultAcct =
       allCoaAccounts.find((a) => a.code !== line.account && (a.code.startsWith("6") || a.code.startsWith("5")))
-        ?.code ?? "6320";
+        ?.code ?? defaultExpenseCode;
     setSplitModalLine(line);
     setSplitMemo(line.payee);
     setSplitRows([
@@ -1385,7 +1482,7 @@ export function BankingReconView() {
 
   const columns = useMemo<ColumnDef<BankFeedLine, unknown>[]>(
     () => [
-      { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="mono">{row.original.date}</span> },
+      { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="mono date-cell">{row.original.date}</span> },
       { accessorKey: "account", header: "Bank / Card / LOC", cell: ({ row }) => <span className="mono">{row.original.account}</span> },
       {
         accessorKey: "payee",
@@ -1880,17 +1977,28 @@ export function BankingReconView() {
                 ))}
             </datalist>
             <div className="table-wrap" data-testid="checkbook-register-table">
-              <table className="data-table">
+              <table
+                className="data-table"
+                style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}
+              >
                 <thead>
                   <tr>
-                    <th style={{ width: 112, whiteSpace: "nowrap" }}>Date</th>
-                    <th style={{ width: 112 }}>Ref / Check #</th>
-                    <th>Payee / Description</th>
-                    <th>Category / Offset</th>
-                    <th className="align-right" style={{ width: 112 }}>Payment (-)</th>
-                    <th className="align-right" style={{ width: 112 }}>Deposit (+)</th>
-                    <th className="align-right" style={{ width: 120 }}>Balance</th>
-                    <th className="align-right" style={{ width: 92 }}>Action</th>
+                    <th style={{ width: 100, padding: "6px 5px", fontSize: "11px" }}>Date</th>
+                    <th style={{ width: 66, padding: "6px 5px", fontSize: "11px" }}>Ref</th>
+                    <th style={{ padding: "6px 5px", fontSize: "11px" }}>Payee / Description</th>
+                    <th style={{ width: 126, padding: "6px 5px", fontSize: "11px" }}>Category</th>
+                    <th className="align-right" style={{ width: 76, padding: "6px 5px", fontSize: "11px" }}>
+                      {isLiabilityRegister ? "Charge" : "Payment"}
+                    </th>
+                    <th className="align-right" style={{ width: 76, padding: "6px 5px", fontSize: "11px" }}>
+                      {isLiabilityRegister ? "Payment" : "Deposit"}
+                    </th>
+                    <th className="align-right" style={{ width: 88, padding: "6px 5px", fontSize: "11px" }}>
+                      Balance
+                    </th>
+                    <th className="align-right" style={{ width: 66, padding: "6px 5px", fontSize: "11px" }}>
+                      Action
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1905,30 +2013,49 @@ export function BankingReconView() {
                       }
                     }}
                   >
-                    <td style={{ whiteSpace: "nowrap" }}>
+                    <td className="date-cell" style={{ padding: "5px 4px", overflow: "hidden" }}>
                       <input
                         type="date"
                         className="input mono"
-                        style={{ width: 120, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                        style={{
+                          width: "100%",
+                          minWidth: 0,
+                          maxWidth: "100%",
+                          boxSizing: "border-box",
+                          padding: "3px 2px",
+                          fontSize: "11px",
+                        }}
                         value={qeDate}
                         onChange={(e) => setQeDate(e.target.value)}
                         aria-label="Quick entry date"
                       />
                     </td>
-                    <td>
+                    <td style={{ padding: "5px 4px", overflow: "hidden" }}>
                       <input
                         className="input mono"
-                        style={{ width: "100%", minWidth: 76, padding: "4px 6px", fontSize: "var(--text-xs)" }}
-                        placeholder="Chk # / Ref"
+                        style={{
+                          width: "100%",
+                          minWidth: 0,
+                          boxSizing: "border-box",
+                          padding: "3px 4px",
+                          fontSize: "11px",
+                        }}
+                        placeholder="Ref #"
                         value={qeRef}
                         onChange={(e) => setQeRef(e.target.value)}
                         aria-label="Quick entry check number"
                       />
                     </td>
-                    <td>
+                    <td style={{ padding: "5px 4px", overflow: "hidden" }}>
                       <input
                         className="input"
-                        style={{ width: "100%", minWidth: 140, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                        style={{
+                          width: "100%",
+                          minWidth: 0,
+                          boxSizing: "border-box",
+                          padding: "3px 5px",
+                          fontSize: "12px",
+                        }}
                         placeholder="Quick Entry: Payee / Description…"
                         value={qePayee}
                         onChange={(e) => setQePayee(e.target.value)}
@@ -1936,12 +2063,19 @@ export function BankingReconView() {
                         data-testid="quick-entry-payee"
                       />
                     </td>
-                    <td>
-                      <div style={{ display: "flex", gap: 4 }}>
+                    <td style={{ padding: "5px 4px", overflow: "hidden" }}>
+                      <div style={{ display: "flex", gap: 3, width: "100%", minWidth: 0 }}>
                         <input
                           list="checkbook-qe-coa"
                           className="input mono"
-                          style={{ width: 82, padding: "4px 6px", fontSize: "var(--text-xs)" }}
+                          style={{
+                            width: 52,
+                            flexShrink: 0,
+                            minWidth: 0,
+                            boxSizing: "border-box",
+                            padding: "3px 4px",
+                            fontSize: "11px",
+                          }}
                           placeholder="Acct"
                           value={qeCategory}
                           onChange={(e) => setQeCategory(e.target.value)}
@@ -1950,18 +2084,31 @@ export function BankingReconView() {
                         />
                         <input
                           className="input"
-                          style={{ width: 88, padding: "4px 6px", fontSize: "var(--text-xs)" }}
-                          placeholder="Enterprise"
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            boxSizing: "border-box",
+                            padding: "3px 4px",
+                            fontSize: "11px",
+                          }}
+                          placeholder="Ent."
                           value={qeEnterprise}
                           onChange={(e) => setQeEnterprise(e.target.value)}
                           aria-label="Quick entry enterprise"
                         />
                       </div>
                     </td>
-                    <td className="align-right">
+                    <td className="align-right" style={{ padding: "5px 4px", overflow: "hidden" }}>
                       <input
                         className="input mono num"
-                        style={{ width: 92, padding: "4px 6px", fontSize: "var(--text-xs)", textAlign: "right" }}
+                        style={{
+                          width: "100%",
+                          minWidth: 0,
+                          boxSizing: "border-box",
+                          padding: "3px 4px",
+                          fontSize: "11px",
+                          textAlign: "right",
+                        }}
                         placeholder="0.00"
                         value={qePayment}
                         onChange={(e) => {
@@ -1972,10 +2119,17 @@ export function BankingReconView() {
                         data-testid="quick-entry-payment"
                       />
                     </td>
-                    <td className="align-right">
+                    <td className="align-right" style={{ padding: "5px 4px", overflow: "hidden" }}>
                       <input
                         className="input mono num"
-                        style={{ width: 92, padding: "4px 6px", fontSize: "var(--text-xs)", textAlign: "right" }}
+                        style={{
+                          width: "100%",
+                          minWidth: 0,
+                          boxSizing: "border-box",
+                          padding: "3px 4px",
+                          fontSize: "11px",
+                          textAlign: "right",
+                        }}
                         placeholder="0.00"
                         value={qeDeposit}
                         onChange={(e) => {
@@ -1986,14 +2140,23 @@ export function BankingReconView() {
                         data-testid="quick-entry-deposit"
                       />
                     </td>
-                    <td className="align-right" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    <td
+                      className="align-right"
+                      style={{
+                        padding: "5px 4px",
+                        fontSize: "11px",
+                        color: "var(--text-muted)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                      }}
+                    >
                       Enter ↵
                     </td>
-                    <td className="align-right">
+                    <td className="align-right" style={{ padding: "5px 4px", overflow: "hidden" }}>
                       <button
                         type="button"
                         className="btn btn-primary"
-                        style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                        style={{ padding: "3px 7px", fontSize: "11px", whiteSpace: "nowrap" }}
                         disabled={qePosting}
                         onClick={() => void handleQuickEntrySubmit()}
                         data-testid="quick-entry-submit-btn"
@@ -2027,7 +2190,7 @@ export function BankingReconView() {
                         offsetLines.length === 1
                           ? `${offsetLines[0].account} ${offsetLines[0].account_name}`
                           : offsetLines.length > 1
-                            ? `Split (${offsetLines.length} accounts)`
+                            ? `Split (${offsetLines.length})`
                             : "—";
                       const offsetCodesSub =
                         offsetLines.length > 1
@@ -2036,6 +2199,7 @@ export function BankingReconView() {
                       const isSelected = selectedRegisterId === entry.id;
                       const isCheckEntry = checkIdByJournalId.has(entry.id);
                       const humanDesc = getHumanEntryDescription(entry);
+                      const refDisplay = entry.reference || entry.id;
 
                       return (
                         <tr
@@ -2047,71 +2211,131 @@ export function BankingReconView() {
                           }}
                           onClick={() => inspectRegisterEntry(entry)}
                         >
-                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                          <td
+                            className="mono date-cell"
+                            style={{ padding: "6px 5px", fontSize: "11.5px" }}
+                          >
                             {entry.date}
                           </td>
-                          <td className="mono">
-                            <div>{entry.reference || entry.id}</div>
+                          <td
+                            className="mono"
+                            style={{ padding: "6px 5px", fontSize: "11.5px", overflow: "hidden" }}
+                            title={refDisplay}
+                          >
+                            <div
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {refDisplay}
+                            </div>
                             {entry.is_reversed && (
-                              <span className="badge badge-orange" style={{ marginTop: 2 }}>
+                              <span className="badge badge-orange" style={{ marginTop: 2, fontSize: "10px" }}>
                                 Reversed
                               </span>
                             )}
                             {entry.reverses_entry_id && !entry.is_reversed && (
-                              <span className="badge badge-amber" style={{ marginTop: 2 }}>
+                              <span className="badge badge-amber" style={{ marginTop: 2, fontSize: "10px" }}>
                                 Reversal
                               </span>
                             )}
                           </td>
-                          <td>
-                            <div style={{ fontWeight: 550 }}>{humanDesc}</div>
-                            {entry.reference && entry.reference !== entry.id && (
-                              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                {entry.id}
-                              </div>
-                            )}
+                          <td
+                            style={{ padding: "6px 5px", fontSize: "12px", overflow: "hidden" }}
+                            title={humanDesc}
+                          >
+                            <div
+                              style={{
+                                fontWeight: 550,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {humanDesc}
+                            </div>
                           </td>
-                          <td>
-                            <div>{primaryOffset}</div>
+                          <td
+                            style={{ padding: "6px 5px", fontSize: "11.5px", overflow: "hidden" }}
+                            title={offsetCodesSub ? `${primaryOffset} (${offsetCodesSub})` : primaryOffset}
+                          >
+                            <div
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {primaryOffset}
+                            </div>
                             {offsetCodesSub && (
-                              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              <div
+                                className="mono"
+                                style={{
+                                  fontSize: "10.5px",
+                                  color: "var(--text-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
                                 {offsetCodesSub}
                               </div>
                             )}
                           </td>
-                          <td className="align-right money money-neg">
+                          <td
+                            className="align-right money money-neg"
+                            style={{ padding: "6px 5px", fontSize: "11.5px" }}
+                          >
                             {delta < 0 ? formatMoney(Math.abs(delta)) : "—"}
                           </td>
-                          <td className="align-right money money-pos">
+                          <td
+                            className="align-right money money-pos"
+                            style={{ padding: "6px 5px", fontSize: "11.5px" }}
+                          >
                             {delta > 0 ? formatMoney(delta) : "—"}
                           </td>
-                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                          <td
+                            className="align-right money"
+                            style={{ padding: "6px 5px", fontSize: "11.5px", fontWeight: 650 }}
+                          >
                             {entry.running_balance !== undefined
                               ? formatMoney(entry.running_balance)
                               : "—"}
                           </td>
-                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                          <td
+                            className="align-right"
+                            style={{ padding: "6px 4px", overflow: "hidden" }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
                             {!entry.is_reversed && !entry.reverses_entry_id ? (
                               <button
                                 type="button"
                                 className="btn btn-ghost"
-                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                                style={{
+                                  padding: "2px 5px",
+                                  fontSize: "11px",
+                                  gap: 3,
+                                  whiteSpace: "nowrap",
+                                }}
                                 disabled={voidingEntryId === entry.id}
                                 onClick={() => void handleVoidOrReverseEntry(entry)}
                                 data-testid={`checkbook-void-btn-${entry.id}`}
                                 title={isCheckEntry ? "Void check" : "Reverse entry"}
                               >
-                                {isCheckEntry ? <Ban size={11} /> : <RotateCcw size={11} />}
+                                {isCheckEntry ? <Ban size={10} /> : <RotateCcw size={10} />}
                                 <span>
                                   {voidingEntryId === entry.id
                                     ? "…"
                                     : isCheckEntry
                                       ? "Void"
-                                      : "Reverse"}
+                                      : "Rev."}
                                 </span>
                               </button>
                             ) : (
-                              <span style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>—</span>
+                              <span style={{ color: "var(--text-muted)", fontSize: "11px" }}>—</span>
                             )}
                           </td>
                         </tr>

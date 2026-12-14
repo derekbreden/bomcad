@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
@@ -45,6 +45,7 @@ import {
   isHanaSandboxTenant,
 } from "../../data/hanaSandboxData";
 import { arrayBufferToBase64, formatDualLength, formatMoney, parseDecimal } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type { PurchaseOrderRecord, SapSourceLineage, TenantFileMeta } from "../../types/domain";
 import { PdmVaultPanel } from "./PdmVaultPanel";
@@ -708,6 +709,21 @@ export function PartsStageView() {
   const [validatingOrder, setValidatingOrder] = useState(false);
   const [selectedClassIdx, setSelectedClassIdx] = useState(0);
   const [whereUsedExpanded, setWhereUsedExpanded] = useState(true);
+  const pdmVaultRef = useRef<HTMLDivElement | null>(null);
+  const [pdmHighlighted, setPdmHighlighted] = useState(false);
+
+  useNavHintListener(() => {
+    if (consumeNavHint("bomcad.parts.focusPdm") === "1") {
+      setPdmHighlighted(true);
+      window.setTimeout(() => {
+        const el =
+          pdmVaultRef.current ??
+          (document.querySelector('[data-testid="pdm-vault-card"]') as HTMLElement | null);
+        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+      window.setTimeout(() => setPdmHighlighted(false), 2600);
+    }
+  });
 
   const webglSupported = useMemo(() => supportsWebGL2(), []);
 
@@ -2245,7 +2261,19 @@ export function PartsStageView() {
 
       {/* SolidWorks PDM Vault & Controlled Drawings (Live Server) */}
       {isLiveServerConnected && (
-        <div data-testid="cad-vault-files-card">
+        <div
+          ref={pdmVaultRef}
+          data-testid="cad-vault-files-card"
+          style={
+            pdmHighlighted
+              ? {
+                  borderRadius: "var(--radius-md)",
+                  boxShadow: "0 0 0 2px var(--accent)",
+                  transition: "box-shadow 0.2s ease",
+                }
+              : undefined
+          }
+        >
           <PdmVaultPanel
             files={tenantFiles}
             selectedPartId={selectedPart?.id ?? ""}

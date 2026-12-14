@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Plus, Shield, Trash2, UserPlus, Users } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { AlertTriangle, Check, Lock, Plus, Shield, Trash2, UserPlus, Users } from "lucide-react";
+import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { useAppState } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
@@ -9,41 +9,101 @@ import type { TenantMemberDto } from "../../types/domain";
 const DEFAULT_ROLES = [
   "admin",
   "engineer",
-  "quality",
-  "manufacturing",
+  "quality_inspector",
   "planner",
   "buyer",
   "accountant",
   "sales_rep",
-  "operator",
+  "shop_floor_operator",
   "warehouse_operator",
-  "viewer",
+  "auditor",
 ];
 
+/**
+ * Maps canonical Rust `Role` enum names AND friendly aliases onto a single canonical role ID
+ * accepted by `POST/PUT /tenants/{tenant}/members`, so editing a member NEVER drops or corrupts
+ * existing roles (e.g. `quality_inspector` <-> `quality`, `shop_floor_operator` <-> `operator`,
+ * `auditor` <-> `viewer`, `warehouse_clerk` <-> `warehouse_operator`, `manufacturing` <-> `planner`).
+ */
+function canonicalRoleKey(role: string): string {
+  switch (role.trim().toLowerCase()) {
+    case "admin":
+    case "administrator":
+    case "owner":
+      return "admin";
+    case "engineer":
+    case "engineering":
+      return "engineer";
+    case "quality":
+    case "quality_inspector":
+    case "qa":
+      return "quality_inspector";
+    case "planner":
+    case "manufacturing":
+    case "mfg":
+      return "planner";
+    case "buyer":
+    case "purchasing":
+    case "procurement":
+      return "buyer";
+    case "accountant":
+    case "finance":
+      return "accountant";
+    case "sales_rep":
+    case "sales":
+      return "sales_rep";
+    case "operator":
+    case "shop_floor_operator":
+    case "shop_floor":
+      return "shop_floor_operator";
+    case "warehouse":
+    case "warehouse_operator":
+    case "warehouse_clerk":
+      return "warehouse_operator";
+    case "viewer":
+    case "auditor":
+    case "read_only":
+      return "auditor";
+    default:
+      return role.trim().toLowerCase();
+  }
+}
+
+function normalizeRoleList(roles: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const r of roles) {
+    const canon = canonicalRoleKey(r);
+    if (canon && !seen.has(canon)) {
+      seen.add(canon);
+      out.push(canon);
+    }
+  }
+  return out;
+}
+
 function formatRoleLabel(role: string): string {
-  switch (role.toLowerCase()) {
+  switch (canonicalRoleKey(role)) {
     case "admin":
       return "Admin";
     case "engineer":
       return "Engineering";
-    case "quality":
+    case "quality_inspector":
       return "Quality";
-    case "manufacturing":
-      return "Manufacturing";
     case "planner":
-      return "Planner";
+      return "Planner / Mfg";
     case "buyer":
       return "Purchasing";
     case "accountant":
       return "Accounting";
     case "sales_rep":
       return "Sales";
-    case "operator":
+    case "shop_floor_operator":
       return "Shop Operator";
     case "warehouse_operator":
       return "Warehouse";
-    case "viewer":
-      return "Read-Only";
+    case "auditor":
+      return "Auditor / Read-Only";
     default:
       return role.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   }
@@ -68,10 +128,14 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
   });
 
   const members: TenantMemberDto[] = membersQuery.data?.members ?? [];
-  const availableRoles: string[] =
-    membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
-      ? membersQuery.data.available_roles
-      : DEFAULT_ROLES;
+  const canManage = membersQuery.data?.can_manage !== false;
+  const availableRoles: string[] = useMemo(() => {
+    const raw =
+      membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
+        ? membersQuery.data.available_roles
+        : DEFAULT_ROLES;
+    return normalizeRoleList(raw);
+  }, [membersQuery.data?.available_roles]);
 
   // Add new member form state
   const [newEmail, setNewEmail] = useState("");
@@ -97,28 +161,32 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
   }, [open]);
 
   const toggleRole = (list: string[], setList: (next: string[]) => void, role: string) => {
-    if (list.includes(role)) {
-      if (list.length <= 1) return;
-      setList(list.filter((r) => r !== role));
+    const canon = canonicalRoleKey(role);
+    const normalized = normalizeRoleList(list);
+    if (normalized.includes(canon)) {
+      if (normalized.length <= 1) return;
+      setList(normalized.filter((r) => r !== canon));
     } else {
-      setList([...list, role]);
+      setList([...normalized, canon]);
     }
   };
 
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManage) return;
     const email = newEmail.trim();
     if (!email) {
       pushToast({ tone: "warn", title: "Enter an email address for the team member" });
       return;
     }
+    const rolesToSave = normalizeRoleList(newRoles);
     setAdding(true);
     try {
       const res = await bomcadApi.addTenantMember(activeTenant, {
         email,
         display_name: newName.trim() || undefined,
-        roles: newRoles,
-        role: newRoles[0],
+        roles: rolesToSave,
+        role: rolesToSave[0],
         password: newPassword.trim() || undefined,
         allowed_companies: activeCompany ? [activeCompany] : undefined,
       });
@@ -126,7 +194,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
       pushToast({
         tone: "ok",
         title: `Added ${res.member.display_name || res.member.email}`,
-        detail: `${res.member.roles.map(formatRoleLabel).join(", ")}${
+        detail: `${normalizeRoleList(res.member.roles).map(formatRoleLabel).join(", ")}${
           res.temporary_password_generated ? " · temporary password created" : ""
         }.`,
       });
@@ -142,17 +210,26 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
   };
 
   const startEditMember = (m: TenantMemberDto) => {
+    if (!canManage) return;
+    const rawRoles = m.roles.length > 0 ? m.roles : m.role ? [m.role] : ["auditor"];
+    const normalized = normalizeRoleList(rawRoles);
     setEditingUserId(m.user_id);
-    setEditRoles(m.roles.length > 0 ? [...m.roles] : m.role ? [m.role] : ["viewer"]);
+    setEditRoles(normalized.length > 0 ? normalized : ["auditor"]);
     setEditActive(m.is_active);
   };
 
   const handleSaveMember = async (userId: string) => {
+    if (!canManage) return;
+    const rolesToSave = normalizeRoleList(editRoles);
+    if (rolesToSave.length === 0) {
+      pushToast({ tone: "warn", title: "Select at least one role for this team member" });
+      return;
+    }
     setBusyUserId(userId);
     try {
       await bomcadApi.updateTenantMember(activeTenant, userId, {
-        roles: editRoles,
-        role: editRoles[0],
+        roles: rolesToSave,
+        role: rolesToSave[0],
         is_active: editActive,
       });
       await queryClient.invalidateQueries({ queryKey: ["tenant-members", activeTenant] });
@@ -166,6 +243,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
   };
 
   const handleRemoveMember = async (member: TenantMemberDto) => {
+    if (!canManage) return;
     setBusyUserId(member.user_id);
     try {
       await bomcadApi.removeTenantMember(activeTenant, member.user_id);
@@ -199,6 +277,15 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        {!canManage && !membersQuery.isLoading && !membersQuery.isError && (
+          <div className="banner banner-info" data-testid="team-readonly-banner">
+            <Lock size={15} style={{ flexShrink: 0 }} />
+            <span>
+              <strong>Read-only team roster</strong> — ask a Workspace Admin to add or change roles.
+            </span>
+          </div>
+        )}
+
         {/* Add Team Member Form */}
         <form
           onSubmit={(e) => void handleAddMember(e)}
@@ -211,6 +298,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
             display: "flex",
             flexDirection: "column",
             gap: 10,
+            opacity: canManage ? 1 : 0.65,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "var(--text-sm)" }}>
@@ -225,6 +313,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                 required
                 className="input"
                 placeholder="reviewer@company.com"
+                disabled={!canManage}
                 value={newEmail}
                 onChange={(e) => setNewEmail(e.target.value)}
                 data-testid="team-add-email-input"
@@ -235,6 +324,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
               <input
                 className="input"
                 placeholder="Alex Rivera"
+                disabled={!canManage}
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 data-testid="team-add-name-input"
@@ -246,6 +336,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                 type="password"
                 className="input"
                 placeholder="Auto-generated if blank"
+                disabled={!canManage}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
               />
@@ -262,6 +353,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                   <button
                     key={role}
                     type="button"
+                    disabled={!canManage}
                     className={`btn ${selected ? "btn-primary" : ""}`}
                     style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
                     onClick={() => toggleRole(newRoles, setNewRoles, role)}
@@ -278,7 +370,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={adding || !newEmail.trim()}
+              disabled={!canManage || adding || !newEmail.trim()}
               data-testid="team-add-submit-btn"
             >
               <Plus size={13} />
@@ -303,6 +395,15 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
             <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
               Loading workspace members…
             </div>
+          ) : membersQuery.isError ? (
+            <div className="card-body">
+              <div className="banner banner-error" role="alert" data-testid="team-members-error">
+                <AlertTriangle size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+                <span>
+                  <strong>Could not load team members.</strong> {formatApiError(membersQuery.error).message}
+                </span>
+              </div>
+            </div>
           ) : members.length === 0 ? (
             <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
               No team members listed yet. Add reviewers above to enable multi-department CCB approvals.
@@ -320,9 +421,12 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                 </thead>
                 <tbody>
                   {members.map((m) => {
-                    const isEditing = editingUserId === m.user_id;
+                    const isEditing = canManage && editingUserId === m.user_id;
                     const isBusy = busyUserId === m.user_id;
-                    const roleList = m.roles.length > 0 ? m.roles : m.role ? [m.role] : [];
+                    const roleList = normalizeRoleList(
+                      m.roles.length > 0 ? m.roles : m.role ? [m.role] : [],
+                    );
+                    const editRoleChoices = normalizeRoleList([...availableRoles, ...editRoles]);
                     return (
                       <tr key={m.user_id} data-testid={`team-member-row-${m.user_id}`}>
                         <td>
@@ -342,7 +446,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                           {isEditing ? (
                             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                                {availableRoles.map((role) => {
+                                {editRoleChoices.map((role) => {
                                   const sel = editRoles.includes(role);
                                   return (
                                     <button
@@ -351,8 +455,10 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                                       className={`btn ${sel ? "btn-primary" : ""}`}
                                       style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
                                       onClick={() => toggleRole(editRoles, setEditRoles, role)}
+                                      data-testid={`team-edit-role-${m.user_id}-${role}`}
                                     >
-                                      {formatRoleLabel(role)}
+                                      {sel && <Check size={10} />}
+                                      <span>{formatRoleLabel(role)}</span>
                                     </button>
                                   );
                                 })}
@@ -376,7 +482,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                                       ? "badge-teal"
                                       : r === "engineer"
                                         ? "badge-blue"
-                                        : r === "quality"
+                                        : r === "quality_inspector"
                                           ? "badge-green"
                                           : "badge-neutral"
                                   }`}
@@ -393,7 +499,11 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                           </span>
                         </td>
                         <td className="align-right">
-                          {isEditing ? (
+                          {!canManage ? (
+                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              View only
+                            </span>
+                          ) : isEditing ? (
                             <div style={{ display: "inline-flex", gap: 6 }}>
                               <button
                                 type="button"

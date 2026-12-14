@@ -19,6 +19,7 @@ import {
   QrCode,
   RefreshCw,
   RotateCcw,
+  Split,
   Square,
   Table2,
   Trash2,
@@ -35,6 +36,7 @@ import {
   todayIsoDate,
   triggerBlobDownload,
 } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { useAppState } from "../../state/AppStateContext";
 import type {
@@ -49,7 +51,7 @@ import type {
 type ClockPhase = "setup" | "run" | "unattended_spindle";
 type WoPriority = "normal" | "high" | "rush";
 type WoViewMode = "cards" | "table";
-type WoFilterPill = "all" | "rush" | "overdue" | "running" | "planned" | "on_hold";
+type WoFilterPill = "all" | "rush" | "missing_parts" | "overdue" | "running" | "planned" | "on_hold";
 type WoSortMode = "due_asc" | "due_desc" | "priority";
 
 interface MesJob {
@@ -324,17 +326,17 @@ export function ShopFloorMesView() {
   // Release & Missing-Parts Check modal (`GET /availability` + `POST /release`)
   const [releasingJob, setReleasingJob] = useState<MesJob | null>(null);
 
-  useEffect(() => {
-    try {
-      const focusId = sessionStorage.getItem("bomcad.mes.focusWorkOrderId");
-      if (focusId) {
-        sessionStorage.removeItem("bomcad.mes.focusWorkOrderId");
-        setSelectedWo(focusId);
-      }
-    } catch {
-      // Ignore storage access issues.
+  useNavHintListener(() => {
+    const modeHint = consumeNavHint("bomcad.mes.viewMode");
+    if (modeHint === "table" || modeHint === "cards") {
+      setViewMode(modeHint);
     }
-  }, [activeTenant]);
+    const focusId =
+      consumeNavHint("bomcad.mes.focusWorkOrderId") ?? consumeNavHint("bomcad.mes.focusWoId");
+    if (focusId) {
+      setSelectedWo(focusId);
+    }
+  });
 
   // MES Complete Op modal
   const [completingJob, setCompletingJob] = useState<MesJob | null>(null);
@@ -390,7 +392,17 @@ export function ShopFloorMesView() {
   const [cancelReason, setCancelReason] = useState("Customer cancelled or superseded");
   const [submittingCancel, setSubmittingCancel] = useState(false);
 
+  // Modal: Split Work Order (`POST /ops/work-orders/{id}/split`)
+  const [splittingWoJob, setSplittingWoJob] = useState<MesJob | null>(null);
+  const [splitWoQty, setSplitWoQty] = useState("1");
+  const [splitWoIsRush, setSplitWoIsRush] = useState(true);
+  const [splitWoDueDate, setSplitWoDueDate] = useState("");
+  const [splitWoReason, setSplitWoReason] = useState("Expedite partial lot");
+  const [submittingWoSplit, setSubmittingWoSplit] = useState(false);
+
   const [busyActionWoId, setBusyActionWoId] = useState<string | null>(null);
+  const [togglingRushWoId, setTogglingRushWoId] = useState<string | null>(null);
+  const [downloadingPickListWoId, setDownloadingPickListWoId] = useState<string | null>(null);
 
   const workOrdersQuery = useQuery({
     queryKey: ["master", activeTenant, "work-orders"],
@@ -534,7 +546,7 @@ export function ShopFloorMesView() {
   const stockLedgerQuery = useQuery({
     queryKey: ["ledger-stock", activeTenant, activeCompany],
     queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
-    enabled: liveAuthenticated && Boolean(editingCompJob),
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -585,22 +597,56 @@ export function ShopFloorMesView() {
   const isJobOverdue = (job: MesJob) =>
     !isJobClosedOrCancelled(job) && Boolean(job.dueDate) && job.dueDate < todayIso;
 
+  const isJobFullyKitted = (job: MesJob) =>
+    job.components.length > 0 &&
+    job.components.every((c) => parseDecimal(c.qty_issued ?? "0") >= parseDecimal(c.qty_required));
+
+  const nonInventoryItemIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of itemsList) {
+      const k = String(item.kind ?? "").toLowerCase();
+      if (k === "service" || k === "non_inventory") {
+        set.add(item.id);
+      }
+    }
+    return set;
+  }, [itemsList]);
+
+  const getJobMissingComponentsCount = (job: MesJob): number => {
+    if (job.components.length === 0 || isJobClosedOrCancelled(job) || isJobFullyKitted(job)) {
+      return 0;
+    }
+    if (!isLiveServerConnected || !stockLedgerQuery.data) return 0;
+    let missing = 0;
+    for (const c of job.components) {
+      if (nonInventoryItemIds.has(c.part_id)) continue;
+      const remaining = Math.max(0, parseDecimal(c.qty_required) - parseDecimal(c.qty_issued ?? "0"));
+      if (remaining <= 0) continue;
+      const avail = stockFallbackByPart.get(c.part_id)?.available ?? 0;
+      if (avail < remaining) missing += 1;
+    }
+    return missing;
+  };
+
   const cohvCounts = useMemo(() => {
     return {
       all: jobs.length,
       rush: jobs.filter((j) => j.isRush).length,
+      missing_parts: jobs.filter((j) => getJobMissingComponentsCount(j) > 0).length,
       overdue: jobs.filter((j) => isJobOverdue(j)).length,
       running: jobs.filter((j) => j.status === "Running" || j.rawStatus === "in_progress").length,
       planned: jobs.filter((j) => isJobPlanned(j)).length,
       on_hold: jobs.filter((j) => j.status === "QA Hold" || j.rawStatus === "on_hold").length,
     };
-  }, [jobs, todayIso]);
+  }, [jobs, todayIso, stockFallbackByPart, nonInventoryItemIds, isLiveServerConnected, stockLedgerQuery.data]);
 
   const filteredSortedCohvJobs = useMemo(() => {
     const filtered = jobs.filter((j) => {
       switch (cohvFilter) {
         case "rush":
           return j.isRush;
+        case "missing_parts":
+          return getJobMissingComponentsCount(j) > 0;
         case "overdue":
           return isJobOverdue(j);
         case "running":
@@ -625,7 +671,7 @@ export function ShopFloorMesView() {
       }
       return (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31");
     });
-  }, [jobs, cohvFilter, cohvSort, todayIso]);
+  }, [jobs, cohvFilter, cohvSort, todayIso, stockFallbackByPart, nonInventoryItemIds, isLiveServerConnected, stockLedgerQuery.data]);
 
   const getDisplayWoStatus = (job: MesJob): { label: string; badgeClass: string } => {
     if (isJobPlanned(job)) return { label: "Planned", badgeClass: "badge-amber" };
@@ -639,18 +685,25 @@ export function ShopFloorMesView() {
 
   const getComponentReadinessBadge = (job: MesJob): { label: string; badgeClass: string } => {
     if (job.components.length === 0) {
-      return { label: "No BOM lines", badgeClass: "badge-neutral" };
+      return { label: "No BOM", badgeClass: "badge-neutral" };
+    }
+    if (isJobFullyKitted(job)) {
+      return { label: "Kitted ✓", badgeClass: "badge-green" };
+    }
+    const missingCount = getJobMissingComponentsCount(job);
+    if (missingCount > 0) {
+      return { label: `Missing ${missingCount}`, badgeClass: "badge-red" };
+    }
+    if (isLiveServerConnected && stockLedgerQuery.data) {
+      return { label: "Ready", badgeClass: "badge-green" };
     }
     const fullyIssued = job.components.filter(
       (c) => parseDecimal(c.qty_issued ?? "0") >= parseDecimal(c.qty_required),
     ).length;
-    if (fullyIssued === job.components.length) {
-      return { label: `Kitted (${fullyIssued}/${job.components.length})`, badgeClass: "badge-green" };
-    }
     if (fullyIssued > 0) {
-      return { label: `Partial (${fullyIssued}/${job.components.length})`, badgeClass: "badge-amber" };
+      return { label: `Partial ${fullyIssued}/${job.components.length}`, badgeClass: "badge-amber" };
     }
-    return { label: `0/${job.components.length} kitted`, badgeClass: isJobPlanned(job) ? "badge-amber" : "badge-neutral" };
+    return { label: `0/${job.components.length} kit`, badgeClass: isJobPlanned(job) ? "badge-amber" : "badge-neutral" };
   };
 
   const handleBulkReleaseSelected = async () => {
@@ -762,10 +815,12 @@ export function ShopFloorMesView() {
   const invalidateLiveMes = async (woId?: string) => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+      queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mes-executions", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-cm25", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ...(woId
@@ -775,6 +830,153 @@ export function ShopFloorMesView() {
           ]
         : [queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant] })]),
     ]);
+  };
+
+  const handleToggleWoRush = async (job: MesJob) => {
+    const nextRush = !job.isRush;
+    const nextPriority: WoPriority = nextRush ? "rush" : "normal";
+    setTogglingRushWoId(job.workOrderId);
+    try {
+      if (isLiveServerConnected) {
+        await bomcadApi.updateWorkOrderComponents(activeTenant, job.workOrderId, {
+          company: activeCompany,
+          priority: nextPriority,
+          is_rush: nextRush,
+        });
+        setLiveOverrides((prev) => {
+          const next = { ...prev };
+          delete next[job.workOrderId];
+          return next;
+        });
+        await invalidateLiveMes(job.workOrderId);
+      } else {
+        setPreviewJobs((prev) =>
+          prev.map((j) =>
+            j.workOrderId === job.workOrderId
+              ? { ...j, isRush: nextRush, priority: nextPriority }
+              : j,
+          ),
+        );
+      }
+      pushToast({
+        tone: "ok",
+        title: nextRush
+          ? `Marked ${job.workOrderId} as RUSH`
+          : `Cleared RUSH priority on ${job.workOrderId}`,
+        detail: nextRush
+          ? "Pinned to top of CM25 dispatch board and MRP queues."
+          : "Returned work order to normal schedule priority.",
+      });
+    } catch (err) {
+      reportApiError(`Toggle Rush on ${job.workOrderId}`, err);
+    } finally {
+      setTogglingRushWoId(null);
+    }
+  };
+
+  const handleDownloadPickListPdf = async (job: MesJob) => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Pick List PDF (CO27) preview for ${job.workOrderId}`,
+        detail: "Connect to your Bomcad workspace to download the shop-floor kitting pick sheet PDF.",
+      });
+      return;
+    }
+    setDownloadingPickListWoId(job.workOrderId);
+    try {
+      const { blob, filename } = await bomcadApi.downloadWorkOrderPickListPdf(
+        activeTenant,
+        job.workOrderId,
+        { company: activeCompany },
+      );
+      triggerBlobDownload(blob, filename || `pick-list-${job.workOrderId}.pdf`);
+      pushToast({
+        tone: "ok",
+        title: `Downloaded Pick List PDF for ${job.workOrderId}`,
+      });
+    } catch (err) {
+      reportApiError(`Pick List PDF (${job.workOrderId})`, err);
+    } finally {
+      setDownloadingPickListWoId(null);
+    }
+  };
+
+  const openSplitWoModal = (job: MesJob) => {
+    const remaining = Math.max(1, job.targetQty - job.goodQty);
+    const defaultSplit = Math.max(1, Math.floor(remaining / 2));
+    setSplittingWoJob(job);
+    setSplitWoQty(String(defaultSplit));
+    setSplitWoIsRush(true);
+    setSplitWoDueDate(job.dueDate || addDaysIso(todayIsoDate(), 3));
+    setSplitWoReason("Expedite partial lot");
+  };
+
+  const handleSplitWoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!splittingWoJob) return;
+    const remaining = Math.max(0, splittingWoJob.targetQty - splittingWoJob.goodQty);
+    const splitNum = parseDecimal(splitWoQty);
+    if (splitNum <= 0 || splitNum >= remaining) {
+      pushToast({
+        tone: "error",
+        title: "Invalid split quantity",
+        detail: `Enter a quantity greater than 0 and less than remaining open quantity (${remaining}).`,
+      });
+      return;
+    }
+    setSubmittingWoSplit(true);
+    try {
+      if (isLiveServerConnected) {
+        const res = await bomcadApi.splitWorkOrder(activeTenant, splittingWoJob.workOrderId, {
+          company: activeCompany,
+          split_qty: String(splitNum),
+          new_is_rush: splitWoIsRush,
+          new_priority: splitWoIsRush ? "rush" : splittingWoJob.priority,
+          new_due_date: splitWoDueDate.trim() || undefined,
+          reason: splitWoReason.trim() || undefined,
+        });
+        await invalidateLiveMes(splittingWoJob.workOrderId);
+        const childId = res.child_work_order?.id ?? `${splittingWoJob.workOrderId}-S1`;
+        pushToast({
+          tone: "ok",
+          title: `Split ${splittingWoJob.workOrderId} → created ${childId}`,
+          detail: `${splitNum} EA moved to ${childId}${splitWoIsRush ? " (RUSH)" : ""}${
+            splitWoDueDate ? ` · Due ${splitWoDueDate}` : ""
+          }.`,
+        });
+      } else {
+        const childId = `${splittingWoJob.workOrderId}-S1`;
+        const childJob: MesJob = {
+          ...splittingWoJob,
+          workOrderId: childId,
+          targetQty: splitNum,
+          goodQty: 0,
+          scrapQty: 0,
+          isRush: splitWoIsRush,
+          priority: splitWoIsRush ? "rush" : splittingWoJob.priority,
+          dueDate: splitWoDueDate.trim() || splittingWoJob.dueDate,
+        };
+        setPreviewJobs((prev) => [
+          childJob,
+          ...prev.map((j) =>
+            j.workOrderId === splittingWoJob.workOrderId
+              ? { ...j, targetQty: Math.max(1, j.targetQty - splitNum) }
+              : j,
+          ),
+        ]);
+        pushToast({
+          tone: "ok",
+          title: `Split ${splittingWoJob.workOrderId} → created ${childId}`,
+          detail: `${splitNum} EA moved to ${childId}${splitWoIsRush ? " (RUSH)" : ""}.`,
+        });
+      }
+      setSplittingWoJob(null);
+    } catch (err) {
+      reportApiError(`Split ${splittingWoJob.workOrderId}`, err);
+    } finally {
+      setSubmittingWoSplit(false);
+    }
   };
 
   // =========================================================================
@@ -1549,11 +1751,12 @@ export function ShopFloorMesView() {
         /* =================================================================== */
         <div className="card" data-testid="wo-cohv-table">
           <div className="frontline-table-toolbar" style={{ flexWrap: "wrap", gap: 8 }}>
-            <div className="segmented" role="group" aria-label="Filter work orders">
+            <div className="segmented" role="group" aria-label="Filter work orders" style={{ flexWrap: "wrap" }}>
               {(
                 [
                   ["all", `All (${cohvCounts.all})`],
                   ["rush", `Rush (${cohvCounts.rush})`],
+                  ["missing_parts", `Missing Parts (${cohvCounts.missing_parts})`],
                   ["overdue", `Overdue (${cohvCounts.overdue})`],
                   ["running", `Running (${cohvCounts.running})`],
                   ["planned", `Planned (${cohvCounts.planned})`],
@@ -1625,10 +1828,21 @@ export function ShopFloorMesView() {
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table" style={{ tableLayout: "fixed", width: "100%" }}>
+                <colgroup>
+                  <col style={{ width: "3%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "13%" }} />
+                  <col style={{ width: "6%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "10.5%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "9%" }} />
+                  <col style={{ width: "25.5%" }} />
+                </colgroup>
                 <thead>
                   <tr>
-                    <th style={{ width: 32 }}>
+                    <th style={{ padding: "5px 4px" }}>
                       <input
                         type="checkbox"
                         aria-label="Select all visible work orders"
@@ -1645,15 +1859,14 @@ export function ShopFloorMesView() {
                         }}
                       />
                     </th>
-                    <th>WO #</th>
-                    <th>Part</th>
-                    <th className="align-right">Qty</th>
-                    <th>Due Date</th>
-                    <th>Priority</th>
-                    <th>Status</th>
-                    <th>Component Readiness</th>
-                    <th>Work Center</th>
-                    <th className="align-right">Quick Actions</th>
+                    <th style={{ padding: "5px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>WO #</th>
+                    <th style={{ padding: "5px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Part</th>
+                    <th className="align-right" style={{ padding: "5px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Qty</th>
+                    <th style={{ padding: "5px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Due</th>
+                    <th style={{ padding: "5px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Status</th>
+                    <th style={{ padding: "5px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Readiness</th>
+                    <th style={{ padding: "5px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Work Ctr</th>
+                    <th className="align-right" style={{ padding: "5px 5px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1661,9 +1874,13 @@ export function ShopFloorMesView() {
                     const closed = isJobClosedOrCancelled(job);
                     const planned = isJobPlanned(job);
                     const overdue = isJobOverdue(job);
+                    const fullyKitted = isJobFullyKitted(job);
+                    const remainingQty = Math.max(0, job.targetQty - job.goodQty);
                     const statusBadge = getDisplayWoStatus(job);
                     const readiness = getComponentReadinessBadge(job);
                     const isBusy = busyActionWoId === job.workOrderId;
+                    const isTogglingRush = togglingRushWoId === job.workOrderId;
+                    const isDownloadingPick = downloadingPickListWoId === job.workOrderId;
                     const checked = selectedCohvIds.has(job.workOrderId);
                     return (
                       <tr
@@ -1672,7 +1889,7 @@ export function ShopFloorMesView() {
                         data-testid={`wo-table-row-${job.workOrderId}`}
                         onClick={() => setSelectedWo(job.workOrderId)}
                       >
-                        <td onClick={(e) => e.stopPropagation()}>
+                        <td style={{ padding: "5px 4px" }} onClick={(e) => e.stopPropagation()}>
                           <input
                             type="checkbox"
                             data-testid={`wo-select-${job.workOrderId}`}
@@ -1688,65 +1905,129 @@ export function ShopFloorMesView() {
                             }}
                           />
                         </td>
-                        <td className="mono" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+                        <td
+                          className="mono"
+                          title={job.workOrderId}
+                          style={{
+                            padding: "5px 5px",
+                            fontSize: "11.5px",
+                            fontWeight: 700,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
                           {job.workOrderId}
                         </td>
-                        <td>
-                          <span className="mono" style={{ fontWeight: 600 }}>
-                            {job.partId}
-                          </span>
-                          <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginLeft: 5 }}>
-                            Rev {job.revision}
-                          </span>
-                        </td>
-                        <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
-                          {job.goodQty} / {job.targetQty}
-                        </td>
-                        <td style={{ whiteSpace: "nowrap" }}>
-                          <span
+                        <td
+                          title={`${job.partId} Rev ${job.revision}`}
+                          style={{ padding: "5px 5px", overflow: "hidden" }}
+                        >
+                          <div
                             className="mono"
+                            style={{
+                              fontSize: "11.5px",
+                              fontWeight: 600,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {job.partId}
+                          </div>
+                          <div className="mono" style={{ fontSize: "10px", color: "var(--text-muted)" }}>
+                            Rev {job.revision}
+                          </div>
+                        </td>
+                        <td
+                          className="align-right mono num"
+                          style={{
+                            padding: "5px 4px",
+                            fontSize: "11.5px",
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {job.goodQty}/{job.targetQty}
+                        </td>
+                        <td
+                          className="date-cell"
+                          style={{ padding: "5px 4px", fontSize: "11px", overflow: "hidden" }}
+                        >
+                          <div
+                            className="mono date-cell"
                             style={{ color: overdue ? "var(--status-red)" : undefined, fontWeight: overdue ? 700 : 500 }}
                           >
                             {job.dueDate || "—"}
-                          </span>
+                          </div>
                           {overdue && (
-                            <span className="badge badge-red" style={{ marginLeft: 6, fontSize: 10 }}>
+                            <span className="badge badge-red" style={{ fontSize: 9.5, padding: "0 4px", marginTop: 2 }}>
                               Overdue
                             </span>
                           )}
                         </td>
-                        <td>
-                          {job.isRush ? (
-                            <span className="rush-pill" data-testid={`wo-rush-pill-${job.workOrderId}`}>
-                              <Flame size={10} />
-                              <span>RUSH</span>
+                        <td style={{ padding: "5px 4px", overflow: "hidden" }}>
+                          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 3 }}>
+                            <span
+                              className={`badge ${statusBadge.badgeClass}`}
+                              style={{ fontSize: "10px", padding: "1px 5px" }}
+                            >
+                              {statusBadge.label}
                             </span>
-                          ) : job.priority === "high" ? (
-                            <span className="badge badge-amber">HIGH</span>
-                          ) : (
-                            <span className="badge badge-neutral">Normal</span>
-                          )}
+                            {job.isRush ? (
+                              <span
+                                className="rush-pill"
+                                data-testid={`wo-rush-pill-${job.workOrderId}`}
+                                style={{ fontSize: "9.5px", padding: "1px 5px" }}
+                              >
+                                <Flame size={9} />
+                                <span>RUSH</span>
+                              </span>
+                            ) : job.priority === "high" ? (
+                              <span className="badge badge-amber" style={{ fontSize: "9.5px", padding: "1px 5px" }}>
+                                HIGH
+                              </span>
+                            ) : null}
+                          </div>
                         </td>
-                        <td>
-                          <span className={`badge ${statusBadge.badgeClass}`}>{statusBadge.label}</span>
+                        <td style={{ padding: "5px 4px", overflow: "hidden" }}>
+                          <span
+                            className={`badge ${readiness.badgeClass} mono`}
+                            style={{ fontSize: "10px", padding: "1px 5px", whiteSpace: "nowrap" }}
+                          >
+                            {readiness.label}
+                          </span>
                         </td>
-                        <td>
-                          <span className={`badge ${readiness.badgeClass} mono`}>{readiness.label}</span>
-                        </td>
-                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                        <td
+                          className="mono"
+                          title={job.station}
+                          style={{
+                            padding: "5px 5px",
+                            fontSize: "10.5px",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
                           {job.station}
                         </td>
-                        <td className="align-right" onClick={(e) => e.stopPropagation()} style={{ whiteSpace: "nowrap" }}>
+                        <td
+                          className="align-right"
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ padding: "5px 5px", whiteSpace: "normal" }}
+                        >
                           {!closed ? (
-                            <div style={{ display: "inline-flex", gap: 4, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                            <div style={{ display: "flex", gap: 3, justifyContent: "flex-end", flexWrap: "wrap" }}>
                               {planned && (
                                 <button
                                   type="button"
                                   className="btn btn-primary"
                                   data-testid={`wo-release-btn-${job.workOrderId}`}
+                                  style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
                                   onClick={() => setReleasingJob(job)}
                                 >
-                                  <Play size={11} />
+                                  <Play size={10} />
                                   <span>Release</span>
                                 </button>
                               )}
@@ -1754,49 +2035,108 @@ export function ShopFloorMesView() {
                                 type="button"
                                 className="btn"
                                 data-testid={`wo-kit-btn-${job.workOrderId}`}
-                                disabled={isBusy}
+                                disabled={isBusy || fullyKitted}
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                title={fullyKitted ? "All components already issued" : "Issue component kit to WIP"}
                                 onClick={() => void handleKitWorkOrder(job)}
                               >
-                                <PackageOpen size={11} />
-                                <span>Kit</span>
+                                <PackageOpen size={10} />
+                                <span>{fullyKitted ? "Kitted ✓" : isBusy ? "…" : "Kit"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className={`btn ${job.isRush ? "btn-danger" : ""}`}
+                                data-testid={`wo-rush-toggle-${job.workOrderId}`}
+                                disabled={isTogglingRush}
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                title={job.isRush ? "Clear Rush priority" : "Mark as Rush (P0)"}
+                                onClick={() => void handleToggleWoRush(job)}
+                              >
+                                <Flame size={10} />
+                                <span>{job.isRush ? "Unrush" : "Rush"}</span>
+                              </button>
+                              {remainingQty > 1 && (
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid={`wo-split-btn-${job.workOrderId}`}
+                                  style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                  title="Split remaining quantity into a child work order"
+                                  onClick={() => openSplitWoModal(job)}
+                                >
+                                  <Split size={10} />
+                                  <span>Split</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid={`wo-pick-list-pdf-${job.workOrderId}`}
+                                disabled={isDownloadingPick}
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                title="Download Pick List / Kitting Sheet PDF (CO27)"
+                                onClick={() => void handleDownloadPickListPdf(job)}
+                              >
+                                <FileText size={10} />
+                                <span>{isDownloadingPick ? "…" : "Pick PDF"}</span>
                               </button>
                               <button
                                 type="button"
                                 className="btn"
                                 data-testid={`wo-edit-components-btn-${job.workOrderId}`}
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                title="Edit Work Order components (CO02)"
                                 onClick={() => openEditComponentsModal(job)}
                               >
-                                <ListChecks size={11} />
-                                <span>Components</span>
+                                <ListChecks size={10} />
+                                <span>Comp</span>
                               </button>
                               <button
                                 type="button"
                                 className="btn btn-primary"
                                 data-testid={`wo-complete-btn-${job.workOrderId}`}
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                title="Complete finished goods receipt"
                                 onClick={() => openCompleteWoModal(job)}
                               >
-                                <PackageCheck size={11} />
-                                <span>Complete</span>
+                                <PackageCheck size={10} />
+                                <span>Done</span>
                               </button>
                               <button
                                 type="button"
                                 className="btn"
                                 data-testid={`wo-reschedule-btn-${job.workOrderId}`}
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                title="Reschedule start/due dates"
                                 onClick={() => openRescheduleModal(job)}
                               >
-                                <CalendarClock size={11} />
-                                <span>Resched</span>
+                                <CalendarClock size={10} />
+                                <span>Sched</span>
                               </button>
                             </div>
                           ) : (
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              onClick={() => void handleDownloadTraveler(job)}
-                              title="Download QR Shop Traveler PDF"
-                            >
-                              <FileText size={12} />
-                            </button>
+                            <div style={{ display: "flex", gap: 3, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                data-testid={`wo-pick-list-pdf-${job.workOrderId}`}
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                onClick={() => void handleDownloadPickListPdf(job)}
+                                title="Download Pick List PDF (CO27)"
+                              >
+                                <FileText size={11} />
+                                <span>Pick PDF</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                style={{ padding: "2px 5px", fontSize: "10.5px", height: 22 }}
+                                onClick={() => void handleDownloadTraveler(job)}
+                                title="Download QR Shop Traveler PDF"
+                              >
+                                <Printer size={11} />
+                              </button>
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -1817,8 +2157,12 @@ export function ShopFloorMesView() {
               parseDecimal(job.actualOutside);
             const isClosedOrCancelled = isJobClosedOrCancelled(job);
             const isPlanned = isJobPlanned(job);
+            const fullyKitted = isJobFullyKitted(job);
+            const remainingQty = Math.max(0, job.targetQty - job.goodQty);
             const statusBadge = getDisplayWoStatus(job);
             const isBusy = busyActionWoId === job.workOrderId;
+            const isTogglingRush = togglingRushWoId === job.workOrderId;
+            const isDownloadingPick = downloadingPickListWoId === job.workOrderId;
 
             return (
               <div
@@ -2027,11 +2371,42 @@ export function ShopFloorMesView() {
                         type="button"
                         className="btn"
                         data-testid={`wo-kit-btn-${job.workOrderId}`}
-                        disabled={isBusy}
+                        disabled={isBusy || fullyKitted}
                         onClick={() => void handleKitWorkOrder(job)}
                       >
                         <PackageOpen size={12} />
-                        <span>{isBusy ? "Kitting…" : "Kit"}</span>
+                        <span>{fullyKitted ? "Kitted ✓" : isBusy ? "Kitting…" : "Kit"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn ${job.isRush ? "btn-danger" : ""}`}
+                        data-testid={`wo-rush-toggle-${job.workOrderId}`}
+                        disabled={isTogglingRush}
+                        onClick={() => void handleToggleWoRush(job)}
+                      >
+                        <Flame size={12} />
+                        <span>{isTogglingRush ? "Updating…" : job.isRush ? "Clear Rush" : "Rush"}</span>
+                      </button>
+                      {remainingQty > 1 && (
+                        <button
+                          type="button"
+                          className="btn"
+                          data-testid={`wo-split-btn-${job.workOrderId}`}
+                          onClick={() => openSplitWoModal(job)}
+                        >
+                          <Split size={12} />
+                          <span>Split WO</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid={`wo-pick-list-pdf-${job.workOrderId}`}
+                        disabled={isDownloadingPick}
+                        onClick={() => void handleDownloadPickListPdf(job)}
+                      >
+                        <FileText size={12} />
+                        <span>{isDownloadingPick ? "Exporting…" : "Pick List PDF (CO27)"}</span>
                       </button>
                       <button
                         type="button"
@@ -2870,6 +3245,94 @@ export function ShopFloorMesView() {
             />
           </div>
         </form>
+      </DrawerModal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: Split Work Order (`POST /ops/work-orders/{id}/split`)          */}
+      {/* ===================================================================== */}
+      <DrawerModal
+        open={Boolean(splittingWoJob)}
+        onClose={() => setSplittingWoJob(null)}
+        title={splittingWoJob ? `Split Work Order · ${splittingWoJob.workOrderId}` : "Split Work Order"}
+        subtitle={
+          splittingWoJob
+            ? `Split a partial lot out of ${splittingWoJob.workOrderId} (${Math.max(0, splittingWoJob.targetQty - splittingWoJob.goodQty)} EA remaining) into an independent child work order.`
+            : undefined
+        }
+        variant="modal"
+        width="sm"
+        testId="wo-split-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setSplittingWoJob(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="wo-split-form"
+              className="btn btn-primary"
+              data-testid="wo-split-confirm-btn"
+              disabled={submittingWoSplit}
+            >
+              <Split size={13} />
+              <span>{submittingWoSplit ? "Splitting…" : "Split Work Order"}</span>
+            </button>
+          </>
+        }
+      >
+        {splittingWoJob && (
+          <form id="wo-split-form" onSubmit={(e) => void handleSplitWoSubmit(e)} className="form-grid">
+            <div className="field">
+              <label htmlFor="wo-split-qty">Split Quantity (Child WO)</label>
+              <input
+                id="wo-split-qty"
+                className="input mono num"
+                data-testid="wo-split-qty-input"
+                required
+                value={splitWoQty}
+                onChange={(e) => setSplitWoQty(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="wo-split-due">Child Due Date</label>
+              <input
+                id="wo-split-due"
+                type="date"
+                className="input mono"
+                data-testid="wo-split-due-date"
+                value={splitWoDueDate}
+                onChange={(e) => setSplitWoDueDate(e.target.value)}
+              />
+            </div>
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label
+                htmlFor="wo-split-rush"
+                style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+              >
+                <input
+                  id="wo-split-rush"
+                  type="checkbox"
+                  data-testid="wo-split-rush-checkbox"
+                  checked={splitWoIsRush}
+                  onChange={(e) => setSplitWoIsRush(e.target.checked)}
+                />
+                <span>
+                  <strong>Mark split child order as RUSH (P0)</strong> for immediate CM25 priority
+                </span>
+              </label>
+            </div>
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="wo-split-reason">Reason</label>
+              <input
+                id="wo-split-reason"
+                className="input"
+                data-testid="wo-split-reason-input"
+                value={splitWoReason}
+                onChange={(e) => setSplitWoReason(e.target.value)}
+              />
+            </div>
+          </form>
+        )}
       </DrawerModal>
 
       {/* ===================================================================== */}

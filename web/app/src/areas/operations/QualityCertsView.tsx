@@ -29,6 +29,7 @@ import {
   type DemoQualityCert,
 } from "../../data/demoWorkspace";
 import { fileToBase64, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type {
   MrbDispositionKind,
@@ -180,10 +181,20 @@ export function QualityCertsView() {
   const [capaDueDate, setCapaDueDate] = useState(() => addDaysIso(todayIsoDate(), 14));
   const [capaActions, setCapaActions] = useState<QualityCorrectiveActionDto[]>([
     {
-      action_id: "ACT-1",
+      action_id: "CA-1",
       description: "Update machining fixture / drawing tolerance and retrain operator",
       owner: authUser?.display_name || "Manufacturing Lead",
       due_date: addDaysIso(todayIsoDate(), 10),
+      action_type: "corrective",
+    },
+  ]);
+  const [capaPreventiveActions, setCapaPreventiveActions] = useState<QualityCorrectiveActionDto[]>([
+    {
+      action_id: "PA-1",
+      description: "",
+      owner: authUser?.display_name || "Quality Lead",
+      due_date: addDaysIso(todayIsoDate(), 21),
+      action_type: "preventive",
     },
   ]);
   const [submittingCapa, setSubmittingCapa] = useState(false);
@@ -211,6 +222,7 @@ export function QualityCertsView() {
   const [planPartId, setPlanPartId] = useState("");
   const [planRevision, setPlanRevision] = useState("A");
   const [planStage, setPlanStage] = useState("final");
+  const [planImportDrawingFileId, setPlanImportDrawingFileId] = useState("");
   const [planChars, setPlanChars] = useState<QualityCharacteristicDto[]>([
     { id: "B1", label: "Main Bore Diameter", nominal_mm: "25.000", tol_plus_mm: "0.025", tol_minus_mm: "0.025" },
     { id: "B2", label: "Overall Length", nominal_mm: "100.000", tol_plus_mm: "0.050", tol_minus_mm: "0.050" },
@@ -310,6 +322,25 @@ export function QualityCertsView() {
   const liveNcrs: QualityNcrDto[] = ncrsQuery.data?.ncrs ?? [];
   const liveCapas: QualityCapaDto[] = capasQuery.data?.capas ?? [];
   const liveTenantFiles: TenantFileMeta[] = filesQuery.data?.files ?? [];
+  const pdfDrawingFiles = useMemo<TenantFileMeta[]>(
+    () =>
+      liveTenantFiles.filter((f) => {
+        const isPdf =
+          f.filename.toLowerCase().endsWith(".pdf") ||
+          (f.mime_type || "").toLowerCase().includes("pdf");
+        if (!isPdf) return false;
+        const kind = (f.linked_entity_kind ?? "").toLowerCase();
+        return kind !== "work_order";
+      }),
+    [liveTenantFiles],
+  );
+  const selectedDrawingBalloonsQuery = useQuery({
+    queryKey: ["drawing-balloons", activeTenant, planImportDrawingFileId],
+    queryFn: () =>
+      bomcadApi.listDrawingBalloons(activeTenant, planImportDrawingFileId, activeCompany),
+    enabled: planDrawerOpen && liveAuthenticated && Boolean(planImportDrawingFileId),
+    retry: false,
+  });
   const liveWorkOrders: WorkOrderRecord[] = useMemo(
     () => (workOrdersQuery.data?.items ?? []).map((item) => item.data),
     [workOrdersQuery.data],
@@ -478,6 +509,7 @@ export function QualityCertsView() {
         linked_entity_kind: "work_order",
         linked_entity_id: targetWo,
         pdm_state: "released",
+        doc_kind: "mtr",
       });
       await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
       pushToast({
@@ -579,8 +611,11 @@ export function QualityCertsView() {
 
   const handleCreatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!planIdInput.trim() || !planPartId.trim() || planChars.length === 0) {
-      pushToast({ tone: "error", title: "Plan ID, Part ID, and at least one characteristic are required" });
+    if (!planIdInput.trim() || !planPartId.trim() || (planChars.length === 0 && !planImportDrawingFileId)) {
+      pushToast({
+        tone: "error",
+        title: "Plan ID, Part ID, and at least one characteristic (or a ballooned drawing) are required",
+      });
       return;
     }
     if (!isLiveServerConnected) {
@@ -590,25 +625,32 @@ export function QualityCertsView() {
     }
     setSubmittingPlan(true);
     try {
-      await bomcadApi.createQualityPlan(activeTenant, {
+      const res = await bomcadApi.createQualityPlan(activeTenant, {
         plan_id: planIdInput.trim(),
         part_id: planPartId.trim(),
         revision: planRevision.trim() || "A",
         stage: planStage,
-        characteristics: planChars.map((c) => ({
-          id: c.id.trim(),
-          label: c.label.trim(),
-          nominal_mm: String(c.nominal_mm),
-          tol_plus_mm: String(c.tol_plus_mm),
-          tol_minus_mm: String(c.tol_minus_mm),
-        })),
+        import_from_drawing_file_id: planImportDrawingFileId || undefined,
+        characteristics: planChars
+          .filter((c) => c.id.trim() && c.label.trim())
+          .map((c) => ({
+            id: c.id.trim(),
+            label: c.label.trim(),
+            nominal_mm: String(c.nominal_mm),
+            tol_plus_mm: String(c.tol_plus_mm),
+            tol_minus_mm: String(c.tol_minus_mm),
+          })),
       });
       await queryClient.invalidateQueries({ queryKey: ["quality-plans", activeTenant] });
+      const totalChars = res.plan?.characteristics?.length ?? planChars.length;
       pushToast({
         tone: "ok",
         title: `Created inspection plan ${planIdInput.trim()}`,
-        detail: `${planChars.length} ballooned characteristic(s) on ${planPartId.trim()} Rev ${planRevision}.`,
+        detail: `${totalChars} ballooned characteristic(s) on ${planPartId.trim()} Rev ${planRevision}${
+          planImportDrawingFileId ? " (imported from drawing balloons)" : ""
+        }.`,
       });
+      setPlanImportDrawingFileId("");
       setPlanDrawerOpen(false);
     } catch (err) {
       reportApiError("Create inspection plan", err);
@@ -804,15 +846,21 @@ export function QualityCertsView() {
     }
     setSubmittingCapa(true);
     try {
-      const validActions = capaActions.filter((a) => a.description.trim().length > 0);
+      const validCorrective = capaActions
+        .filter((a) => a.description.trim().length > 0)
+        .map((a) => ({ ...a, action_type: "corrective" as const }));
+      const validPreventive = capaPreventiveActions
+        .filter((a) => a.description.trim().length > 0)
+        .map((a) => ({ ...a, action_type: "preventive" as const }));
       const res = await bomcadApi.createQualityCapa(activeTenant, {
         company: activeCompany,
         ncr_id: capaNcrId || undefined,
         ncr_ids: capaNcrId ? [capaNcrId] : undefined,
         root_cause: capaRootCause.trim(),
         containment_action: capaContainment.trim() || undefined,
-        corrective_action: validActions[0]?.description || capaRootCause.trim(),
-        corrective_actions: validActions,
+        corrective_action: validCorrective[0]?.description || validPreventive[0]?.description || capaRootCause.trim(),
+        corrective_actions: validCorrective,
+        preventive_actions: validPreventive,
         owner: capaOwner.trim() || undefined,
         due_date: capaDueDate || undefined,
       });
@@ -824,10 +872,19 @@ export function QualityCertsView() {
       setCapaRootCause("");
       setCapaContainment("");
       setCapaNcrId("");
+      setCapaPreventiveActions([
+        {
+          action_id: "PA-1",
+          description: "",
+          owner: capaOwner || "Quality Lead",
+          due_date: addDaysIso(todayIsoDate(), 21),
+          action_type: "preventive",
+        },
+      ]);
       pushToast({
         tone: "ok",
         title: `Opened CAPA ${res.capa.capa_id}`,
-        detail: `Assigned to ${capaOwner || "Quality"} · ${validActions.length} corrective action(s).`,
+        detail: `Assigned to ${capaOwner || "Quality"} · ${validCorrective.length} corrective, ${validPreventive.length} preventive action(s).`,
       });
     } catch (err) {
       reportApiError("Create CAPA", err);
@@ -1017,9 +1074,9 @@ export function QualityCertsView() {
     () => [
       {
         accessorKey: "workOrderId",
-        header: "Work Order",
+        header: "WO",
         cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+          <span className="mono" style={{ fontWeight: 700, whiteSpace: "nowrap", fontSize: "var(--text-xs)" }}>
             {row.original.workOrderId}
           </span>
         ),
@@ -1028,7 +1085,19 @@ export function QualityCertsView() {
         accessorKey: "partId",
         header: "Part",
         cell: ({ row }) => (
-          <span className="mono" style={{ whiteSpace: "nowrap" }}>
+          <span
+            className="mono"
+            style={{
+              display: "inline-block",
+              maxWidth: 112,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              verticalAlign: "bottom",
+              fontSize: "var(--text-xs)",
+            }}
+            title={row.original.partId}
+          >
             {row.original.partId}
           </span>
         ),
@@ -1041,11 +1110,12 @@ export function QualityCertsView() {
             className="mono"
             style={{
               display: "inline-block",
-              maxWidth: 112,
+              maxWidth: 70,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
               verticalAlign: "bottom",
+              fontSize: "var(--text-xs)",
             }}
             title={row.original.lotId}
           >
@@ -1062,6 +1132,7 @@ export function QualityCertsView() {
             className="mono num"
             style={{
               fontWeight: 700,
+              fontSize: "var(--text-xs)",
               color: row.original.measurementCount === 0 ? "var(--status-red)" : "var(--status-green)",
             }}
           >
@@ -1071,33 +1142,64 @@ export function QualityCertsView() {
       },
       {
         accessorKey: "cocStatus",
-        header: "CoC Status",
+        header: "CoC",
         cell: ({ row }) =>
           row.original.cocStatus === "PASS" ? (
-            <span className="badge badge-green" data-testid="coc-pass-verified-badge">
-              <ShieldCheck size={11} />
+            <span
+              className="badge badge-green"
+              style={{ fontSize: 11, padding: "2px 6px", whiteSpace: "nowrap" }}
+              data-testid="coc-pass-verified-badge"
+            >
+              <ShieldCheck size={10} />
               <span>Verified</span>
             </span>
           ) : (
             <span
               className="badge badge-red"
+              style={{ fontSize: 11, padding: "2px 6px", whiteSpace: "nowrap" }}
               data-testid="coc-evidence-missing-badge"
               data-status="COC_EVIDENCE_MISSING"
               title="COC_EVIDENCE_MISSING — physical QA measurements required"
             >
-              <ShieldAlert size={11} />
+              <ShieldAlert size={10} />
               <span>Inspection Required</span>
             </span>
           ),
       },
-      { accessorKey: "faiStatus", header: "FAI" },
+      {
+        accessorKey: "faiStatus",
+        header: "FAI",
+        cell: ({ row }) => {
+          const shortFai =
+            row.original.faiStatus === "Pending Measurements"
+              ? "Pending"
+              : row.original.faiStatus.replace(" Dim(s) Verified", " Verified");
+          return (
+            <span
+              style={{
+                display: "inline-block",
+                maxWidth: 82,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                verticalAlign: "bottom",
+                fontSize: "var(--text-xs)",
+              }}
+              title={row.original.faiStatus}
+            >
+              {shortFai}
+            </span>
+          );
+        },
+      },
       {
         id: "mtrs",
-        header: "MTR PDFs",
+        header: "MTR",
         cell: ({ row }) => (
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }} onClick={(e) => e.stopPropagation()}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
             <span
               className={`badge ${row.original.mtrCount > 0 ? "badge-green" : "badge-neutral"} mono`}
+              style={{ fontSize: 11, padding: "2px 5px" }}
               data-testid={`wo-mtr-count-${row.original.workOrderId}`}
             >
               {row.original.mtrCount} PDF
@@ -1105,7 +1207,7 @@ export function QualityCertsView() {
             {isLiveServerConnected && (
               <label
                 className="btn"
-                style={{ padding: "2px 6px", fontSize: "var(--text-xs)", cursor: uploadingMtr ? "wait" : "pointer" }}
+                style={{ padding: "2px 4px", fontSize: "var(--text-xs)", cursor: uploadingMtr ? "wait" : "pointer" }}
                 title={`Upload MTR PDF linked to ${row.original.workOrderId}`}
               >
                 <Upload size={10} />
@@ -1131,46 +1233,46 @@ export function QualityCertsView() {
         meta: { align: "right" },
         cell: ({ row }) => (
           <div
-            style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}
+            style={{ display: "inline-flex", gap: 3, flexWrap: "nowrap", justifyContent: "flex-end", whiteSpace: "nowrap" }}
             onClick={(e) => e.stopPropagation()}
           >
             {isLiveServerConnected && (
               <button
                 type="button"
                 className="btn"
-                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                style={{ padding: "2px 5px", fontSize: 11, gap: 3, whiteSpace: "nowrap" }}
                 onClick={() => openInspectionDrawerForWo(row.original.workOrderId, row.original.partId)}
               >
-                <Ruler size={11} />
+                <Ruler size={10} />
                 <span>Meas.</span>
               </button>
             )}
             <button
               type="button"
               className="btn"
-              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+              style={{ padding: "2px 5px", fontSize: 11, gap: 3, whiteSpace: "nowrap" }}
               onClick={() => void handleDownloadFai(row.original)}
             >
-              <Download size={11} />
+              <Download size={10} />
               <span>FAI</span>
             </button>
             <button
               type="button"
               className="btn"
-              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+              style={{ padding: "2px 5px", fontSize: 11, gap: 3, whiteSpace: "nowrap" }}
               onClick={() => void handleDownloadCoc(row.original)}
             >
-              <ShieldCheck size={11} />
+              <ShieldCheck size={10} />
               <span>CoC</span>
             </button>
             <button
               type="button"
               className={`btn ${row.original.cocStatus === "PASS" ? "btn-primary" : ""}`}
-              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+              style={{ padding: "2px 5px", fontSize: 11, gap: 3, whiteSpace: "nowrap" }}
               data-testid={`wo-cert-packet-btn-${row.original.workOrderId}`}
               onClick={() => void handleDownloadCertPacket(row.original)}
             >
-              <FileCheck2 size={11} />
+              <FileCheck2 size={10} />
               <span>Packet</span>
             </button>
           </div>
@@ -1370,48 +1472,53 @@ export function QualityCertsView() {
             </span>
           )}
         </div>
-        <DataTable
-          data={certRows}
-          columns={certColumns}
-          getRowId={(r) => r.id}
-          selectedId={selectedId}
-          onSelectRow={(cert) => {
-            setSelectedId(cert.id);
-            setSelectedWoId(cert.workOrderId);
-            inspect({
-              id: cert.id,
-              kind: "Quality Certification",
-              area: "operations",
-              title: `${cert.workOrderId} · ${cert.partId}`,
-              status: {
-                label: cert.cocStatus === "PASS" ? "Verified" : "Inspection Required",
-                tone: cert.cocStatus === "PASS" ? "green" : "red",
-              },
-              deepLink: `bomcad://${activeTenant}/operations/quality/${cert.workOrderId}`,
-              sections: [
-                {
-                  title: "Evidence & Traceability",
-                  items: [
-                    { label: "Customer", value: cert.customer },
-                    { label: "Heat / Lot", value: cert.lotId, mono: true },
-                    {
-                      label: "Recorded Physical Measurements",
-                      value: String(cert.measurementCount),
-                      mono: true,
-                      tone: cert.measurementCount === 0 ? "red" : "green",
-                    },
-                    { label: "AS9102 FAI", value: cert.faiStatus },
-                    {
-                      label: "Persisted MTR PDFs",
-                      value: cert.mtrCount > 0 ? `${cert.mtrCount} linked in vault` : "None uploaded",
-                      tone: cert.mtrCount > 0 ? "green" : "neutral",
-                    },
-                  ],
+        <div
+          data-testid="quality-certs-table-wrap"
+          style={{ ["--cell-py" as string]: "5px", ["--cell-px" as string]: "6px" }}
+        >
+          <DataTable
+            data={certRows}
+            columns={certColumns}
+            getRowId={(r) => r.id}
+            selectedId={selectedId}
+            onSelectRow={(cert) => {
+              setSelectedId(cert.id);
+              setSelectedWoId(cert.workOrderId);
+              inspect({
+                id: cert.id,
+                kind: "Quality Certification",
+                area: "operations",
+                title: `${cert.workOrderId} · ${cert.partId}`,
+                status: {
+                  label: cert.cocStatus === "PASS" ? "Verified" : "Inspection Required",
+                  tone: cert.cocStatus === "PASS" ? "green" : "red",
                 },
-              ],
-            });
-          }}
-        />
+                deepLink: `bomcad://${activeTenant}/operations/quality/${cert.workOrderId}`,
+                sections: [
+                  {
+                    title: "Evidence & Traceability",
+                    items: [
+                      { label: "Customer", value: cert.customer },
+                      { label: "Heat / Lot", value: cert.lotId, mono: true },
+                      {
+                        label: "Recorded Physical Measurements",
+                        value: String(cert.measurementCount),
+                        mono: true,
+                        tone: cert.measurementCount === 0 ? "red" : "green",
+                      },
+                      { label: "AS9102 FAI", value: cert.faiStatus },
+                      {
+                        label: "Persisted MTR PDFs",
+                        value: cert.mtrCount > 0 ? `${cert.mtrCount} linked in vault` : "None uploaded",
+                        tone: cert.mtrCount > 0 ? "green" : "neutral",
+                      },
+                    ],
+                  },
+                ],
+              });
+            }}
+          />
+        </div>
       </div>
 
       <div className="card">
@@ -1538,7 +1645,7 @@ export function QualityCertsView() {
                         String(ncr.status ?? "open").toLowerCase() !== "closed";
                       const linkedEco =
                         ncrSpawnedEcos[ncrId] ||
-                        (typeof ncr.linked_eco_id === "string" ? ncr.linked_eco_id : "");
+                        (typeof ncr.linked_eco_id === "string" ? ncr.linked_eco_id.trim() : "");
                       const isBusy = busyNcrId === ncrId;
                       return (
                         <tr key={ncrId} data-testid={`ncr-row-${ncrId}`}>
@@ -1598,7 +1705,10 @@ export function QualityCertsView() {
                                   className="btn"
                                   style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
                                   data-testid={`ncr-linked-eco-${ncrId}`}
-                                  onClick={() => navigate("eng.eco")}
+                                  onClick={() => {
+                                    emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
+                                    navigate("eng.eco");
+                                  }}
                                 >
                                   <span className="mono">{linkedEco}</span>
                                   <ArrowUpRight size={11} />
@@ -1662,6 +1772,18 @@ export function QualityCertsView() {
                 const isClosed = statusLower.includes("closed") || statusLower.includes("verified");
                 const isBusy = busyCapaId === capaId;
                 const actions = capa.corrective_actions ?? [];
+                const correctiveOnly = actions.filter(
+                  (a) => (a.action_type ?? "corrective").toLowerCase() !== "preventive",
+                );
+                const preventiveStructured = actions.filter(
+                  (a) => (a.action_type ?? "").toLowerCase() === "preventive",
+                );
+                const preventiveDescSet = new Set(
+                  preventiveStructured.map((a) => a.description.trim().toLowerCase()),
+                );
+                const preventiveTextOnly = (capa.preventive_actions ?? []).filter(
+                  (txt) => txt.trim() && !preventiveDescSet.has(txt.trim().toLowerCase()),
+                );
                 const linkedEco = capa.linked_eco_id || "";
                 const linkedNcrs =
                   capa.ncr_ids && capa.ncr_ids.length > 0
@@ -1704,7 +1826,10 @@ export function QualityCertsView() {
                             className="badge badge-teal mono"
                             style={{ cursor: "pointer", border: "none" }}
                             data-testid={`capa-linked-eco-${capaId}`}
-                            onClick={() => navigate("eng.eco")}
+                            onClick={() => {
+                              emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
+                              navigate("eng.eco");
+                            }}
                           >
                             {linkedEco} ↗
                           </button>
@@ -1750,12 +1875,12 @@ export function QualityCertsView() {
                     )}
 
                     {/* Inline Corrective Actions with 1-Click Complete */}
-                    {actions.length > 0 && (
+                    {correctiveOnly.length > 0 && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
                         <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
-                          CORRECTIVE ACTIONS ({actions.filter((a) => Boolean(a.completed_at)).length}/{actions.length})
+                          CORRECTIVE ACTIONS ({correctiveOnly.filter((a) => Boolean(a.completed_at)).length}/{correctiveOnly.length})
                         </div>
-                        {actions.map((act) => {
+                        {correctiveOnly.map((act) => {
                           const done = Boolean(act.completed_at);
                           return (
                             <div
@@ -1799,6 +1924,82 @@ export function QualityCertsView() {
                             </div>
                           );
                         })}
+                      </div>
+                    )}
+
+                    {/* Distinct Preventive Actions with 1-Click Complete */}
+                    {(preventiveStructured.length > 0 || preventiveTextOnly.length > 0) && (
+                      <div
+                        style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}
+                        data-testid={`capa-preventive-actions-${capaId}`}
+                      >
+                        <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--accent)" }}>
+                          PREVENTIVE ACTIONS ({preventiveStructured.filter((a) => Boolean(a.completed_at)).length}/{preventiveStructured.length + preventiveTextOnly.length})
+                        </div>
+                        {preventiveStructured.map((act) => {
+                          const done = Boolean(act.completed_at);
+                          return (
+                            <div
+                              key={act.action_id}
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 8,
+                                padding: "5px 8px",
+                                borderRadius: "var(--radius-sm)",
+                                background: "var(--bg-card)",
+                                border: "1px solid var(--border-hairline)",
+                                fontSize: "var(--text-xs)",
+                              }}
+                            >
+                              <div>
+                                <span className="badge badge-teal mono" style={{ marginRight: 6, fontSize: 10 }}>
+                                  PREVENTIVE
+                                </span>
+                                <span className="mono" style={{ fontWeight: 650 }}>{act.action_id}</span>{" "}
+                                <span style={{ textDecoration: done ? "line-through" : undefined }}>
+                                  {act.description}
+                                </span>
+                                <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>
+                                  Owner: {act.owner} · Due {act.due_date}
+                                </span>
+                              </div>
+                              {done ? (
+                                <span className="badge badge-green mono">Done {act.completed_at}</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                                  disabled={isBusy}
+                                  data-testid={`capa-complete-action-btn-${capaId}-${act.action_id}`}
+                                  onClick={() => void handleCompleteCapaAction(capaId, act.action_id)}
+                                >
+                                  <CheckCircle2 size={11} />
+                                  <span>Complete Action</span>
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                        {preventiveTextOnly.map((txt, idx) => (
+                          <div
+                            key={`pa-txt-${idx}`}
+                            style={{
+                              padding: "5px 8px",
+                              borderRadius: "var(--radius-sm)",
+                              background: "var(--bg-card)",
+                              border: "1px solid var(--border-hairline)",
+                              fontSize: "var(--text-xs)",
+                            }}
+                          >
+                            <span className="badge badge-teal mono" style={{ marginRight: 6, fontSize: 10 }}>
+                              PREVENTIVE
+                            </span>
+                            <span>{txt}</span>
+                          </div>
+                        ))}
                       </div>
                     )}
 
@@ -1979,6 +2180,41 @@ export function QualityCertsView() {
               <option value="in_process">In-Process</option>
               <option value="final">Final / FAI</option>
             </select>
+          </div>
+
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="plan-import-drawing">Import Balloons from Drawing (optional)</label>
+            <select
+              id="plan-import-drawing"
+              className="input mono"
+              value={planImportDrawingFileId}
+              onChange={(e) => {
+                const fid = e.target.value;
+                setPlanImportDrawingFileId(fid);
+                const fileMeta = pdfDrawingFiles.find((f) => f.file_id === fid);
+                if (fileMeta?.linked_entity_id && !planPartId.trim()) {
+                  setPlanPartId(fileMeta.linked_entity_id);
+                }
+              }}
+              data-testid="plan-import-drawing-select"
+            >
+              <option value="">None — enter characteristics manually</option>
+              {pdfDrawingFiles.map((f) => (
+                <option key={f.file_id} value={f.file_id}>
+                  {f.doc_number ? `${f.doc_number} · ` : ""}
+                  {f.filename}
+                  {f.revision ? ` (Rev ${f.revision})` : ""}
+                  {f.linked_entity_id ? ` — ${f.linked_entity_id}` : ""}
+                </option>
+              ))}
+            </select>
+            {planImportDrawingFileId && (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--accent)", marginTop: 4 }}>
+                {selectedDrawingBalloonsQuery.isLoading
+                  ? "Checking persisted balloons on selected drawing…"
+                  : `${selectedDrawingBalloonsQuery.data?.balloons?.length ?? 0} balloon(s) will be imported automatically into this inspection plan and AS9102 Form 3.`}
+              </div>
+            )}
           </div>
 
           <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 8 }}>
@@ -2577,16 +2813,17 @@ export function QualityCertsView() {
                   setCapaActions((prev) => [
                     ...prev,
                     {
-                      action_id: `ACT-${prev.length + 1}`,
+                      action_id: `CA-${prev.length + 1}`,
                       description: "",
                       owner: capaOwner || "Engineering",
                       due_date: capaDueDate,
+                      action_type: "corrective",
                     },
                   ])
                 }
               >
                 <Plus size={12} />
-                <span>Add Action</span>
+                <span>Add Corrective Action</span>
               </button>
             </div>
             {capaActions.map((act, idx) => (
@@ -2632,6 +2869,101 @@ export function QualityCertsView() {
                   className="btn-icon"
                   disabled={capaActions.length <= 1}
                   onClick={() => setCapaActions((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div
+            style={{
+              gridColumn: "1 / -1",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              borderTop: "1px solid var(--border-hairline)",
+              paddingTop: 10,
+            }}
+            data-testid="capa-preventive-actions-section"
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong style={{ fontSize: "var(--text-sm)" }}>
+                Preventive Actions ({capaPreventiveActions.length})
+              </strong>
+              <button
+                type="button"
+                className="btn"
+                data-testid="capa-add-preventive-action-btn"
+                onClick={() =>
+                  setCapaPreventiveActions((prev) => [
+                    ...prev,
+                    {
+                      action_id: `PA-${prev.length + 1}`,
+                      description: "",
+                      owner: capaOwner || "Quality Lead",
+                      due_date: addDaysIso(todayIsoDate(), 21),
+                      action_type: "preventive",
+                    },
+                  ])
+                }
+              >
+                <Plus size={12} />
+                <span>Add Preventive Action</span>
+              </button>
+            </div>
+            {capaPreventiveActions.map((act, idx) => (
+              <div
+                key={`pa-${idx}`}
+                style={{ display: "grid", gridTemplateColumns: "82px 1.6fr 120px 128px auto", gap: 6, alignItems: "center" }}
+              >
+                <input
+                  className="input mono"
+                  value={act.action_id}
+                  onChange={(e) =>
+                    setCapaPreventiveActions((prev) =>
+                      prev.map((r, i) => (i === idx ? { ...r, action_id: e.target.value } : r)),
+                    )
+                  }
+                />
+                <input
+                  className="input"
+                  placeholder="Systemic preventive action (e.g. poka-yoke fixture, control plan update)"
+                  data-testid={`capa-preventive-desc-${idx}`}
+                  value={act.description}
+                  onChange={(e) =>
+                    setCapaPreventiveActions((prev) =>
+                      prev.map((r, i) => (i === idx ? { ...r, description: e.target.value } : r)),
+                    )
+                  }
+                />
+                <input
+                  className="input"
+                  placeholder="Owner"
+                  value={act.owner}
+                  onChange={(e) =>
+                    setCapaPreventiveActions((prev) =>
+                      prev.map((r, i) => (i === idx ? { ...r, owner: e.target.value } : r)),
+                    )
+                  }
+                />
+                <input
+                  type="date"
+                  className="input mono"
+                  value={act.due_date}
+                  onChange={(e) =>
+                    setCapaPreventiveActions((prev) =>
+                      prev.map((r, i) => (i === idx ? { ...r, due_date: e.target.value } : r)),
+                    )
+                  }
+                />
+                <button
+                  type="button"
+                  className="btn-icon"
+                  disabled={capaPreventiveActions.length <= 1}
+                  onClick={() =>
+                    setCapaPreventiveActions((prev) => prev.filter((_, i) => i !== idx))
+                  }
                 >
                   <Trash2 size={12} />
                 </button>

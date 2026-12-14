@@ -477,10 +477,10 @@ export function CncGcodeView() {
   }, [isLiveServerConnected, itemsQuery.data]);
 
   const [selectedPartId, setSelectedPartId] = useState(
-    () => ctxSelectedPartId || DEMO_ENGINEERING_PARTS[0].id,
+    () => ctxSelectedPartId || (isLiveServerConnected ? "" : DEMO_ENGINEERING_PARTS[0].id),
   );
-  const [ncSource, setNcSource] = useState(SAMPLE_HAAS_NC);
-  const [ncFilename, setNcFilename] = useState("O04010.nc");
+  const [ncSource, setNcSource] = useState(() => (isLiveServerConnected ? "" : SAMPLE_HAAS_NC));
+  const [ncFilename, setNcFilename] = useState(() => (isLiveServerConnected ? "" : "O04010.nc"));
   const [cncFileId, setCncFileId] = useState<string>("");
   const [uploadingCad, setUploadingCad] = useState(false);
   const [tools, setTools] = useState<NcToolRow[]>(() =>
@@ -491,7 +491,7 @@ export function CncGcodeView() {
     programKind?: string;
     workOffsets: string[];
     programNumber?: string;
-  }>({ workOffsets: ["G54"] });
+  }>(() => ({ workOffsets: isLiveServerConnected ? [] : ["G54"] }));
   const [selectedToolId, setSelectedToolId] = useState<string>(DEMO_NC_TOOLS[0].tool);
   const [analyzingNc, setAnalyzingNc] = useState(false);
   const [analyzingDfm, setAnalyzingDfm] = useState(false);
@@ -541,22 +541,65 @@ export function CncGcodeView() {
     [filesQuery.data],
   );
 
+  const uploadedNcFiles = useMemo<TenantFileMeta[]>(
+    () =>
+      (filesQuery.data?.files ?? []).filter((f) =>
+        /\.(nc|tap|ngc|cnc|gcode)$/i.test(f.filename),
+      ),
+    [filesQuery.data],
+  );
+
   useEffect(() => {
     setPrintEstimate(null);
     setPrintFileId("");
     setCncFileId("");
     if (isLiveServerConnected) {
+      setNcSource("");
+      setNcFilename("");
       setTools([]);
       setServerCycleMin(null);
+      setProgramMeta({ workOffsets: [] });
       setStaleness({ status: "unverified" });
       setDfmResult(null);
     } else {
+      setNcSource(SAMPLE_HAAS_NC);
+      setNcFilename("O04010.nc");
       setTools(DEMO_NC_TOOLS);
       setServerCycleMin(null);
+      setProgramMeta({ workOffsets: ["G54"] });
       setStaleness({ status: "fresh" });
       setDfmResult(null);
     }
   }, [isLiveServerConnected, activeTenant]);
+
+  // In live mode, auto-load an uploaded .nc file only if one is linked to the active part
+  useEffect(() => {
+    if (!isLiveServerConnected || !liveAuthenticated || !selectedPartId) return;
+    const partLower = selectedPartId.toLowerCase();
+    const matched = uploadedNcFiles.find(
+      (f) =>
+        (f.linked_entity_id ?? "").toLowerCase() === partLower ||
+        f.filename.toLowerCase().includes(partLower),
+    );
+    if (!matched) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const buf = await bomcadApi.fetchBinary(
+          bomcadApi.getTenantFileUrl(activeTenant, matched.file_id),
+        );
+        if (cancelled) return;
+        const text = new TextDecoder("utf-8").decode(buf);
+        setNcSource(text);
+        setNcFilename(matched.filename);
+      } catch {
+        // Ignore fetch errors for optional part NC preload; user can upload or paste directly.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTenant, isLiveServerConnected, liveAuthenticated, selectedPartId, uploadedNcFiles]);
 
   // Auto-select uploaded CAD file in BOTH CNC and 3D Print tabs (preferring context selectedCadFileId)
   useEffect(() => {
@@ -1101,6 +1144,14 @@ export function CncGcodeView() {
               setSelectedPartId(e.target.value);
               setCtxSelectedPartId(e.target.value || null);
               setDfmResult(null);
+              if (isLiveServerConnected) {
+                setNcSource("");
+                setNcFilename("");
+                setTools([]);
+                setServerCycleMin(null);
+                setProgramMeta({ workOffsets: [] });
+                setStaleness({ status: "unverified" });
+              }
             }}
             aria-label="Select machined part"
             disabled={parts.length === 0}
@@ -1449,7 +1500,9 @@ export function CncGcodeView() {
           <div className="card-header">
             <h2 className="card-title">Haas / Fanuc NC Source</h2>
             <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              {programMeta.programNumber ? `${programMeta.programNumber}.nc` : ncFilename}
+              {programMeta.programNumber
+                ? `${programMeta.programNumber}.nc`
+                : ncFilename || "No NC file loaded"}
             </span>
           </div>
           <div className="card-body">
@@ -1458,6 +1511,11 @@ export function CncGcodeView() {
               rows={15}
               value={ncSource}
               onChange={(e) => setNcSource(e.target.value)}
+              placeholder={
+                isLiveServerConnected
+                  ? `Paste Haas / Fanuc G-code here or click Load NC to open a .nc program for ${part?.id || "this part"}…`
+                  : undefined
+              }
               aria-label="G-code source program"
               style={{ fontSize: "var(--text-xs)", lineHeight: 1.5 }}
             />

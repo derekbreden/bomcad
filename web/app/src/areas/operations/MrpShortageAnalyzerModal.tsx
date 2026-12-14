@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { ArrowUpRight, Plus, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, Plus, ShoppingCart, Sparkles, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import type { DestinationId } from "../../types/domain";
 
 interface ExpediteQuoteDraft {
@@ -18,9 +19,16 @@ interface ShortageRecommendationItem {
   strategy: string;
   summary: string;
   vendorOrSource: string;
-  leadDays: string;
-  unitCost: string;
+  recoveryDays: string;
+  costDelta: string;
   proposalId?: string;
+}
+
+interface UnsourcedShortageItem {
+  partId: string;
+  shortageQty: string;
+  requiredDate: string;
+  reason: string;
 }
 
 interface ShortageAnalyzerUiResult {
@@ -29,6 +37,7 @@ interface ShortageAnalyzerUiResult {
   excludedQStock: number;
   apsEnabled: boolean;
   recommendations: ShortageRecommendationItem[];
+  unsourcedShortages: UnsourcedShortageItem[];
 }
 
 function addDaysIso(isoDate: string, days: number): string {
@@ -101,11 +110,12 @@ export function MrpShortageAnalyzerModal({
             strategy: "Vendor Expedite",
             summary: "Expedite open purchase order by 3 days to protect shop build schedule.",
             vendorOrSource: "VEND-TK-01",
-            leadDays: "3d",
-            unitCost: "52.10",
+            recoveryDays: "-3d saved",
+            costDelta: "$52.10/u",
             proposalId: "PROP-PREVIEW-1",
           },
         ],
+        unsourcedShortages: [],
       });
       pushToast({
         tone: "info",
@@ -164,13 +174,43 @@ export function MrpShortageAnalyzerModal({
           : [];
 
       const proposalByIdxOrPart = new Map<string, string>();
+      const stagedIds = new Set<string>();
       for (const sp of rawStaged) {
         const pid = String(sp.proposal_id ?? sp.id ?? "");
         const part = String(sp.part_id ?? "");
+        if (pid) stagedIds.add(pid);
         if (part && pid) proposalByIdxOrPart.set(part, pid);
       }
 
+      const unwrapMoneyRaw = (val: unknown): { amount: string; currency?: string } | null => {
+        if (val === undefined || val === null) return null;
+        if (typeof val === "object") {
+          const obj = val as Record<string, unknown>;
+          if (obj.amount !== undefined && obj.amount !== null) {
+            return {
+              amount: String(obj.amount),
+              currency: typeof obj.currency === "string" ? obj.currency : undefined,
+            };
+          }
+          return null;
+        }
+        const s = String(val).trim();
+        return s.length > 0 ? { amount: s } : null;
+      };
+
       const recommendations: ShortageRecommendationItem[] = rawRecs.map((rec, idx) => {
+        const payloadObj =
+          rec.payload && typeof rec.payload === "object"
+            ? (rec.payload as Record<string, unknown>)
+            : undefined;
+        const firstPayloadLine =
+          Array.isArray(payloadObj?.lines) &&
+          payloadObj.lines[0] &&
+          typeof payloadObj.lines[0] === "object"
+            ? (payloadObj.lines[0] as Record<string, unknown>)
+            : undefined;
+        const currency = String(payloadObj?.currency ?? rec.currency ?? "USD");
+
         const partId = String(rec.part_id ?? rec.shortage_part_id ?? rec.component_id ?? "—");
         const strategy = String(
           rec.strategy ?? rec.action_kind ?? rec.kind ?? rec.option_kind ?? "Purchase / Expedite",
@@ -179,31 +219,110 @@ export function MrpShortageAnalyzerModal({
           .replace(/\b\w/g, (c) => c.toUpperCase());
         const summary = String(rec.rationale ?? rec.summary ?? rec.explanation ?? rec.title ?? strategy);
         const vendorOrSource = String(
-          rec.vendor_id ?? rec.from_plant ?? rec.source_plant ?? rec.substitute_part_id ?? "—",
+          payloadObj?.vendor_id ??
+            payloadObj?.from_plant ??
+            payloadObj?.substitute_part_id ??
+            rec.vendor_id ??
+            rec.from_plant ??
+            rec.source_plant ??
+            rec.substitute_part_id ??
+            "—",
         );
-        const leadVal = rec.lead_days ?? rec.expedited_lead_days ?? rec.transit_working_days;
-        const costVal = rec.unit_price ?? rec.expedited_unit_price ?? rec.unit_cost ?? rec.estimated_cost;
+
+        const recoveryRaw =
+          rec.delivery_recovery_days ??
+          rec.recovery_days ??
+          rec.days_saved ??
+          payloadObj?.delivery_recovery_days;
+        const leadRaw =
+          payloadObj?.lead_days ??
+          rec.lead_days ??
+          rec.expedited_lead_days ??
+          rec.transit_working_days;
+        let recoveryDays = "—";
+        if (recoveryRaw !== undefined && recoveryRaw !== null) {
+          const recNum = Number(recoveryRaw);
+          if (Number.isFinite(recNum) && recNum > 0) {
+            recoveryDays =
+              leadRaw !== undefined && leadRaw !== null
+                ? `${recNum}d saved (${String(leadRaw)}d lead)`
+                : `${recNum}d saved`;
+          } else if (leadRaw !== undefined && leadRaw !== null) {
+            recoveryDays = `${String(leadRaw)}d lead`;
+          } else {
+            recoveryDays = `${String(recoveryRaw)}d`;
+          }
+        } else if (leadRaw !== undefined && leadRaw !== null) {
+          recoveryDays = `${String(leadRaw)}d lead`;
+        }
+
+        const deltaUnwrapped = unwrapMoneyRaw(
+          rec.cost_delta ??
+            rec.estimated_cost_delta ??
+            rec.incremental_cost ??
+            payloadObj?.cost_delta,
+        );
+        const unitUnwrapped = unwrapMoneyRaw(
+          firstPayloadLine?.unit_cost ??
+            payloadObj?.unit_cost ??
+            payloadObj?.transfer_cost_per_unit ??
+            rec.unit_price ??
+            rec.expedited_unit_price ??
+            rec.unit_cost ??
+            rec.estimated_cost,
+        );
+        let costDelta = "—";
+        if (deltaUnwrapped) {
+          const dNum = parseDecimal(deltaUnwrapped.amount);
+          const ccy = deltaUnwrapped.currency ?? currency;
+          const deltaLabel = `${dNum > 0 ? "+" : ""}${formatMoney(dNum, ccy)}`;
+          if (unitUnwrapped && parseDecimal(unitUnwrapped.amount) > 0) {
+            const uCcy = unitUnwrapped.currency ?? ccy;
+            costDelta = `${formatMoney(unitUnwrapped.amount, uCcy)}/u (${deltaLabel})`;
+          } else {
+            costDelta = deltaLabel;
+          }
+        } else if (unitUnwrapped) {
+          costDelta = formatMoney(unitUnwrapped.amount, unitUnwrapped.currency ?? currency);
+        }
+
+        const candidatePropId =
+          typeof rec.idempotent_proposal_id === "string" && rec.idempotent_proposal_id.trim()
+            ? rec.idempotent_proposal_id.trim()
+            : typeof rec.proposal_id === "string" && rec.proposal_id.trim()
+              ? rec.proposal_id.trim()
+              : proposalByIdxOrPart.get(partId);
         const propId =
-          typeof rec.proposal_id === "string"
-            ? rec.proposal_id
-            : proposalByIdxOrPart.get(partId);
+          candidatePropId && (stagedIds.size === 0 || stagedIds.has(candidatePropId) || stageProposals)
+            ? candidatePropId
+            : candidatePropId;
 
         return {
-          id: String(rec.id ?? rec.option_id ?? `rec-${idx}`),
+          id: String(rec.idempotent_proposal_id ?? rec.id ?? rec.option_id ?? `rec-${idx}`),
           partId,
           strategy,
           summary,
           vendorOrSource,
-          leadDays: leadVal !== undefined && leadVal !== null ? `${String(leadVal)}d` : "—",
-          unitCost:
-            costVal && typeof costVal === "object"
-              ? String((costVal as Record<string, unknown>).amount ?? "—")
-              : costVal !== undefined && costVal !== null
-                ? String(costVal)
-                : "—",
+          recoveryDays,
+          costDelta,
           proposalId: propId,
         };
       });
+
+      const rawUnsourced = Array.isArray(report.unsourced_shortages)
+        ? (report.unsourced_shortages as Array<Record<string, unknown>>)
+        : Array.isArray(res.unsourced_shortages)
+          ? (res.unsourced_shortages as Array<Record<string, unknown>>)
+          : [];
+      const unsourcedShortages: UnsourcedShortageItem[] = rawUnsourced.map((u) => ({
+        partId: String(u.part_id ?? u.shortage_part_id ?? "—"),
+        shortageQty: String(u.shortage_qty ?? u.needed_qty ?? u.qty ?? "0"),
+        requiredDate: String(u.required_date ?? u.earliest_due ?? u.due_date ?? ""),
+        reason: String(
+          u.reason ??
+            "No preferred vendor, price break, approved substitute, or excess plant stock configured.",
+        ),
+      }));
 
       const stagedCount =
         rawStaged.length > 0
@@ -213,11 +332,14 @@ export function MrpShortageAnalyzerModal({
                 report.staged_count ??
                 res.proposals_created ??
                 res.staged_count ??
-                recommendations.filter((r) => Boolean(r.proposalId)).length,
+                (stageProposals ? recommendations.filter((r) => Boolean(r.proposalId)).length : 0),
             );
       const shortagesAnalyzed = Number(
         report.shortages_analyzed ??
-          (Array.isArray(report.shortages) ? report.shortages.length : recommendations.length),
+          Math.max(
+            Array.isArray(report.shortages) ? report.shortages.length : 0,
+            recommendations.length + unsourcedShortages.length,
+          ),
       );
       const excludedQStock = Number(res.excluded_project_q_stock_positions ?? 0);
       const apsEnabled = Boolean(res.aps_enabled);
@@ -228,15 +350,22 @@ export function MrpShortageAnalyzerModal({
         excludedQStock,
         apsEnabled,
         recommendations,
+        unsourcedShortages,
       });
 
       pushToast({
-        tone: "ok",
+        tone: unsourcedShortages.length > 0 && stagedCount === 0 ? "warn" : "ok",
         title: "Shortage analysis complete",
         detail:
           stagedCount > 0
-            ? `Evaluated ${shortagesAnalyzed} shortage(s) and staged ${stagedCount} proposal(s) for approval.`
-            : `Evaluated ${shortagesAnalyzed} shortage(s) across live plant inventory and open supply.`,
+            ? `Evaluated ${shortagesAnalyzed} shortage(s), staged ${stagedCount} proposal(s)${
+                unsourcedShortages.length > 0
+                  ? `, and flagged ${unsourcedShortages.length} unsourced shortage(s)`
+                  : ""
+              }.`
+            : unsourcedShortages.length > 0
+              ? `Found ${unsourcedShortages.length} unsourced shortage(s) needing manual expedite POs.`
+              : `Evaluated ${shortagesAnalyzed} shortage(s) across live plant inventory and open supply.`,
       });
     } catch (err) {
       reportApiError("Shortage Analyzer", err);
@@ -526,26 +655,60 @@ export function MrpShortageAnalyzerModal({
                 </span>
               </div>
               <div className="kpi-card">
+                <span className="kpi-label">Unsourced Shortages</span>
+                <span
+                  className="kpi-value mono num"
+                  style={{
+                    color:
+                      result.unsourcedShortages.length > 0
+                        ? "var(--status-red)"
+                        : "var(--status-green)",
+                  }}
+                >
+                  {result.unsourcedShortages.length}
+                </span>
+                <span className="kpi-sub">Needs supplier or expedite PO</span>
+              </div>
+              <div className="kpi-card">
                 <span className="kpi-label">Excluded Q-Stock</span>
                 <span className="kpi-value mono num">{result.excludedQStock}</span>
                 <span className="kpi-sub">Project stock kept isolated</span>
               </div>
             </div>
 
-            {result.recommendations.length === 0 ? (
-              <div className="banner banner-ok">
-                No material shortages or expedite actions needed for the selected planning scope.
-              </div>
-            ) : (
-              <div className="table-wrap">
+            {result.recommendations.length === 0 &&
+              result.unsourcedShortages.length === 0 &&
+              result.shortagesAnalyzed === 0 && (
+                <div className="banner banner-ok" data-testid="sa-no-shortages-banner">
+                  No material shortages or expedite actions needed for the selected planning scope.
+                </div>
+              )}
+
+            {result.recommendations.length === 0 &&
+              result.unsourcedShortages.length === 0 &&
+              result.shortagesAnalyzed > 0 && (
+                <div className="banner banner-warn" data-testid="sa-unactioned-shortages-banner">
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                    <span>
+                      <strong>{result.shortagesAnalyzed} material shortage(s) detected</strong>, but no
+                      automated replenishment option could be staged. Review vendor sourcing in Material
+                      Master (MM02) or check MD04 pegging.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+            {result.recommendations.length > 0 && (
+              <div className="table-wrap" data-testid="sa-recommendations-table">
                 <table className="data-table">
                   <thead>
                     <tr>
                       <th>Part</th>
                       <th>Option / Strategy</th>
                       <th>Source / Vendor</th>
-                      <th className="align-right">Lead</th>
-                      <th className="align-right">Unit Cost</th>
+                      <th className="align-right">Recovery / Lead</th>
+                      <th className="align-right">Cost / Δ</th>
                       <th>Proposal</th>
                     </tr>
                   </thead>
@@ -562,8 +725,12 @@ export function MrpShortageAnalyzerModal({
                           </div>
                         </td>
                         <td className="mono">{rec.vendorOrSource}</td>
-                        <td className="align-right mono num">{rec.leadDays}</td>
-                        <td className="align-right mono num">{rec.unitCost}</td>
+                        <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
+                          {rec.recoveryDays}
+                        </td>
+                        <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
+                          {rec.costDelta}
+                        </td>
                         <td>
                           {rec.proposalId ? (
                             <span className="badge badge-blue mono">{rec.proposalId}</span>
@@ -575,6 +742,80 @@ export function MrpShortageAnalyzerModal({
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {result.unsourcedShortages.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="banner banner-error" data-testid="sa-unsourced-shortages-banner">
+                  <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                    <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <div>
+                      <strong>
+                        {result.unsourcedShortages.length} unsourced material shortage(s) require action
+                      </strong>
+                      <div style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
+                        These shortages have no configured preferred vendor price break, approved
+                        substitute, or excess stock at another plant. Create an expedite PO directly below.
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="table-wrap" data-testid="sa-unsourced-shortages-table">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Part</th>
+                        <th className="align-right">Shortage Qty</th>
+                        <th>Required Date</th>
+                        <th>Reason</th>
+                        <th className="align-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {result.unsourcedShortages.map((u, idx) => (
+                        <tr key={`${u.partId}-${u.requiredDate}-${idx}`} data-testid={`sa-unsourced-row-${u.partId}`}>
+                          <td className="mono" style={{ fontWeight: 700 }}>
+                            {u.partId}
+                          </td>
+                          <td className="align-right mono num">
+                            <span className="badge badge-red">{u.shortageQty}</span>
+                          </td>
+                          <td className="mono date-cell">{u.requiredDate || "—"}</td>
+                          <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                            {u.reason}
+                          </td>
+                          <td className="align-right" style={{ whiteSpace: "nowrap" }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              data-testid={`sa-create-expedite-po-${u.partId}`}
+                              onClick={() => {
+                                emitNavHints({
+                                  "bomcad.inventory.tab": "purchasing",
+                                  "bomcad.inventory.orderMissingParts": JSON.stringify([
+                                    {
+                                      part_id: u.partId,
+                                      description: u.partId,
+                                      shortfall: u.shortageQty,
+                                      unit: "ea",
+                                      ...(u.requiredDate ? { required_date: u.requiredDate } : {}),
+                                    },
+                                  ]),
+                                });
+                                onClose();
+                                navigate("ops.inventory");
+                              }}
+                            >
+                              <ShoppingCart size={12} />
+                              <span>Create Expedite PO</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
           </div>

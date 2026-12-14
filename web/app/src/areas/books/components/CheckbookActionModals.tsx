@@ -153,12 +153,17 @@ export const PREVIEW_CHECKBOOK_ENTRIES: Record<string, JournalEntryView[]> = {
 };
 
 function defaultExpenseAccount(accounts: CheckbookAccountOption[], excludeCode: string): string {
+  for (const preferred of ["6280", "6300", "6100", "6170"]) {
+    if (preferred !== excludeCode && accounts.some((a) => a.code === preferred)) {
+      return preferred;
+    }
+  }
   return (
     accounts.find(
       (a) =>
         a.code !== excludeCode &&
         (a.accountType.toLowerCase().includes("expense") || a.code.startsWith("6") || a.code.startsWith("5")),
-    )?.code ?? "6320"
+    )?.code ?? "6280"
   );
 }
 
@@ -218,7 +223,7 @@ export function CheckbookWriteCheckModal({
   const [payeeName, setPayeeName] = useState("");
   const [memo, setMemo] = useState("");
   const [lines, setLines] = useState<CheckSplitDraft[]>([
-    { id: "chk-l-1", accountCode: "6320", amount: "", enterprise: "", fieldTract: "", memo: "" },
+    { id: "chk-l-1", accountCode: "6280", amount: "", enterprise: "", fieldTract: "", memo: "" },
   ]);
   const [submitting, setSubmitting] = useState(false);
 
@@ -588,7 +593,7 @@ export function CheckbookWriteCheckModal({
                     id={`cb-chk-cat-${idx}`}
                     list="checkbook-check-coa"
                     className="input mono"
-                    placeholder="e.g. 6320"
+                    placeholder="e.g. 6280"
                     value={line.accountCode}
                     onChange={(e) =>
                       setLines((prev) =>
@@ -1082,7 +1087,7 @@ export function CheckbookRecordDepositModal({
                       id={`cb-dep-cat-${idx}`}
                       list="checkbook-deposit-coa"
                       className="input mono"
-                      placeholder="e.g. 4100 or 1120"
+                      placeholder="e.g. 4120 or 1120"
                       value={line.accountCode}
                       onChange={(e) =>
                         setSplitLines((prev) =>

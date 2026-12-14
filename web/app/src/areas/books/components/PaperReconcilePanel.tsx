@@ -1,11 +1,28 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, ClipboardCheck, Lock, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardCheck,
+  History,
+  Lock,
+  Printer,
+  RefreshCw,
+  Unlock,
+} from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
-import type { PaperReconcileEntryDto, PaperReconcileStatusReport } from "../../../types/domain";
+import type {
+  PaperReconcileEntryDto,
+  PaperReconcileHistoryItem,
+  PaperReconcileStatusReport,
+} from "../../../types/domain";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./CheckbookActionModals";
+
+type PaperReconcileEntryWithHuman = PaperReconcileEntryDto & {
+  display_description?: string | null;
+};
 
 export interface PaperReconcilePanelProps {
   accountCode: string;
@@ -25,12 +42,15 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
   const [openingBalance, setOpeningBalance] = useState("");
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [completing, setCompleting] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [reopeningId, setReopeningId] = useState<string | null>(null);
 
   // Offline preview state
   const [previewClearedIds, setPreviewClearedIds] = useState<string[]>(() =>
     (PREVIEW_CHECKBOOK_ENTRIES["1100"] ?? []).map((e) => e.id),
   );
   const [previewCompleted, setPreviewCompleted] = useState(false);
+  const [previewHistory, setPreviewHistory] = useState<PaperReconcileHistoryItem[]>([]);
 
   const endingBalNum = parseDecimal(endingBalance);
 
@@ -56,6 +76,19 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
     enabled: liveAuthenticated && Boolean(accountCode) && Boolean(statementDate),
     retry: false,
   });
+
+  const historyQuery = useQuery({
+    queryKey: ["paper-reconcile-history", activeTenant, accountCode],
+    queryFn: () => bomcadApi.getPaperReconcileHistory(activeTenant, accountCode, companyCode),
+    enabled: liveAuthenticated && Boolean(accountCode),
+    retry: false,
+  });
+
+  const historyItems = useMemo<PaperReconcileHistoryItem[]>(() => {
+    if (!isLiveServerConnected) return previewHistory;
+    const raw = historyQuery.data;
+    return Array.isArray(raw) ? raw : [];
+  }, [isLiveServerConnected, historyQuery.data, previewHistory]);
 
   const report = useMemo<PaperReconcileStatusReport | null>(() => {
     if (isLiveServerConnected) {
@@ -143,7 +176,25 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
     if (!report || !report.is_balanced || report.is_completed) return;
 
     if (!isLiveServerConnected) {
+      const reconId = `PAPER-${accountCode}-${statementDate.replace(/-/g, "")}`;
       setPreviewCompleted(true);
+      setPreviewHistory((prev) => [
+        {
+          reconciliation_id: reconId,
+          account_code: accountCode,
+          account_name: accountName,
+          statement_date: statementDate,
+          opening_cleared_balance: report.opening_cleared_balance,
+          ending_balance: report.ending_balance,
+          cleared_balance: report.cleared_balance,
+          cleared_count: report.cleared_entry_ids.length,
+          cleared_entry_ids: report.cleared_entry_ids,
+          status: "completed",
+          completed_by: "preview",
+          completed_at: new Date().toISOString(),
+        },
+        ...prev.filter((h) => h.reconciliation_id !== reconId),
+      ]);
       pushToast({
         tone: "ok",
         title: `Completed & Locked Paper Reconciliation (${accountCode})`,
@@ -168,6 +219,7 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["paper-reconcile-status", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["paper-reconcile-history", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-reconcile-status", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
       ]);
@@ -180,6 +232,92 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
       reportApiError("Complete paper statement reconciliation", err);
     } finally {
       setCompleting(false);
+    }
+  };
+
+  const handleDownloadPdf = async (override?: {
+    statement_date?: string;
+    statement_ending_balance?: string;
+    reconciliation_id?: string;
+  }) => {
+    const targetDate = override?.statement_date ?? statementDate;
+    const targetEnding =
+      override?.statement_ending_balance ??
+      (report?.ending_balance ?? endingBalNum.toFixed(2));
+    const targetReconId = override?.reconciliation_id ?? report?.reconciliation_id;
+
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Reconciliation PDF prepared for ${accountCode} (${targetDate})`,
+        detail: "Sign in to a live workspace to download the signed reconciliation PDF.",
+      });
+      return;
+    }
+
+    setDownloadingPdf(true);
+    try {
+      const res = await bomcadApi.downloadBankReconciliationPdf(activeTenant, {
+        company: companyCode,
+        account_code: accountCode,
+        statement_date: targetDate,
+        statement_ending_balance: targetEnding,
+        ...(targetReconId ? { reconciliation_id: targetReconId } : {}),
+      });
+      triggerBlobDownload(
+        res.blob,
+        res.filename || `bank-reconciliation-${accountCode}-${targetDate}.pdf`,
+      );
+      pushToast({
+        tone: "ok",
+        title: `Downloaded Reconciliation PDF (${accountCode} · ${targetDate})`,
+      });
+    } catch (err) {
+      reportApiError("Download bank reconciliation PDF", err);
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
+  const handleReopenHistory = async (item: PaperReconcileHistoryItem) => {
+    if (!isLiveServerConnected) {
+      setPreviewCompleted(false);
+      setPreviewHistory((prev) =>
+        prev.map((h) =>
+          h.reconciliation_id === item.reconciliation_id
+            ? { ...h, status: "reopened", reopened_at: new Date().toISOString() }
+            : h,
+        ),
+      );
+      pushToast({
+        tone: "info",
+        title: `Reopened reconciliation ${item.reconciliation_id}`,
+      });
+      return;
+    }
+
+    setReopeningId(item.reconciliation_id);
+    try {
+      await bomcadApi.reopenPaperReconcile(
+        activeTenant,
+        item.reconciliation_id,
+        "Reopened from Paper Statement Reconcile to adjust cleared items",
+        companyCode,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["paper-reconcile-status", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["paper-reconcile-history", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-reconcile-status", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "info",
+        title: `Reopened ${item.reconciliation_id}`,
+        detail: "You can now adjust cleared items and re-lock when difference returns to $0.00.",
+      });
+    } catch (err) {
+      reportApiError(`Reopen reconciliation ${item.reconciliation_id}`, err);
+    } finally {
+      setReopeningId(null);
     }
   };
 
@@ -203,6 +341,16 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
             </span>
           </h2>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={downloadingPdf || !accountCode}
+              onClick={() => void handleDownloadPdf()}
+              data-testid="paper-reconcile-pdf-btn"
+            >
+              <Printer size={13} />
+              <span>{downloadingPdf ? "Generating PDF…" : "Print / Download Reconciliation PDF"}</span>
+            </button>
             {report?.is_completed ? (
               <span className="badge badge-green">
                 <Lock size={11} style={{ marginRight: 4 }} />
@@ -336,15 +484,15 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
           </span>
         </div>
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table" style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}>
             <thead>
               <tr>
-                <th style={{ width: 64 }}>Cleared</th>
-                <th style={{ width: 108, whiteSpace: "nowrap" }}>Date</th>
-                <th style={{ width: 130 }}>Ref / Check #</th>
-                <th>Payee / Description</th>
-                <th className="align-right" style={{ width: 120 }}>Payment (-)</th>
-                <th className="align-right" style={{ width: 120 }}>Deposit (+)</th>
+                <th style={{ width: 58, padding: "6px 6px" }}>Clr</th>
+                <th style={{ width: 96, padding: "6px 6px" }}>Date</th>
+                <th style={{ width: 108, padding: "6px 6px" }}>Ref / Check #</th>
+                <th style={{ padding: "6px 6px" }}>Payee / Description</th>
+                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>Payment (-)</th>
+                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>Deposit (+)</th>
               </tr>
             </thead>
             <tbody>
@@ -361,9 +509,13 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
                   </td>
                 </tr>
               ) : (
-                entries.map((entry) => {
+                entries.map((rawEntry) => {
+                  const entry = rawEntry as PaperReconcileEntryWithHuman;
                   const amt = parseDecimal(entry.amount);
                   const busy = togglingId === entry.journal_entry_id;
+                  const humanDesc =
+                    entry.display_description?.trim() || entry.description || "Register Entry";
+                  const refText = entry.reference || entry.journal_entry_id;
                   return (
                     <tr
                       key={entry.journal_entry_id}
@@ -375,28 +527,154 @@ export function PaperReconcilePanel({ accountCode, accountName }: PaperReconcile
                         if (!busy && !report?.is_completed) void handleToggle(entry);
                       }}
                     >
-                      <td onClick={(e) => e.stopPropagation()}>
+                      <td style={{ padding: "6px 6px" }} onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           checked={entry.cleared}
                           disabled={busy || Boolean(report?.is_completed)}
-                          aria-label={`Mark ${entry.reference || entry.journal_entry_id} cleared`}
+                          aria-label={`Mark ${refText} cleared`}
                           data-testid={`paper-recon-toggle-${entry.journal_entry_id}`}
                           onChange={() => void handleToggle(entry)}
                         />
                       </td>
-                      <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                      <td className="mono date-cell" style={{ padding: "6px 6px" }}>
                         {entry.date}
                       </td>
-                      <td className="mono">{entry.reference || entry.journal_entry_id}</td>
-                      <td style={{ fontWeight: entry.cleared ? 600 : 450 }}>
-                        {entry.description || "Register Entry"}
+                      <td
+                        className="mono"
+                        style={{
+                          padding: "6px 6px",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={refText}
+                      >
+                        {refText}
                       </td>
-                      <td className="align-right money money-neg">
+                      <td
+                        style={{
+                          padding: "6px 6px",
+                          fontWeight: entry.cleared ? 600 : 450,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={humanDesc}
+                      >
+                        {humanDesc}
+                      </td>
+                      <td className="align-right money money-neg" style={{ padding: "6px 6px" }}>
                         {amt < 0 ? formatMoney(Math.abs(amt)) : "—"}
                       </td>
-                      <td className="align-right money money-pos">
+                      <td className="align-right money money-pos" style={{ padding: "6px 6px" }}>
                         {amt > 0 ? formatMoney(amt) : "—"}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Reconciliation History (Completed & Reopened) */}
+      <div className="card" data-testid="paper-reconcile-history-card">
+        <div className="card-header">
+          <h2 className="card-title">
+            <History size={14} />
+            <span>Reconciliation History — {accountCode}</span>
+          </h2>
+          <span className="badge badge-neutral mono">
+            {historyItems.length} {historyItems.length === 1 ? "statement" : "statements"}
+          </span>
+        </div>
+        <div className="table-wrap">
+          <table className="data-table" style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}>
+            <thead>
+              <tr>
+                <th style={{ width: 96, padding: "6px 6px" }}>Stmt Date</th>
+                <th style={{ padding: "6px 6px" }}>Reconciliation</th>
+                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>Ending Bal</th>
+                <th className="align-right" style={{ width: 72, padding: "6px 6px" }}>Cleared</th>
+                <th style={{ width: 96, padding: "6px 6px" }}>Status</th>
+                <th className="align-right" style={{ width: 142, padding: "6px 6px" }}>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {historyItems.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
+                    No locked statements yet for {accountCode}. Lock a balanced statement above to build audit history.
+                  </td>
+                </tr>
+              ) : (
+                historyItems.map((item) => {
+                  const isCompleted = item.status === "completed";
+                  const busy = reopeningId === item.reconciliation_id;
+                  return (
+                    <tr key={item.reconciliation_id} data-testid={`paper-recon-history-${item.reconciliation_id}`}>
+                      <td className="mono date-cell" style={{ padding: "6px 6px" }}>
+                        {item.statement_date}
+                      </td>
+                      <td
+                        className="mono"
+                        style={{
+                          padding: "6px 6px",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={item.reconciliation_id}
+                      >
+                        {item.reconciliation_id}
+                      </td>
+                      <td className="align-right money" style={{ padding: "6px 6px" }}>
+                        {formatMoney(item.ending_balance)}
+                      </td>
+                      <td className="align-right mono" style={{ padding: "6px 6px" }}>
+                        {item.cleared_count}
+                      </td>
+                      <td style={{ padding: "6px 6px" }}>
+                        <span className={`badge ${isCompleted ? "badge-green" : "badge-amber"}`}>
+                          {isCompleted ? "Completed" : "Reopened"}
+                        </span>
+                      </td>
+                      <td className="align-right" style={{ padding: "6px 6px" }}>
+                        <div style={{ display: "inline-flex", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ padding: "2px 6px", fontSize: "11px" }}
+                            disabled={downloadingPdf}
+                            onClick={() =>
+                              void handleDownloadPdf({
+                                statement_date: item.statement_date,
+                                statement_ending_balance: item.ending_balance,
+                                reconciliation_id: item.reconciliation_id,
+                              })
+                            }
+                            title="Download PDF"
+                          >
+                            <Printer size={11} />
+                            <span>PDF</span>
+                          </button>
+                          {isCompleted && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ padding: "2px 6px", fontSize: "11px" }}
+                              disabled={busy}
+                              onClick={() => void handleReopenHistory(item)}
+                              data-testid={`paper-recon-reopen-${item.reconciliation_id}`}
+                              title="Reopen reconciliation to adjust cleared items"
+                            >
+                              <Unlock size={11} />
+                              <span>{busy ? "…" : "Reopen"}</span>
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

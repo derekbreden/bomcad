@@ -224,7 +224,7 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
       footer={
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
           <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-            {balloons.length} persisted balloon(s) across drawing
+            {balloons.length} persisted balloon(s) — import into AS9102 Inspection Plans in Quality &amp; Certs
           </span>
           <div style={{ display: "flex", gap: 8 }}>
             {pdfBlobUrl && file && (

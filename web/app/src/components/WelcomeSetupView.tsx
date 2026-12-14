@@ -21,6 +21,7 @@ import {
   setStoredBearerToken,
 } from "../api/client";
 import { slugifyTenant } from "../lib/format";
+import { emitNavHints } from "../lib/navHints";
 import { getProfileConfig } from "../lib/profiles";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import {
@@ -313,11 +314,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
       const cfg = getProfileConfig(profile, { isLive: true, hasHanaSandbox: false });
       let targetDest: DestinationId = cfg.defaultRoute;
       if (quickJump === "import_books") {
-        try {
-          sessionStorage.setItem("bomcad.books.openQuickBooksImport", "1");
-        } catch {
-          // Ignore restricted storage contexts.
-        }
+        emitNavHints({ "bomcad.books.openQuickBooksImport": "1" });
         targetDest = "books.overview";
       } else if (quickJump === "upload_cad") {
         targetDest = "eng.parts";
@@ -418,7 +415,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
           <div className="welcome-trust-banner">
             <Lock size={14} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }} />
             <span>
-              Your data stays on your computer in open SQLite files — exportable anytime, zero lock-in.
+              Your data stays stored privately on your computer — exportable anytime, zero lock-in.
             </span>
           </div>
 
@@ -580,7 +577,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 Start Your Workspace
               </h1>
               <p style={{ margin: "4px 0 0", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                Each company lives in its own open SQLite file on your computer. Set up your own business or explore a live interactive sample.
+                Each company is stored privately on your computer as its own standalone file. Set up your own business or explore a live interactive sample.
               </p>
             </div>
           </div>
@@ -686,7 +683,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                       onClick={() => setQuickJump("import_books")}
                     >
                       <FileSpreadsheet size={13} />
-                      <span>Import QuickBooks / Bank CSV</span>
+                      <span>Import QuickBooks / PcMars / CSV</span>
                     </button>
                     <button
                       type="button"
@@ -719,11 +716,11 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 <Sparkles size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
                 <span>Try a Live Interactive Sample in 1 Click</span>
               </h2>
-              <span className="badge badge-teal">Real SQLite data</span>
+              <span className="badge badge-teal">Live editable sample</span>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <p style={{ margin: 0, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                Seeds a real persisted workspace with accounts, parts, and orders so you can click around right away. Add your own company anytime from the top-left switcher.
+                Opens a live editable sample workspace with realistic accounts, transactions, and records so you can explore right away. Add your own company anytime from the top-left switcher.
               </p>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

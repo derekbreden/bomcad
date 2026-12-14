@@ -31,6 +31,7 @@ import {
   Lock,
   LogIn,
   Plus,
+  Printer,
   RefreshCw,
   RotateCcw,
   Scale,
@@ -41,6 +42,8 @@ import {
 import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { exportRowsToCsv, printLedgerTable } from "./components/booksExportUtils";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { CompanyTaxInfoModal } from "./components/CompanyTaxInfoModal";
 import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
@@ -127,6 +130,22 @@ interface DimensionPnlRow {
   physicalQty?: number | null;
   physicalUnit?: string | null;
   avgPricePerUnit?: number | null;
+  acres?: number | null;
+  revenuePerAcre?: number | null;
+  expensePerAcre?: number | null;
+  netPerAcre?: number | null;
+}
+
+const DIMENSION_HUMAN_LABELS: Record<string, string> = {
+  enterprise: "By Enterprise",
+  class: "By Class",
+  field_tract: "By Field / Tract",
+  cost_center: "By Cost Center",
+  wbs: "By Project / WBS",
+};
+
+function formatAccountCount(count: number): string {
+  return `${count} ${count === 1 ? "Account" : "Accounts"}`;
 }
 
 interface TrialBalanceRow {
@@ -412,6 +431,19 @@ function extractLiveDimensionPnl(raw: Record<string, unknown> | undefined): Dime
       rec.avg_price_per_unit !== null &&
       rec.avg_price_per_unit !== undefined &&
       rec.avg_price_per_unit !== "";
+    const hasAcres = rec.acres !== null && rec.acres !== undefined && rec.acres !== "";
+    const hasRevPerAcre =
+      rec.revenue_per_acre !== null &&
+      rec.revenue_per_acre !== undefined &&
+      rec.revenue_per_acre !== "";
+    const hasExpPerAcre =
+      rec.expense_per_acre !== null &&
+      rec.expense_per_acre !== undefined &&
+      rec.expense_per_acre !== "";
+    const hasNetPerAcre =
+      rec.net_per_acre !== null &&
+      rec.net_per_acre !== undefined &&
+      rec.net_per_acre !== "";
     return {
       dimension: String(rec.dimension_value ?? rec.dimension ?? "Unassigned"),
       revenue: parseDecimal(rec.total_revenue as string),
@@ -422,6 +454,10 @@ function extractLiveDimensionPnl(raw: Record<string, unknown> | undefined): Dime
       physicalQty: hasQty ? parseDecimal(rec.physical_qty as string | number) : null,
       physicalUnit: typeof rec.physical_unit === "string" ? rec.physical_unit : null,
       avgPricePerUnit: hasAvg ? parseDecimal(rec.avg_price_per_unit as string | number) : null,
+      acres: hasAcres ? parseDecimal(rec.acres as string | number) : null,
+      revenuePerAcre: hasRevPerAcre ? parseDecimal(rec.revenue_per_acre as string | number) : null,
+      expensePerAcre: hasExpPerAcre ? parseDecimal(rec.expense_per_acre as string | number) : null,
+      netPerAcre: hasNetPerAcre ? parseDecimal(rec.net_per_acre as string | number) : null,
     };
   });
 }
@@ -600,24 +636,28 @@ export function ReportsCpaView() {
     | "trial-balance"
     | "cpa-close"
     | "hana-finance";
-  const [reportTab, setReportTab] = useState<ReportTabId>(() => {
-    try {
-      const requested = sessionStorage.getItem("bomcad.books.reportsTab");
-      if (requested) {
-        sessionStorage.removeItem("bomcad.books.reportsTab");
-        if (
-          requested === "chart-of-accounts" ||
-          requested === "general-ledger" ||
-          requested === "cpa-close" ||
-          requested === "balance-sheet" ||
-          requested === "pnl"
-        ) {
-          return requested;
-        }
-      }
-    } catch {
-      // Ignore storage restrictions
+  const mapReportTabHint = (raw: string | null): ReportTabId | null => {
+    if (!raw) return null;
+    const norm = raw.trim().toLowerCase();
+    if (norm === "coa" || norm === "chart-of-accounts" || norm === "fs00") {
+      return "chart-of-accounts";
     }
+    if (norm === "gl" || norm === "general-ledger") return "general-ledger";
+    if (norm === "cpa-close" || norm === "close" || norm === "ob52" || norm === "fb50") {
+      return "cpa-close";
+    }
+    if (norm === "balance-sheet" || norm === "bs") return "balance-sheet";
+    if (norm === "pnl" || norm === "income-statement") return "pnl";
+    if (norm === "dimension" || norm === "enterprise") return "dimension";
+    if (norm === "cash-flow") return "cash-flow";
+    if (norm === "cash-accrual-bridge" || norm === "bridge") return "cash-accrual-bridge";
+    if (norm === "trial-balance" || norm === "tb") return "trial-balance";
+    return null;
+  };
+
+  const [reportTab, setReportTab] = useState<ReportTabId>(() => {
+    const requested = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
+    if (requested) return requested;
     return isBkqTenant && showHanaTab ? "hana-finance" : "pnl";
   });
   const [glAccountFilter, setGlAccountFilter] = useState("");
@@ -627,6 +667,17 @@ export function ReportsCpaView() {
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [extendedZip, setExtendedZip] = useState<boolean>(() => isAgFarm);
+
+  // Enterprise Acres inline edit state
+  const [editingAcresKey, setEditingAcresKey] = useState<string | null>(null);
+  const [editingAcresVal, setEditingAcresVal] = useState("");
+  const [savingAcresKey, setSavingAcresKey] = useState<string | null>(null);
+
+  // Tax-year lock & Backup restore confirmation state
+  const priorTaxYear = new Date().getFullYear() - 1;
+  const [lockingTaxYear, setLockingTaxYear] = useState(false);
+  const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
+  const [restoringBackup, setRestoringBackup] = useState(false);
 
   useEffect(() => {
     setBasis(isAgFarm ? "cash" : "accrual");
@@ -676,25 +727,19 @@ export function ReportsCpaView() {
   const [coSliceFilter, setCoSliceFilter] = useState<string>("all");
   const [auditTableFilter, setAuditTableFilter] = useState<string>("");
 
-  useEffect(() => {
-    let requestedTab: ReportTabId | null = null;
-    try {
-      const stored = sessionStorage.getItem("bomcad.books.reportsTab");
-      if (stored) {
-        sessionStorage.removeItem("bomcad.books.reportsTab");
-        if (
-          stored === "chart-of-accounts" ||
-          stored === "general-ledger" ||
-          stored === "cpa-close" ||
-          stored === "balance-sheet" ||
-          stored === "pnl"
-        ) {
-          requestedTab = stored;
-        }
+  useNavHintListener(() => {
+    const raw = consumeNavHint("bomcad.books.reportsTab");
+    const mapped = mapReportTabHint(raw);
+    if (mapped) {
+      setReportTab(mapped);
+      if (raw?.trim().toLowerCase() === "fb50") {
+        setManualJeOpen(true);
       }
-    } catch {
-      // Ignore storage restrictions
     }
+  });
+
+  useEffect(() => {
+    const requestedTab = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
     setReportTab(requestedTab ?? (isHanaSandboxTenant(activeTenant) ? "hana-finance" : "pnl"));
     setGlAccountFilter("");
     setConsolSlugs([activeTenant]);
@@ -783,6 +828,37 @@ export function ReportsCpaView() {
     enabled: liveAuthenticated && reportTab !== "hana-finance",
     retry: false,
   });
+
+  const enterpriseAcresQuery = useQuery({
+    queryKey: ["ag-enterprise-acres", activeTenant],
+    queryFn: () => bomcadApi.listEnterpriseAcres(activeTenant, activeTenantObj?.companies?.[0]),
+    enabled: liveAuthenticated && reportTab === "dimension" && dimensionKey === "enterprise",
+    retry: false,
+  });
+
+  const closedPeriodsQuery = useQuery({
+    queryKey: ["books-closed-periods", activeTenant],
+    queryFn: () => bomcadApi.listClosedPeriods(activeTenant, activeTenantObj?.companies?.[0]),
+    enabled: liveAuthenticated && reportTab === "cpa-close",
+    retry: false,
+  });
+
+  const enterpriseAcresMap = useMemo(() => {
+    const map = new Map<string, number>();
+    const raw = enterpriseAcresQuery.data;
+    const list = Array.isArray(raw) ? raw : [];
+    for (const rec of list) {
+      if (!rec || typeof rec.enterprise !== "string") continue;
+      const val = parseDecimal(rec.acres);
+      if (val > 0) map.set(rec.enterprise.trim().toLowerCase(), val);
+    }
+    return map;
+  }, [enterpriseAcresQuery.data]);
+
+  const closedPeriods = useMemo<string[]>(() => {
+    const raw = closedPeriodsQuery.data;
+    return Array.isArray(raw) ? raw.map(String).sort().reverse() : [];
+  }, [closedPeriodsQuery.data]);
 
   // 100% LIVE HANA Finance Queries (dynamic company/as_of — NEVER hardcoded "2000"!)
   const hanaLedgersQuery = useQuery({
@@ -1298,18 +1374,41 @@ export function ReportsCpaView() {
   }, [bridgeModels.accrual, bridgeModels.cash]);
 
   const dimensionRows = useMemo<DimensionPnlRow[] | null>(() => {
-    if (!isLiveServerConnected) {
-      return DEMO_DIMENSION_PNL.map((row) => ({
-        dimension: row.dimension,
-        revenue: parseDecimal(row.revenue),
-        cogs: parseDecimal(row.cogs),
-        grossMargin: parseDecimal(row.grossMargin),
-        opex: parseDecimal(row.opex),
-        netIncome: parseDecimal(row.netIncome),
-      }));
-    }
-    return extractLiveDimensionPnl(dimensionPnlQuery.data);
-  }, [dimensionPnlQuery.data, isLiveServerConnected]);
+    const base: DimensionPnlRow[] | null = !isLiveServerConnected
+      ? DEMO_DIMENSION_PNL.map((row) => ({
+          dimension: row.dimension,
+          revenue: parseDecimal(row.revenue),
+          cogs: parseDecimal(row.cogs),
+          grossMargin: parseDecimal(row.grossMargin),
+          opex: parseDecimal(row.opex),
+          netIncome: parseDecimal(row.netIncome),
+        }))
+      : extractLiveDimensionPnl(dimensionPnlQuery.data);
+    if (!base) return null;
+    if (dimensionKey !== "enterprise") return base;
+    return base.map((row) => {
+      const savedAcres = enterpriseAcresMap.get(row.dimension.trim().toLowerCase()) ?? null;
+      const acres = row.acres != null && row.acres > 0 ? row.acres : savedAcres;
+      const revPerAcre =
+        row.revenuePerAcre != null
+          ? row.revenuePerAcre
+          : acres && acres > 0
+            ? row.revenue / acres
+            : null;
+      const netPerAcre =
+        row.netPerAcre != null
+          ? row.netPerAcre
+          : acres && acres > 0
+            ? row.netIncome / acres
+            : null;
+      return {
+        ...row,
+        acres,
+        revenuePerAcre: revPerAcre,
+        netPerAcre,
+      };
+    });
+  }, [dimensionPnlQuery.data, isLiveServerConnected, dimensionKey, enterpriseAcresMap]);
 
   const trialBalanceModel = useMemo(() => {
     if (isLiveServerConnected) {
@@ -1445,11 +1544,315 @@ export function ReportsCpaView() {
       queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ag-enterprise-acres", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["books-closed-periods", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
     ]);
+  };
+
+  const handleSaveEnterpriseAcres = async (enterprise: string) => {
+    const acresNum = parseDecimal(editingAcresVal);
+    if (acresNum <= 0) {
+      pushToast({ tone: "warn", title: "Enter a positive acreage value" });
+      return;
+    }
+    if (!isLiveServerConnected) {
+      setEditingAcresKey(null);
+      pushToast({ tone: "ok", title: `Updated ${enterprise} to ${acresNum} acres (preview)` });
+      return;
+    }
+    setSavingAcresKey(enterprise);
+    try {
+      await bomcadApi.setEnterpriseAcres(
+        activeTenant,
+        enterprise,
+        acresNum.toString(),
+        activeTenantObj?.companies?.[0],
+      );
+      setEditingAcresKey(null);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["ag-enterprise-acres", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: `Saved ${acresNum} acres for ${enterprise}`,
+        detail: "Updated $/Acre metrics across Enterprise P&L.",
+      });
+    } catch (err) {
+      reportApiError(`Save acreage for ${enterprise}`, err);
+    } finally {
+      setSavingAcresKey(null);
+    }
+  };
+
+  const handleLockPriorTaxYear = async () => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "ok",
+        title: `Locked tax year ${priorTaxYear} (preview)`,
+      });
+      return;
+    }
+    setLockingTaxYear(true);
+    try {
+      const res = await bomcadApi.lockTaxYear(
+        activeTenant,
+        priorTaxYear,
+        activeTenantObj?.companies?.[0],
+      );
+      await invalidateFinanceQueries();
+      pushToast({
+        tone: "ok",
+        title: `Locked Tax Year ${res.year}`,
+        detail: `Closed ${res.locked_periods.length} month(s) (${res.already_closed_periods.length} already closed).`,
+      });
+    } catch (err) {
+      reportApiError(`Lock tax year ${priorTaxYear}`, err);
+    } finally {
+      setLockingTaxYear(false);
+    }
+  };
+
+  const handleConfirmRestoreBackup = async () => {
+    if (!pendingRestoreFile) return;
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Backup restore requires a live workspace`,
+        detail: `Selected ${pendingRestoreFile.name}. Sign in to restore your local backup archive.`,
+      });
+      setPendingRestoreFile(null);
+      return;
+    }
+    setRestoringBackup(true);
+    try {
+      const res = await bomcadApi.restoreTenantBackup(activeTenant, pendingRestoreFile);
+      setPendingRestoreFile(null);
+      await queryClient.invalidateQueries();
+      pushToast({
+        tone: "ok",
+        title: `Restored Backup Successfully`,
+        detail: `${res.event_count} ledger events & ${res.restored_attachments} attachment(s) restored. Pre-restore safety backup saved (${res.pre_restore_snapshot.filename}).`,
+      });
+    } catch (err) {
+      reportApiError("Restore local backup", err);
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
+  // CSV & Print helpers for all 5 financial statements
+  const handleExportPnlCsv = () => {
+    if (!model) return;
+    const rows: Array<Array<string | number>> = [
+      ...model.revenue.map((l) => ["Revenue", l.code, l.name, l.amount.toFixed(2)]),
+      ["Subtotal", "", "Total Revenue", model.totalRevenue.toFixed(2)],
+      ...model.cogs.map((l) => ["COGS", l.code, l.name, l.amount.toFixed(2)]),
+      ["Subtotal", "", "Total COGS", model.totalCogs.toFixed(2)],
+      ["Subtotal", "", "Gross Profit / Margin", model.grossMargin.toFixed(2)],
+      ...model.variances.map((l) => ["Variances", l.code, l.name, l.amount.toFixed(2)]),
+      ...model.opex.map((l) => ["Operating Expenses", l.code, l.name, l.amount.toFixed(2)]),
+      ["Subtotal", "", "Total Operating Expenses", model.totalOpex.toFixed(2)],
+      ...model.fx.map((l) => ["FX Gain / Loss", l.code, l.name, l.amount.toFixed(2)]),
+      ["Total", "", `Net Income (${basis === "cash" ? "Cash Basis" : "Accrual Basis"})`, model.netIncome.toFixed(2)],
+    ];
+    exportRowsToCsv(
+      `profit-and-loss-${basis}-${fromDate}-to-${toDate}.csv`,
+      ["Section", "GL Code", "Account Name", `Amount (${basis === "cash" ? "Cash" : "Accrual"})`],
+      rows,
+    );
+    pushToast({ tone: "ok", title: "Exported Profit & Loss CSV" });
+  };
+
+  const handlePrintPnl = () => {
+    if (!model) return;
+    const rows: string[][] = [
+      ...model.revenue.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+      ["", "Total Revenue", formatMoney(model.totalRevenue)],
+      ...model.cogs.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+      ["", "Gross Profit / Margin", formatMoney(model.grossMargin)],
+      ...model.opex.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+      ["", "Total Operating Expenses", formatMoney(model.totalOpex)],
+      ["", `Net Income (${basis === "cash" ? "Cash Basis" : "Accrual Basis"})`, formatMoney(model.netIncome)],
+    ];
+    printLedgerTable({
+      title: `Profit & Loss Statement — ${basis === "cash" ? "Cash Basis" : "Accrual Basis"}`,
+      subtitle: `${activeTenant} · ${fromDate} to ${toDate}`,
+      headers: ["GL Code", "Account Name", "Amount"],
+      rows,
+      rightAlignCols: [2],
+    });
+  };
+
+  const handleExportBalanceSheetCsv = () => {
+    if (!model) return;
+    const rows: Array<Array<string | number>> = [
+      ...model.currentAssets.map((a) => ["Current Assets", a.code, a.name, a.amount.toFixed(2)]),
+      ...model.fixedAssets.map((a) => ["Fixed Assets", a.code, a.name, a.amount.toFixed(2)]),
+      ["Total", "", "Total Assets", model.totalAssets.toFixed(2)],
+      ...model.currentLiabilities.map((l) => ["Current Liabilities", l.code, l.name, l.amount.toFixed(2)]),
+      ...model.longTermLiabilities.map((l) => ["Long-Term Liabilities", l.code, l.name, l.amount.toFixed(2)]),
+      ["Total", "", "Total Liabilities", model.totalLiabilities.toFixed(2)],
+      ...model.equityAccounts.map((e) => ["Equity", e.code, e.name, e.amount.toFixed(2)]),
+      ["Equity", "NET", `Current Period Net Income (${basis})`, model.currentPeriodNetIncome.toFixed(2)],
+      ["Total", "", "Total Equity", model.totalEquity.toFixed(2)],
+      ["Total", "", "Total Liabilities & Equity", (model.totalLiabilities + model.totalEquity).toFixed(2)],
+    ];
+    exportRowsToCsv(
+      `balance-sheet-${toDate}.csv`,
+      ["Section", "GL Code", "Account", "Balance"],
+      rows,
+    );
+    pushToast({ tone: "ok", title: "Exported Balance Sheet CSV" });
+  };
+
+  const handlePrintBalanceSheet = () => {
+    if (!model) return;
+    const rows: string[][] = [
+      ...model.currentAssets.map((a) => [a.code, a.name, formatMoney(a.amount)]),
+      ...model.fixedAssets.map((a) => [a.code, a.name, formatMoney(a.amount)]),
+      ["", "Total Assets", formatMoney(model.totalAssets)],
+      ...model.currentLiabilities.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+      ...model.longTermLiabilities.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+      ["", "Total Liabilities", formatMoney(model.totalLiabilities)],
+      ...model.equityAccounts.map((e) => [e.code, e.name, formatMoney(e.amount)]),
+      ["NET", `Current Period Net Income (${basis})`, formatMoney(model.currentPeriodNetIncome)],
+      ["", "Total Liabilities & Equity", formatMoney(model.totalLiabilities + model.totalEquity)],
+    ];
+    printLedgerTable({
+      title: `Balance Sheet — As Of ${toDate}`,
+      subtitle: `${activeTenant} · ${model.isBalanced ? "Balanced" : "Imbalance Detected"}`,
+      headers: ["GL Code", "Account", "Balance"],
+      rows,
+      rightAlignCols: [2],
+    });
+  };
+
+  const handleExportDimensionCsv = () => {
+    if (!dimensionRows) return;
+    const rows = dimensionRows.map((r) => [
+      r.dimension,
+      r.acres != null ? r.acres.toString() : "",
+      r.netPerAcre != null ? r.netPerAcre.toFixed(2) : "",
+      r.physicalQty != null ? `${r.physicalQty}${r.physicalUnit ? ` ${r.physicalUnit}` : ""}` : "",
+      r.avgPricePerUnit != null ? r.avgPricePerUnit.toFixed(2) : "",
+      r.revenue.toFixed(2),
+      r.cogs.toFixed(2),
+      r.grossMargin.toFixed(2),
+      r.opex.toFixed(2),
+      r.netIncome.toFixed(2),
+    ]);
+    exportRowsToCsv(
+      `enterprise-pnl-${dimensionKey}-${basis}-${fromDate}-to-${toDate}.csv`,
+      ["Enterprise", "Acres", "Net $/Acre", "Volume", "Avg $/Unit", "Revenue", "COGS", "Gross Margin", "OpEx", "Net Income"],
+      rows,
+    );
+    pushToast({ tone: "ok", title: "Exported Enterprise P&L CSV" });
+  };
+
+  const handlePrintDimension = () => {
+    if (!dimensionRows) return;
+    const rows = dimensionRows.map((r) => [
+      r.dimension,
+      r.acres != null ? `${r.acres} ac` : "—",
+      r.netPerAcre != null ? `${formatMoney(r.netPerAcre)}/ac` : "—",
+      formatMoney(r.revenue),
+      formatMoney(r.cogs),
+      formatMoney(r.opex),
+      formatMoney(r.netIncome),
+    ]);
+    printLedgerTable({
+      title: `${DIMENSION_HUMAN_LABELS[dimensionKey] ?? "By Enterprise"} P&L — ${basis === "cash" ? "Cash Basis" : "Accrual Basis"}`,
+      subtitle: `${activeTenant} · ${fromDate} to ${toDate}`,
+      headers: ["Enterprise", "Acres", "Net $/Acre", "Revenue", "COGS", "OpEx", "Net Income"],
+      rows,
+      rightAlignCols: [1, 2, 3, 4, 5, 6],
+    });
+  };
+
+  const handleExportCashFlowCsv = () => {
+    if (!model) return;
+    const cf = model.cashFlow;
+    const rows: Array<Array<string | number>> = [
+      ["Net Income", cf.netIncome.toFixed(2)],
+      ["Operating Working-Capital & Non-Cash Adjustments", cf.operatingAdjustments.toFixed(2)],
+      ["Net Cash Provided by Operating Activities", cf.operatingCashFlow.toFixed(2)],
+      ["Investing Activities (Equipment & Fixed Assets)", cf.investingCashFlow.toFixed(2)],
+      ["Financing Activities (Loans, LOC & Owner Draws)", cf.financingCashFlow.toFixed(2)],
+      [`Net Change in Cash (${fromDate} to ${toDate})`, cf.netChangeInCash.toFixed(2)],
+      ["Beginning Bank Cash", cf.beginningBankCash.toFixed(2)],
+      ...cf.bankBalances.map((b) => [`GL ${b.code} Bank Balance`, b.balance.toFixed(2)]),
+      ["Ending Bank Cash", cf.endingBankCash.toFixed(2)],
+    ];
+    exportRowsToCsv(`cash-flow-${fromDate}-to-${toDate}.csv`, ["Line Item", "Amount"], rows);
+    pushToast({ tone: "ok", title: "Exported Cash Flow CSV" });
+  };
+
+  const handlePrintCashFlow = () => {
+    if (!model) return;
+    const cf = model.cashFlow;
+    const rows: string[][] = [
+      ["Net Income", formatMoney(cf.netIncome)],
+      ["Operating Adjustments", formatMoney(cf.operatingAdjustments)],
+      ["Net Cash from Operating Activities", formatMoney(cf.operatingCashFlow)],
+      ["Investing Activities", formatMoney(cf.investingCashFlow)],
+      ["Financing Activities", formatMoney(cf.financingCashFlow)],
+      ["Net Change in Cash", formatMoney(cf.netChangeInCash)],
+      ["Beginning Bank Cash", formatMoney(cf.beginningBankCash)],
+      ["Ending Bank Cash", formatMoney(cf.endingBankCash)],
+    ];
+    printLedgerTable({
+      title: "Statement of Cash Flows",
+      subtitle: `${activeTenant} · ${fromDate} to ${toDate}`,
+      headers: ["Cash Flow Activity", "Amount"],
+      rows,
+      rightAlignCols: [1],
+    });
+  };
+
+  const handleExportTrialBalanceCsv = () => {
+    if (!trialBalanceModel) return;
+    const rows: Array<Array<string | number>> = [
+      ...trialBalanceModel.rows.map((r) => [
+        r.code,
+        r.name,
+        r.type,
+        r.dr > 0 ? r.dr.toFixed(2) : "0.00",
+        r.cr > 0 ? r.cr.toFixed(2) : "0.00",
+      ]),
+      ["", "Trial Balance Totals", "", trialBalanceModel.totalDebits.toFixed(2), trialBalanceModel.totalCredits.toFixed(2)],
+    ];
+    exportRowsToCsv(
+      `trial-balance-${toDate}.csv`,
+      ["GL Code", "Account", "Type", "Debit", "Credit"],
+      rows,
+    );
+    pushToast({ tone: "ok", title: "Exported Trial Balance CSV" });
+  };
+
+  const handlePrintTrialBalance = () => {
+    if (!trialBalanceModel) return;
+    const rows: string[][] = [
+      ...trialBalanceModel.rows.map((r) => [
+        r.code,
+        r.name,
+        r.type,
+        r.dr > 0 ? formatMoney(r.dr) : "—",
+        r.cr > 0 ? formatMoney(r.cr) : "—",
+      ]),
+      ["", "Trial Balance Totals", "", formatMoney(trialBalanceModel.totalDebits), formatMoney(trialBalanceModel.totalCredits)],
+    ];
+    printLedgerTable({
+      title: `Trial Balance — As Of ${toDate}`,
+      subtitle: `${activeTenant} · ${trialBalanceModel.isBalanced ? "Debits == Credits" : "Imbalance"}`,
+      headers: ["GL", "Account", "Type", "Debit", "Credit"],
+      rows,
+      rightAlignCols: [3, 4],
+    });
   };
 
   const handleDownloadBackup = async () => {
@@ -1992,6 +2395,20 @@ export function ReportsCpaView() {
                 </button>
                 <button
                   type="button"
+                  className="btn btn-primary"
+                  disabled={lockingTaxYear}
+                  onClick={() => void handleLockPriorTaxYear()}
+                  data-testid="lock-prior-tax-year-btn"
+                >
+                  <ShieldCheck size={13} />
+                  <span>
+                    {lockingTaxYear
+                      ? `Locking ${priorTaxYear}…`
+                      : `Lock Prior Tax Year (${priorTaxYear})`}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   className="btn"
                   onClick={() => setConsolidationOpen(true)}
                   data-testid="open-consolidation-btn"
@@ -2008,6 +2425,35 @@ export function ReportsCpaView() {
                   <Building2 size={13} />
                   <span>{isAgFarm ? "Farm Tax Info (EIN)" : "Company Tax Info (EIN)"}</span>
                 </button>
+              </div>
+
+              {/* Live Closed Periods List */}
+              <div
+                style={{
+                  borderTop: "1px solid var(--border-hairline)",
+                  paddingTop: 10,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+                data-testid="closed-periods-list"
+              >
+                <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
+                  Closed Periods ({closedPeriods.length}):
+                </span>
+                {closedPeriods.length === 0 ? (
+                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    No periods locked yet — close a month or click Lock Prior Tax Year ({priorTaxYear}) once your CPA signs off.
+                  </span>
+                ) : (
+                  closedPeriods.map((period) => (
+                    <span key={period} className="badge badge-green mono" data-testid={`closed-period-${period}`}>
+                      <Lock size={10} style={{ marginRight: 3 }} />
+                      {period}
+                    </span>
+                  ))
+                )}
               </div>
             </div>
           </div>
@@ -2071,14 +2517,14 @@ export function ReportsCpaView() {
               <div className="card-header">
                 <h2 className="card-title">
                   <Archive size={14} />
-                  <span>Complete Local Backup</span>
+                  <span>Complete Local Backup &amp; Restore</span>
                 </h2>
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive of your company&apos;s local SQLite ledger and attached receipts for safe offline storage.
+                  Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive of your company ledger and attached receipts, or restore a saved backup archive (a safety snapshot is saved automatically before restoring).
                 </p>
-                <div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button
                     type="button"
                     className="btn"
@@ -2089,6 +2535,25 @@ export function ReportsCpaView() {
                     <Archive size={13} />
                     <span>{downloadingBackup ? "Saving Backup…" : "Download Backup (.tar.gz)"}</span>
                   </button>
+                  <label
+                    className="btn"
+                    style={{ cursor: "pointer" }}
+                    data-testid="restore-backup-btn"
+                  >
+                    <Upload size={13} />
+                    <span>Restore Backup (.tar.gz)</span>
+                    <input
+                      type="file"
+                      accept=".tar.gz,.tgz,application/gzip,application/x-gzip"
+                      hidden
+                      data-testid="restore-backup-file-input"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = "";
+                        if (file) setPendingRestoreFile(file);
+                      }}
+                    />
+                  </label>
                 </div>
               </div>
             </div>
@@ -2096,16 +2561,38 @@ export function ReportsCpaView() {
         </div>
       )}
 
-      {/* 1. Dynamic Line-by-Line Profit & Loss (Zero Em-Dash Bug, Exact Section Sums!) */}
+      {/* 1. Dynamic Line-by-Line Profit & Loss */}
       {reportTab === "pnl" && (
         <div className="card" data-testid="pnl-statement">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">
-              Income Statement (P&L) — {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
+              Income Statement (P&amp;L) — {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
             </h2>
-            <span className="badge badge-teal mono">
-              {fromDate} → {toDate}
-            </span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="badge badge-teal mono">
+                {fromDate} → {toDate}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={!model}
+                onClick={handleExportPnlCsv}
+                data-testid="pnl-export-csv-btn"
+              >
+                <Download size={12} />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!model}
+                onClick={handlePrintPnl}
+                data-testid="pnl-print-btn"
+              >
+                <Printer size={12} />
+                <span>Print</span>
+              </button>
+            </div>
           </div>
           {!model ? (
             renderLiveStateCardBody("Income Statement (P&L)", statementsQuery)
@@ -2116,12 +2603,12 @@ export function ReportsCpaView() {
                   <tr>
                     <th style={{ width: 92 }}>GL Code</th>
                     <th>Account Name</th>
-                    <th className="align-right">Amount ({basis.toUpperCase()})</th>
+                    <th className="align-right">Amount ({basis === "cash" ? "Cash" : "Accrual"})</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr className="stmt-section-row">
-                    <td colSpan={3}>Revenue / Income ({model.revenue.length} accounts)</td>
+                    <td colSpan={3}>Revenue / Income ({formatAccountCount(model.revenue.length)})</td>
                   </tr>
                   {model.revenue.map((line) => (
                     <tr key={line.code} onClick={() => inspectGlLine(line, "Revenue")}>
@@ -2137,7 +2624,7 @@ export function ReportsCpaView() {
                   </tr>
 
                   <tr className="stmt-section-row">
-                    <td colSpan={3}>Cost of Goods Sold ({model.cogs.length} accounts)</td>
+                    <td colSpan={3}>Cost of Goods Sold ({formatAccountCount(model.cogs.length)})</td>
                   </tr>
                   {model.cogs.map((line) => (
                     <tr key={line.code} onClick={() => inspectGlLine(line, "COGS")}>
@@ -2160,7 +2647,9 @@ export function ReportsCpaView() {
                   {(model.variances.length > 0 || Math.abs(model.totalVariances) > 0.001) && (
                     <>
                       <tr className="stmt-section-row">
-                        <td colSpan={3}>Manufacturing & Costing Variances ({model.variances.length} accounts)</td>
+                        <td colSpan={3}>
+                          Manufacturing &amp; Costing Variances ({formatAccountCount(model.variances.length)})
+                        </td>
                       </tr>
                       {model.variances.map((line) => (
                         <tr key={line.code} onClick={() => inspectGlLine(line, "Variance")}>
@@ -2178,7 +2667,7 @@ export function ReportsCpaView() {
                   )}
 
                   <tr className="stmt-section-row">
-                    <td colSpan={3}>Operating Expenses ({model.opex.length} accounts — rendered line-by-line)</td>
+                    <td colSpan={3}>Operating Expenses ({formatAccountCount(model.opex.length)})</td>
                   </tr>
                   {model.opex.map((line) => (
                     <tr key={line.code} onClick={() => inspectGlLine(line, "Operating Expense")}>
@@ -2196,7 +2685,7 @@ export function ReportsCpaView() {
                   {(model.fx.length > 0 || Math.abs(model.totalFxGainLoss) > 0.001) && (
                     <>
                       <tr className="stmt-section-row">
-                        <td colSpan={3}>FX Gain / (Loss) ({model.fx.length} accounts)</td>
+                        <td colSpan={3}>FX Gain / (Loss) ({formatAccountCount(model.fx.length)})</td>
                       </tr>
                       {model.fx.map((line) => (
                         <tr key={line.code} onClick={() => inspectGlLine(line, "FX Gain / Loss")}>
@@ -2230,18 +2719,40 @@ export function ReportsCpaView() {
       {/* 2. Full Expanded Balance Sheet */}
       {reportTab === "balance-sheet" && (
         <div className="card" data-testid="balance-sheet-statement">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">Full Expanded Balance Sheet (As Of {toDate})</h2>
-            {model && (
-              <span className={`badge ${model.isBalanced ? "badge-green" : "badge-red"}`}>
-                <CheckCircle2 size={12} />
-                <span>
-                  {model.isBalanced
-                    ? "Balanced: Assets == Liabilities + Equity"
-                    : "Imbalance Detected"}
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              {model && (
+                <span className={`badge ${model.isBalanced ? "badge-green" : "badge-red"}`}>
+                  <CheckCircle2 size={12} />
+                  <span>
+                    {model.isBalanced
+                      ? "Balanced: Assets == Liabilities + Equity"
+                      : "Imbalance Detected"}
+                  </span>
                 </span>
-              </span>
-            )}
+              )}
+              <button
+                type="button"
+                className="btn"
+                disabled={!model}
+                onClick={handleExportBalanceSheetCsv}
+                data-testid="bs-export-csv-btn"
+              >
+                <Download size={12} />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!model}
+                onClick={handlePrintBalanceSheet}
+                data-testid="bs-print-btn"
+              >
+                <Printer size={12} />
+                <span>Print</span>
+              </button>
+            </div>
           </div>
           {!model ? (
             renderLiveStateCardBody("Balance Sheet", statementsQuery)
@@ -2343,38 +2854,64 @@ export function ReportsCpaView() {
       {/* 3. Enterprise / Dimension P&L */}
       {reportTab === "dimension" && (
         <div className="card" data-testid="dimension-pnl-statement">
-          <div className="card-header">
-            <h2 className="card-title">Enterprise / Class / Field-Tract Dimension P&L</h2>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+            <h2 className="card-title">Enterprise &amp; Profit Center P&amp;L</h2>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <select
-                className="select mono"
+                className="select"
                 style={{ width: 150 }}
-                aria-label="Dimension key"
+                aria-label="Grouping dimension"
                 value={dimensionKey}
                 onChange={(e) => setDimensionKey(e.target.value)}
               >
-                <option value="enterprise">enterprise</option>
-                <option value="class">class</option>
-                <option value="field_tract">field_tract</option>
-                <option value="cost_center">cost_center</option>
-                <option value="wbs">wbs</option>
+                <option value="enterprise">Enterprise</option>
+                <option value="class">Class</option>
+                <option value="field_tract">Field / Tract</option>
+                <option value="cost_center">Cost Center</option>
+                <option value="wbs">Project / WBS</option>
               </select>
-              <span className="badge badge-teal mono">dimension={dimensionKey} · {basis}</span>
+              <span className="badge badge-teal" data-testid="dimension-basis-pill">
+                {DIMENSION_HUMAN_LABELS[dimensionKey] ?? "By Enterprise"} ·{" "}
+                {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={!dimensionRows || dimensionRows.length === 0}
+                onClick={handleExportDimensionCsv}
+                data-testid="dim-export-csv-btn"
+              >
+                <Download size={12} />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!dimensionRows || dimensionRows.length === 0}
+                onClick={handlePrintDimension}
+                data-testid="dim-print-btn"
+              >
+                <Printer size={12} />
+                <span>Print</span>
+              </button>
             </div>
           </div>
           {dimensionRows === null ? (
-            renderLiveStateCardBody("Enterprise / Dimension P&L", dimensionPnlQuery)
+            renderLiveStateCardBody("Enterprise P&L", dimensionPnlQuery)
           ) : (() => {
             const hasPhysicalMetrics = dimensionRows.some(
               (r) => r.physicalQty != null || r.avgPricePerUnit != null,
             );
-            const colCount = hasPhysicalMetrics ? 8 : 6;
+            const showAcreageCols = dimensionKey === "enterprise";
+            const colCount = 6 + (hasPhysicalMetrics ? 2 : 0) + (showAcreageCols ? 2 : 0);
             return (
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
                       <th>Enterprise / Profit Center</th>
+                      {showAcreageCols && <th className="align-right">Acres</th>}
+                      {showAcreageCols && <th className="align-right">$/Acre</th>}
                       {hasPhysicalMetrics && <th className="align-right">Volume</th>}
                       {hasPhysicalMetrics && <th className="align-right">Avg $/Unit</th>}
                       <th className="align-right">Revenue</th>
@@ -2388,7 +2925,9 @@ export function ReportsCpaView() {
                     {dimensionRows.length === 0 ? (
                       <tr>
                         <td colSpan={colCount} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
-                          No dimension-tagged ledger activity for <span className="mono">{dimensionKey}</span> in {fromDate} → {toDate}.
+                          No tagged activity for{" "}
+                          {DIMENSION_HUMAN_LABELS[dimensionKey] ?? dimensionKey} in {fromDate} →{" "}
+                          {toDate}.
                         </td>
                       </tr>
                     ) : (
@@ -2402,13 +2941,18 @@ export function ReportsCpaView() {
                           row.avgPricePerUnit != null
                             ? `${formatMoney(row.avgPricePerUnit)}${unitSuffix}`
                             : "—";
+                        const isEditingAcres = editingAcresKey === row.dimension;
+                        const netPerAcreLabel =
+                          row.netPerAcre != null ? `${formatMoney(row.netPerAcre)}/ac` : "—";
+                        const revPerAcreLabel =
+                          row.revenuePerAcre != null ? `Rev ${formatMoney(row.revenuePerAcre)}/ac` : null;
                         return (
                           <tr
                             key={row.dimension}
                             onClick={() =>
                               inspect({
                                 id: `DIM-${row.dimension.slice(0, 12).toUpperCase().replace(/\W+/g, "-")}`,
-                                kind: "Dimension P&L",
+                                kind: "Enterprise P&L",
                                 area: "books",
                                 title: row.dimension,
                                 status: { label: row.netIncome >= 0 ? "Profitable" : "Net Loss", tone: row.netIncome >= 0 ? "green" : "red" },
@@ -2417,6 +2961,15 @@ export function ReportsCpaView() {
                                   {
                                     title: "Enterprise Performance",
                                     items: [
+                                      ...(row.acres != null
+                                        ? [{ label: "Planted Acres", value: `${row.acres} ac`, mono: true }]
+                                        : []),
+                                      ...(row.revenuePerAcre != null
+                                        ? [{ label: "Revenue / Acre", value: `${formatMoney(row.revenuePerAcre)}/ac`, mono: true }]
+                                        : []),
+                                      ...(row.netPerAcre != null
+                                        ? [{ label: "Net / Acre", value: `${formatMoney(row.netPerAcre)}/ac`, mono: true }]
+                                        : []),
                                       ...(row.physicalQty != null
                                         ? [{ label: "Physical Volume", value: qtyLabel, mono: true }]
                                         : []),
@@ -2435,6 +2988,72 @@ export function ReportsCpaView() {
                             }
                           >
                             <td style={{ fontWeight: 600 }}>{row.dimension}</td>
+                            {showAcreageCols && (
+                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                                {isEditingAcres ? (
+                                  <div style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      min="0"
+                                      className="input mono num"
+                                      style={{ width: 68, padding: "2px 5px", fontSize: "var(--text-xs)", textAlign: "right" }}
+                                      value={editingAcresVal}
+                                      onChange={(e) => setEditingAcresVal(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter") {
+                                          e.preventDefault();
+                                          void handleSaveEnterpriseAcres(row.dimension);
+                                        } else if (e.key === "Escape") {
+                                          setEditingAcresKey(null);
+                                        }
+                                      }}
+                                      aria-label={`Acres for ${row.dimension}`}
+                                      data-testid={`enterprise-acres-input-${row.dimension}`}
+                                      autoFocus
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary"
+                                      style={{ padding: "2px 6px", fontSize: "11px" }}
+                                      disabled={savingAcresKey === row.dimension}
+                                      onClick={() => void handleSaveEnterpriseAcres(row.dimension)}
+                                      data-testid={`enterprise-acres-save-${row.dimension}`}
+                                    >
+                                      {savingAcresKey === row.dimension ? "…" : "Save"}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost mono num"
+                                    style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
+                                    onClick={() => {
+                                      setEditingAcresKey(row.dimension);
+                                      setEditingAcresVal(row.acres != null ? String(row.acres) : "");
+                                    }}
+                                    data-testid={`enterprise-acres-btn-${row.dimension}`}
+                                    title="Click to edit planted acres for $/Acre calculation"
+                                  >
+                                    {row.acres != null
+                                      ? `${row.acres.toLocaleString("en-US", { maximumFractionDigits: 2 })} ac`
+                                      : "Set acres"}
+                                  </button>
+                                )}
+                              </td>
+                            )}
+                            {showAcreageCols && (
+                              <td className="align-right money" data-testid={`enterprise-per-acre-${row.dimension}`}>
+                                <div className={row.netPerAcre != null ? (row.netPerAcre >= 0 ? "money-pos" : "money-neg") : ""}>
+                                  {netPerAcreLabel}
+                                </div>
+                                {revPerAcreLabel && (
+                                  <div style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
+                                    {revPerAcreLabel}
+                                  </div>
+                                )}
+                              </td>
+                            )}
                             {hasPhysicalMetrics && (
                               <td className="align-right mono num">{qtyLabel}</td>
                             )}
@@ -2463,13 +3082,35 @@ export function ReportsCpaView() {
       {/* 4. Multi-Bank Cash Flow */}
       {reportTab === "cash-flow" && (
         <div className="card" data-testid="cash-flow-statement">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">Multi-Bank Statement of Cash Flows</h2>
-            {model && (
-              <span className={`badge ${model.cashFlow.reconcilesToGl ? "badge-green" : "badge-red"}`}>
-                {model.cashFlow.reconcilesToGl ? "Reconciles to GL" : "GL Reconciliation Mismatch"}
-              </span>
-            )}
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              {model && (
+                <span className={`badge ${model.cashFlow.reconcilesToGl ? "badge-green" : "badge-red"}`}>
+                  {model.cashFlow.reconcilesToGl ? "Reconciles to GL" : "GL Reconciliation Mismatch"}
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn"
+                disabled={!model}
+                onClick={handleExportCashFlowCsv}
+                data-testid="cf-export-csv-btn"
+              >
+                <Download size={12} />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!model}
+                onClick={handlePrintCashFlow}
+                data-testid="cf-print-btn"
+              >
+                <Printer size={12} />
+                <span>Print</span>
+              </button>
+            </div>
           </div>
           {!model ? (
             renderLiveStateCardBody("Statement of Cash Flows", statementsQuery)
@@ -2619,13 +3260,35 @@ export function ReportsCpaView() {
       {/* 6. Trial Balance */}
       {reportTab === "trial-balance" && (
         <div className="card" data-testid="trial-balance-statement">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">Trial Balance ({toDate})</h2>
-            {trialBalanceModel && (
-              <span className={`badge ${trialBalanceModel.isBalanced ? "badge-green" : "badge-red"}`}>
-                {trialBalanceModel.isBalanced ? "Debits == Credits" : "Trial Balance Imbalance"}
-              </span>
-            )}
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              {trialBalanceModel && (
+                <span className={`badge ${trialBalanceModel.isBalanced ? "badge-green" : "badge-red"}`}>
+                  {trialBalanceModel.isBalanced ? "Debits == Credits" : "Trial Balance Imbalance"}
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn"
+                disabled={!trialBalanceModel}
+                onClick={handleExportTrialBalanceCsv}
+                data-testid="tb-export-csv-btn"
+              >
+                <Download size={12} />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!trialBalanceModel}
+                onClick={handlePrintTrialBalance}
+                data-testid="tb-print-btn"
+              >
+                <Printer size={12} />
+                <span>Print</span>
+              </button>
+            </div>
           </div>
           {!trialBalanceModel ? (
             renderLiveStateCardBody("Trial Balance", trialBalanceQuery)
@@ -4740,6 +5403,63 @@ export function ReportsCpaView() {
         onClose={() => setTaxInfoOpen(false)}
         isFarm={isAgFarm}
       />
+
+      <DrawerModal
+        open={Boolean(pendingRestoreFile)}
+        onClose={() => {
+          if (!restoringBackup) setPendingRestoreFile(null);
+        }}
+        title="Confirm Restore Workspace Backup"
+        subtitle="Replaces the active workspace database and attachments with the selected backup archive."
+        width="md"
+        testId="restore-backup-confirm-modal"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={restoringBackup}
+              onClick={() => setPendingRestoreFile(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={restoringBackup}
+              onClick={() => void handleConfirmRestoreBackup()}
+              data-testid="confirm-restore-backup-btn"
+            >
+              <Upload size={13} />
+              <span>{restoringBackup ? "Restoring Backup…" : "Confirm Restore Backup"}</span>
+            </button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="banner banner-warn">
+            <AlertTriangle size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+            <div>
+              <strong>This replaces your current books with the selected archive.</strong> A pre-restore
+              safety snapshot of your current workspace will be saved automatically before any data changes.
+            </div>
+          </div>
+          {pendingRestoreFile && (
+            <div className="inspector-kv">
+              <span className="inspector-k">Workspace</span>
+              <span className="inspector-v mono">{activeTenant}</span>
+              <span className="inspector-k">Backup File</span>
+              <span className="inspector-v mono">{pendingRestoreFile.name}</span>
+              <span className="inspector-k">Archive Size</span>
+              <span className="inspector-v mono">
+                {pendingRestoreFile.size < 1024
+                  ? `${pendingRestoreFile.size} B`
+                  : `${(pendingRestoreFile.size / 1024).toFixed(1)} KB`}
+              </span>
+            </div>
+          )}
+        </div>
+      </DrawerModal>
     </>
   );
 }

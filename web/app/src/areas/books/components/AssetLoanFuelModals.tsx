@@ -32,8 +32,52 @@ export function RegisterFixedAssetModal({
   existingAssets,
   isAgFarm,
 }: RegisterFixedAssetModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
+    useAppState();
   const queryClient = useQueryClient();
+
+  const coaQuery = useQuery({
+    queryKey: ["books-accounts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
+    enabled: liveAuthenticated && open,
+    retry: false,
+  });
+
+  const liveFixedAssetAccounts = useMemo<Array<{ code: string; name: string }>>(() => {
+    const raw = coaQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
+        ? ((raw as Record<string, unknown>).accounts as unknown[])
+        : [];
+    return (list as Array<Record<string, unknown>>)
+      .filter((a) => {
+        if (!a || typeof a.code !== "string" || a.active === false) return false;
+        const role = String(a.role ?? "").toLowerCase();
+        const type = String(a.account_type ?? "").toLowerCase();
+        return (
+          role === "fixed_asset" ||
+          (type.includes("asset") && (a.code.startsWith("15") || a.code.startsWith("16")))
+        );
+      })
+      .map((a) => ({ code: String(a.code), name: String(a.name ?? `GL ${String(a.code)}`) }));
+  }, [coaQuery.data]);
+
+  const resolveDefaultAssetAccount = (cat: string): string => {
+    const preferredOrder =
+      cat === "livestock"
+        ? ["1520", "1500", "1510"]
+        : cat === "building" || cat === "land_improvement"
+          ? ["1510", "1500", "1520"]
+          : ["1500", "1510", "1520"];
+    if (liveFixedAssetAccounts.length > 0) {
+      for (const code of preferredOrder) {
+        if (liveFixedAssetAccounts.some((a) => a.code === code)) return code;
+      }
+      return liveFixedAssetAccounts[0].code;
+    }
+    return preferredOrder[0];
+  };
 
   const [assetId, setAssetId] = useState(() => `FA-${todayIsoDate().replace(/-/g, "")}-01`);
   const [name, setName] = useState("");
@@ -46,7 +90,8 @@ export function RegisterFixedAssetModal({
   const [bonusElected, setBonusElected] = useState(false);
   const [livestockClass, setLivestockClass] = useState("none");
   const [headCount, setHeadCount] = useState("");
-  const [assetAccount, setAssetAccount] = useState("1510");
+  const [assetAccount, setAssetAccount] = useState("1500");
+  const [assetAccountTouched, setAssetAccountTouched] = useState(false);
   const [fundingAccount, setFundingAccount] = useState("1100");
   const [enterpriseTag, setEnterpriseTag] = useState("");
   const [serialOrVin, setSerialOrVin] = useState("");
@@ -55,7 +100,14 @@ export function RegisterFixedAssetModal({
   useEffect(() => {
     if (!open) return;
     setAssetId(`FA-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+    setAssetAccountTouched(false);
+    setAssetAccount(resolveDefaultAssetAccount(category));
   }, [open]);
+
+  useEffect(() => {
+    if (!open || assetAccountTouched) return;
+    setAssetAccount(resolveDefaultAssetAccount(category));
+  }, [category, liveFixedAssetAccounts, open, assetAccountTouched]);
 
   // IRC §168(d)(3) Mid-Quarter Q4 > 40% advisory check
   const mqAdvisory = useMemo(() => {
@@ -99,7 +151,7 @@ export function RegisterFixedAssetModal({
       bonus_depreciation_elected: bonusElected,
       livestock_class: livestockClass,
       ...(headCount.trim() ? { head_count: Math.max(1, Number(headCount) || 1) } : {}),
-      asset_account: assetAccount.trim() || "1510",
+      asset_account: assetAccount.trim() || resolveDefaultAssetAccount(category),
       ...(fundingAccount.trim() && basisNum > 0
         ? { funding_account: fundingAccount.trim() }
         : {}),
@@ -357,10 +409,21 @@ export function RegisterFixedAssetModal({
             <label htmlFor="fa-gl">Fixed Asset GL Account</label>
             <input
               id="fa-gl"
+              list="register-asset-gl-options"
               className="input mono"
               value={assetAccount}
-              onChange={(e) => setAssetAccount(e.target.value)}
+              onChange={(e) => {
+                setAssetAccountTouched(true);
+                setAssetAccount(e.target.value);
+              }}
             />
+            <datalist id="register-asset-gl-options">
+              {liveFixedAssetAccounts.map((a) => (
+                <option key={a.code} value={a.code}>
+                  {a.code} — {a.name}
+                </option>
+              ))}
+            </datalist>
           </div>
           <div className="field">
             <label htmlFor="fa-funding">Funding Account (Optional GL Entry)</label>
@@ -1106,6 +1169,10 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
       }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-loans", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-loan-payments", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-loan-draws", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-loan-amortization", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);

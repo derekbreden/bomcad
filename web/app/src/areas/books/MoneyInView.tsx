@@ -355,6 +355,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     "batch" | "invoices" | "customers" | "farm" | "visits" | "crm"
   >(defaultTab);
   const [convertingEstId, setConvertingEstId] = useState<string | null>(null);
+  const [convertedSoByEstimateId, setConvertedSoByEstimateId] = useState<Record<string, string>>(
+    {},
+  );
   const [previewInvoices, setPreviewInvoices] = useState<RichInvoiceRow[]>(DEMO_INVOICES);
   const [previewRoutes, setPreviewRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
   const [cachedOfflineRoutes, setCachedOfflineRoutes] = useState<LiveServiceRouteRaw[]>([]);
@@ -391,6 +394,54 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const masterPlantsQuery = useQuery({
+    queryKey: ["master-plants", activeTenant],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "plants", { limit: 50 }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const masterCompaniesQuery = useQuery({
+    queryKey: ["master-companies", activeTenant],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "companies", { limit: 20 }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const masterQuotesQuery = useQuery({
+    queryKey: ["master-quotes", activeTenant],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "quotes", { limit: 200 }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const masterQuoteById = useMemo(() => {
+    const map = new Map<string, { id: string; version: number; data: Record<string, unknown> }>();
+    for (const item of masterQuotesQuery.data?.items ?? []) {
+      if (!item.archived) map.set(item.id, item);
+    }
+    return map;
+  }, [masterQuotesQuery.data]);
+
+  const resolvedDefaultPlant = useMemo(() => {
+    const active = (masterPlantsQuery.data?.items ?? []).find((p) => !p.archived);
+    if (active?.id) return active.id;
+    const fromData = active?.data?.id ?? active?.data?.plant_id;
+    return typeof fromData === "string" && fromData.trim() ? fromData.trim() : "P100";
+  }, [masterPlantsQuery.data]);
+
+  const resolvedCompanyMeta = useMemo(() => {
+    const active = (masterCompaniesQuery.data?.items ?? []).find((c) => !c.archived);
+    const code =
+      (active?.id && active.id.trim()) ||
+      activeTenantObj?.companies?.[0] ||
+      "US01";
+    const rawCcy = active?.data?.currency ?? active?.data?.base_currency;
+    const currency =
+      typeof rawCcy === "string" && rawCcy.trim() ? rawCcy.trim().toUpperCase() : "USD";
+    return { code, currency };
+  }, [masterCompaniesQuery.data, activeTenantObj]);
 
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
@@ -610,7 +661,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
   const handleConvertEstimateToSalesOrder = async (est: LiveEstimateRow) => {
     const soId = `SO-${est.estimate_id.replace(/^EST-?/i, "") || Date.now().toString().slice(-5)}`;
-    const companyCode = activeTenantObj?.companies?.[0] ?? "US01";
+    const companyCode = resolvedCompanyMeta.code;
+    const currency = resolvedCompanyMeta.currency;
+    const plantId = resolvedDefaultPlant;
     const orderDate = todayIsoDate();
     const lines = (
       est.lines.length > 0
@@ -625,7 +678,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           ]
     ).map((l, idx) => ({
       line_no: idx + 1,
-      item_id: (l.part_id && l.part_id.trim()) || `LINE-${idx + 1}`,
+      item_id: (l.part_id && l.part_id.trim()) || "SERVICE",
       description: l.description || `Item ${idx + 1}`,
       qty_ordered: l.quantity || "1",
       unit: "ea",
@@ -636,22 +689,23 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     const payload: SalesOrderRecord = {
       id: soId,
       company: companyCode,
-      plant_id: "P01",
+      plant_id: plantId,
       customer_id: est.customer_id || "CUST-001",
       customer_po: est.estimate_id,
       order_date: orderDate,
       requested_date: est.valid_until || orderDate,
-      currency: "USD",
+      currency,
       payment_terms_days: 30,
       status: "confirmed",
       lines,
     };
 
     if (!isLiveServerConnected) {
+      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: soId }));
       pushToast({
         tone: "ok",
         title: `Created Sales Order ${soId} from Estimate ${est.estimate_id}`,
-        detail: `${lines.length} line(s) — preview mode.`,
+        detail: `${lines.length} line(s) on plant ${plantId} (${currency}) — preview mode.`,
       });
       return;
     }
@@ -663,14 +717,35 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         "sales-orders",
         payload as unknown as Record<string, unknown>,
       );
+      // Persist converted status onto the mirrored Master Quote record when present
+      const masterQuote = masterQuoteById.get(est.estimate_id);
+      if (masterQuote) {
+        try {
+          await bomcadApi.updateMaster(
+            activeTenant,
+            "quotes",
+            masterQuote.id,
+            masterQuote.version,
+            {
+              ...masterQuote.data,
+              status: "converted",
+              converted_so_id: soId,
+            },
+          );
+        } catch {
+          // Best-effort status sync if user only has SO write access
+        }
+      }
+      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: soId }));
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-quotes", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
         title: `Created Sales Order ${soId}`,
-        detail: `Converted ${est.estimate_id} (${lines.length} line${lines.length === 1 ? "" : "s"}) to a confirmed Sales Order.`,
+        detail: `Converted ${est.estimate_id} (${lines.length} line${lines.length === 1 ? "" : "s"}, plant ${plantId}, ${currency}) to a confirmed Sales Order.`,
       });
     } catch (err) {
       reportApiError(`Convert estimate ${est.estimate_id} to Sales Order`, err);
@@ -846,9 +921,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         accessorKey: "dueDate",
         header: "Due",
         cell: ({ row }) => (
-          <div style={{ whiteSpace: "nowrap" }}>
-            <div className="mono">{row.original.dueDate}</div>
-            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+          <div className="date-cell">
+            <div className="mono date-cell">{row.original.dueDate}</div>
+            <div className="mono date-cell" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
               Iss {row.original.issueDate}
             </div>
           </div>
@@ -1267,55 +1342,80 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     </tr>
                   </thead>
                   <tbody>
-                    {liveEstimates.map((est) => (
-                      <tr key={est.estimate_id}>
-                        <td className="mono" style={{ fontWeight: 700 }}>
-                          {est.estimate_id}
-                        </td>
-                        <td>{est.customer_name}</td>
-                        <td className="mono">{est.date}</td>
-                        <td className="mono">{est.valid_until}</td>
-                        <td className="align-right money">{formatMoney(est.total)}</td>
-                        <td>
-                          <span className="badge badge-neutral">{est.status}</span>
-                        </td>
-                        <td className="align-right">
-                          <div style={{ display: "inline-flex", gap: 6, flexWrap: "nowrap" }}>
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={convertingEstId === est.estimate_id}
-                              onClick={() => void handleConvertEstimateToSalesOrder(est)}
-                              data-testid={`convert-est-so-${est.estimate_id}`}
+                    {liveEstimates.map((est) => {
+                      const masterQuote = masterQuoteById.get(est.estimate_id);
+                      const convertedSoId =
+                        convertedSoByEstimateId[est.estimate_id] ??
+                        (typeof masterQuote?.data?.converted_so_id === "string"
+                          ? masterQuote.data.converted_so_id
+                          : undefined);
+                      const isConverted =
+                        est.status.toLowerCase() === "converted" ||
+                        String(masterQuote?.data?.status ?? "").toLowerCase() === "converted" ||
+                        Boolean(convertedSoId);
+                      const statusLabel = isConverted
+                        ? convertedSoId
+                          ? `Converted (${convertedSoId})`
+                          : "Converted"
+                        : est.status;
+
+                      return (
+                        <tr key={est.estimate_id}>
+                          <td className="mono" style={{ fontWeight: 700 }}>
+                            {est.estimate_id}
+                          </td>
+                          <td>{est.customer_name}</td>
+                          <td className="mono date-cell">{est.date}</td>
+                          <td className="mono date-cell">{est.valid_until}</td>
+                          <td className="align-right money">{formatMoney(est.total)}</td>
+                          <td>
+                            <span
+                              className={`badge ${isConverted ? "badge-green" : "badge-neutral"}`}
+                              data-testid={`estimate-status-${est.estimate_id}`}
                             >
-                              <Package size={12} />
-                              <span>
-                                {convertingEstId === est.estimate_id
-                                  ? "Creating…"
-                                  : "Convert → Sales Order"}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              onClick={() => {
-                                setInvoicePrefill({
-                                  estimateId: est.estimate_id,
-                                  customerId: est.customer_id,
-                                  customerName: est.customer_name,
-                                  lines: est.lines,
-                                  estimatedTax: est.estimated_tax,
-                                });
-                                setCreateInvoiceOpen(true);
-                              }}
-                              data-testid={`convert-est-inv-${est.estimate_id}`}
-                            >
-                              Convert → Invoice
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                              {statusLabel}
+                            </span>
+                          </td>
+                          <td className="align-right">
+                            <div style={{ display: "inline-flex", gap: 6, flexWrap: "nowrap" }}>
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={convertingEstId === est.estimate_id || isConverted}
+                                onClick={() => void handleConvertEstimateToSalesOrder(est)}
+                                data-testid={`convert-est-so-${est.estimate_id}`}
+                              >
+                                <Package size={12} />
+                                <span>
+                                  {convertingEstId === est.estimate_id
+                                    ? "Creating…"
+                                    : isConverted
+                                      ? "Converted"
+                                      : "Convert → Sales Order"}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                onClick={() => {
+                                  setInvoicePrefill({
+                                    estimateId: est.estimate_id,
+                                    customerId: est.customer_id,
+                                    customerName: est.customer_name,
+                                    lines: est.lines,
+                                    estimatedTax: est.estimated_tax,
+                                  });
+                                  setCreateInvoiceOpen(true);
+                                }}
+                                data-testid={`convert-est-inv-${est.estimate_id}`}
+                              >
+                                Convert → Invoice
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

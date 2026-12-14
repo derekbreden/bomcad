@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, CheckSquare, Plus, Settings2, ShieldCheck, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, CheckSquare, Clock, Plus, Settings2, ShieldCheck, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { useAppState } from "../../state/AppStateContext";
@@ -73,6 +73,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
   // Form fields
   const [name, setName] = useState("");
   const [lane, setLane] = useState<string>("standard_ccb");
+  const [workflowSlaHours, setWorkflowSlaHours] = useState<string>("");
   const [blockSelfApproval, setBlockSelfApproval] = useState(true);
   const [isDefault, setIsDefault] = useState(false);
   const [stages, setStages] = useState<EcoWorkflowStageDto[]>([]);
@@ -86,6 +87,11 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     setIsCreatingNew(false);
     setName(wf.name);
     setLane(wf.lane || "standard_ccb");
+    setWorkflowSlaHours(
+      wf.sla_hours !== null && wf.sla_hours !== undefined && wf.sla_hours > 0
+        ? String(wf.sla_hours)
+        : "",
+    );
     setBlockSelfApproval(Boolean(wf.block_self_approval));
     setIsDefault(Boolean(wf.is_default));
     setStages(
@@ -96,6 +102,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         mode: s.mode || "parallel",
         roles: Array.isArray(s.roles) ? [...s.roles] : ["engineer"],
         min_approvals: s.min_approvals ?? 1,
+        sla_hours: s.sla_hours ?? null,
       })),
     );
     setChecklist(
@@ -114,6 +121,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     if (preset === "fast_track") {
       setName("Customer Special-Order Fast-Track");
       setLane("special_order_fast_track");
+      setWorkflowSlaHours("12");
       setBlockSelfApproval(false);
       setIsDefault(false);
       setStages([
@@ -124,6 +132,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           mode: "sequential",
           roles: ["engineer", "admin"],
           min_approvals: 1,
+          sla_hours: 12,
         },
       ]);
       setChecklist([
@@ -134,6 +143,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     } else if (preset === "quality_capa") {
       setName("Quality & CAPA Corrective Review");
       setLane("quality_capa_fix");
+      setWorkflowSlaHours("48");
       setBlockSelfApproval(true);
       setIsDefault(false);
       setStages([
@@ -144,6 +154,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           mode: "parallel",
           roles: ["quality", "admin"],
           min_approvals: 1,
+          sla_hours: 24,
         },
         {
           stage_id: makeStageId(1),
@@ -152,6 +163,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           mode: "parallel",
           roles: ["engineer", "admin"],
           min_approvals: 1,
+          sla_hours: 24,
         },
       ]);
       setChecklist([
@@ -162,6 +174,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     } else {
       setName("Custom Multi-Department CCB");
       setLane("standard_ccb");
+      setWorkflowSlaHours("72");
       setBlockSelfApproval(true);
       setIsDefault(false);
       setStages([
@@ -172,6 +185,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           mode: "parallel",
           roles: ["engineer", "admin"],
           min_approvals: 1,
+          sla_hours: 24,
         },
         {
           stage_id: makeStageId(1),
@@ -180,6 +194,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           mode: "parallel",
           roles: ["quality", "admin"],
           min_approvals: 1,
+          sla_hours: 24,
         },
         {
           stage_id: makeStageId(2),
@@ -188,6 +203,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           mode: "sequential",
           roles: ["manufacturing", "planner", "admin"],
           min_approvals: 1,
+          sla_hours: 24,
         },
       ]);
       setChecklist([
@@ -222,18 +238,29 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     }
     setSaving(true);
     try {
+      const parsedWfSla = workflowSlaHours.trim()
+        ? Math.max(1, Math.round(Number(workflowSlaHours) || 0))
+        : null;
       const payload = {
         company: activeCompany,
         name: name.trim(),
         lane,
-        stages: stages.map((s, idx) => ({
-          stage_id: s.stage_id || `stage-${idx + 1}`,
-          name: s.name.trim() || `Stage ${idx + 1}`,
-          order: Number(s.order ?? idx + 1) || idx + 1,
-          mode: s.mode || "parallel",
-          roles: s.roles.length > 0 ? s.roles : ["engineer"],
-          min_approvals: Math.max(1, Number(s.min_approvals ?? 1) || 1),
-        })),
+        sla_hours: parsedWfSla && Number.isFinite(parsedWfSla) ? parsedWfSla : null,
+        stages: stages.map((s, idx) => {
+          const stSla =
+            s.sla_hours !== null && s.sla_hours !== undefined && Number(s.sla_hours) > 0
+              ? Math.max(1, Math.round(Number(s.sla_hours)))
+              : null;
+          return {
+            stage_id: s.stage_id || `stage-${idx + 1}`,
+            name: s.name.trim() || `Stage ${idx + 1}`,
+            order: Number(s.order ?? idx + 1) || idx + 1,
+            mode: s.mode || "parallel",
+            roles: s.roles.length > 0 ? s.roles : ["engineer"],
+            min_approvals: Math.max(1, Number(s.min_approvals ?? 1) || 1),
+            sla_hours: stSla,
+          };
+        }),
         required_checklist: checklist
           .filter((c) => c.label.trim().length > 0)
           .map((c) => ({
@@ -296,6 +323,18 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         };
       }),
     );
+  };
+
+  const moveStage = (stageIdx: number, dir: -1 | 1) => {
+    setStages((prev) => {
+      const targetIdx = stageIdx + dir;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const copy = prev.map((s) => ({ ...s }));
+      const tmp = copy[stageIdx];
+      copy[stageIdx] = copy[targetIdx];
+      copy[targetIdx] = tmp;
+      return copy.map((s, i) => ({ ...s, order: i + 1 }));
+    });
   };
 
   return (
@@ -404,6 +443,12 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     <span className="badge badge-teal">{formatLaneLabel(wf.lane)}</span>
                     {wf.is_default && <span className="badge badge-green">Default</span>}
                     {wf.block_self_approval && <span className="badge badge-amber">No Self-Approval</span>}
+                    {wf.sla_hours && wf.sla_hours > 0 && (
+                      <span className="badge badge-neutral mono">
+                        <Clock size={10} />
+                        <span>{wf.sla_hours}h SLA</span>
+                      </span>
+                    )}
                   </div>
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                     {(wf.stages ?? []).length} stage(s) · {(wf.required_checklist ?? []).length} checklist item(s)
@@ -420,7 +465,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           onSubmit={(e) => void handleSave(e)}
           style={{ display: "flex", flexDirection: "column", gap: 14 }}
         >
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 200px", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 190px 120px", gap: 10 }}>
             <label className="form-field">
               <span>Workflow Name</span>
               <input
@@ -446,6 +491,18 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                   </option>
                 ))}
               </select>
+            </label>
+            <label className="form-field">
+              <span>SLA (Hours)</span>
+              <input
+                type="number"
+                min={1}
+                className="input mono num"
+                placeholder="e.g. 48"
+                value={workflowSlaHours}
+                onChange={(e) => setWorkflowSlaHours(e.target.value)}
+                data-testid="wf-sla-hours-input"
+              />
             </label>
           </div>
 
@@ -500,6 +557,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                       mode: "sequential",
                       roles: ["engineer"],
                       min_approvals: 1,
+                      sla_hours: 24,
                     },
                   ])
                 }
@@ -522,7 +580,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                   gap: 8,
                 }}
               >
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 120px 80px 80px auto", gap: 8, alignItems: "end" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 112px 66px 66px 76px auto", gap: 6, alignItems: "end" }}>
                   <label className="form-field">
                     <span>Stage Name</span>
                     <input
@@ -567,7 +625,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     />
                   </label>
                   <label className="form-field">
-                    <span>Min Sign</span>
+                    <span>Min</span>
                     <input
                       type="number"
                       min={1}
@@ -584,16 +642,60 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                       }
                     />
                   </label>
-                  <button
-                    type="button"
-                    className="btn-icon btn-ghost"
-                    style={{ color: "var(--status-red)" }}
-                    disabled={stages.length <= 1}
-                    title="Remove stage"
-                    onClick={() => setStages((prev) => prev.filter((_, i) => i !== idx))}
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                  <label className="form-field">
+                    <span>SLA (h)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      className="input mono num"
+                      placeholder="24"
+                      value={st.sla_hours ?? ""}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const parsed = raw ? Math.max(1, Math.round(Number(raw) || 0)) : null;
+                        setStages((prev) =>
+                          prev.map((s, i) =>
+                            i === idx ? { ...s, sla_hours: parsed && Number.isFinite(parsed) ? parsed : null } : s,
+                          ),
+                        );
+                      }}
+                      data-testid={`wf-stage-sla-${idx}`}
+                    />
+                  </label>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                    <button
+                      type="button"
+                      className="btn-icon btn-ghost"
+                      disabled={idx === 0}
+                      title="Move stage up"
+                      aria-label={`Move stage ${idx + 1} up`}
+                      onClick={() => moveStage(idx, -1)}
+                      data-testid={`wf-stage-up-${idx}`}
+                    >
+                      <ArrowUp size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-icon btn-ghost"
+                      disabled={idx === stages.length - 1}
+                      title="Move stage down"
+                      aria-label={`Move stage ${idx + 1} down`}
+                      onClick={() => moveStage(idx, 1)}
+                      data-testid={`wf-stage-down-${idx}`}
+                    >
+                      <ArrowDown size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-icon btn-ghost"
+                      style={{ color: "var(--status-red)" }}
+                      disabled={stages.length <= 1}
+                      title="Remove stage"
+                      onClick={() => setStages((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                 </div>
 
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>

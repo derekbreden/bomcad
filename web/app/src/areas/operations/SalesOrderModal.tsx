@@ -30,6 +30,8 @@ export interface ExtendedSalesOrderLineRecord extends SalesOrderLineRecord {
   configured_sku?: string | null;
   configured_file_id?: string | null;
   is_configured_mto?: boolean;
+  configured_bom_json?: Record<string, unknown> | null;
+  configured_routing_json?: Record<string, unknown> | null;
 }
 
 export interface ExtendedSalesOrderRecord extends Omit<SalesOrderRecord, "lines"> {
@@ -67,6 +69,8 @@ export interface SalesOrderPrefill {
     configured_sku?: string | null;
     configured_file_id?: string | null;
     is_configured_mto?: boolean;
+    configured_bom_json?: Record<string, unknown> | null;
+    configured_routing_json?: Record<string, unknown> | null;
   }>;
 }
 
@@ -100,6 +104,8 @@ interface DraftLine {
   configured_sku?: string | null;
   configured_file_id?: string | null;
   is_configured_mto?: boolean;
+  configured_bom_json?: Record<string, unknown> | null;
+  configured_routing_json?: Record<string, unknown> | null;
 }
 
 interface DraftAddress {
@@ -456,6 +462,8 @@ export function SalesOrderModal({
                 configured_sku: l.configured_sku ?? null,
                 configured_file_id: l.configured_file_id ?? null,
                 is_configured_mto: Boolean(l.is_configured_mto),
+                configured_bom_json: l.configured_bom_json ?? null,
+                configured_routing_json: l.configured_routing_json ?? null,
               };
             })
           : [makeBlankLine(10)];
@@ -522,6 +530,8 @@ export function SalesOrderModal({
           configured_sku: l.configured_sku ?? null,
           configured_file_id: l.configured_file_id ?? null,
           is_configured_mto: Boolean(l.is_configured_mto),
+          configured_bom_json: l.configured_bom_json ?? null,
+          configured_routing_json: l.configured_routing_json ?? null,
         })),
       );
     } else {
@@ -684,6 +694,8 @@ export function SalesOrderModal({
         ...(l.configured_sku ? { configured_sku: l.configured_sku } : {}),
         ...(l.configured_file_id ? { configured_file_id: l.configured_file_id } : {}),
         ...(l.is_configured_mto ? { is_configured_mto: true } : {}),
+        ...(l.configured_bom_json ? { configured_bom_json: l.configured_bom_json } : {}),
+        ...(l.configured_routing_json ? { configured_routing_json: l.configured_routing_json } : {}),
       });
     }
 

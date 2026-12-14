@@ -491,6 +491,35 @@ export interface CustomerContactRecord {
   is_primary?: boolean;
 }
 
+export type CustomerTier =
+  | "Standard"
+  | "Silver"
+  | "Gold"
+  | "Platinum"
+  | "Distributor"
+  | "OEM"
+  | "Intercompany";
+
+export const CUSTOMER_TIERS: readonly CustomerTier[] = [
+  "Standard",
+  "Silver",
+  "Gold",
+  "Platinum",
+  "Distributor",
+  "OEM",
+  "Intercompany",
+] as const;
+
+export const CUSTOMER_TIER_OPTIONS: ReadonlyArray<{ value: CustomerTier; label: string }> = [
+  { value: "Standard", label: "Standard" },
+  { value: "Silver", label: "Silver / Preferred" },
+  { value: "Gold", label: "Gold" },
+  { value: "Platinum", label: "Platinum / VIP" },
+  { value: "Distributor", label: "Distributor" },
+  { value: "OEM", label: "OEM" },
+  { value: "Intercompany", label: "Intercompany" },
+];
+
 export interface CustomerRecord {
   id: string;
   company: string;
@@ -511,7 +540,7 @@ export interface CustomerRecord {
   delivery_block?: string | null;
   billing_block?: string | null;
   contacts?: CustomerContactRecord[];
-  customer_tier?: string | null;
+  customer_tier?: CustomerTier | string | null;
   price_list_id?: string | null;
 }
 
@@ -577,6 +606,7 @@ export interface PlantMrpSettings {
   max_stock_level?: string;
   reorder_point?: string;
   rounding_value?: string;
+  planning_calendar?: string | null;
   safety_stock?: string;
   safety_time_days?: number;
   gr_processing_days?: number;
@@ -590,6 +620,18 @@ export interface PlantMrpSettings {
   approved_substitutes?: string[];
   preferred_vendor_id?: string;
   pir_price_breaks?: PirBreak[];
+  purchasing_group?: string | null;
+  procurement_type?: string | null;
+  material_status?: string | null;
+  in_house_production_days?: number | null;
+  planned_delivery_days?: number | null;
+  consumption_mode?: string | null;
+  bwd_consumption_days?: number | null;
+  fwd_consumption_days?: number | null;
+  availability_check?: string | null;
+  individual_collective?: string | null;
+  require_mtr_cert?: boolean;
+  bom_selection_method?: string | null;
 }
 
 export interface ItemRecord {
@@ -715,6 +757,12 @@ export interface SalesOrderLineRecord {
   unit_price: string;
   requested_date?: string;
   wbs_id?: string;
+  configuration_json?: Record<string, unknown> | null;
+  configured_sku?: string | null;
+  configured_file_id?: string | null;
+  is_configured_mto?: boolean;
+  configured_bom_json?: Record<string, unknown> | null;
+  configured_routing_json?: Record<string, unknown> | null;
 }
 
 export interface SalesOrderNoteRecord {
@@ -765,6 +813,12 @@ export interface QuoteLineRecord {
   unit_price: string;
   line_total: string;
   taxable?: boolean;
+  configuration_json?: Record<string, unknown> | null;
+  configured_sku?: string | null;
+  configured_file_id?: string | null;
+  is_configured_mto?: boolean;
+  configured_bom_json?: Record<string, unknown> | null;
+  configured_routing_json?: Record<string, unknown> | null;
 }
 
 export interface QuoteQtyBreakOption {
@@ -931,6 +985,13 @@ export interface PurchaseRequisitionRecord {
   buyer?: string;
   status?: PurchaseRequisitionStatus;
   converted_po_id?: string;
+  item_category?: "stock" | "non_stock" | "service" | string;
+  description?: string | null;
+  expense_account?: string | null;
+  cost_center?: string | null;
+  work_order_id?: string | null;
+  estimated_unit_cost?: string | null;
+  currency?: string | null;
 }
 
 export type PlannedOrderKind = "make" | "buy" | "transfer" | "subcontract";
@@ -1444,6 +1505,7 @@ export interface UploadTenantFileRequest {
   pdm_state?: PdmLifecycleState;
   supersedes_file_id?: string;
   eco_id?: string;
+  doc_kind?: string;
 }
 
 export interface TenantFileMeta {
@@ -1635,11 +1697,15 @@ export interface QualityPlanDto {
 }
 
 export interface CreateQualityPlanRequest {
-  plan_id: string;
+  company?: string;
+  plant?: string;
+  plan_id?: string;
   part_id: string;
-  revision: string;
+  revision?: string;
   stage?: string;
-  characteristics: QualityCharacteristicDto[];
+  title?: string;
+  characteristics?: QualityCharacteristicDto[];
+  import_from_drawing_file_id?: string;
 }
 
 export interface QualityMeasurementDto {
@@ -1710,6 +1776,7 @@ export interface QualityNcrDto {
   created_at?: string;
   disposition?: MrbDispositionDecisionDto | null;
   capa_id?: string | null;
+  linked_eco_id?: string | null;
   [key: string]: unknown;
 }
 
@@ -1730,7 +1797,10 @@ export interface QualityCorrectiveActionDto {
   due_date: string;
   completed_at?: string | null;
   linked_eco_id?: string | null;
+  action_type?: "corrective" | "preventive";
 }
+
+export type QualityCapaActionDto = QualityCorrectiveActionDto;
 
 export interface QualityEffectivenessVerificationDto {
   verified_by: string;
@@ -1773,7 +1843,7 @@ export interface CreateQualityCapaRequest {
   corrective_action?: string;
   corrective_actions?: QualityCorrectiveActionDto[];
   containment_action?: string;
-  preventive_actions?: string[];
+  preventive_actions?: Array<string | QualityCorrectiveActionDto>;
   owner?: string;
   due_date?: string;
   opened_at?: string;
@@ -1904,10 +1974,12 @@ export interface ReceivePurchaseOrderRequest {
 }
 
 export interface ConvertRequisitionToPoRequest {
+  company?: string;
   requisition_ids: string[];
   vendor_id?: string;
   order_date?: string;
   expected_date?: string;
+  currency?: string;
 }
 
 export interface ShipSalesOrderRequest {
@@ -3319,7 +3391,7 @@ export interface SalesPriceListEntry {
 
 export interface SalesDiscountRule {
   name: string;
-  customer_tier?: string;
+  customer_tier?: CustomerTier | string;
   part_id?: string;
   min_qty?: string | number;
   discount_pct: string | number;
@@ -3401,7 +3473,10 @@ export interface EcoWorkflowStageDto {
   mode?: "parallel" | "sequential" | string;
   roles: string[];
   min_approvals?: number;
+  sla_hours?: number | null;
 }
+
+export type EcoWorkflowStage = EcoWorkflowStageDto;
 
 export interface EcoWorkflowChecklistTemplateDto {
   label: string;
@@ -3419,6 +3494,7 @@ export interface EcoWorkflowDto {
   required_artifacts: string[];
   block_self_approval: boolean;
   is_default: boolean;
+  sla_hours?: number | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -3433,6 +3509,7 @@ export interface UpsertEcoWorkflowRequest {
   required_artifacts?: string[];
   block_self_approval?: boolean;
   is_default?: boolean;
+  sla_hours?: number | null;
 }
 
 export interface EcoSignoffDto {
@@ -3472,10 +3549,27 @@ export interface EcoCommentDto {
   created_at: string;
 }
 
+export interface EcoAuditEvent {
+  id?: string;
+  seq?: number;
+  event_type: string;
+  aggregate_type?: string;
+  aggregate_id?: string;
+  actor?: string;
+  actor_id?: string;
+  occurred_at: string;
+  recorded_at?: string;
+  summary?: string;
+  payload?: Record<string, unknown>;
+}
+
 export interface EcoApprovalProgressDto {
   ready_to_approve: boolean;
   remaining_stages: string[];
+  incomplete_required_checklist_items?: string[];
   incomplete_required_checklist_count: number;
+  missing_required_artifacts?: string[];
+  fit_gate_failures?: unknown[];
 }
 
 export interface EcoDetailResponse {
@@ -3485,8 +3579,13 @@ export interface EcoDetailResponse {
   signoffs: EcoSignoffDto[];
   checklist: EcoChecklistItemDto[];
   comments: EcoCommentDto[];
+  audit_events?: EcoAuditEvent[];
   current_bom_lines: BomLineRecord[];
+  before_bom?: unknown[];
+  after_bom?: unknown[];
   open_work_orders: WorkOrderRecord[];
+  open_po_exposure?: unknown[];
+  fit_gate_failures?: unknown[];
   approval_progress: EcoApprovalProgressDto;
 }
 
@@ -3614,6 +3713,19 @@ export interface TransitionFilePdmRequest {
   to_state: PdmLifecycleState;
   eco_id?: string;
   note?: string;
+  doc_kind?: string;
+}
+
+export interface ReviseTenantFileRequest {
+  company?: string;
+  revision?: string;
+  eco_id?: string;
+  note?: string;
+}
+
+export interface ReviseTenantFileResponse {
+  file: TenantFileMeta;
+  revised_from_file_id: string;
 }
 
 export interface TransitionFilePdmResponse {
@@ -3950,8 +4062,11 @@ export interface TenantMemberDto {
 export interface ListTenantMembersResponse {
   tenant: string;
   members: TenantMemberDto[];
+  can_manage?: boolean;
   available_roles: string[];
 }
+
+export type TenantMembersResponse = ListTenantMembersResponse;
 
 export interface AddTenantMemberRequest {
   email: string;
@@ -4005,4 +4120,180 @@ export interface ExportEcoToJiraResponse {
   export_status: string;
   payload: Record<string, unknown>;
   eco: EcoRecordDto;
+}
+
+// ============================================================================
+// Round 3 Domain DTOs: Paper Recon History/PDF, Enterprise Acres, Year Lock,
+// 1099-IRIS Finance, Backup Restore, PO Line Patch, WO Split, MTO Release & Pricing Override
+// ============================================================================
+
+export interface PaperReconcileHistoryItem {
+  reconciliation_id: string;
+  account_code: string;
+  account_name: string;
+  statement_date: string;
+  opening_cleared_balance: string;
+  ending_balance: string;
+  cleared_balance: string;
+  cleared_count: number;
+  cleared_entry_ids: string[];
+  status: "completed" | "reopened";
+  completed_by: string;
+  completed_at: string;
+  reopened_at?: string | null;
+  reopened_by?: string | null;
+  reopen_reason?: string | null;
+}
+
+export interface BankReconciliationPdfRequest {
+  company?: string;
+  account_code: string;
+  statement_date?: string;
+  ending_balance?: string | number;
+  statement_ending_balance?: string | number;
+  opening_balance?: string | number;
+  statement_beginning_balance?: string | number;
+  statement_period_start?: string;
+  reconciliation_id?: string;
+  page_size_a4?: boolean;
+}
+
+export interface EnterpriseAcresRecord {
+  enterprise: string;
+  acres: string;
+  updated_at: string;
+}
+
+export interface LockTaxYearReport {
+  year: number;
+  locked_periods: string[];
+  already_closed_periods: string[];
+  closed_periods: string[];
+}
+
+export interface Finance1099IrisRequest {
+  company?: string;
+  tax_year?: number;
+  year?: number;
+  format?: "csv" | "xml" | string;
+  preview?: boolean;
+}
+
+export interface Finance1099IrisResponse {
+  format: string;
+  tax_year: number;
+  payer_legal_name: string;
+  payer_tin: string;
+  payer_address_line1?: string | null;
+  payer_city?: string | null;
+  payer_state?: string | null;
+  payer_postal_code?: string | null;
+  nec_count: number;
+  misc_count: number;
+  total_1099_nec: string;
+  total_1099_misc_rent: string;
+  missing_w9_vendor_ids: string[];
+  rows: Array<Record<string, unknown>>;
+  content: string;
+  csv_content: string;
+  xml_content: string;
+  [key: string]: unknown;
+}
+
+export interface BackupRestoreSnapshotMeta {
+  filename: string;
+  sha256: string;
+  bytes: number;
+}
+
+export interface BackupRestoreResponse {
+  tenant: string;
+  restored: boolean;
+  integrity_check: string;
+  event_count: number;
+  last_seq: number;
+  companies: string[];
+  business_profile: BusinessProfile | string | null;
+  restored_attachments: number;
+  pre_restore_snapshot: BackupRestoreSnapshotMeta;
+}
+
+export interface PatchPurchaseOrderLineRequest {
+  company?: string;
+  unit_cost?: string | number;
+  qty_ordered?: string | number;
+  description?: string;
+  cost_center?: string;
+  expense_account?: string;
+  work_order_id?: string;
+  reason?: string;
+}
+
+export interface PatchPurchaseOrderLineResponse {
+  purchase_order: Record<string, unknown>;
+  record: PurchaseOrderRecord;
+  line: PoLineRecord;
+}
+
+export interface ConvertSingleRequisitionToPoRequest {
+  company?: string;
+  vendor_id?: string;
+  order_date?: string;
+  expected_date?: string;
+  currency?: string;
+}
+
+export interface SplitWorkOrderRequest {
+  company?: string;
+  split_qty: string | number;
+  new_priority?: string;
+  priority?: string;
+  new_is_rush?: boolean;
+  is_rush?: boolean;
+  new_due_date?: string;
+  due_date?: string;
+  new_start_date?: string;
+  reason?: string;
+}
+
+export interface SplitWorkOrderResponse {
+  parent_work_order: WorkOrderRecord;
+  child_work_order: WorkOrderRecord;
+  split_qty: string;
+  ops_child_work_order?: Record<string, unknown>;
+}
+
+export interface RequestSalesOrderPricingApprovalRequest {
+  company?: string;
+  line_no?: number;
+  item_id?: string;
+  approved_margin_pct?: string | number;
+  reason?: string;
+}
+
+export interface RequestSalesOrderPricingApprovalResponse {
+  staged_for_approval: boolean;
+  proposal_id: string;
+  proposal: Record<string, unknown>;
+  order: SalesOrderRecord;
+  sales_order: SalesOrderRecord;
+  audit_note: SalesOrderNoteRecord;
+  message: string;
+}
+
+export interface ReleaseMtoWorkOrderRequest {
+  company?: string;
+  start_date?: string;
+  due_date?: string;
+  auto_release?: boolean;
+  priority?: string;
+  is_rush?: boolean;
+}
+
+export interface ReleaseMtoWorkOrderResponse {
+  work_order: WorkOrderRecord;
+  record: WorkOrderRecord;
+  ops_work_order?: Record<string, unknown>;
+  sales_order_id: string;
+  line_no: number;
 }

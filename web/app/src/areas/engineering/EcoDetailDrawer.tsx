@@ -5,9 +5,12 @@ import {
   CheckCircle2,
   CheckSquare,
   Clock,
+  Copy,
+  Download,
   Edit3,
   ExternalLink,
   GitBranch,
+  History,
   Layers,
   ListTree,
   MessageSquare,
@@ -16,15 +19,18 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  ShoppingCart,
   Trash2,
   Wrench,
   XCircle,
 } from "lucide-react";
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { todayIsoDate } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type {
+  EcoAuditEvent,
   EcoBomChangeDto,
   EcoRecordDto,
   EcoRoutingChangeDto,
@@ -35,7 +41,96 @@ import type {
 } from "../../types/domain";
 
 const BOM_ACTIONS = ["add", "remove", "change_qty", "replace_part"] as const;
+const BOM_UNITS = ["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"] as const;
 const ROUTING_ACTIONS = ["add", "update", "remove"] as const;
+
+interface ParsedBomDiffLine {
+  componentPartId: string;
+  qty: number;
+  qtyText: string;
+  unit: string;
+  unitCost: number;
+}
+
+function parseRevisionBomLine(raw: Record<string, unknown>): ParsedBomDiffLine | null {
+  const partId = String(raw.component_part_id ?? raw.component_item_id ?? raw.part_id ?? "").trim();
+  if (!partId) return null;
+  let qtyVal = 0;
+  let qtyText = "0";
+  let unit = "ea";
+  if (raw.qty && typeof raw.qty === "object") {
+    const q = raw.qty as Record<string, unknown>;
+    qtyText = String(q.value ?? q.amount ?? "0");
+    qtyVal = parseDecimal(qtyText);
+    unit = String(q.unit ?? raw.unit ?? "ea");
+  } else {
+    qtyText = String(raw.qty_per ?? raw.qty ?? "0");
+    qtyVal = parseDecimal(qtyText);
+    unit = String(raw.unit ?? "ea");
+  }
+  const unitCost = parseDecimal(String(raw.unit_cost ?? "0"));
+  return { componentPartId: partId, qty: qtyVal, qtyText, unit, unitCost };
+}
+
+function formatArtifactLabel(code: string): string {
+  switch (code.trim().toLowerCase()) {
+    case "cad_model":
+      return "3D CAD Model";
+    case "drawing_pdf":
+      return "2D Drawing PDF";
+    case "capa_record":
+      return "Linked CAPA Record";
+    case "fit_check":
+      return "3D Clearance Fit Check";
+    default:
+      return code.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+}
+
+function formatAuditEventLabel(eventType: string): string {
+  const k = eventType.trim().toLowerCase();
+  if (k.includes("created")) return "Created";
+  if (k.includes("submitted")) return "Submitted for Review";
+  if (k.includes("signoff") || k.includes("signed_off")) return "Stage Signed Off";
+  if (k.includes("changes_requested")) return "Changes Requested";
+  if (k.includes("rejected")) return "Rejected";
+  if (k.includes("approved")) return "Approved";
+  if (k.includes("implemented")) return "Implemented";
+  if (k.includes("work_order") || k.includes("pushed")) return "Work Orders Pushed";
+  if (k.includes("jira")) return "JIRA Exported";
+  if (k.includes("checklist")) return "Checklist Updated";
+  if (k.includes("updated") || k.includes("patched")) return "Draft Updated";
+  return k.replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function summarizeAuditEvent(ev: EcoAuditEvent): string {
+  if (ev.summary && ev.summary.trim()) return ev.summary.trim();
+  const p = ev.payload ?? {};
+  const parts: string[] = [];
+  if (typeof p.stage_name === "string" && p.stage_name.trim()) parts.push(p.stage_name.trim());
+  if (typeof p.decision === "string" && p.decision.trim()) {
+    parts.push(`decision: ${p.decision.replace(/_/g, " ")}`);
+  }
+  if (typeof p.note === "string" && p.note.trim()) parts.push(p.note.trim());
+  if (typeof p.reason === "string" && p.reason.trim()) parts.push(p.reason.trim());
+  if (typeof p.external_issue_key === "string" && p.external_issue_key.trim()) {
+    parts.push(`key ${p.external_issue_key.trim()}`);
+  }
+  if (Array.isArray(p.updated_work_order_ids) && p.updated_work_order_ids.length > 0) {
+    parts.push(`WOs: ${(p.updated_work_order_ids as unknown[]).map(String).join(", ")}`);
+  } else if (typeof p.updated_count === "number") {
+    parts.push(`${p.updated_count} work order(s) updated`);
+  }
+  if (typeof p.title === "string" && p.title.trim() && parts.length === 0) {
+    parts.push(p.title.trim());
+  }
+  return parts.join(" · ");
+}
+
+function csvCell(val: unknown): string {
+  const s = val === null || val === undefined ? "" : String(val);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
 
 function formatEcoStatus(raw?: string): string {
   const k = (raw ?? "draft").trim().toLowerCase();
@@ -113,7 +208,7 @@ export function EcoDetailDrawer({
   liveItems,
 }: EcoDetailDrawerProps) {
   const queryClient = useQueryClient();
-  const { activeTenant, activeTenantObj, liveAuthenticated, pushToast, reportApiError } =
+  const { activeTenant, activeTenantObj, liveAuthenticated, navigate, pushToast, reportApiError } =
     useAppState();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
@@ -494,6 +589,106 @@ export function EcoDetailDrawer({
     }
   };
 
+  const buildJiraPayload = (): Record<string, unknown> => {
+    if (jiraResult?.payload && Object.keys(jiraResult.payload).length > 0) {
+      return jiraResult.payload;
+    }
+    const projectKey = jiraProjectKey.trim() || "ENG";
+    const issueType = jiraIssueType.trim() || "Task";
+    return {
+      fields: {
+        project: { key: projectKey },
+        issuetype: { name: issueType },
+        summary: eco ? `[${eco.eco_id}] ${eco.title}` : "Engineering Change Order",
+        priority: { name: (eco?.priority || "normal").replace(/\b\w/g, (c) => c.toUpperCase()) },
+        labels: [
+          "bomcad-eco",
+          eco?.lane || "standard_ccb",
+          ...(eco?.part_id ? [eco.part_id] : []),
+        ],
+        description: eco
+          ? [
+              `ECO: ${eco.eco_id} (${formatEcoStatus(eco.status)})`,
+              `Part: ${eco.part_id} (Rev ${eco.from_rev} -> ${eco.to_rev})`,
+              eco.reason ? `Reason: ${eco.reason}` : "",
+              eco.sales_order_id ? `Sales Order: ${eco.sales_order_id}` : "",
+              eco.effective_date ? `Effective Date (DATUV): ${eco.effective_date}` : "",
+              `BOM Redlines: ${(eco.bom_changes ?? []).length} · Routing Changes: ${(eco.routing_changes ?? []).length}`,
+              `Deep Link: bomcad://${activeTenant}/engineering/eco/${eco.eco_id}`,
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : "",
+      },
+      bomcad: {
+        tenant: activeTenant,
+        company: activeCompany,
+        eco_id: eco?.eco_id,
+        part_id: eco?.part_id,
+        from_rev: eco?.from_rev,
+        to_rev: eco?.to_rev,
+        external_issue_key: jiraResult?.external_issue_key ?? eco?.external_issue_key ?? null,
+      },
+    };
+  };
+
+  const handleDownloadJiraJson = () => {
+    if (!eco) return;
+    const payload = buildJiraPayload();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    triggerBlobDownload(blob, `${eco.eco_id}-jira.json`);
+    pushToast({ tone: "ok", title: `Downloaded ${eco.eco_id}-jira.json` });
+  };
+
+  const handleDownloadJiraCsv = () => {
+    if (!eco) return;
+    const headers = [
+      "Summary",
+      "Issue Type",
+      "Project Key",
+      "Priority",
+      "Status",
+      "Assignee",
+      "Due Date",
+      "Part ID",
+      "Revision",
+      "Effective Date",
+      "Sales Order",
+      "External Issue Key",
+      "Description",
+    ];
+    const row = [
+      `[${eco.eco_id}] ${eco.title}`,
+      jiraIssueType.trim() || "Task",
+      jiraProjectKey.trim() || "ENG",
+      eco.priority || "normal",
+      formatEcoStatus(eco.status),
+      eco.assignee || "",
+      eco.due_date || "",
+      eco.part_id,
+      `${eco.from_rev} -> ${eco.to_rev}`,
+      eco.effective_date || "",
+      eco.sales_order_id || "",
+      jiraResult?.external_issue_key ?? eco.external_issue_key ?? "",
+      eco.reason || "",
+    ];
+    const csv = `${headers.map(csvCell).join(",")}\r\n${row.map(csvCell).join(",")}\r\n`;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    triggerBlobDownload(blob, `${eco.eco_id}-jira.csv`);
+    pushToast({ tone: "ok", title: `Downloaded ${eco.eco_id}-jira.csv` });
+  };
+
+  const handleCopyJiraPayload = async () => {
+    if (!eco) return;
+    const text = JSON.stringify(buildJiraPayload(), null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      pushToast({ tone: "ok", title: "Copied JIRA payload JSON to clipboard" });
+    } catch {
+      pushToast({ tone: "warn", title: "Clipboard unavailable — use Download JIRA JSON instead" });
+    }
+  };
+
   const handlePostComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!eco || !commentBody.trim()) return;
@@ -517,15 +712,98 @@ export function EcoDetailDrawer({
     : Array.isArray(detail?.comments)
       ? detail.comments
       : [];
+  const auditEvents: EcoAuditEvent[] = Array.isArray(detail?.audit_events)
+    ? detail.audit_events
+    : [];
   const signoffs = Array.isArray(detail?.signoffs) ? detail.signoffs : [];
   const checklist = Array.isArray(detail?.checklist) ? detail.checklist : [];
   const currentBomLines = Array.isArray(detail?.current_bom_lines) ? detail.current_bom_lines : [];
   const openWorkOrders = Array.isArray(detail?.open_work_orders) ? detail.open_work_orders : [];
+  const openPoExposure = Array.isArray(detail?.open_po_exposure)
+    ? (detail.open_po_exposure as Array<Record<string, unknown>>)
+    : [];
   const approvalProgress = detail?.approval_progress ?? {
     ready_to_approve: false,
     remaining_stages: [],
     incomplete_required_checklist_count: 0,
   };
+  const missingArtifacts: string[] = Array.isArray(approvalProgress.missing_required_artifacts)
+    ? approvalProgress.missing_required_artifacts
+    : [];
+  const fitGateFailures: Array<Record<string, unknown>> = Array.isArray(detail?.fit_gate_failures)
+    ? (detail.fit_gate_failures as Array<Record<string, unknown>>)
+    : Array.isArray(approvalProgress.fit_gate_failures)
+      ? (approvalProgress.fit_gate_failures as Array<Record<string, unknown>>)
+      : [];
+
+  const bomDiffRows = useMemo(() => {
+    const beforeRaw = Array.isArray(detail?.before_bom)
+      ? (detail.before_bom as Array<Record<string, unknown>>)
+      : [];
+    const afterRaw = Array.isArray(detail?.after_bom)
+      ? (detail.after_bom as Array<Record<string, unknown>>)
+      : [];
+    const beforeMap = new Map<string, ParsedBomDiffLine>();
+    for (const raw of beforeRaw) {
+      const parsed = parseRevisionBomLine(raw);
+      if (parsed) beforeMap.set(parsed.componentPartId, parsed);
+    }
+    const afterMap = new Map<string, ParsedBomDiffLine>();
+    for (const raw of afterRaw) {
+      const parsed = parseRevisionBomLine(raw);
+      if (parsed) afterMap.set(parsed.componentPartId, parsed);
+    }
+    const allIds = Array.from(new Set([...beforeMap.keys(), ...afterMap.keys()]));
+    return allIds.map((partId) => {
+      const before = beforeMap.get(partId) ?? null;
+      const after = afterMap.get(partId) ?? null;
+      const beforeExt = before ? before.qty * before.unitCost : 0;
+      const afterExt = after ? after.qty * after.unitCost : 0;
+      const deltaExt = afterExt - beforeExt;
+      const kind: "added" | "removed" | "changed" | "unchanged" =
+        !before && after
+          ? "added"
+          : before && !after
+            ? "removed"
+            : before && after && (Math.abs(before.qty - after.qty) > 1e-6 || before.unit !== after.unit)
+              ? "changed"
+              : "unchanged";
+      return {
+        partId,
+        kind,
+        before,
+        after,
+        unitCost: after?.unitCost ?? before?.unitCost ?? 0,
+        deltaExt,
+      };
+    });
+  }, [detail?.after_bom, detail?.before_bom]);
+
+  const timelineItems = useMemo(() => {
+    const items: Array<
+      | { kind: "comment"; sortKey: string; id: string; comment: (typeof comments)[number] }
+      | { kind: "audit"; sortKey: string; id: string; event: EcoAuditEvent }
+    > = [];
+    for (const c of comments) {
+      items.push({
+        kind: "comment",
+        sortKey: c.created_at || "",
+        id: `comment-${c.id}`,
+        comment: c,
+      });
+    }
+    for (let i = 0; i < auditEvents.length; i += 1) {
+      const ev = auditEvents[i];
+      items.push({
+        kind: "audit",
+        sortKey: ev.occurred_at || ev.recorded_at || "",
+        id: `audit-${ev.id || ev.seq || i}`,
+        event: ev,
+      });
+    }
+    return items.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+  }, [auditEvents, comments]);
+
   const whereUsedParents = Array.isArray(whereUsedQuery.data?.parents)
     ? whereUsedQuery.data.parents
     : [];
@@ -597,6 +875,59 @@ export function EcoDetailDrawer({
               <span className="badge badge-orange mono">From {eco.source_capa_id}</span>
             )}
           </div>
+
+          {(eco.sales_order_id || eco.customer_id || eco.wbs_id) && (
+            <div
+              className="banner banner-info"
+              data-testid="eco-detail-sales-context"
+              style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong>Linked Commercial / ETO Context:</strong>
+                {eco.sales_order_id && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                    data-testid="eco-detail-sales-order-link"
+                    onClick={() => {
+                      emitNavHints({
+                        "bomcad.sales.tab": "orders",
+                        "bomcad.sales.focusOrderId": eco.sales_order_id!,
+                      });
+                      onClose();
+                      navigate("ops.sales");
+                    }}
+                  >
+                    <span className="mono">Sales Order {eco.sales_order_id}</span>
+                    <ExternalLink size={11} />
+                  </button>
+                )}
+                {eco.customer_id && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                    data-testid="eco-detail-customer-link"
+                    onClick={() => {
+                      emitNavHints({
+                        "bomcad.sales.tab": "customer360",
+                        "bomcad.sales.focusCustomerId": eco.customer_id!,
+                      });
+                      onClose();
+                      navigate("ops.sales");
+                    }}
+                  >
+                    <span className="mono">Customer {eco.customer_id}</span>
+                    <ExternalLink size={11} />
+                  </button>
+                )}
+                {eco.wbs_id && (
+                  <span className="badge badge-teal mono">WBS {eco.wbs_id}</span>
+                )}
+              </div>
+            </div>
+          )}
 
           {eco.reason && (
             <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
@@ -875,20 +1206,54 @@ export function EcoDetailDrawer({
                     />
                   </label>
                 </div>
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                  <button type="button" className="btn" onClick={() => setShowJiraPanel(false)}>
-                    Close
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={busyAction === "jira"}
-                    onClick={() => void handleExportJira()}
-                    data-testid="eco-jira-export-submit-btn"
-                  >
-                    <ExternalLink size={12} />
-                    <span>{busyAction === "jira" ? "Exporting…" : "Export & Stamp Key"}</span>
-                  </button>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "4px 8px", fontSize: "var(--text-xs)" }}
+                      onClick={handleDownloadJiraJson}
+                      data-testid="eco-jira-download-json-btn"
+                    >
+                      <Download size={12} />
+                      <span>Download JIRA JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "4px 8px", fontSize: "var(--text-xs)" }}
+                      onClick={handleDownloadJiraCsv}
+                      data-testid="eco-jira-download-csv-btn"
+                    >
+                      <Download size={12} />
+                      <span>Download JIRA CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "4px 8px", fontSize: "var(--text-xs)" }}
+                      onClick={() => void handleCopyJiraPayload()}
+                      data-testid="eco-jira-copy-payload-btn"
+                    >
+                      <Copy size={12} />
+                      <span>Copy Payload</span>
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button type="button" className="btn" onClick={() => setShowJiraPanel(false)}>
+                      Close
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busyAction === "jira"}
+                      onClick={() => void handleExportJira()}
+                      data-testid="eco-jira-export-submit-btn"
+                    >
+                      <ExternalLink size={12} />
+                      <span>{busyAction === "jira" ? "Exporting…" : "Export & Stamp Key"}</span>
+                    </button>
+                  </div>
                 </div>
                 {jiraResult && (
                   <div className="banner banner-ok" data-testid="eco-jira-export-result">
@@ -999,7 +1364,7 @@ export function EcoDetailDrawer({
                     </button>
                   </div>
                   {editBomChanges.map((ch, idx) => (
-                    <div key={idx} style={{ display: "grid", gridTemplateColumns: "110px 1fr 1fr 70px auto", gap: 6, alignItems: "center" }}>
+                    <div key={idx} style={{ display: "grid", gridTemplateColumns: "105px 1fr 1fr 66px 72px auto", gap: 6, alignItems: "center" }}>
                       <select
                         className="select"
                         value={ch.action}
@@ -1054,6 +1419,27 @@ export function EcoDetailDrawer({
                           )
                         }
                       />
+                      <select
+                        className="select mono"
+                        aria-label={`BOM redline ${idx + 1} unit`}
+                        disabled={ch.action === "remove"}
+                        value={ch.unit ?? "ea"}
+                        data-testid={`eco-edit-bom-unit-${idx}`}
+                        onChange={(e) =>
+                          setEditBomChanges((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, unit: e.target.value } : row)),
+                          )
+                        }
+                      >
+                        {BOM_UNITS.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                        {ch.unit && !BOM_UNITS.includes(ch.unit as (typeof BOM_UNITS)[number]) && (
+                          <option value={ch.unit}>{ch.unit}</option>
+                        )}
+                      </select>
                       <button
                         type="button"
                         className="btn-icon btn-ghost"
@@ -1084,6 +1470,7 @@ export function EcoDetailDrawer({
                             work_center: "",
                             setup_min: "15",
                             run_min_per_unit: "5",
+                            instructions: "",
                           },
                         ])
                       }
@@ -1093,83 +1480,116 @@ export function EcoDetailDrawer({
                     </button>
                   </div>
                   {editRoutingChanges.map((rc, idx) => (
-                    <div key={idx} style={{ display: "grid", gridTemplateColumns: "92px 62px 1fr 110px 68px 68px auto", gap: 6, alignItems: "center" }}>
-                      <select
-                        className="select"
-                        value={rc.action}
-                        onChange={(e) =>
-                          setEditRoutingChanges((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, action: e.target.value } : row)),
-                          )
-                        }
-                      >
-                        {ROUTING_ACTIONS.map((a) => (
-                          <option key={a} value={a}>
-                            {a}
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        type="number"
-                        className="input mono num"
-                        placeholder="Seq"
-                        value={rc.seq}
-                        onChange={(e) =>
-                          setEditRoutingChanges((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, seq: Number(e.target.value) || 10 } : row)),
-                          )
-                        }
-                      />
-                      <input
-                        className="input"
-                        placeholder="Operation name"
-                        value={rc.op_name ?? ""}
-                        onChange={(e) =>
-                          setEditRoutingChanges((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, op_name: e.target.value } : row)),
-                          )
-                        }
-                      />
-                      <input
-                        className="input mono"
-                        placeholder="Work Center"
-                        value={rc.work_center ?? ""}
-                        onChange={(e) =>
-                          setEditRoutingChanges((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, work_center: e.target.value } : row)),
-                          )
-                        }
-                      />
-                      <input
-                        className="input mono num"
-                        placeholder="Setup"
-                        title="Setup minutes"
-                        value={String(rc.setup_min ?? "")}
-                        onChange={(e) =>
-                          setEditRoutingChanges((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, setup_min: e.target.value } : row)),
-                          )
-                        }
-                      />
-                      <input
-                        className="input mono num"
-                        placeholder="Run"
-                        title="Run minutes per unit"
-                        value={String(rc.run_min_per_unit ?? "")}
-                        onChange={(e) =>
-                          setEditRoutingChanges((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, run_min_per_unit: e.target.value } : row)),
-                          )
-                        }
-                      />
-                      <button
-                        type="button"
-                        className="btn-icon btn-ghost"
-                        style={{ color: "var(--status-red)" }}
-                        onClick={() => setEditRoutingChanges((prev) => prev.filter((_, i) => i !== idx))}
-                      >
-                        <Trash2 size={12} />
-                      </button>
+                    <div
+                      key={idx}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        padding: 6,
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-panel)",
+                      }}
+                    >
+                      <div style={{ display: "grid", gridTemplateColumns: "92px 62px 1fr 110px 68px 68px auto", gap: 6, alignItems: "center" }}>
+                        <select
+                          className="select"
+                          value={rc.action}
+                          onChange={(e) =>
+                            setEditRoutingChanges((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, action: e.target.value } : row)),
+                            )
+                          }
+                        >
+                          {ROUTING_ACTIONS.map((a) => (
+                            <option key={a} value={a}>
+                              {a}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="number"
+                          className="input mono num"
+                          placeholder="Seq"
+                          value={rc.seq}
+                          onChange={(e) =>
+                            setEditRoutingChanges((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, seq: Number(e.target.value) || 10 } : row)),
+                            )
+                          }
+                        />
+                        <input
+                          className="input"
+                          placeholder="Operation name"
+                          disabled={rc.action === "remove"}
+                          value={rc.op_name ?? ""}
+                          onChange={(e) =>
+                            setEditRoutingChanges((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, op_name: e.target.value } : row)),
+                            )
+                          }
+                        />
+                        <input
+                          className="input mono"
+                          placeholder="Work Center"
+                          disabled={rc.action === "remove"}
+                          value={rc.work_center ?? ""}
+                          onChange={(e) =>
+                            setEditRoutingChanges((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, work_center: e.target.value } : row)),
+                            )
+                          }
+                        />
+                        <input
+                          className="input mono num"
+                          placeholder="Setup"
+                          title="Setup minutes"
+                          disabled={rc.action === "remove"}
+                          value={String(rc.setup_min ?? "")}
+                          onChange={(e) =>
+                            setEditRoutingChanges((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, setup_min: e.target.value } : row)),
+                            )
+                          }
+                        />
+                        <input
+                          className="input mono num"
+                          placeholder="Run"
+                          title="Run minutes per unit"
+                          disabled={rc.action === "remove"}
+                          value={String(rc.run_min_per_unit ?? "")}
+                          onChange={(e) =>
+                            setEditRoutingChanges((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, run_min_per_unit: e.target.value } : row)),
+                            )
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="btn-icon btn-ghost"
+                          style={{ color: "var(--status-red)" }}
+                          onClick={() => setEditRoutingChanges((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                      {rc.action !== "remove" && (
+                        <input
+                          className="input"
+                          placeholder="Work instructions, fixture, or tooling note (optional)"
+                          aria-label={`Routing step ${idx + 1} instructions`}
+                          data-testid={`eco-edit-routing-instructions-${idx}`}
+                          value={rc.instructions ?? rc.note ?? ""}
+                          onChange={(e) =>
+                            setEditRoutingChanges((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, instructions: e.target.value } : row,
+                              ),
+                            )
+                          }
+                        />
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1207,6 +1627,44 @@ export function EcoDetailDrawer({
             </div>
           )}
 
+          {/* Missing Required Artifacts & Fit Rule Gate Failures */}
+          {(missingArtifacts.length > 0 || fitGateFailures.length > 0) && (
+            <div
+              className="banner banner-error"
+              data-testid="eco-approval-gates-banner"
+              style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
+                <ShieldAlert size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+                <span>Release Gates Blocking Approval</span>
+              </div>
+              {missingArtifacts.length > 0 && (
+                <div data-testid="eco-missing-artifacts" style={{ fontSize: "var(--text-xs)", display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                  <strong>Missing Required Artifacts:</strong>
+                  {missingArtifacts.map((art) => (
+                    <span key={art} className="badge badge-red">
+                      {formatArtifactLabel(art)}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {fitGateFailures.length > 0 && (
+                <div data-testid="eco-fit-gate-failures" style={{ fontSize: "var(--text-xs)", display: "flex", flexDirection: "column", gap: 3 }}>
+                  <strong>3D Clearance Fit Gate Failures ({fitGateFailures.length}):</strong>
+                  {fitGateFailures.map((f, idx) => (
+                    <div key={`${String(f.rule_id ?? idx)}`}>
+                      <span className="mono" style={{ fontWeight: 650 }}>
+                        {String(f.rule_name ?? f.rule_id ?? "Fit Rule")}
+                      </span>
+                      {" — "}
+                      {String(f.reason ?? "Clearance check failed")}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* CCB Stage Sign-Off Matrix */}
           <div className="card" data-testid="eco-ccb-signoff-matrix">
             <div className="card-header">
@@ -1216,11 +1674,19 @@ export function EcoDetailDrawer({
                   CCB Approval Stages{detail.workflow ? ` · ${detail.workflow.name}` : ""}
                 </span>
               </h3>
-              <span className={`badge ${approvalProgress.ready_to_approve ? "badge-green" : "badge-amber"}`}>
-                {approvalProgress.ready_to_approve
-                  ? "All Stages Satisfied"
-                  : `${approvalProgress.remaining_stages.length} stage(s) pending`}
-              </span>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                {detail.workflow?.sla_hours && detail.workflow.sla_hours > 0 && (
+                  <span className="badge badge-neutral mono">
+                    <Clock size={10} />
+                    <span>{detail.workflow.sla_hours}h SLA</span>
+                  </span>
+                )}
+                <span className={`badge ${approvalProgress.ready_to_approve ? "badge-green" : "badge-amber"}`}>
+                  {approvalProgress.ready_to_approve
+                    ? "All Stages Satisfied"
+                    : `${approvalProgress.remaining_stages.length} stage(s) pending`}
+                </span>
+              </div>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {(!detail.workflow || !Array.isArray(detail.workflow.stages) || detail.workflow.stages.length === 0) ? (
@@ -1233,8 +1699,15 @@ export function EcoDetailDrawer({
                   .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
                   .map((stage) => {
                     const stageSignoffs = signoffs.filter((s) => s.stage_id === stage.stage_id);
-                    const approvedCount = stageSignoffs.filter((s) => s.decision === "approved").length;
-                    const minNeeded = stage.min_approvals ?? 1;
+                    // Mirror backend `stage_approved_actor_count`: deduplicate by actor_id (latest non-superseded decision)
+                    const latestByActor = new Map<string, string>();
+                    for (const s of stageSignoffs) {
+                      latestByActor.set(s.actor_id, String(s.decision ?? "").trim().toLowerCase());
+                    }
+                    const approvedCount = Array.from(latestByActor.values()).filter(
+                      (dec) => dec === "approved",
+                    ).length;
+                    const minNeeded = Math.max(1, stage.min_approvals ?? 1);
                     const satisfied = approvedCount >= minNeeded;
                     const canAct = statusLower !== "implemented" && statusLower !== "rejected";
                     return (
@@ -1259,6 +1732,11 @@ export function EcoDetailDrawer({
                             <span className="badge badge-neutral" style={{ marginLeft: 6 }}>
                               {(stage.mode || "parallel") === "parallel" ? "Parallel" : "Sequential"}
                             </span>
+                            {stage.sla_hours && stage.sla_hours > 0 && (
+                              <span className="badge badge-neutral mono" style={{ marginLeft: 4 }}>
+                                {stage.sla_hours}h
+                              </span>
+                            )}
                             <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginLeft: 8 }}>
                               Roles: {stage.roles.join(", ")} · Need {minNeeded}
                             </span>
@@ -1270,36 +1748,43 @@ export function EcoDetailDrawer({
 
                         {stageSignoffs.length > 0 && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                            {stageSignoffs.map((s) => (
-                              <div
-                                key={s.id}
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  fontSize: "var(--text-xs)",
-                                  padding: "4px 8px",
-                                  borderRadius: "var(--radius-sm)",
-                                  background: "var(--bg-card)",
-                                }}
-                              >
-                                <span>
-                                  <strong>{s.actor_name}</strong> ({s.role})
-                                  {s.comment ? ` — ${s.comment}` : ""}
-                                </span>
-                                <span
-                                  className={`badge ${
-                                    s.decision === "approved"
-                                      ? "badge-green"
-                                      : s.decision === "rejected"
-                                        ? "badge-red"
-                                        : "badge-orange"
-                                  }`}
+                            {stageSignoffs.map((s) => {
+                              const decLower = String(s.decision ?? "").trim().toLowerCase();
+                              const isSuperseded = decLower === "superseded";
+                              return (
+                                <div
+                                  key={s.id}
+                                  style={{
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    alignItems: "center",
+                                    fontSize: "var(--text-xs)",
+                                    padding: "4px 8px",
+                                    borderRadius: "var(--radius-sm)",
+                                    background: "var(--bg-card)",
+                                    opacity: isSuperseded ? 0.65 : 1,
+                                  }}
                                 >
-                                  {s.decision.replace(/_/g, " ")}
-                                </span>
-                              </div>
-                            ))}
+                                  <span style={{ textDecoration: isSuperseded ? "line-through" : undefined }}>
+                                    <strong>{s.actor_name}</strong> ({s.role})
+                                    {s.comment ? ` — ${s.comment}` : ""}
+                                  </span>
+                                  <span
+                                    className={`badge ${
+                                      decLower === "approved"
+                                        ? "badge-green"
+                                        : decLower === "rejected"
+                                          ? "badge-red"
+                                          : isSuperseded
+                                            ? "badge-neutral"
+                                            : "badge-orange"
+                                    }`}
+                                  >
+                                    {s.decision.replace(/_/g, " ")}
+                                  </span>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
 
@@ -1479,6 +1964,77 @@ export function EcoDetailDrawer({
                 )}
               </div>
 
+              {/* Inline Before / After BOM Diff */}
+              {bomDiffRows.length > 0 && (
+                <div data-testid="eco-bom-diff-section">
+                  <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", marginBottom: 6 }}>
+                    BEFORE / AFTER BOM DIFF (REV {eco.from_rev} → REV {eco.to_rev})
+                  </div>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Change</th>
+                          <th>Component</th>
+                          <th className="align-right">Before Qty</th>
+                          <th className="align-right">After Qty</th>
+                          <th className="align-right">Unit Cost</th>
+                          <th className="align-right">Cost Delta</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {bomDiffRows.map((row) => (
+                          <tr key={row.partId}>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  row.kind === "added"
+                                    ? "badge-green"
+                                    : row.kind === "removed"
+                                      ? "badge-red"
+                                      : row.kind === "changed"
+                                        ? "badge-amber"
+                                        : "badge-neutral"
+                                }`}
+                              >
+                                {row.kind === "added"
+                                  ? "Added"
+                                  : row.kind === "removed"
+                                    ? "Removed"
+                                    : row.kind === "changed"
+                                      ? "Changed"
+                                      : "Same"}
+                              </span>
+                            </td>
+                            <td className="mono" style={{ fontWeight: 650 }}>{row.partId}</td>
+                            <td className="align-right mono num">
+                              {row.before ? `${row.before.qtyText} ${row.before.unit}` : "—"}
+                            </td>
+                            <td className="align-right mono num">
+                              {row.after ? `${row.after.qtyText} ${row.after.unit}` : "—"}
+                            </td>
+                            <td className="align-right money">{formatMoney(row.unitCost)}</td>
+                            <td
+                              className="align-right money"
+                              style={{
+                                color:
+                                  row.deltaExt > 0.001
+                                    ? "var(--status-orange)"
+                                    : row.deltaExt < -0.001
+                                      ? "var(--status-green)"
+                                      : undefined,
+                              }}
+                            >
+                              {row.deltaExt >= 0 ? `+${formatMoney(row.deltaExt)}` : formatMoney(row.deltaExt)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               {/* Proposed BOM Redlines */}
               <div>
                 <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", marginBottom: 6 }}>
@@ -1620,6 +2176,68 @@ export function EcoDetailDrawer({
             </div>
           </div>
 
+          {/* Open Purchase Order Exposure */}
+          <div className="card" data-testid="eco-open-po-exposure-section">
+            <div className="card-header">
+              <h3 className="card-title">
+                <ShoppingCart size={14} />
+                <span>Open PO Exposure ({openPoExposure.length} line{openPoExposure.length === 1 ? "" : "s"})</span>
+              </h3>
+              {openPoExposure.length > 0 && (
+                <span className="badge badge-orange mono">
+                  {formatMoney(
+                    openPoExposure.reduce(
+                      (acc, r) => acc + parseDecimal(String(r.open_exposure_value ?? "0")),
+                      0,
+                    ),
+                    String(openPoExposure[0]?.currency ?? "USD"),
+                  )}
+                </span>
+              )}
+            </div>
+            <div className="card-body">
+              {openPoExposure.length === 0 ? (
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                  No open purchase order lines exposed to {eco.part_id} or its changed BOM components.
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>PO #</th>
+                        <th>Vendor</th>
+                        <th>Part</th>
+                        <th className="align-right">Open Qty</th>
+                        <th className="align-right">Exposure</th>
+                        <th>Expected</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {openPoExposure.map((po, idx) => (
+                        <tr key={`${String(po.po_id ?? idx)}-${String(po.line_no ?? idx)}`}>
+                          <td className="mono" style={{ fontWeight: 650 }}>{String(po.po_id ?? "—")}</td>
+                          <td className="mono">{String(po.vendor_id ?? "—")}</td>
+                          <td className="mono">{String(po.part_id ?? "—")}</td>
+                          <td className="align-right mono num">
+                            {String(po.open_qty ?? "0")} {String(po.unit ?? "ea")}
+                          </td>
+                          <td className="align-right money">
+                            {formatMoney(
+                              String(po.open_exposure_value ?? "0"),
+                              String(po.currency ?? "USD"),
+                            )}
+                          </td>
+                          <td className="mono nowrap">{String(po.expected_delivery ?? "—")}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* Where Used (CS15) Summary */}
           <div className="card" data-testid="eco-where-used-section">
             <div className="card-header">
@@ -1677,50 +2295,92 @@ export function EcoDetailDrawer({
             </div>
           </div>
 
-          {/* Threaded @mention Comments */}
+          {/* Full EventStore Activity Timeline + Threaded @mention Comments */}
           <div className="card" data-testid="eco-comments-section">
             <div className="card-header">
               <h3 className="card-title">
                 <MessageSquare size={14} />
-                <span>Review Discussion &amp; Audit Thread ({comments.length})</span>
+                <span>Review Discussion &amp; Activity Timeline ({timelineItems.length})</span>
               </h3>
+              <span className="badge badge-neutral mono">
+                <History size={10} />
+                <span>{auditEvents.length} audit · {comments.length} comment{comments.length === 1 ? "" : "s"}</span>
+              </span>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              {comments.length === 0 ? (
+              {timelineItems.length === 0 ? (
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  No review comments yet. Use <span className="mono">@name</span> to notify engineers or quality reviewers.
+                  No review comments or lifecycle events recorded yet. Use <span className="mono">@name</span> to notify engineers or quality reviewers.
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {comments.map((c) => (
-                    <div
-                      key={c.id}
-                      style={{
-                        padding: 8,
-                        borderRadius: "var(--radius-sm)",
-                        border: "1px solid var(--border-hairline)",
-                        background: "var(--bg-panel)",
-                        fontSize: "var(--text-sm)",
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--text-xs)", marginBottom: 4 }}>
-                        <strong>{c.author_name}</strong>
-                        <span className="mono" style={{ color: "var(--text-muted)" }}>
-                          {c.created_at.slice(0, 16).replace("T", " ")}
-                        </span>
-                      </div>
-                      <div style={{ whiteSpace: "pre-wrap" }}>{c.body}</div>
-                      {c.mentions && c.mentions.length > 0 && (
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                          {c.mentions.map((m) => (
-                            <span key={m} className="badge badge-blue mono">
-                              @{m}
-                            </span>
-                          ))}
+                <div
+                  style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                  data-testid="eco-activity-timeline"
+                >
+                  {timelineItems.map((item) => {
+                    if (item.kind === "audit") {
+                      const ev = item.event;
+                      const actor = ev.actor ?? ev.actor_id ?? "System";
+                      const summary = summarizeAuditEvent(ev);
+                      const ts = (ev.occurred_at || ev.recorded_at || "").slice(0, 16).replace("T", " ");
+                      return (
+                        <div
+                          key={item.id}
+                          data-testid={`eco-audit-event-${ev.event_type}`}
+                          style={{
+                            padding: "6px 10px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px dashed var(--border-hairline)",
+                            background: "var(--bg-card)",
+                            fontSize: "var(--text-xs)",
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "flex-start",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className="badge badge-teal">{formatAuditEventLabel(ev.event_type)}</span>
+                            <strong>{actor}</strong>
+                            {summary && <span style={{ color: "var(--text-secondary)" }}>— {summary}</span>}
+                          </div>
+                          <span className="mono nowrap" style={{ color: "var(--text-muted)" }}>
+                            {ts}
+                          </span>
                         </div>
-                      )}
-                    </div>
-                  ))}
+                      );
+                    }
+                    const c = item.comment;
+                    return (
+                      <div
+                        key={item.id}
+                        style={{
+                          padding: 8,
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-panel)",
+                          fontSize: "var(--text-sm)",
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--text-xs)", marginBottom: 4 }}>
+                          <strong>{c.author_name}</strong>
+                          <span className="mono" style={{ color: "var(--text-muted)" }}>
+                            {c.created_at.slice(0, 16).replace("T", " ")}
+                          </span>
+                        </div>
+                        <div style={{ whiteSpace: "pre-wrap" }}>{c.body}</div>
+                        {c.mentions && c.mentions.length > 0 && (
+                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                            {c.mentions.map((m) => (
+                              <span key={m} className="badge badge-blue mono">
+                                @{m}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 

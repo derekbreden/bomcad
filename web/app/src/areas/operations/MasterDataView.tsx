@@ -9,9 +9,11 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_MASTER_ROWS } from "../../data/demoWorkspace";
 import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { todayIsoDate } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
 import {
+  CUSTOMER_TIER_OPTIONS,
   MASTER_ENTITY_KINDS,
   type ItemRecord,
   type MasterEntitySlug,
@@ -551,6 +553,21 @@ function optDec(v: string | boolean | undefined): string | undefined {
   return undefined;
 }
 
+function normalizeCustomerTierValue(rawTier: unknown): string {
+  const s = String(rawTier ?? "").trim();
+  if (!s) return "Standard";
+  const lower = s.toLowerCase();
+  if (lower === "standard") return "Standard";
+  if (lower === "silver" || lower === "preferred") return "Silver";
+  if (lower === "gold") return "Gold";
+  if (lower === "platinum" || lower === "vip") return "Platinum";
+  if (lower === "distributor" || lower === "wholesale") return "Distributor";
+  if (lower === "oem") return "OEM";
+  if (lower === "intercompany") return "Intercompany";
+  const matched = CUSTOMER_TIER_OPTIONS.find((opt) => opt.value.toLowerCase() === lower);
+  return matched ? matched.value : s;
+}
+
 /**
  * C5 Canonical Schema Registry pinned 1:1 to `crates/master/src/types.rs` across all 21 `EntityKind`s.
  */
@@ -689,7 +706,14 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
       { key: "phone", label: "Phone", input: "text", placeholder: "555-0100", width: 120 },
       { key: "payment_terms_days", label: "Net Days", input: "number", defaultValue: "30", width: 84 },
       { key: "credit_limit", label: "Credit Limit", input: "decimal", placeholder: "e.g. 50000.00", width: 118 },
-      { key: "customer_tier", label: "Customer Tier", input: "text", placeholder: "Standard / VIP / OEM", width: 128, datalistId: "md-customer-tier-options" },
+      {
+        key: "customer_tier",
+        label: "Customer Tier",
+        input: "select",
+        defaultValue: "Standard",
+        options: CUSTOMER_TIER_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label })),
+        width: 152,
+      },
       { key: "price_list_id", label: "Price List", input: "text", placeholder: "Optional ID", width: 124, datalistId: "md-price-list-options" },
       { key: "delivery_block", label: "Delivery Block", input: "text", placeholder: "None", width: 118, datalistId: "md-delivery-block-options" },
       { key: "billing_block", label: "Billing Block", input: "text", placeholder: "None", width: 118, datalistId: "md-billing-block-options" },
@@ -721,7 +745,7 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
         phone: String(raw.phone ?? ""),
         payment_terms_days: String(raw.payment_terms_days ?? 30),
         credit_limit: raw.credit_limit !== undefined && raw.credit_limit !== null ? String(raw.credit_limit) : "",
-        customer_tier: String(raw.customer_tier ?? ""),
+        customer_tier: normalizeCustomerTierValue(raw.customer_tier),
         price_list_id: String(raw.price_list_id ?? ""),
         delivery_block: String(raw.delivery_block ?? ""),
         billing_block: String(raw.billing_block ?? ""),
@@ -1753,7 +1777,6 @@ export function MasterDataView() {
     hanaMeta,
     showAllWorkspaces,
     setShowAllWorkspaces,
-    commandPaletteOpen,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -1848,25 +1871,9 @@ export function MasterDataView() {
     [priceListsQuery.data],
   );
 
-  const [activeTab, setActiveTab] = useState<MasterViewTab>(() => {
-    try {
-      const hint = sessionStorage.getItem("bomcad.master.kind");
-      if (hint === "accounts") return "accounts";
-      if (hint && MASTER_ENTITY_KINDS.some((k) => k.slug === hint)) {
-        return hint as MasterEntitySlug;
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return "customers";
-  });
-  const [pendingFocusId, setPendingFocusId] = useState<string | null>(() => {
-    try {
-      return sessionStorage.getItem("bomcad.master.focusId");
-    } catch {
-      return null;
-    }
-  });
+  const [activeTab, setActiveTab] = useState<MasterViewTab>("customers");
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+  const [pendingOpenMm02, setPendingOpenMm02] = useState(false);
 
   const isAccountsTab = activeTab === "accounts";
   const kind: MasterEntitySlug = isAccountsTab ? "customers" : activeTab;
@@ -1921,28 +1928,24 @@ export function MasterDataView() {
   const [editAcctTaxHint, setEditAcctTaxHint] = useState("");
   const [editAcctActive, setEditAcctActive] = useState(true);
 
-  // Consume sessionStorage navigation hints (`⌘K` MM02/CS02/CA02 or `"Edit BOM"` button)
-  useEffect(() => {
-    if (commandPaletteOpen) return;
-    try {
-      const hintKind = sessionStorage.getItem("bomcad.master.kind");
-      if (hintKind) {
-        if (hintKind === "accounts") {
-          setActiveTab("accounts");
-        } else if (MASTER_ENTITY_KINDS.some((k) => k.slug === hintKind)) {
-          setActiveTab(hintKind as MasterEntitySlug);
-        }
-        sessionStorage.removeItem("bomcad.master.kind");
-      }
-      const focus = sessionStorage.getItem("bomcad.master.focusId");
-      if (focus) {
-        setPendingFocusId(focus);
-        sessionStorage.removeItem("bomcad.master.focusId");
-      }
-    } catch {
-      // ignore storage errors
+  // Reactive navigation hints (`⌘K` MM02/CS02/CA02, live SKU click, or `"Edit BOM"` button)
+  useNavHintListener(() => {
+    const hintKind = consumeNavHint("bomcad.master.kind");
+    if (hintKind === "accounts") {
+      setActiveTab("accounts");
+    } else if (hintKind && MASTER_ENTITY_KINDS.some((k) => k.slug === hintKind)) {
+      setActiveTab(hintKind as MasterEntitySlug);
     }
-  }, [activeTenant, commandPaletteOpen]);
+    const focus = consumeNavHint("bomcad.master.focusId");
+    if (focus) {
+      setPendingFocusId(focus);
+    }
+    const openMm02 = consumeNavHint("bomcad.master.openMm02");
+    if (openMm02 === "1" || openMm02 === "true") {
+      setActiveTab("items");
+      setPendingOpenMm02(true);
+    }
+  });
 
   // Enforce ag_farm focused tab list when Show All Workspaces is off
   useEffect(() => {
@@ -2051,18 +2054,31 @@ export function MasterDataView() {
     setEditJsonText(JSON.stringify(raw, null, 2));
   };
 
-  // Focus and open BOM/Item when jumped from MaterialsBomView ("Edit BOM") or CommandPalette
+  // Focus and open BOM/Item when jumped from MaterialsBomView ("Edit BOM") or CommandPalette (MM02)
   useEffect(() => {
-    if (!pendingFocusId || isAccountsTab || rows.length === 0) return;
-    const match = rows.find((r) => r.id === pendingFocusId || r.code === pendingFocusId);
-    if (match) {
-      setSelectedId(match.id);
-      if (kind === "boms" || kind === "items") {
-        openEditDrawer(match);
+    if (isAccountsTab || rows.length === 0) return;
+    if (pendingFocusId) {
+      const match = rows.find((r) => r.id === pendingFocusId || r.code === pendingFocusId);
+      if (match) {
+        setSelectedId(match.id);
+        if (pendingOpenMm02 && kind === "items") {
+          setMm02Modal({ open: true, mode: "edit", row: match });
+          setPendingOpenMm02(false);
+        } else if (kind === "boms" || kind === "items") {
+          openEditDrawer(match);
+          if (kind === "items") setPendingOpenMm02(false);
+        }
+        setPendingFocusId(null);
       }
-      setPendingFocusId(null);
+    } else if (pendingOpenMm02 && kind === "items") {
+      const firstRow = rows[0];
+      if (firstRow) {
+        setSelectedId(firstRow.id);
+        setMm02Modal({ open: true, mode: "edit", row: firstRow });
+      }
+      setPendingOpenMm02(false);
     }
-  }, [pendingFocusId, rows, kind, isAccountsTab]);
+  }, [pendingFocusId, pendingOpenMm02, rows, kind, isAccountsTab]);
 
   const buildStructuredEditPayload = (
     base: Record<string, unknown>,
@@ -2648,6 +2664,9 @@ export function MasterDataView() {
     }
 
     if (field.input === "select") {
+      const curVal = String(values[field.key] ?? "");
+      const opts = field.options ?? [];
+      const hasCurVal = curVal === "" || opts.some((opt) => opt.value === curVal);
       return (
         <div key={field.key} className="field" style={{ width: field.width ?? 140 }}>
           <label htmlFor={inputId}>{field.label}</label>
@@ -2655,10 +2674,11 @@ export function MasterDataView() {
             id={inputId}
             data-testid={inputId}
             className="select"
-            value={String(values[field.key] ?? "")}
+            value={curVal}
             onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
           >
-            {(field.options ?? []).map((opt) => (
+            {!hasCurVal && <option value={curVal}>{curVal}</option>}
+            {opts.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>
@@ -3601,12 +3621,11 @@ export function MasterDataView() {
         ))}
       </datalist>
       <datalist id="md-customer-tier-options">
-        <option value="standard">Standard</option>
-        <option value="preferred">Preferred</option>
-        <option value="vip">VIP / Key Account</option>
-        <option value="wholesale">Wholesale</option>
-        <option value="oem">OEM</option>
-        <option value="distributor">Distributor</option>
+        {CUSTOMER_TIER_OPTIONS.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
       </datalist>
       <datalist id="md-delivery-block-options">
         <option value="01">01 — Credit Review</option>

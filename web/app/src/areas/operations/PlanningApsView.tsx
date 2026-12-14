@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
@@ -38,6 +38,7 @@ import {
   type HanaMrpExplosionRow,
 } from "../../data/hanaSandboxData";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState } from "../../state/AppStateContext";
 
@@ -926,15 +927,27 @@ function extractLiveCm25Board(
   return Array.from(byWc.values());
 }
 
-function mapDemoCm25(rows: DemoCm25WorkCenter[]): Cm25WorkCenterRow[] {
+function mapDemoCm25(
+  rows: DemoCm25WorkCenter[],
+  rushOverrides: Record<string, boolean> = {},
+): Cm25WorkCenterRow[] {
   return rows.map((r) => ({
     ...r,
     isBottleneck: r.utilizationPct >= 95,
-    bars: r.bars.map((b) => ({
-      ...b,
-      outageId: b.kind === "pm-outage" ? b.id : undefined,
-      active: b.kind === "pm-outage",
-    })),
+    bars: r.bars.map((b) => {
+      const woId = b.kind === "job" ? b.id : undefined;
+      const hasOverride = woId !== undefined && woId in rushOverrides;
+      const isRush = hasOverride ? rushOverrides[woId] : false;
+      return {
+        ...b,
+        workOrderId: woId,
+        isRush,
+        priority: isRush ? "rush" : "normal",
+        priorityRank: isRush ? 0 : 2,
+        outageId: b.kind === "pm-outage" ? b.id : undefined,
+        active: b.kind === "pm-outage",
+      };
+    }),
   }));
 }
 
@@ -1018,6 +1031,8 @@ export function PlanningApsView() {
   } | null>(null);
   const [dispatchAltWc, setDispatchAltWc] = useState("");
   const [submittingDispatch, setSubmittingDispatch] = useState(false);
+  const [togglingRushWoId, setTogglingRushWoId] = useState<string | null>(null);
+  const [previewRushOverrides, setPreviewRushOverrides] = useState<Record<string, boolean>>({});
 
   // Split Planned Order modal state (`POST /mrp/planned-orders/{id}/split`)
   const [splittingRow, setSplittingRow] = useState<PlanningMd04Row | null>(null);
@@ -1037,24 +1052,37 @@ export function PlanningApsView() {
   const [whatIfResult, setWhatIfResult] = useState<WhatIfResultState | null>(null);
   const [simRunning, setSimRunning] = useState(false);
 
+  const applyPlanningNavHints = () => {
+    const rawTab = consumeNavHint("bomcad.planning.tab");
+    if (rawTab === "md04") setSubtab("md04");
+    else if (rawTab === "md07") setSubtab("md07");
+    else if (rawTab === "cm25") setSubtab("cm25");
+    else if (rawTab === "what-if" || rawTab === "whatif") setSubtab("whatif");
+    return Boolean(rawTab);
+  };
+
+  useNavHintListener(() => {
+    applyPlanningNavHints();
+  });
+
+  const mountedTenantKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    let hintedSubtab: "cm25" | "md04" | "md07" | "whatif" | "hana-mrp" | null = null;
-    try {
-      const rawTab = sessionStorage.getItem("bomcad.planning.tab");
-      if (rawTab) {
-        sessionStorage.removeItem("bomcad.planning.tab");
-        if (rawTab === "md04") hintedSubtab = "md04";
-        else if (rawTab === "md07") hintedSubtab = "md07";
-        else if (rawTab === "cm25") hintedSubtab = "cm25";
-        else if (rawTab === "what-if" || rawTab === "whatif") hintedSubtab = "whatif";
-      }
-    } catch {
-      // Ignore storage access issues.
-    }
     const wantHana =
       (!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
       (isLiveServerConnected && hanaMeta.active);
-    setSubtab(hintedSubtab ?? (wantHana ? "hana-mrp" : "cm25"));
+    const key = `${activeTenant}|${wantHana ? "1" : "0"}|${hanaMeta.asOfDate || ""}`;
+    if (mountedTenantKeyRef.current === null) {
+      mountedTenantKeyRef.current = key;
+      setHanaAsOf(hanaMeta.asOfDate || "");
+      return;
+    }
+    if (mountedTenantKeyRef.current === key) return;
+    mountedTenantKeyRef.current = key;
+
+    const consumed = applyPlanningNavHints();
+    if (!consumed) {
+      setSubtab(wantHana ? "hana-mrp" : "cm25");
+    }
     setPlantFilter("");
     setControllerFilter("");
     setPartFilter("");
@@ -1240,13 +1268,13 @@ export function PlanningApsView() {
     : offlineMd07Rows.length;
 
   const ganttRows = useMemo<Cm25WorkCenterRow[]>(() => {
-    if (!isLiveServerConnected) return mapDemoCm25(DEMO_CM25_GANTT);
+    if (!isLiveServerConnected) return mapDemoCm25(DEMO_CM25_GANTT, previewRushOverrides);
     return extractLiveCm25Board(
       cm25Query.data as Record<string, unknown> | undefined,
       breakdownsQuery.data?.breakdowns,
       (md04Query.data ?? md07Query.data)?.pm_outages,
     );
-  }, [isLiveServerConnected, cm25Query.data, breakdownsQuery.data, md04Query.data, md07Query.data]);
+  }, [isLiveServerConnected, cm25Query.data, breakdownsQuery.data, md04Query.data, md07Query.data, previewRushOverrides]);
 
   // Seed sensible defaults for What-If & Breakdown dropdowns from live data
   const livePartIds = useMemo(() => {
@@ -1431,10 +1459,74 @@ export function PlanningApsView() {
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-cm25", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+      queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["breakdowns", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-exception-triage", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
     ]);
+  };
+
+  const handleToggleCm25Rush = async (bar: Cm25Bar) => {
+    const woId = bar.workOrderId;
+    if (!woId) return;
+    const currentlyRush = Boolean(
+      bar.isRush || bar.priorityRank === 0 || bar.priority?.toLowerCase() === "rush",
+    );
+    const nextRush = !currentlyRush;
+    const nextPriority = nextRush ? "rush" : "normal";
+
+    if (!isLiveServerConnected) {
+      setPreviewRushOverrides((prev) => ({ ...prev, [woId]: nextRush }));
+      pushToast({
+        tone: "ok",
+        title: nextRush ? `Promoted ${woId} to RUSH (P0)` : `Cleared RUSH priority on ${woId}`,
+        detail: nextRush
+          ? "Pinned to top of CM25 dispatch queue (preview mode)."
+          : "Returned to normal schedule sequence (preview mode).",
+      });
+      return;
+    }
+
+    setTogglingRushWoId(woId);
+    try {
+      try {
+        await bomcadApi.updateWorkOrderComponents(activeTenant, woId, {
+          company: activeCompany,
+          is_rush: nextRush,
+          priority: nextPriority,
+        });
+      } catch {
+        const list = await bomcadApi.listMaster<Record<string, unknown>>(activeTenant, "work-orders", {
+          company: activeCompany,
+          include_archived: false,
+        });
+        const matched = list.items.find(
+          (it) => it.id === woId || String(it.data?.id ?? "") === woId,
+        );
+        if (!matched) {
+          throw new Error(`Work order ${woId} not found.`);
+        }
+        await bomcadApi.updateMaster(activeTenant, "work-orders", matched.id, matched.version, {
+          ...matched.data,
+          is_rush: nextRush,
+          priority: nextPriority,
+        });
+      }
+      await invalidatePlanningQueries();
+      pushToast({
+        tone: "ok",
+        title: nextRush ? `Promoted ${woId} to RUSH (P0)` : `Cleared RUSH priority on ${woId}`,
+        detail: nextRush
+          ? "Work order moved to top of CM25 dispatch queue and MRP schedules refreshed."
+          : "Work order returned to normal priority.",
+      });
+    } catch (err) {
+      reportApiError(`Toggle Rush on ${woId}`, err);
+    } finally {
+      setTogglingRushWoId(null);
+    }
   };
 
   // Actions
@@ -2026,7 +2118,7 @@ export function PlanningApsView() {
           );
         },
       },
-      { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="mono">{row.original.date}</span> },
+      { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="mono date-cell">{row.original.date}</span> },
       { accessorKey: "plant", header: "Plant", cell: ({ row }) => <span className="mono">{row.original.plant}</span> },
       { accessorKey: "partId", header: "Part", cell: ({ row }) => <span className="mono" style={{ fontWeight: 650 }}>{row.original.partId}</span> },
       {
@@ -2660,6 +2752,33 @@ export function PlanningApsView() {
                           )}
                         </div>
                         <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+                          {!isOutage && bar.workOrderId && (
+                            <button
+                              type="button"
+                              className={`btn ${isRush ? "btn-danger" : ""}`}
+                              data-testid={`cm25-toggle-rush-${bar.workOrderId}`}
+                              disabled={togglingRushWoId === bar.workOrderId}
+                              style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                              title={
+                                isRush
+                                  ? "Clear Rush priority and return to normal queue"
+                                  : "Promote to Rush (P0) at top of work center queue"
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleToggleCm25Rush(bar);
+                              }}
+                            >
+                              <Flame size={11} />
+                              <span>
+                                {togglingRushWoId === bar.workOrderId
+                                  ? "Updating…"
+                                  : isRush
+                                    ? "Clear Rush"
+                                    : "Rush"}
+                              </span>
+                            </button>
+                          )}
                           {isLiveServerConnected && isOutage && bar.outageId && (
                             <button
                               type="button"
@@ -2971,7 +3090,7 @@ export function PlanningApsView() {
                                   {exc.message}
                                 </div>
                               </td>
-                              <td className="mono">
+                              <td className="mono date-cell">
                                 {exc.date}
                                 {exc.recommendedDate ? ` → ${exc.recommendedDate}` : ""}
                               </td>
@@ -3382,7 +3501,7 @@ export function PlanningApsView() {
                           });
                         }}
                       >
-                        <td className="mono">{row.demandDate}</td>
+                        <td className="mono date-cell">{row.demandDate}</td>
                         <td className="mono" style={{ fontWeight: 700 }}>{row.component}</td>
                         <td className="mono" style={{ fontSize: "var(--text-xs)" }}>{row.parentMaterial}</td>
                         <td>

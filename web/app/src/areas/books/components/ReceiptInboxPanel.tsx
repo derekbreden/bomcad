@@ -116,7 +116,9 @@ function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
           total: ext.total != null ? String(ext.total) : null,
           confidence: typeof ext.confidence === "string" ? ext.confidence : undefined,
           suggested_category:
-            typeof ext.suggested_category === "string" ? ext.suggested_category : "6320",
+            typeof ext.suggested_category === "string" && ext.suggested_category.trim() !== ""
+              ? ext.suggested_category
+              : undefined,
           suggested_category_reason:
             typeof ext.suggested_category_reason === "string"
               ? ext.suggested_category_reason
@@ -144,6 +146,17 @@ export function ReceiptInboxPanel({
   } = useAppState();
   const queryClient = useQueryClient();
   const isAgFarm = activeTenantProfile === "ag_farm";
+
+  const defaultExpenseAccount = useMemo(() => {
+    const preferred = isAgFarm
+      ? ["6280", "6170", "6300", "6100"]
+      : ["6300", "6100", "6280", "6200"];
+    for (const code of preferred) {
+      if (coaAccounts.some((a) => a.code === code)) return code;
+    }
+    const firstExp = coaAccounts.find((a) => a.code.startsWith("6") || a.code.startsWith("5"));
+    return firstExp?.code ?? (isAgFarm ? "6280" : "6300");
+  }, [coaAccounts, isAgFarm]);
 
   const receiptsQuery = useQuery({
     queryKey: ["books-receipts", activeTenant],
@@ -276,7 +289,7 @@ export function ReceiptInboxPanel({
     setSplits([
       {
         id: "rcp-split-1",
-        category_account: rec.extracted.suggested_category || "6320",
+        category_account: rec.extracted.suggested_category || defaultExpenseAccount,
         amount: amt,
         job_or_wbs: "",
         memo: rec.extracted.vendor ? `Receipt: ${rec.extracted.vendor}` : rec.filename,
@@ -523,10 +536,15 @@ export function ReceiptInboxPanel({
                       <td>
                         <div>{rec.extracted.vendor || "Ready for coding"}</div>
                         <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {rec.extracted.date || (hasOcrExtraction(rec) ? "Date not detected" : "Manual entry ready (local OCR optional)")}
+                          {rec.extracted.date ||
+                            (hasOcrExtraction(rec)
+                              ? "Date not detected"
+                              : "Photo attached — review side-by-side and enter vendor & total")}
                         </div>
                       </td>
-                      <td className="mono">{rec.extracted.suggested_category || "6320"}</td>
+                      <td className="mono">
+                        {rec.extracted.suggested_category || defaultExpenseAccount}
+                      </td>
                       <td className="align-right money">
                         {rec.extracted.total ? formatMoney(rec.extracted.total) : "—"}
                       </td>
@@ -723,11 +741,8 @@ export function ReceiptInboxPanel({
                 </div>
               ) : (
                 <div className="banner banner-info" data-testid="receipt-ocr-status">
-                  <span className="badge badge-neutral" style={{ marginRight: 6 }}>
-                    Manual entry ready (local OCR optional)
-                  </span>
                   <span style={{ fontSize: "var(--text-xs)" }}>
-                    Read the receipt image on the left and enter vendor, date, and split amounts below.
+                    <strong>Photo attached — review side-by-side and enter vendor &amp; total</strong>
                   </span>
                 </div>
               )}
@@ -811,7 +826,7 @@ export function ReceiptInboxPanel({
                           ...prev,
                           {
                             id: `rcp-split-${Date.now()}`,
-                            category_account: "6320",
+                            category_account: defaultExpenseAccount,
                             amount: "0.00",
                             job_or_wbs: "",
                             memo: "",
