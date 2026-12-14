@@ -1484,6 +1484,29 @@ footer.site nav { font-size: inherit; }
   font-weight: 620;
   color: var(--link);
 }
+.hp-top .hp-verdict {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.38rem;
+  padding: 0.16rem 0.56rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: rgb(13 122 82 / 10%);
+  border: 1px solid rgb(13 122 82 / 28%);
+  color: #0d7a52;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-site-theme="light"]) .hp-top .hp-verdict {
+    background: rgb(72 213 151 / 12%);
+    border-color: rgb(72 213 151 / 30%);
+    color: #48d597;
+  }
+}
 @media (max-width: 56rem) {
   .home-personas-grid { grid-template-columns: minmax(0, 1fr); }
 }

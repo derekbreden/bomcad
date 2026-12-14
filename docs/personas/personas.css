@@ -541,6 +541,12 @@ body.personas-page {
   color: var(--p-warn);
 }
 
+.verdict-pill.is-ecstatic {
+  border-color: var(--p-ok-border);
+  background: var(--p-ok-bg);
+  color: var(--p-ok);
+}
+
 .dossier-role-line {
   font-size: 1.05rem;
   font-weight: 560;
@@ -927,6 +933,11 @@ body.personas-page {
   background: linear-gradient(180deg, var(--p-danger-bg) 0%, var(--panel) 48%);
 }
 
+.contrast-panel.closed {
+  border-color: var(--p-ok-border);
+  background: linear-gradient(180deg, var(--p-ok-bg) 0%, var(--panel) 48%);
+}
+
 .contrast-list {
   list-style: none;
   margin: 0.9rem 0 0;
@@ -945,6 +956,11 @@ body.personas-page {
 .contrast-panel.traps .contrast-item {
   background: var(--panel);
   border-color: var(--p-danger-border);
+}
+
+.contrast-panel.closed .contrast-item {
+  background: var(--panel);
+  border-color: var(--p-ok-border);
 }
 
 .contrast-item-head {
@@ -972,6 +988,7 @@ body.personas-page {
 
 .mini-badge.missing { background: var(--sunk); color: var(--soft); border: 1px solid var(--rule); }
 .mini-badge.trap { background: var(--p-danger-strong-bg); color: var(--p-danger); border: 1px solid var(--p-danger-border); }
+.mini-badge.verified { background: var(--p-ok-bg); color: var(--p-ok); border: 1px solid var(--p-ok-border); }
 
 .contrast-item p {
   margin: 0;
