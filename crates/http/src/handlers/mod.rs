@@ -10,6 +10,7 @@ pub mod master;
 pub mod migrations;
 pub mod odata;
 pub mod proposals;
+pub mod quality;
 pub mod sales_workbench;
 pub mod system;
 pub mod tenants;

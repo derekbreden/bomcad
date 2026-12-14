@@ -298,6 +298,15 @@ fn has_procurement_po_issue_control(actor: &Actor) -> bool {
             || actor.has_permission(Permission::ManageMasterData))
 }
 
+fn is_planner_only_item_editor(actor: &Actor) -> bool {
+    !is_agent_actor(actor)
+        && actor.has_permission(Permission::EditPlanningParams)
+        && !actor.has_permission(Permission::EditEngineeringMaster)
+        && !actor.has_permission(Permission::ManageFinanceMaster)
+        && !actor.has_permission(Permission::ManageMasterData)
+        && !actor.has_permission(Permission::Admin)
+}
+
 fn norm_opt_control(v: &Option<String>) -> Option<&str> {
     v.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -578,6 +587,65 @@ pub(crate) fn validate_master_update_governance(
     payload: &Value,
 ) -> MasterResult<()> {
     match kind {
+        EntityKind::Item if is_planner_only_item_editor(actor) => {
+            if let Ok(incoming) = serde_json::from_value::<ItemRecord>(payload.clone())
+                && let Some(existing) = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    MasterStore::get::<ItemRecord>(conn, path_id)
+                })?
+            {
+                let cur = &existing.data;
+                let mut forbidden_fields: Vec<&'static str> = Vec::new();
+                if incoming.revision.as_ref().map(|r| r.as_str().trim())
+                    != cur.revision.as_ref().map(|r| r.as_str().trim())
+                {
+                    forbidden_fields.push("revision");
+                }
+                if incoming.standard_unit_cost_6dp != cur.standard_unit_cost_6dp {
+                    forbidden_fields.push("standard_unit_cost_6dp");
+                }
+                if incoming.default_sell_price != cur.default_sell_price {
+                    forbidden_fields.push("default_sell_price");
+                }
+                if incoming.revenue_account != cur.revenue_account {
+                    forbidden_fields.push("revenue_account");
+                }
+                if incoming.cogs_account != cur.cogs_account {
+                    forbidden_fields.push("cogs_account");
+                }
+                if incoming.inventory_account != cur.inventory_account {
+                    forbidden_fields.push("inventory_account");
+                }
+                if norm_opt_control(&incoming.valuation_method)
+                    != norm_opt_control(&cur.valuation_method)
+                {
+                    forbidden_fields.push("valuation_method");
+                }
+                if incoming.kind != cur.kind {
+                    forbidden_fields.push("kind");
+                }
+                if incoming.base_unit != cur.base_unit {
+                    forbidden_fields.push("base_unit");
+                }
+                if norm_opt_control(&incoming.cad_file) != norm_opt_control(&cur.cad_file) {
+                    forbidden_fields.push("cad_file");
+                }
+                if norm_opt_control(&incoming.cad_digest) != norm_opt_control(&cur.cad_digest) {
+                    forbidden_fields.push("cad_digest");
+                }
+                if norm_opt_control(&incoming.cad_part_id) != norm_opt_control(&cur.cad_part_id) {
+                    forbidden_fields.push("cad_part_id");
+                }
+                if !forbidden_fields.is_empty() {
+                    return Err(MasterError::Forbidden(format!(
+                        "Engineering or Finance permission is required to modify item field(s): {}. Planners may edit planning parameters only.",
+                        forbidden_fields.join(", ")
+                    )));
+                }
+            }
+        }
         EntityKind::Bom => {
             let existing = db.with_reader(|conn| {
                 if !has_master_schema(conn)? {

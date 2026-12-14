@@ -2,6 +2,7 @@
 //! and industry-specific Chart of Accounts templates over tenant SQLite WAL connections.
 
 pub mod coa_templates;
+pub mod eco_workflows;
 pub mod governance;
 pub mod schema;
 pub mod service;
@@ -13,6 +14,14 @@ pub use coa_templates::{
     CoaTemplateAccount, MasterAccount, UpsertAccountInput, account_type_from_str,
     account_type_to_str, ag_farm_schedule_f_line_hint, ag_farm_template_account,
     coa_template_for_profile, template_account_for_profile,
+};
+pub use eco_workflows::{
+    EcoWorkflowChecklistTemplate, EcoWorkflowSnapshot, EcoWorkflowStage,
+    capture_eco_workflow_snapshot, encode_workflow_stages_json, ensure_default_eco_workflows,
+    extract_at_mentions, load_all_eco_workflow_snapshots, load_eco_workflow_snapshot,
+    parse_workflow_artifacts, parse_workflow_checklist_templates, parse_workflow_stages,
+    parse_workflow_stages_and_sla, parse_workflow_stages_sla_and_version, serialize_eco_comment,
+    serialize_eco_workflow, snapshot_from_workflow_row, workflow_row_from_snapshot,
 };
 pub use governance::{
     FINANCE_MASTER_PERMS, MASTER_ANY_WRITE_PERMS, MasterError, MasterResult, MasterWriteAction,

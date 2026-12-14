@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use bomcad_books::{
     AccountRole, AccountingBasis, financial_statements, list_accounts, list_customer_invoices,
     list_vendor_bills,
 };
+use bomcad_copilots::hydrate_live_tenant_mrp;
 use bomcad_erp_core::{Actor, Authorizer, CompanyCode, Permission, PlantId};
 use bomcad_ledger::{RemnantLedger, RemnantStatus};
 use bomcad_master::{
@@ -14,6 +15,7 @@ use bomcad_master::{
     PlannedOrderStatus, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
     SalesOrderStatus, WorkOrderRecord, WorkOrderStatus, has_master_schema,
 };
+use bomcad_mrp::{MrpExceptionKind, run_mrp_v2};
 use bomcad_platform_db::TenantDb;
 use bomcad_quality::QualityEngine;
 use chrono::{Datelike, NaiveDate, Utc};
@@ -179,18 +181,12 @@ pub fn compute_tenant_overview(
         limit: Some(1_000),
         ..Default::default()
     };
-    let (work_orders, purchase_orders, sales_orders, planned_orders, items) =
-        db.with_reader(|conn| {
-            if !has_master_schema(conn)? {
-                return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
-            }
-            let wos = MasterStore::list::<WorkOrderRecord>(conn, &co_query)?.items;
-            let pos = MasterStore::list::<PurchaseOrderRecord>(conn, &co_query)?.items;
-            let sos = MasterStore::list::<SalesOrderRecord>(conn, &co_query)?.items;
-            let plos = MasterStore::list::<PlannedOrderRecord>(conn, &co_query)?.items;
-            let its = MasterStore::list::<ItemRecord>(conn, &co_query)?.items;
-            Ok((wos, pos, sos, plos, its))
-        })?;
+    let work_orders = db.with_reader(|conn| {
+        if !has_master_schema(conn)? {
+            return Ok(Vec::new());
+        }
+        Ok(MasterStore::list::<WorkOrderRecord>(conn, &co_query)?.items)
+    })?;
 
     let coc_blocked_count = work_orders
         .iter()
@@ -206,95 +202,160 @@ pub fn compute_tenant_overview(
         .filter(|wo| qm_engine.validate_coc_readiness(&wo.data.id).is_err())
         .count();
 
-    let mut raw_md07_exceptions: usize = 0;
-    for wo in &work_orders {
-        if matches!(
-            wo.data.status,
-            WorkOrderStatus::Planned
-                | WorkOrderStatus::Released
-                | WorkOrderStatus::InProgress
-                | WorkOrderStatus::OnHold
-        ) && wo.data.due_date < as_of
-            && actor.can_access_scope(&company, Some(&wo.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
-    for po in &purchase_orders {
-        if matches!(
-            po.data.status,
-            PurchaseOrderStatus::Draft
-                | PurchaseOrderStatus::Issued
-                | PurchaseOrderStatus::PartiallyReceived
-        ) && po.data.expected_date.is_some_and(|d| d < as_of)
-            && actor.can_access_scope(&company, Some(&po.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
-    for so in &sales_orders {
-        if matches!(
-            so.data.status,
-            SalesOrderStatus::Confirmed
-                | SalesOrderStatus::InProduction
-                | SalesOrderStatus::PartiallyShipped
-        ) && so.data.requested_date.is_some_and(|d| d < as_of)
-            && actor.can_access_scope(&company, Some(&so.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
-    for plo in &planned_orders {
-        if matches!(
-            plo.data.status,
-            PlannedOrderStatus::Planned | PlannedOrderStatus::Firmed
-        ) && (plo.data.start_date < as_of || plo.data.due_date < as_of)
-            && actor.can_access_scope(&company, Some(&plo.data.plant_id))
-        {
-            raw_md07_exceptions += 1;
-        }
-    }
-
-    let stock_rows = db.query_stock_positions(&company, None, None)?;
-    let mut unrestricted_by_plant_part: BTreeMap<(String, String), Decimal> = BTreeMap::new();
-    for row in &stock_rows {
-        let bucket_low = row.bucket.trim().to_ascii_lowercase();
-        if bucket_low == "unrestricted" || bucket_low.contains("unrestricted") {
-            let qty = Decimal::from_str(row.qty_str.trim()).unwrap_or(Decimal::ZERO);
-            *unrestricted_by_plant_part
-                .entry((row.plant.clone(), row.part_id.clone()))
-                .or_insert(Decimal::ZERO) += qty;
-        }
-    }
-    for item in &items {
-        for (plant_id, mrp) in &item.data.plant_mrp {
-            let pid = PlantId::new(plant_id);
-            if !actor.can_access_scope(&company, Some(&pid)) {
-                continue;
-            }
-            let threshold = mrp
-                .reorder_point
-                .unwrap_or(Decimal::ZERO)
-                .max(mrp.safety_stock);
-            if threshold > Decimal::ZERO {
-                let on_hand = unrestricted_by_plant_part
-                    .get(&(plant_id.clone(), item.data.id.as_str().to_string()))
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                if on_hand < threshold {
-                    raw_md07_exceptions += 1;
-                }
-            }
-        }
-    }
-
-    let resolved_triage_count = db
+    let resolved_triage_keys: BTreeSet<String> = db
         .list_mrp_exception_triage(&company)
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| t.status.eq_ignore_ascii_case("resolved"))
-        .count();
-    let md07_exceptions = raw_md07_exceptions.saturating_sub(resolved_triage_count);
+        .filter(|t| {
+            t.status.eq_ignore_ascii_case("resolved") || t.status.eq_ignore_ascii_case("closed")
+        })
+        .map(|t| t.exception_key.trim().to_ascii_lowercase())
+        .collect();
+
+    let live_mrp_exceptions = hydrate_live_tenant_mrp(db.as_ref(), &company, None, as_of, None)
+        .ok()
+        .and_then(|hydrated| {
+            if hydrated.mrp_input.parts.is_empty() {
+                return None;
+            }
+            run_mrp_v2(&hydrated.mrp_input).ok().map(|output| {
+                output
+                    .exceptions
+                    .iter()
+                    .filter(|exc| {
+                        exc.plant
+                            .as_ref()
+                            .is_none_or(|pl| actor.can_access_scope(&company, Some(pl)))
+                    })
+                    .filter(|exc| {
+                        let kind_key = match exc.kind {
+                            MrpExceptionKind::Shortage => "shortage",
+                            MrpExceptionKind::PastDue => "past_due",
+                            MrpExceptionKind::Expedite => "expedite",
+                            MrpExceptionKind::Defer => "defer",
+                            MrpExceptionKind::Cancel => "cancel",
+                            MrpExceptionKind::SafetyStockBreach => "safety_stock_breach",
+                        };
+                        let plant_str = exc.plant.as_ref().map(|p| p.as_str()).unwrap_or("");
+                        let pipe_key = format!(
+                            "{}|{}|{}|{}|{}",
+                            exc.part_id.as_str(),
+                            plant_str,
+                            kind_key,
+                            exc.reference_id,
+                            exc.date
+                        )
+                        .to_ascii_lowercase();
+                        let ref_kind_key =
+                            format!("{kind_key}:{}", exc.reference_id).to_ascii_lowercase();
+                        let part_kind_key =
+                            format!("{kind_key}:{}", exc.part_id.as_str()).to_ascii_lowercase();
+                        let raw_ref_key = exc.reference_id.trim().to_ascii_lowercase();
+                        !resolved_triage_keys.contains(&pipe_key)
+                            && !resolved_triage_keys.contains(&ref_kind_key)
+                            && !resolved_triage_keys.contains(&part_kind_key)
+                            && !resolved_triage_keys.contains(&raw_ref_key)
+                    })
+                    .count()
+            })
+        });
+
+    let md07_exceptions = if let Some(count) = live_mrp_exceptions {
+        count
+    } else {
+        let (purchase_orders, sales_orders, planned_orders, items) = db.with_reader(|conn| {
+            if !has_master_schema(conn)? {
+                return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            }
+            let pos = MasterStore::list::<PurchaseOrderRecord>(conn, &co_query)?.items;
+            let sos = MasterStore::list::<SalesOrderRecord>(conn, &co_query)?.items;
+            let plos = MasterStore::list::<PlannedOrderRecord>(conn, &co_query)?.items;
+            let its = MasterStore::list::<ItemRecord>(conn, &co_query)?.items;
+            Ok((pos, sos, plos, its))
+        })?;
+        let mut raw_md07_exceptions: usize = 0;
+        for wo in &work_orders {
+            if matches!(
+                wo.data.status,
+                WorkOrderStatus::Planned
+                    | WorkOrderStatus::Released
+                    | WorkOrderStatus::InProgress
+                    | WorkOrderStatus::OnHold
+            ) && wo.data.due_date < as_of
+                && actor.can_access_scope(&company, Some(&wo.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
+            }
+        }
+        for po in &purchase_orders {
+            if matches!(
+                po.data.status,
+                PurchaseOrderStatus::Draft
+                    | PurchaseOrderStatus::Issued
+                    | PurchaseOrderStatus::PartiallyReceived
+            ) && po.data.expected_date.is_some_and(|d| d < as_of)
+                && actor.can_access_scope(&company, Some(&po.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
+            }
+        }
+        for so in &sales_orders {
+            if matches!(
+                so.data.status,
+                SalesOrderStatus::Confirmed
+                    | SalesOrderStatus::InProduction
+                    | SalesOrderStatus::PartiallyShipped
+            ) && so.data.requested_date.is_some_and(|d| d < as_of)
+                && actor.can_access_scope(&company, Some(&so.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
+            }
+        }
+        for plo in &planned_orders {
+            if matches!(
+                plo.data.status,
+                PlannedOrderStatus::Planned | PlannedOrderStatus::Firmed
+            ) && (plo.data.start_date < as_of || plo.data.due_date < as_of)
+                && actor.can_access_scope(&company, Some(&plo.data.plant_id))
+            {
+                raw_md07_exceptions += 1;
+            }
+        }
+
+        let stock_rows = db.query_stock_positions(&company, None, None)?;
+        let mut unrestricted_by_plant_part: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+        for row in &stock_rows {
+            let bucket_low = row.bucket.trim().to_ascii_lowercase();
+            if bucket_low == "unrestricted" || bucket_low.contains("unrestricted") {
+                let qty = Decimal::from_str(row.qty_str.trim()).unwrap_or(Decimal::ZERO);
+                *unrestricted_by_plant_part
+                    .entry((row.plant.clone(), row.part_id.clone()))
+                    .or_insert(Decimal::ZERO) += qty;
+            }
+        }
+        for item in &items {
+            for (plant_id, mrp) in &item.data.plant_mrp {
+                let pid = PlantId::new(plant_id);
+                if !actor.can_access_scope(&company, Some(&pid)) {
+                    continue;
+                }
+                let threshold = mrp
+                    .reorder_point
+                    .unwrap_or(Decimal::ZERO)
+                    .max(mrp.safety_stock);
+                if threshold > Decimal::ZERO {
+                    let on_hand = unrestricted_by_plant_part
+                        .get(&(plant_id.clone(), item.data.id.as_str().to_string()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    if on_hand < threshold {
+                        raw_md07_exceptions += 1;
+                    }
+                }
+            }
+        }
+        raw_md07_exceptions.saturating_sub(resolved_triage_keys.len())
+    };
 
     let ws = open_books_workspace(tenant_dir, db, &company)?;
     let books_accounts = list_accounts(&ws, as_of)?;
@@ -375,6 +436,7 @@ pub fn compute_tenant_overview(
         "verified_proposals": verified_proposals_count,
         "coc_blocked_count": coc_blocked_count,
         "md07_exceptions": md07_exceptions,
+        "open_planning_exceptions": md07_exceptions,
         "remnant_count": remnant_count,
         "pm_outages": visible_active_outages,
         "credit_card_balance": credit_card_balance.to_string(),
@@ -391,7 +453,10 @@ pub fn compute_tenant_overview(
             "pending_by_area": pending_by_area,
         },
         "quality": { "coc_blocked_count": coc_blocked_count },
-        "mrp": { "md07_exceptions": md07_exceptions },
+        "mrp": {
+            "md07_exceptions": md07_exceptions,
+            "open_planning_exceptions": md07_exceptions,
+        },
         "inventory": { "remnant_count": remnant_count },
         "maintenance": { "active_breakdowns_count": visible_active_outages },
         "books": books_json,

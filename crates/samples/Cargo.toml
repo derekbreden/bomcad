@@ -16,6 +16,7 @@ bomcad-erp-core.workspace = true
 bomcad-io.workspace = true
 bomcad-ledger.workspace = true
 bomcad-master.workspace = true
+bomcad-mrp.workspace = true
 bomcad-ops.workspace = true
 bomcad-platform-db.workspace = true
 bomcad-procure.workspace = true

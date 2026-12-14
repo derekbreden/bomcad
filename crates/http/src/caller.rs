@@ -52,6 +52,11 @@ pub enum Access {
         permissions: &'static [Permission],
         allow_agent: bool,
     },
+    /// Route requires verified membership in `{tenant}` holding at least one listed role.
+    TenantRoles {
+        roles: &'static [Role],
+        allow_agent: bool,
+    },
 }
 
 impl Access {
@@ -70,6 +75,12 @@ impl Access {
                 let role_perms = role.permissions();
                 permissions.iter().any(|req| role_perms.contains(req))
             }
+            Self::TenantRoles { roles, allow_agent } => {
+                if is_agent && !allow_agent {
+                    return false;
+                }
+                roles.contains(&role)
+            }
         }
     }
 
@@ -82,7 +93,7 @@ impl Access {
     }
 
     pub fn is_tenant_scoped(self) -> bool {
-        matches!(self, Self::TenantAny { .. })
+        matches!(self, Self::TenantAny { .. } | Self::TenantRoles { .. })
     }
 }
 
@@ -411,6 +422,30 @@ impl RouteGate for TenantGate {
     }
 }
 
+/// Gate for routes requiring verified tenant membership and at least one explicit role.
+#[derive(Clone, Copy)]
+pub struct TenantRolesGate {
+    roles: &'static [Role],
+    allow_agent: bool,
+}
+
+impl RouteGate for TenantRolesGate {
+    type Context = TenantContext;
+
+    fn access(&self) -> Access {
+        Access::TenantRoles {
+            roles: self.roles,
+            allow_agent: self.allow_agent,
+        }
+    }
+
+    fn authorize<'a>(&'a self, app: &'a App, parts: &'a mut Parts) -> GateFuture<'a, TenantContext> {
+        let roles = self.roles;
+        let allow_agent = self.allow_agent;
+        Box::pin(verify_tenant_roles_request(app, parts, roles, allow_agent))
+    }
+}
+
 /// Constructors for route gates used in the single route table (`routes.rs`).
 pub struct Gate;
 
@@ -479,6 +514,14 @@ impl Gate {
     pub fn tenant_human_any(permissions: &'static [Permission]) -> TenantGate {
         TenantGate {
             permissions,
+            allow_agent: false,
+        }
+    }
+
+    /// Human-only tenant access requiring at least one listed role.
+    pub fn tenant_human_roles(roles: &'static [Role]) -> TenantRolesGate {
+        TenantRolesGate {
+            roles,
             allow_agent: false,
         }
     }
@@ -615,6 +658,81 @@ async fn verify_tenant_request(
             "INSUFFICIENT_PERMISSION",
             format!(
                 "actor '{}' lacks required permission on tenant '{tenant}'",
+                principal.actor.id
+            ),
+        ));
+    }
+
+    let db = match app.open_verified_tenant(&principal) {
+        Ok(db) => db,
+        Err(ErpError::NotFound(msg)) => return Err(ApiError::not_found("TENANT_NOT_FOUND", msg)),
+        Err(other) => return Err(other.into()),
+    };
+
+    Ok(TenantContext {
+        app: app.clone(),
+        principal,
+        db,
+        _sealed: Sealed,
+    })
+}
+
+async fn verify_tenant_roles_request(
+    app: &App,
+    parts: &mut Parts,
+    required_roles: &'static [Role],
+    allow_agent: bool,
+) -> Result<TenantContext, ApiError> {
+    let raw_params = RawPathParams::from_request_parts(parts, app)
+        .await
+        .map_err(|e| ApiError::validation(e.to_string()))?;
+    let tenant = raw_params
+        .iter()
+        .find(|(k, _)| *k == "tenant")
+        .map(|(_, v)| v.to_string())
+        .ok_or_else(|| ApiError::validation("missing required 'tenant' path parameter"))?;
+
+    let (cookie, bearer) = extract_credentials_from_headers(&parts.headers);
+    if cookie.is_none() && bearer.is_none() {
+        return Err(ApiError::unauthenticated("authentication required"));
+    }
+
+    let principal = match app.auth().verify_credentials(cookie, bearer, &tenant) {
+        Ok(p) => p,
+        Err(ErpError::Unauthorized { permission, .. })
+            if matches!(
+                permission.as_str(),
+                "tenant_access" | "company_scope" | "plant_scope"
+            ) =>
+        {
+            return Err(ApiError::forbidden(
+                "TENANT_ACCESS_DENIED",
+                format!("caller does not have access to tenant '{tenant}'"),
+            ));
+        }
+        Err(ErpError::Unauthorized { .. }) => {
+            return Err(ApiError::unauthenticated("invalid or expired credentials"));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    if principal.is_agent && !allow_agent {
+        return Err(ApiError::forbidden(
+            "INSUFFICIENT_PERMISSION",
+            "agent tokens are not permitted on this human-only endpoint",
+        ));
+    }
+
+    let has_role = principal
+        .actor
+        .roles
+        .iter()
+        .any(|r| required_roles.contains(r));
+    if !has_role {
+        return Err(ApiError::forbidden(
+            "INSUFFICIENT_PERMISSION",
+            format!(
+                "actor '{}' lacks required role on tenant '{tenant}'",
                 principal.actor.id
             ),
         ));

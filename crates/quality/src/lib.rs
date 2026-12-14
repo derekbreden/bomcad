@@ -8,6 +8,7 @@ pub mod gauge;
 pub mod inspection;
 pub mod ncr;
 pub mod plan;
+pub mod service;
 
 pub use engine::{
     CapaOutcome, InspectionOutcome, NcrOutcome, OpenCapaInput, OpenNcrInput, QualityEngine,

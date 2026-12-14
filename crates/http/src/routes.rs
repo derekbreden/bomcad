@@ -3,7 +3,7 @@ use axum::Router;
 use crate::caller::Gate;
 use crate::handlers::{
     analyzers, auth, configurator, crm, escalations, hana, integrations, issues, master,
-    migrations, odata, proposals, sales_workbench, system, tenants,
+    migrations, odata, proposals, quality, sales_workbench, system, tenants,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -200,6 +200,26 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/sales/price-lists", get(sales_workbench::get_price_lists), Gate::tenant_read(), doc("sales", "list_sales_price_lists", "List persisted commercial price lists"))
         .route("/api/tenants/{tenant}/sales/price-lists", post(sales_workbench::post_price_list), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_PRICE_LIST_WRITE), doc("sales", "upsert_sales_price_list", "Create or update a tiered commercial price list"))
         .route("/api/tenants/{tenant}/sales/price-lookup", post(sales_workbench::post_price_lookup), Gate::tenant_read(), doc("sales", "lookup_sales_price", "Resolve volume-tier pricing, customer discounts, and margin-floor enforcement"))
+        // Quality Management (Gauges, Inspection Plans, Inspections, NCRs, MRB, CAPAs)
+        .route("/api/tenants/{tenant}/quality/gauges", get(quality::get_gauges), Gate::tenant_read(), doc("quality", "list_quality_gauges", "List calibrated metrology gauges and calibration status"))
+        .route("/api/tenants/{tenant}/quality/gauges", post(quality::post_gauge), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "create_quality_gauge", "Register a calibrated metrology gauge"))
+        .route("/api/tenants/{tenant}/quality/gauges/{id}", put(quality::put_gauge), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "update_quality_gauge", "Update calibration dates, certificate reference, or status on a gauge"))
+        .route("/api/tenants/{tenant}/quality/plans", get(quality::get_plans), Gate::tenant_read(), doc("quality", "list_quality_plans", "List inspection plans and dimensional characteristics"))
+        .route("/api/tenants/{tenant}/quality/plans", post(quality::post_plan), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "create_quality_plan", "Create an inspection plan with optional 2D drawing balloon import"))
+        .route("/api/tenants/{tenant}/quality/inspections", get(quality::get_inspections), Gate::tenant_read(), doc("quality", "list_quality_inspections", "List recorded physical, attribute, and digital CAD inspections"))
+        .route("/api/tenants/{tenant}/quality/inspections", post(quality::post_inspection), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "record_quality_inspection", "Record an inspection with calibrated-gauge verification and optional ad-hoc plan materialization"))
+        .route("/api/tenants/{tenant}/quality/ncrs", get(quality::get_ncrs), Gate::tenant_read(), doc("quality", "list_quality_ncrs", "List Non-Conformance Reports with quarantine and work-order hold metadata"))
+        .route("/api/tenants/{tenant}/quality/ncrs", post(quality::post_ncr), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "open_quality_ncr", "Open an NCR with physical stock quarantine and work-order quality hold"))
+        .route("/api/tenants/{tenant}/quality/ncrs/{id}/disposition", post(quality::post_ncr_disposition), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "disposition_quality_ncr", "Record an MRB disposition with quarantine release, scrap, RTV, or rework postings"))
+        .route("/api/tenants/{tenant}/quality/ncrs/{id}/spawn-eco", post(quality::post_ncr_spawn_eco), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "spawn_eco_from_ncr", "Draft a linked Engineering Change Order from an NCR"))
+        .route("/api/tenants/{tenant}/quality/capas", get(quality::get_capas), Gate::tenant_read(), doc("quality", "list_quality_capas", "List Corrective and Preventive Action records"))
+        .route("/api/tenants/{tenant}/quality/capas", post(quality::post_capa), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "open_quality_capa", "Open a CAPA with corrective and preventive actions and optional 8D fields"))
+        .route("/api/tenants/{tenant}/quality/capas/{id}/actions/{action_id}/complete", post(quality::post_capa_complete_action), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "complete_quality_capa_action", "Mark a CAPA corrective or preventive action complete"))
+        .route("/api/tenants/{tenant}/quality/capas/{id}/8d", patch(quality::patch_capa_8d), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "patch_quality_capa_8d", "Merge updates into 8D problem-solving fields on a CAPA"))
+        .route("/api/tenants/{tenant}/quality/capas/{id}/8d", put(quality::patch_capa_8d), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "put_quality_capa_8d", "Update 8D problem-solving fields on a CAPA"))
+        .route("/api/tenants/{tenant}/quality/capas/{id}/verify-close", post(quality::post_capa_verify_close), Gate::tenant_human_roles(quality::ROLES_CAPA_VERIFY_CLOSE), doc("quality", "verify_close_quality_capa", "Verify effectiveness and close a CAPA and its linked NCRs"))
+        .route("/api/tenants/{tenant}/quality/capas/{id}/close", post(quality::post_capa_verify_close), Gate::tenant_human_roles(quality::ROLES_CAPA_VERIFY_CLOSE), doc("quality", "close_quality_capa", "Verify effectiveness and close a CAPA via the close alias"))
+        .route("/api/tenants/{tenant}/quality/capas/{id}/spawn-eco", post(quality::post_capa_spawn_eco), Gate::tenant_human_any(quality::PERMS_QUALITY_WRITE), doc("quality", "spawn_eco_from_capa", "Draft a linked Engineering Change Order from a CAPA"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

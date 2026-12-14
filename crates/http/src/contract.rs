@@ -91,6 +91,20 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                         }),
                     );
                 }
+                Access::TenantRoles { roles, allow_agent } => {
+                    op.insert(
+                        "security".into(),
+                        json!([{ "cookieAuth": [] }, { "bearerAuth": [] }]),
+                    );
+                    op.insert(
+                        "x-bomcad-access".into(),
+                        json!({
+                            "kind": "tenant_roles",
+                            "roles": roles,
+                            "allow_agent": allow_agent,
+                        }),
+                    );
+                }
             }
 
             if let Some(req_schema) = &entry.contract.request_body {
