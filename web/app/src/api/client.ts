@@ -2678,15 +2678,32 @@ export const bomcadApi = {
     ),
 
   // Schedule F, production PDFs, PDM unlock/references, planner draft PO, and 8D CAPA
-  getScheduleF: (tenant: string, params?: { tax_year?: number | string; basis?: "cash" | "accrual" }) => {
-    const qs = new URLSearchParams();
-    if (params?.tax_year !== undefined) qs.set("tax_year", String(params.tax_year));
-    if (params?.basis) qs.set("basis", params.basis);
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/finance/schedule-f${suffix}`,
-    );
-  },
+  getScheduleF: (
+    tenant: string,
+    params?: {
+      tax_year?: number | string;
+      year?: number | string;
+      from?: string;
+      to?: string;
+      basis?: "cash" | "accrual";
+      company?: string;
+    },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/finance/schedule-f`,
+      {
+        query: params
+          ? {
+              company: params.company,
+              from: params.from,
+              to: params.to,
+              tax_year: params.tax_year,
+              year: params.tax_year === undefined ? params.year : undefined,
+              basis: params.basis,
+            }
+          : undefined,
+      },
+    ),
 
   downloadSalesOrderAckPdf: (tenant: string, orderId: string) =>
     apiDownloadBinary(

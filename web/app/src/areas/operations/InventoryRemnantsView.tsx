@@ -200,6 +200,7 @@ interface MultiPlantByPlantDto {
   in_transit_in: string;
   in_transit_out: string;
   open_po_qty: string;
+  open_wo_qty?: string;
   open_demand_qty: string;
   available: string;
   net_atp: string;
@@ -228,6 +229,8 @@ interface MultiPlantActiveTransferDto {
   transfer_id: string;
   from_plant_id: string;
   to_plant_id: string;
+  supplying_plant?: string;
+  receiving_plant?: string;
   part_id: string;
   qty_ordered: string;
   qty_shipped?: string;
@@ -329,6 +332,9 @@ interface ShelfPartRow {
   onHand: number;
   available: number;
   onOrder: number;
+  openPoQty: number;
+  openWoQty: number;
+  inboundStoQty: number;
   reorderPoint: number;
   reorderPlantBreakdown: Array<{ plant: string; qty: number }>;
   unitCost: string;
@@ -338,6 +344,22 @@ interface ShelfPartRow {
   plantBreakdown: Array<{ plant: string; onHand: number; available: number }>;
   ecoWarnings: ShelfEcoWarning[];
   openPos: Array<{ poId: string; vendorName: string; openQty: number; expectedDate?: string }>;
+  openWorkOrders: Array<{
+    workOrderId: string;
+    plantId: string;
+    openQty: number;
+    status: string;
+    dueDate?: string;
+  }>;
+  inboundTransfers: Array<{
+    transferId: string;
+    fromPlantId: string;
+    toPlantId: string;
+    openQty: number;
+    inTransitQty: number;
+    dueDate?: string | null;
+    status: string;
+  }>;
 }
 
 function resolveItemRevision(item: ItemRecord | undefined | null): string {
@@ -497,8 +519,24 @@ function formatPoStatus(status?: string): { label: string; badgeClass: string; t
 }
 
 function isOpenPoStatus(status?: string): boolean {
-  const s = (status ?? "issued").toLowerCase();
-  return s !== "received" && s !== "closed" && s !== "cancelled";
+  const s = (status ?? "issued").trim().toLowerCase();
+  return s !== "received" && s !== "closed" && s !== "cancelled" && s !== "canceled";
+}
+
+function isOpenWorkOrderStatus(status?: string): boolean {
+  const s = String(status ?? "planned").trim().toLowerCase();
+  return s !== "completed" && s !== "closed" && s !== "cancelled" && s !== "canceled";
+}
+
+function isOpenTransferStatus(status?: string): boolean {
+  const s = String(status ?? "").trim().toLowerCase();
+  return (
+    s !== "received" &&
+    s !== "completed" &&
+    s !== "closed" &&
+    s !== "cancelled" &&
+    s !== "canceled"
+  );
 }
 
 function formatMovementLabel(typeOrCode: string): string {
@@ -1335,10 +1373,7 @@ export function InventoryRemnantsView() {
     return (workOrdersQuery.data?.items ?? [])
       .filter((w) => !w.archived)
       .map((w) => w.data)
-      .filter((w) => {
-        const s = String(w.status ?? "planned").toLowerCase();
-        return s !== "completed" && s !== "closed" && s !== "cancelled";
-      });
+      .filter((w) => isOpenWorkOrderStatus(w.status));
   }, [workOrdersQuery.data, isLiveServerConnected, activeCompany, defaultPlantId]);
 
   const derivedNewPoCurrency = useMemo(() => {
@@ -1447,10 +1482,73 @@ export function InventoryRemnantsView() {
     return map;
   }, [ecosQuery.data, itemsList, openWorkOrders, shelfPlantFilter]);
 
-  // Joined Screen 1 dataset: master/items + ledger/stock + open master/purchase-orders lines (per-plant honest)
+  const multiPlantPlants = useMemo<Array<{ plant_id: string; name: string }>>(() => {
+    const raw = multiPlantStockQuery.data?.plants;
+    if (!Array.isArray(raw)) return [];
+    return (raw as Array<Record<string, unknown>>).map((p) => ({
+      plant_id: String(p.plant_id ?? ""),
+      name: String(p.name ?? p.plant_id ?? ""),
+    }));
+  }, [multiPlantStockQuery.data]);
+
+  const multiPlantParts = useMemo<MultiPlantPartDto[]>(() => {
+    const raw = multiPlantStockQuery.data?.parts;
+    return Array.isArray(raw) ? (raw as MultiPlantPartDto[]) : [];
+  }, [multiPlantStockQuery.data]);
+
+  const multiPlantByPart = useMemo(() => {
+    const map = new Map<string, MultiPlantPartDto>();
+    for (const p of multiPlantParts) map.set(p.part_id, p);
+    return map;
+  }, [multiPlantParts]);
+
+  const multiPlantActiveTransfers = useMemo<MultiPlantActiveTransferDto[]>(() => {
+    const raw = multiPlantStockQuery.data?.active_transfers;
+    return Array.isArray(raw) ? (raw as MultiPlantActiveTransferDto[]) : [];
+  }, [multiPlantStockQuery.data]);
+
+  // Joined stock-on-shelf dataset combining items, stock ledger, open POs, open WOs, and inbound STOs
   const shelfRows = useMemo<ShelfPartRow[]>(() => {
     const byPart = new Map<string, ShelfPartRow>();
     const activePlant = shelfPlantFilter.trim();
+
+    const ensureRow = (
+      partId: string,
+      defaults?: Partial<Pick<ShelfPartRow, "sku" | "name" | "category" | "itemKind" | "isManufactured" | "unit" | "unitCost">>,
+    ): ShelfPartRow => {
+      let row = byPart.get(partId);
+      if (!row) {
+        row = {
+          partId,
+          sku: defaults?.sku || partId,
+          name: defaults?.name || partId,
+          revision: "A",
+          category: defaults?.category || "Tracked Stock",
+          itemKind: defaults?.itemKind || "purchased",
+          isManufactured: defaults?.isManufactured ?? false,
+          unit: defaults?.unit || "ea",
+          onHand: 0,
+          available: 0,
+          onOrder: 0,
+          openPoQty: 0,
+          openWoQty: 0,
+          inboundStoQty: 0,
+          reorderPoint: 0,
+          reorderPlantBreakdown: [],
+          unitCost: defaults?.unitCost || "0.00",
+          totalValue: 0,
+          status: "out_of_stock",
+          positions: [],
+          plantBreakdown: [],
+          ecoWarnings: ecoWarningsByPart.get(partId) ?? [],
+          openPos: [],
+          openWorkOrders: [],
+          inboundTransfers: [],
+        };
+        byPart.set(partId, row);
+      }
+      return row;
+    };
 
     for (const item of itemsList) {
       const mrpMap = item.plant_mrp ?? {};
@@ -1488,6 +1586,9 @@ export function InventoryRemnantsView() {
         onHand: 0,
         available: 0,
         onOrder: 0,
+        openPoQty: 0,
+        openWoQty: 0,
+        inboundStoQty: 0,
         reorderPoint,
         reorderPlantBreakdown,
         unitCost: item.standard_unit_cost_6dp || "0.00",
@@ -1497,38 +1598,21 @@ export function InventoryRemnantsView() {
         plantBreakdown: [],
         ecoWarnings: ecoWarningsByPart.get(item.id) ?? [],
         openPos: [],
+        openWorkOrders: [],
+        inboundTransfers: [],
       });
     }
 
     const perPlantByPart = new Map<string, Map<string, { onHand: number; available: number }>>();
     for (const pos of stockPositions) {
       if (activePlant && pos.plant !== activePlant) continue;
-      let row = byPart.get(pos.partId);
-      if (!row) {
-        row = {
-          partId: pos.partId,
-          sku: pos.partId,
-          name: pos.partId,
-          revision: "A",
-          category: "Tracked Stock",
-          itemKind: "purchased",
-          isManufactured: false,
-          unit: pos.unit || "ea",
-          onHand: 0,
-          available: 0,
-          onOrder: 0,
-          reorderPoint: 0,
-          reorderPlantBreakdown: [],
-          unitCost: pos.unitCost || "0.00",
-          totalValue: 0,
-          status: "out_of_stock",
-          positions: [],
-          plantBreakdown: [],
-          ecoWarnings: ecoWarningsByPart.get(pos.partId) ?? [],
-          openPos: [],
-        };
-        byPart.set(pos.partId, row);
-      }
+      const row = ensureRow(pos.partId, {
+        category: "Tracked Stock",
+        itemKind: "purchased",
+        isManufactured: false,
+        unit: pos.unit || "ea",
+        unitCost: pos.unitCost || "0.00",
+      });
       const onHandVal = parseDecimal(pos.onHand);
       const availVal = parseDecimal(pos.available);
       row.onHand += onHandVal;
@@ -1557,32 +1641,15 @@ export function InventoryRemnantsView() {
         if (cat === "non_stock" || cat === "service") continue;
         const openQty = Math.max(0, parseDecimal(line.qty_ordered) - parseDecimal(line.qty_received ?? "0"));
         if (openQty <= 0) continue;
-        let row = byPart.get(line.item_id);
-        if (!row) {
-          row = {
-            partId: line.item_id,
-            sku: line.item_id,
-            name: line.description || line.item_id,
-            revision: "A",
-            category: "Purchased",
-            itemKind: "purchased",
-            isManufactured: false,
-            unit: line.unit || "ea",
-            onHand: 0,
-            available: 0,
-            onOrder: 0,
-            reorderPoint: 0,
-            reorderPlantBreakdown: [],
-            unitCost: line.unit_cost || "0.00",
-            totalValue: 0,
-            status: "out_of_stock",
-            positions: [],
-            plantBreakdown: [],
-            ecoWarnings: ecoWarningsByPart.get(line.item_id) ?? [],
-            openPos: [],
-          };
-          byPart.set(line.item_id, row);
-        }
+        const row = ensureRow(line.item_id, {
+          name: line.description || line.item_id,
+          category: "Purchased",
+          itemKind: "purchased",
+          isManufactured: false,
+          unit: line.unit || "ea",
+          unitCost: line.unit_cost || "0.00",
+        });
+        row.openPoQty += openQty;
         row.onOrder += openQty;
         row.openPos.push({
           poId: po.id,
@@ -1591,6 +1658,125 @@ export function InventoryRemnantsView() {
           expectedDate: line.vendor_promise_date || po.expected_date,
         });
       }
+    }
+
+    const listWoByPartPlant = new Map<string, Map<string, number>>();
+    for (const wo of openWorkOrders) {
+      if (!isOpenWorkOrderStatus(wo.status)) continue;
+      const woPlant = (wo.plant_id ?? "").trim();
+      if (activePlant && woPlant && woPlant !== activePlant) continue;
+      const partId = (wo.item_id ?? "").trim();
+      if (!partId) continue;
+      const openQty = Math.max(
+        0,
+        parseDecimal(wo.qty_ordered) - parseDecimal(wo.qty_completed ?? "0") - parseDecimal(wo.qty_scrapped ?? "0"),
+      );
+      if (openQty <= 0) continue;
+      const row = ensureRow(partId, {
+        category: "Manufactured",
+        itemKind: "manufactured",
+        isManufactured: true,
+      });
+      const plantKey = woPlant || "Default";
+      row.openWorkOrders.push({
+        workOrderId: wo.id,
+        plantId: plantKey,
+        openQty,
+        status: String(wo.status ?? "planned"),
+        dueDate: wo.due_date,
+      });
+      let pMap = listWoByPartPlant.get(partId);
+      if (!pMap) {
+        pMap = new Map();
+        listWoByPartPlant.set(partId, pMap);
+      }
+      pMap.set(plantKey, (pMap.get(plantKey) ?? 0) + openQty);
+    }
+
+    const backendWoByPartPlant = new Map<string, Map<string, number>>();
+    for (const mp of multiPlantParts) {
+      const partId = (mp.part_id ?? "").trim();
+      if (!partId) continue;
+      for (const bp of mp.by_plant ?? []) {
+        const plantId = (bp.plant_id ?? "").trim();
+        if (activePlant && plantId !== activePlant) continue;
+        if (bp.open_wo_qty === undefined || bp.open_wo_qty === null || String(bp.open_wo_qty).trim() === "") {
+          continue;
+        }
+        const qty = Math.max(0, parseDecimal(String(bp.open_wo_qty)));
+        const plantKey = plantId || "Default";
+        let pMap = backendWoByPartPlant.get(partId);
+        if (!pMap) {
+          pMap = new Map();
+          backendWoByPartPlant.set(partId, pMap);
+        }
+        pMap.set(plantKey, (pMap.get(plantKey) ?? 0) + qty);
+        if (qty > 0) {
+          ensureRow(partId, {
+            name: mp.name || partId,
+            category: "Manufactured",
+            itemKind: "manufactured",
+            isManufactured: true,
+          });
+        }
+      }
+    }
+
+    for (const row of byPart.values()) {
+      const listPlants = listWoByPartPlant.get(row.partId);
+      const backendPlants = backendWoByPartPlant.get(row.partId);
+      if (!listPlants && !backendPlants) continue;
+      let totalOpenWoQty = 0;
+      if (backendPlants && backendPlants.size > 0) {
+        for (const qty of backendPlants.values()) {
+          totalOpenWoQty += qty;
+        }
+        if (listPlants) {
+          for (const [plantKey, qty] of listPlants.entries()) {
+            if (plantKey !== "Default" && !backendPlants.has(plantKey)) {
+              totalOpenWoQty += qty;
+            }
+          }
+        }
+      } else if (listPlants) {
+        for (const qty of listPlants.values()) {
+          totalOpenWoQty += qty;
+        }
+      }
+      if (totalOpenWoQty > 0) {
+        row.openWoQty += totalOpenWoQty;
+        row.onOrder += totalOpenWoQty;
+      }
+    }
+
+    for (const transfer of multiPlantActiveTransfers) {
+      if (!isOpenTransferStatus(transfer.status)) continue;
+      const toPlant = (transfer.to_plant_id || transfer.receiving_plant || "").trim();
+      const fromPlant = (transfer.from_plant_id || transfer.supplying_plant || "").trim();
+      if (activePlant && toPlant !== activePlant) continue;
+      const partId = (transfer.part_id ?? "").trim();
+      if (!partId) continue;
+      const openQty =
+        transfer.open_qty !== undefined && transfer.open_qty !== null && String(transfer.open_qty).trim() !== ""
+          ? Math.max(0, parseDecimal(transfer.open_qty))
+          : Math.max(0, parseDecimal(transfer.qty_ordered) - parseDecimal(transfer.qty_received ?? "0"));
+      if (openQty <= 0) continue;
+      const row = ensureRow(partId, {
+        category: "Tracked Stock",
+        itemKind: "purchased",
+        isManufactured: false,
+      });
+      row.inboundStoQty += openQty;
+      row.onOrder += openQty;
+      row.inboundTransfers.push({
+        transferId: transfer.transfer_id || transfer.sto_id,
+        fromPlantId: fromPlant || "—",
+        toPlantId: toPlant || "—",
+        openQty,
+        inTransitQty: Math.max(0, parseDecimal(transfer.qty_in_transit)),
+        dueDate: transfer.due_date,
+        status: transfer.status,
+      });
     }
 
     const out = Array.from(byPart.values()).map((row) => {
@@ -1617,16 +1803,37 @@ export function InventoryRemnantsView() {
         : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
     });
     return out;
-  }, [itemsList, stockPositions, purchaseOrders, vendorNameById, shelfPlantFilter, ecoWarningsByPart]);
+  }, [
+    itemsList,
+    stockPositions,
+    purchaseOrders,
+    openWorkOrders,
+    multiPlantParts,
+    multiPlantActiveTransfers,
+    vendorNameById,
+    shelfPlantFilter,
+    ecoWarningsByPart,
+  ]);
 
   const shelfStats = useMemo(() => {
     const totalParts = shelfRows.length;
     const inStock = shelfRows.filter((r) => r.status === "in_stock").length;
     const lowOrOut = shelfRows.filter((r) => r.status === "low_stock" || r.status === "out_of_stock").length;
     const openPoCount = purchaseOrders.filter((po) => isOpenPoStatus(po.status)).length;
+    const openPoSkuCount = shelfRows.filter((r) => r.openPoQty > 0).length;
+    const totalPoUnitsOnOrder = shelfRows.reduce((acc, r) => acc + r.openPoQty, 0);
     const onOrderSkuCount = shelfRows.filter((r) => r.onOrder > 0).length;
     const totalUnitsOnOrder = shelfRows.reduce((acc, r) => acc + r.onOrder, 0);
-    return { totalParts, inStock, lowOrOut, openPoCount, onOrderSkuCount, totalUnitsOnOrder };
+    return {
+      totalParts,
+      inStock,
+      lowOrOut,
+      openPoCount,
+      openPoSkuCount,
+      totalPoUnitsOnOrder,
+      onOrderSkuCount,
+      totalUnitsOnOrder,
+    };
   }, [shelfRows, purchaseOrders]);
 
   const filteredShelfRows = useMemo(() => {
@@ -1879,31 +2086,6 @@ export function InventoryRemnantsView() {
     if (otvStatusFilter === "all") return otvRequests;
     return otvRequests.filter((r) => r.status === otvStatusFilter);
   }, [otvRequests, otvStatusFilter]);
-
-  const multiPlantPlants = useMemo<Array<{ plant_id: string; name: string }>>(() => {
-    const raw = multiPlantStockQuery.data?.plants;
-    if (!Array.isArray(raw)) return [];
-    return (raw as Array<Record<string, unknown>>).map((p) => ({
-      plant_id: String(p.plant_id ?? ""),
-      name: String(p.name ?? p.plant_id ?? ""),
-    }));
-  }, [multiPlantStockQuery.data]);
-
-  const multiPlantParts = useMemo<MultiPlantPartDto[]>(() => {
-    const raw = multiPlantStockQuery.data?.parts;
-    return Array.isArray(raw) ? (raw as MultiPlantPartDto[]) : [];
-  }, [multiPlantStockQuery.data]);
-
-  const multiPlantByPart = useMemo(() => {
-    const map = new Map<string, MultiPlantPartDto>();
-    for (const p of multiPlantParts) map.set(p.part_id, p);
-    return map;
-  }, [multiPlantParts]);
-
-  const multiPlantActiveTransfers = useMemo<MultiPlantActiveTransferDto[]>(() => {
-    const raw = multiPlantStockQuery.data?.active_transfers;
-    return Array.isArray(raw) ? (raw as MultiPlantActiveTransferDto[]) : [];
-  }, [multiPlantStockQuery.data]);
 
   const filteredMultiPlantParts = useMemo(() => {
     const needle = shelfSearch.trim().toLowerCase();
@@ -3179,6 +3361,46 @@ export function InventoryRemnantsView() {
               },
             ]
           : []),
+        ...(row.openWorkOrders.length > 0
+          ? [
+              {
+                title: "Open Work Orders",
+                items: row.openWorkOrders.map((wo) => ({
+                  label: `${wo.workOrderId} · ${formatStatusLabel(wo.status)}`,
+                  value: `${formatQty(wo.openQty)} ${row.unit}${wo.dueDate ? ` · Due ${wo.dueDate}` : ""}`,
+                  mono: true,
+                  tone: "blue" as StatusTone,
+                })),
+              },
+            ]
+          : row.openWoQty > 0
+            ? [
+                {
+                  title: "Open Work Orders",
+                  items: [
+                    {
+                      label: "Scheduled production",
+                      value: `${formatQty(row.openWoQty)} ${row.unit}`,
+                      mono: true,
+                      tone: "blue" as StatusTone,
+                    },
+                  ],
+                },
+              ]
+            : []),
+        ...(row.inboundTransfers.length > 0
+          ? [
+              {
+                title: "Inbound Transfers (STO)",
+                items: row.inboundTransfers.map((t) => ({
+                  label: `${t.transferId} · ${t.fromPlantId} → ${t.toPlantId}`,
+                  value: `${formatQty(t.openQty)} ${row.unit}${t.dueDate ? ` · Due ${t.dueDate}` : ""}`,
+                  mono: true,
+                  tone: "blue" as StatusTone,
+                })),
+              },
+            ]
+          : []),
       ],
     });
   };
@@ -3672,8 +3894,8 @@ export function InventoryRemnantsView() {
                 {shelfStats.openPoCount}
               </span>
               <span className="kpi-sub">
-                {shelfStats.openPoCount > 0 && shelfStats.onOrderSkuCount > 0
-                  ? `${shelfStats.openPoCount} open ${shelfStats.openPoCount === 1 ? "PO" : "POs"} across ${shelfStats.onOrderSkuCount} ${shelfStats.onOrderSkuCount === 1 ? "SKU" : "SKUs"} · ${formatQty(shelfStats.totalUnitsOnOrder)} units`
+                {shelfStats.openPoCount > 0 && shelfStats.openPoSkuCount > 0
+                  ? `${shelfStats.openPoCount} open ${shelfStats.openPoCount === 1 ? "PO" : "POs"} across ${shelfStats.openPoSkuCount} ${shelfStats.openPoSkuCount === 1 ? "SKU" : "SKUs"} · ${formatQty(shelfStats.totalPoUnitsOnOrder)} units`
                   : shelfStats.openPoCount > 0
                     ? `${shelfStats.openPoCount} open ${shelfStats.openPoCount === 1 ? "PO" : "POs"} (non-stock or fulfilled)`
                     : "View Purchasing & POs"}
@@ -3887,6 +4109,18 @@ export function InventoryRemnantsView() {
                           </td>
                           <td
                             className="align-right mono num"
+                            data-testid={`shelf-on-order-${row.partId}`}
+                            title={
+                              row.onOrder > 0
+                                ? [
+                                    row.openPoQty > 0 ? `PO: ${formatQty(row.openPoQty)}` : "",
+                                    row.openWoQty > 0 ? `WO: ${formatQty(row.openWoQty)}` : "",
+                                    row.inboundStoQty > 0 ? `STO: ${formatQty(row.inboundStoQty)}` : "",
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")
+                                : undefined
+                            }
                             style={{ color: row.onOrder > 0 ? "var(--accent)" : "var(--text-muted)", whiteSpace: "nowrap" }}
                           >
                             {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "0"}
@@ -4309,7 +4543,11 @@ export function InventoryRemnantsView() {
               <span className="kpi-value mono num" style={{ color: openRequisitions.length > 0 ? "var(--accent)" : undefined }}>
                 {openRequisitions.length}
               </span>
-              <span className="kpi-sub">Ready to convert to PO in 1 click</span>
+              <span className="kpi-sub">
+                {!isLiveServerConnected || caps.can_approve_po
+                  ? "Ready to convert to PO in 1 click"
+                  : "Awaiting Buyer approval"}
+              </span>
             </div>
           </div>
 
@@ -4432,7 +4670,7 @@ export function InventoryRemnantsView() {
                             });
                           }}
                         >
-                          <td className="mono" style={{ fontWeight: 700 }}>
+                          <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
                             {po.id}
                           </td>
                           <td>
@@ -4633,7 +4871,7 @@ export function InventoryRemnantsView() {
                       const blockedByOtv = Boolean(pendingOtvId);
                       return (
                         <tr key={req.id} data-testid={`pr-row-${req.id}`}>
-                          <td className="mono" style={{ fontWeight: 700 }}>
+                          <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
                             {req.id}
                           </td>
                           <td>
@@ -4962,7 +5200,7 @@ export function InventoryRemnantsView() {
                       };
                       return (
                         <tr key={prId} data-testid={`buyer-queue-pr-row-${prId}`}>
-                          <td className="mono" style={{ fontWeight: 700 }}>{prId}</td>
+                          <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>{prId}</td>
                           <td>
                             <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                               <span style={{ fontWeight: 600 }}>
@@ -5087,7 +5325,7 @@ export function InventoryRemnantsView() {
                       };
                       return (
                         <tr key={poId} data-testid={`buyer-queue-draft-po-${poId}`}>
-                          <td className="mono" style={{ fontWeight: 700 }}>{poId}</td>
+                          <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>{poId}</td>
                           <td>{po.vendor_name || po.vendor_id}</td>
                           <td>
                             <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>

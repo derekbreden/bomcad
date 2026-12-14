@@ -103,9 +103,12 @@ const ACCOUNT_ROLE_LABELS: Record<string, string> = {
 };
 
 function titleizeSlug(raw: string): string {
-  const cleaned = raw.trim().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  const cleaned = raw.trim().replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim();
   if (!cleaned) return "—";
-  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
+  return cleaned
+    .split(" ")
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(" ");
 }
 
 export function formatFuelKind(raw: string | null | undefined): string {

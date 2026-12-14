@@ -1684,6 +1684,8 @@ export function SalesCpqView() {
     !caps.is_agent &&
     (caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin);
   const canPostDeposit = !caps.is_agent && (caps.can_post_journal || caps.is_admin);
+  const canManageCustomFamilies =
+    !caps.is_agent && (caps.can_edit_engineering_master || caps.is_admin);
   const queryClient = useQueryClient();
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -5133,7 +5135,7 @@ export function SalesCpqView() {
     [activeFamily],
   );
 
-  // Live interactive domain pruning whenever an option changes (CU50)
+  // Live interactive domain pruning whenever an option changes
   const configSelectionsKey = useMemo(
     () => JSON.stringify(configSelections),
     [configSelections],
@@ -9909,7 +9911,7 @@ export function SalesCpqView() {
                     );
                   })}
                 </div>
-                {caps.can_configure_quote && (
+                {canManageCustomFamilies && (
                   <button
                     type="button"
                     className="btn"
@@ -9925,9 +9927,9 @@ export function SalesCpqView() {
               {configuratorFamilies.length === 0 ? (
                 <div className="card">
                   <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                    {caps.can_configure_quote
+                    {canManageCustomFamilies
                       ? "No configurable product families are available yet. Click Custom Product Family above to define one."
-                      : "No configurable product families are available yet."}
+                      : "No configurable product families are available yet. Engineering manages configurable product families."}
                   </div>
                 </div>
               ) : (
@@ -12596,13 +12598,14 @@ export function SalesCpqView() {
         onError={reportApiError}
       />
 
-      {/* Custom Configurable Product Family Drawer (CU50) */}
+      {/* Custom Configurable Product Family Drawer */}
       <SalesCustomFamilyDrawer
         open={customFamilyOpen}
         onClose={() => setCustomFamilyOpen(false)}
         tenant={activeTenant}
         company={activeCompany}
         isLiveServerConnected={isLiveServerConnected}
+        showHanaTabs={profileConfig.showHanaTabs}
         plants={livePlants}
         onSavedFamily={(familyCode) => {
           setSelectedFamilyId(familyCode);

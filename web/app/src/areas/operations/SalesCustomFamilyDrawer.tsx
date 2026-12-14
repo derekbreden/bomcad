@@ -14,6 +14,7 @@ export interface SalesCustomFamilyDrawerProps {
   tenant: string;
   company: string;
   isLiveServerConnected: boolean;
+  showHanaTabs?: boolean;
   plants: Array<{ id: string; version: number; data: PlantRecord }>;
   onSavedFamily: (familyCode: string) => void;
   onToast: (toast: { tone: "ok" | "warn" | "error" | "info"; title: string; detail?: string }) => void;
@@ -148,14 +149,15 @@ export function SalesCustomFamilyDrawer({
   tenant,
   company,
   isLiveServerConnected,
+  showHanaTabs = false,
   plants,
   onSavedFamily,
   onToast,
   onError,
 }: SalesCustomFamilyDrawerProps) {
   const caps = useCapabilities();
-  const canAuthorFamily =
-    !caps.is_agent && (caps.can_configure_quote || caps.can_edit_engineering_master || caps.is_admin);
+  const canManageCustomFamilies =
+    !caps.is_agent && (caps.can_edit_engineering_master || caps.is_admin);
   const queryClient = useQueryClient();
   const defaultPlant = plants[0]?.data?.plant_id ?? plants[0]?.id ?? "MAIN";
 
@@ -175,7 +177,7 @@ export function SalesCustomFamilyDrawer({
         return { files: [] };
       }
     },
-    enabled: open && isLiveServerConnected,
+    enabled: open && isLiveServerConnected && canManageCustomFamilies,
     retry: false,
   });
 
@@ -323,6 +325,7 @@ export function SalesCustomFamilyDrawer({
   };
 
   const loadFamilyForEdit = (f: CustomConfiguratorFamilyDto) => {
+    if (!canManageCustomFamilies) return;
     setEditingCode(f.family_code);
     setFamilyCode(f.family_code);
     setName(f.name || "");
@@ -501,7 +504,7 @@ export function SalesCustomFamilyDrawer({
   };
 
   const handleDeleteFamily = async (code: string) => {
-    if (!isLiveServerConnected || !canAuthorFamily) return;
+    if (!isLiveServerConnected || !canManageCustomFamilies) return;
     setDeletingCode(code);
     try {
       await apiRequest<Record<string, unknown>>(
@@ -529,7 +532,7 @@ export function SalesCustomFamilyDrawer({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isLiveServerConnected) return;
+    if (!isLiveServerConnected || !canManageCustomFamilies) return;
 
     const code = familyCode.trim().toUpperCase().replace(/\s+/g, "-");
     if (!code || !name.trim()) {
@@ -770,106 +773,147 @@ export function SalesCustomFamilyDrawer({
       variant="drawer"
       width="xl"
       testId="sales-custom-family-drawer"
-      title="Custom Product Families (CU50)"
-      subtitle="Author configurable product families with option domains, compatibility rules, pricing & lead-time deltas, super-BOM, super-routing, and 3D CAD links."
+      title={showHanaTabs ? "Custom Product Families (CU50)" : "Custom Product Families"}
+      subtitle={
+        canManageCustomFamilies
+          ? "Author configurable product families with option domains, compatibility rules, pricing & lead-time deltas, super-BOM, super-routing, and 3D CAD links."
+          : "View saved configurable product families and select one to configure a variant."
+      }
       footer={
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            type="submit"
-            form="custom-family-form"
-            className="btn btn-primary"
-            data-testid="custom-family-save-btn"
-            disabled={saving || !isLiveServerConnected || !canAuthorFamily}
-            title={!canAuthorFamily ? "Your role does not have configurator authoring permission" : undefined}
+        canManageCustomFamilies ? (
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="custom-family-form"
+              className="btn btn-primary"
+              data-testid="custom-family-save-btn"
+              disabled={saving || !isLiveServerConnected}
+            >
+              <Save size={13} />
+              <span>
+                {saving ? "Saving…" : editingCode ? "Update Custom Family" : "Save Custom Family"}
+              </span>
+            </button>
+          </div>
+        ) : (
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              width: "100%",
+              gap: 8,
+            }}
           >
-            <Save size={13} />
-            <span>
-              {saving ? "Saving…" : editingCode ? "Update Custom Family" : "Save Custom Family"}
+            <span
+              className="cell-muted"
+              style={{ fontSize: "var(--text-xs)" }}
+              data-testid="custom-family-engineering-only-note"
+            >
+              Custom product families are authored by Engineering.
             </span>
-          </button>
-        </div>
+            <button type="button" className="btn" onClick={onClose}>
+              Done
+            </button>
+          </div>
+        )
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-        {existingCustom.length > 0 && (
+        {(existingCustom.length > 0 || !canManageCustomFamilies) && (
           <div className="card">
             <div className="card-header">
               <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                 <Box size={13} />
                 <span>Saved Workspace Families</span>
               </h3>
-              <span className="badge badge-teal mono">{existingCustom.length}</span>
+              <span
+                className={
+                  existingCustom.length > 0 ? "badge badge-teal mono" : "badge badge-neutral mono"
+                }
+              >
+                {existingCustom.length}
+              </span>
             </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Code</th>
-                    <th>Name</th>
-                    <th>Plant</th>
-                    <th className="align-right">Options</th>
-                    <th className="align-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {existingCustom.map((f) => (
-                    <tr key={f.family_code}>
-                      <td className="mono" style={{ fontWeight: 650 }}>
-                        {f.family_code}
-                      </td>
-                      <td>{f.name}</td>
-                      <td className="mono">{f.plant || "MAIN"}</td>
-                      <td className="align-right mono num">{(f.characteristics ?? []).length}</td>
-                      <td className="r">
-                        <RowActionMenu
-                          primary={{
-                            label: "Configure",
-                            onClick: () => {
-                              onSavedFamily(f.family_code);
-                              onClose();
-                            },
-                          }}
-                          secondary={
-                            canAuthorFamily
-                              ? {
-                                  label: "Edit",
-                                  testId: `custom-family-edit-${f.family_code}`,
-                                  onClick: () => loadFamilyForEdit(f),
-                                }
-                              : undefined
-                          }
-                          overflow={
-                            canAuthorFamily
-                              ? [
-                                  {
-                                    label: deletingCode === f.family_code ? "Deleting…" : "Delete",
-                                    tone: "danger" as const,
-                                    testId: `custom-family-delete-${f.family_code}`,
-                                    disabled: deletingCode === f.family_code,
-                                    onClick: () => void handleDeleteFamily(f.family_code),
-                                  },
-                                ]
-                              : []
-                          }
-                          menuLabel={`Actions for ${f.family_code}`}
-                        />
-                      </td>
+            {existingCustom.length === 0 ? (
+              <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
+                {customFamiliesQuery.isLoading
+                  ? "Loading custom product families…"
+                  : "No custom product families have been published yet. Engineering manages configurable product families."}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Code</th>
+                      <th>Name</th>
+                      <th>Plant</th>
+                      <th className="align-right">Options</th>
+                      <th className="align-right">Actions</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {existingCustom.map((f) => (
+                      <tr key={f.family_code}>
+                        <td className="mono" style={{ fontWeight: 650 }}>
+                          {f.family_code}
+                        </td>
+                        <td>{f.name}</td>
+                        <td className="mono">{f.plant || "MAIN"}</td>
+                        <td className="align-right mono num">{(f.characteristics ?? []).length}</td>
+                        <td className="r">
+                          <RowActionMenu
+                            primary={{
+                              label: "Configure Variant",
+                              onClick: () => {
+                                onSavedFamily(f.family_code);
+                                onClose();
+                              },
+                            }}
+                            secondary={
+                              canManageCustomFamilies
+                                ? {
+                                    label: "Edit",
+                                    testId: `custom-family-edit-${f.family_code}`,
+                                    onClick: () => loadFamilyForEdit(f),
+                                  }
+                                : undefined
+                            }
+                            overflow={
+                              canManageCustomFamilies
+                                ? [
+                                    {
+                                      label: deletingCode === f.family_code ? "Deleting…" : "Delete",
+                                      tone: "danger" as const,
+                                      testId: `custom-family-delete-${f.family_code}`,
+                                      disabled: deletingCode === f.family_code,
+                                      onClick: () => void handleDeleteFamily(f.family_code),
+                                    },
+                                  ]
+                                : []
+                            }
+                            menuLabel={`Actions for ${f.family_code}`}
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
 
-        <form
-          id="custom-family-form"
-          onSubmit={(e) => void handleSave(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 14 }}
-        >
+        {canManageCustomFamilies && (
+          <form
+            id="custom-family-form"
+            onSubmit={(e) => void handleSave(e)}
+            style={{ display: "flex", flexDirection: "column", gap: 14 }}
+          >
           {editingCode && (
             <div
               data-testid="custom-family-editing-banner"
@@ -1699,7 +1743,8 @@ export function SalesCustomFamilyDrawer({
               )}
             </div>
           </div>
-        </form>
+          </form>
+        )}
       </div>
     </DrawerModal>
   );

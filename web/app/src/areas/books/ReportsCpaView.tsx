@@ -1200,11 +1200,20 @@ export function ReportsCpaView() {
     retry: false,
   });
 
+  const scheduleFTaxYear =
+    effectiveTaxYear !== undefined &&
+    (!fromDate || fromDate.startsWith(`${effectiveTaxYear}-`)) &&
+    (!toDate || toDate.startsWith(`${effectiveTaxYear}-`))
+      ? effectiveTaxYear
+      : undefined;
+
   const scheduleFQuery = useQuery({
-    queryKey: ["schedule-f", activeTenant, effectiveTaxYear ?? "all", basis],
+    queryKey: ["schedule-f", activeTenant, fromDate, toDate, scheduleFTaxYear ?? "all", basis],
     queryFn: () =>
       bomcadApi.getScheduleF(activeTenant, {
-        ...(effectiveTaxYear !== undefined ? { tax_year: effectiveTaxYear } : {}),
+        ...(fromDate ? { from: fromDate } : {}),
+        ...(toDate ? { to: toDate } : {}),
+        ...(scheduleFTaxYear !== undefined ? { tax_year: scheduleFTaxYear } : {}),
         basis,
       }),
     enabled: liveAuthenticated && reportTab === "schedule-f",
@@ -2128,7 +2137,7 @@ export function ReportsCpaView() {
       ],
     ];
     exportRowsToCsv(
-      `schedule-f-${effectiveTaxYear ?? "all"}-${basis}.csv`,
+      `schedule-f-${scheduleFTaxYear ?? (fromDate && toDate ? `${fromDate}_to_${toDate}` : "all")}-${basis}.csv`,
       ["Section", "IRS Line / Code", "Description", "Amount"],
       rows,
     );

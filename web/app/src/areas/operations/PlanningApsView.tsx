@@ -4794,7 +4794,7 @@ export function PlanningApsView() {
                     <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                       <colgroup>
                         <col style={{ width: 146 }} />
-                        <col style={{ width: 280 }} />
+                        <col style={{ width: 196 }} />
                         <col />
                         <col style={{ width: 118 }} />
                         <col style={{ width: 48 }} />
@@ -4969,7 +4969,7 @@ export function PlanningApsView() {
                                   </span>
                                 )}
                               </td>
-                              <td>
+                              <td style={{ minWidth: 0 }}>
                                 <span className={`badge ${triageMeta.badgeClass}`}>
                                   {triageMeta.badgeLabel}
                                 </span>

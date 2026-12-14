@@ -41,26 +41,21 @@ function defaultTaxRegimeForYear(year: number): "obbba_2025" | "tcja_phase_down"
   return year >= 2025 ? "obbba_2025" : "tcja_phase_down";
 }
 
-export function RegisterFixedAssetModal({
-  open,
-  onClose,
-  existingAssets,
-  isAgFarm,
-}: RegisterFixedAssetModalProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
-    useAppState();
-  const queryClient = useQueryClient();
+interface LiveCoaAccount {
+  code: string;
+  name: string;
+  role: string;
+  type: string;
+}
 
+function useLiveActiveAccounts(activeTenant: string, enabled: boolean): LiveCoaAccount[] {
   const coaQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated && open,
+    enabled,
     retry: false,
   });
-
-  const liveActiveAccounts = useMemo<
-    Array<{ code: string; name: string; role: string; type: string }>
-  >(() => {
+  return useMemo(() => {
     const raw = coaQuery.data;
     const list = Array.isArray(raw)
       ? raw
@@ -76,6 +71,18 @@ export function RegisterFixedAssetModal({
         type: String(a.account_type ?? "").toLowerCase(),
       }));
   }, [coaQuery.data]);
+}
+
+export function RegisterFixedAssetModal({
+  open,
+  onClose,
+  existingAssets,
+  isAgFarm,
+}: RegisterFixedAssetModalProps) {
+  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
+    useAppState();
+  const queryClient = useQueryClient();
+  const liveActiveAccounts = useLiveActiveAccounts(activeTenant, liveAuthenticated && open);
 
   const liveFixedAssetAccounts = useMemo<Array<{ code: string; name: string }>>(
     () =>
@@ -1017,31 +1024,120 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
   );
 }
 
+const NON_LOAN_LIAB_ROLES = new Set(["payable", "tax_payable", "payroll_liability", "deferred_revenue", "credit_card", "receipt_clearing"]);
+const LOAN_LIAB_ROLES = new Set(["loan_payable", "loan", "term_loan", "operating_loc"]);
+
+const FALLBACK_LOAN_LIABILITY_ACCOUNTS = [
+  { code: "2500", label: "2500 — Term / Equipment Loans Payable", role: "loan_payable" },
+  { code: "2510", label: "2510 — Operating Line of Credit", role: "operating_loc" },
+  { code: "2520", label: "2520 — Machinery & Equipment Term Loan", role: "loan_payable" },
+  { code: "2530", label: "2530 — Farmland / Real Estate Mortgage Payable", role: "loan_payable" },
+  { code: "2310", label: "2310 — Revolving Line of Credit", role: "operating_loc" },
+];
+
+const FALLBACK_LOAN_PROCEEDS_ACCOUNTS = [
+  { code: "1100", label: "1100 — Checking (Deposit Proceeds)" },
+  { code: "1110", label: "1110 — Savings / Reserve" },
+  { code: "1500", label: "1500 — Machinery & Equipment" },
+  { code: "1510", label: "1510 — Buildings & Structures" },
+  { code: "1520", label: "1520 — Breeding Livestock / Other Fixed Assets" },
+  { code: "1530", label: "1530 — Land / Real Estate" },
+];
+
+function isMortgageAccountOption(code: string, options: Array<{ code: string; label: string }>): boolean {
+  return code.trim() === "2530" || Boolean(options.find((o) => o.code === code)?.label.toLowerCase().includes("mortgage"));
+}
+
+function buildLoanLiabilityOptions(accounts: LiveCoaAccount[]) {
+  const live = accounts
+    .filter((a) => LOAN_LIAB_ROLES.has(a.role) || (a.type === "liability" && a.code !== "2000" && !NON_LOAN_LIAB_ROLES.has(a.role)))
+    .sort((a, b) => a.code.localeCompare(b.code))
+    .map((a) => ({ code: a.code, label: `${a.code} — ${a.name}`, role: a.role }));
+  if (live.length === 0) return FALLBACK_LOAN_LIABILITY_ACCOUNTS;
+  if (!live.some((o) => o.role === "operating_loc" || o.code === "2310" || o.code === "2510")) {
+    live.push({ code: "2310", label: "2310 — Operating Line of Credit", role: "operating_loc" });
+  }
+  return live;
+}
+
+function buildLoanProceedsOptions(accounts: LiveCoaAccount[]) {
+  const live = accounts
+    .filter(
+      (a) =>
+        a.role === "bank" ||
+        a.role === "fixed_asset" ||
+        (a.type === "asset" &&
+          ((a.code.startsWith("11") && a.role !== "undeposited_funds" && a.role !== "receivable" && a.code !== "1120" && a.code !== "1150") ||
+            ((a.code.startsWith("15") || a.code.startsWith("16")) && a.role !== "contra_asset"))),
+    )
+    .sort((a, b) => a.code.localeCompare(b.code))
+    .map((a) => ({ code: a.code, label: `${a.code} — ${a.name}` }));
+  return live.length > 0 ? live : FALLBACK_LOAN_PROCEEDS_ACCOUNTS;
+}
+
 export interface RegisterLoanModalProps {
   open: boolean;
   onClose: () => void;
 }
 
 export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
+  const liveActiveAccounts = useLiveActiveAccounts(activeTenant, liveAuthenticated && open);
+  const liabilityAccountOptions = useMemo(() => buildLoanLiabilityOptions(liveActiveAccounts), [liveActiveAccounts]);
+  const proceedsAccountOptions = useMemo(() => buildLoanProceedsOptions(liveActiveAccounts), [liveActiveAccounts]);
+
+  const resolveDefaultLiability = (kind: "term_loan" | "operating_loc"): string =>
+    kind === "operating_loc"
+      ? (liabilityAccountOptions.find((o) => o.role === "operating_loc")?.code ??
+          liabilityAccountOptions.find((o) => o.code === "2510" || o.code === "2310")?.code ??
+          liabilityAccountOptions[0]?.code ??
+          "2310")
+      : (liabilityAccountOptions.find((o) => o.code === "2500")?.code ??
+          liabilityAccountOptions.find((o) => o.role !== "operating_loc")?.code ??
+          liabilityAccountOptions[0]?.code ??
+          "2500");
 
   const today = useMemo(() => todayIsoDate(), []);
   const [loanId, setLoanId] = useState(() => `LN-${today.replace(/-/g, "")}-01`);
   const [loanKind, setLoanKind] = useState<"term_loan" | "operating_loc">("term_loan");
   const [lenderName, setLenderName] = useState("");
   const [liabilityAccount, setLiabilityAccount] = useState("2500");
+  const [liabilityAccountTouched, setLiabilityAccountTouched] = useState(false);
   const [originalPrincipal, setOriginalPrincipal] = useState("75000.00");
   const [creditLimit, setCreditLimit] = useState("250000.00");
   const [aprPercent, setAprPercent] = useState("6.75");
   const [originationDate, setOriginationDate] = useState(today);
-  const [maturityDate, setMaturityDate] = useState(() => {
-    const yr = Number(today.slice(0, 4)) + 5;
-    return `${yr}${today.slice(4)}`;
-  });
+  const [maturityDate, setMaturityDate] = useState(() => `${Number(today.slice(0, 4)) + 5}${today.slice(4)}`);
   const [paymentFrequency, setPaymentFrequency] = useState("monthly");
   const [proceedsAccount, setProceedsAccount] = useState("1100");
+  const [isMortgage, setIsMortgage] = useState(false);
+  const [mortgageTouched, setMortgageTouched] = useState(false);
+  const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setLiabilityAccountTouched(false);
+    setMortgageTouched(false);
+    setNotes("");
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || liabilityAccountTouched) return;
+    setLiabilityAccount(resolveDefaultLiability(loanKind));
+  }, [open, loanKind, liabilityAccountOptions, liabilityAccountTouched]);
+
+  useEffect(() => {
+    if (!open || mortgageTouched) return;
+    setIsMortgage(isMortgageAccountOption(liabilityAccount, liabilityAccountOptions));
+  }, [open, liabilityAccount, liabilityAccountOptions, mortgageTouched]);
+
+  useEffect(() => {
+    if (open && proceedsAccount && !proceedsAccountOptions.some((o) => o.code === proceedsAccount)) {
+      setProceedsAccount(proceedsAccountOptions[0]?.code ?? "");
+    }
+  }, [open, proceedsAccount, proceedsAccountOptions]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1051,9 +1147,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
       lender_name: lenderName.trim(),
       liability_account: liabilityAccount.trim(),
       original_principal: parseDecimal(originalPrincipal).toFixed(2),
-      ...(loanKind === "operating_loc"
-        ? { credit_limit: parseDecimal(creditLimit).toFixed(2) }
-        : {}),
+      ...(loanKind === "operating_loc" ? { credit_limit: parseDecimal(creditLimit).toFixed(2) } : {}),
       apr_percent: parseDecimal(aprPercent).toFixed(3),
       origination_date: originationDate,
       maturity_date: maturityDate,
@@ -1061,6 +1155,8 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
       ...(proceedsAccount.trim() && parseDecimal(originalPrincipal) > 0
         ? { proceeds_account: proceedsAccount.trim() }
         : {}),
+      is_mortgage: isMortgage,
+      notes: notes.trim(),
     };
 
     if (!isLiveServerConnected) {
@@ -1100,7 +1196,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
       open={open}
       onClose={onClose}
       title="Register Equipment Loan or Operating LOC"
-      subtitle="Supports Term Loans (2500) and Revolving Operating Lines of Credit (2310 / 2510)"
+      subtitle="Term loans, real estate mortgages, and revolving operating lines of credit"
       width="md"
       testId="register-loan-drawer"
       footer={
@@ -1121,21 +1217,11 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
         </>
       }
     >
-      <form
-        id="register-loan-form"
-        onSubmit={(e) => void handleSubmit(e)}
-        style={{ display: "flex", flexDirection: "column", gap: 10 }}
-      >
+      <form id="register-loan-form" onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="form-grid">
           <div className="field">
             <label htmlFor="ln-id">Loan / LOC ID</label>
-            <input
-              id="ln-id"
-              className="input mono"
-              value={loanId}
-              onChange={(e) => setLoanId(e.target.value)}
-              required
-            />
+            <input id="ln-id" className="input mono" value={loanId} onChange={(e) => setLoanId(e.target.value)} required />
           </div>
           <div className="field">
             <label htmlFor="ln-kind">Facility Type</label>
@@ -1145,8 +1231,12 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
               value={loanKind}
               onChange={(e) => {
                 const next = e.target.value === "operating_loc" ? "operating_loc" : "term_loan";
+                const nextLiab = resolveDefaultLiability(next);
                 setLoanKind(next);
-                setLiabilityAccount(next === "operating_loc" ? "2310" : "2500");
+                setLiabilityAccount(nextLiab);
+                setLiabilityAccountTouched(false);
+                setMortgageTouched(false);
+                setIsMortgage(isMortgageAccountOption(nextLiab, liabilityAccountOptions));
                 if (next === "operating_loc") setOriginalPrincipal("0.00");
               }}
             >
@@ -1171,11 +1261,19 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
               id="ln-gl"
               className="select mono"
               value={liabilityAccount}
-              onChange={(e) => setLiabilityAccount(e.target.value)}
+              onChange={(e) => {
+                const nextCode = e.target.value;
+                setLiabilityAccount(nextCode);
+                setLiabilityAccountTouched(true);
+                setMortgageTouched(false);
+                setIsMortgage(isMortgageAccountOption(nextCode, liabilityAccountOptions));
+              }}
             >
-              <option value="2500">2500 — Term / Equipment Loans Payable</option>
-              <option value="2310">2310 — Operating Line of Credit</option>
-              <option value="2510">2510 — Revolving Line of Credit</option>
+              {liabilityAccountOptions.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
           </div>
         </div>
@@ -1183,42 +1281,21 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
         <div className="form-grid">
           <div className="field">
             <label htmlFor="ln-principal">Starting Principal ($)</label>
-            <input
-              id="ln-principal"
-              className="input mono num"
-              value={originalPrincipal}
-              onChange={(e) => setOriginalPrincipal(e.target.value)}
-            />
+            <input id="ln-principal" className="input mono num" value={originalPrincipal} onChange={(e) => setOriginalPrincipal(e.target.value)} />
           </div>
           {loanKind === "operating_loc" && (
             <div className="field">
               <label htmlFor="ln-limit">LOC Credit Limit ($)</label>
-              <input
-                id="ln-limit"
-                className="input mono num"
-                value={creditLimit}
-                onChange={(e) => setCreditLimit(e.target.value)}
-              />
+              <input id="ln-limit" className="input mono num" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} />
             </div>
           )}
           <div className="field">
             <label htmlFor="ln-apr">APR (%)</label>
-            <input
-              id="ln-apr"
-              className="input mono num"
-              value={aprPercent}
-              onChange={(e) => setAprPercent(e.target.value)}
-              required
-            />
+            <input id="ln-apr" className="input mono num" value={aprPercent} onChange={(e) => setAprPercent(e.target.value)} required />
           </div>
           <div className="field">
             <label htmlFor="ln-freq">Payment Frequency</label>
-            <select
-              id="ln-freq"
-              className="select"
-              value={paymentFrequency}
-              onChange={(e) => setPaymentFrequency(e.target.value)}
-            >
+            <select id="ln-freq" className="select" value={paymentFrequency} onChange={(e) => setPaymentFrequency(e.target.value)}>
               <option value="monthly">Monthly</option>
               <option value="quarterly">Quarterly</option>
               <option value="semi_annual">Semi-Annual</option>
@@ -1230,39 +1307,49 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
         <div className="form-grid">
           <div className="field">
             <label htmlFor="ln-orig">Origination Date</label>
-            <input
-              id="ln-orig"
-              type="date"
-              className="input mono"
-              value={originationDate}
-              onChange={(e) => setOriginationDate(e.target.value)}
-              required
-            />
+            <input id="ln-orig" type="date" className="input mono" value={originationDate} onChange={(e) => setOriginationDate(e.target.value)} required />
           </div>
           <div className="field">
             <label htmlFor="ln-mat">Maturity Date</label>
-            <input
-              id="ln-mat"
-              type="date"
-              className="input mono"
-              value={maturityDate}
-              onChange={(e) => setMaturityDate(e.target.value)}
-              required
-            />
+            <input id="ln-mat" type="date" className="input mono" value={maturityDate} onChange={(e) => setMaturityDate(e.target.value)} required />
           </div>
           <div className="field">
             <label htmlFor="ln-proc">Origination Proceeds GL (Optional)</label>
-            <select
-              id="ln-proc"
-              className="select mono"
-              value={proceedsAccount}
-              onChange={(e) => setProceedsAccount(e.target.value)}
-            >
-              <option value="1100">1100 — Deposit Proceeds to Checking</option>
-              <option value="1510">1510 — Direct Equipment Purchase</option>
+            <select id="ln-proc" className="select mono" value={proceedsAccount} onChange={(e) => setProceedsAccount(e.target.value)}>
+              {proceedsAccountOptions.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.label}
+                </option>
+              ))}
               <option value="">Register Only (Already Booked)</option>
             </select>
           </div>
+        </div>
+
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            id="ln-mortgage"
+            type="checkbox"
+            data-testid="register-loan-mortgage-checkbox"
+            checked={isMortgage}
+            onChange={(e) => {
+              setIsMortgage(e.target.checked);
+              setMortgageTouched(true);
+            }}
+          />
+          <span>Farm / Real Estate Mortgage (Form 1098 / Line 21a)</span>
+        </label>
+
+        <div className="field">
+          <label htmlFor="ln-notes">Notes (Optional)</label>
+          <input
+            id="ln-notes"
+            className="input"
+            data-testid="register-loan-notes-input"
+            placeholder="e.g. Collateral description, legal tract, or Form 1098 lender reference"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+          />
         </div>
       </form>
     </DrawerModal>
@@ -1345,6 +1432,8 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
     setSubmitting(true);
     try {
       if (tab === "pay") {
+        const hasPrincipalOverride = principalOverride.trim().length > 0;
+        const hasInterestOverride = interestOverride.trim().length > 0;
         const payPayload: Record<string, unknown> = {
           payment_id: `LPMT-${loan.id}-${Date.now().toString().slice(-5)}`,
           loan_id: loan.id,
@@ -1352,12 +1441,15 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
           pay_from_account: bankAccount,
           use_actual_365_interest: useActual365,
           memo: memo.trim(),
-          ...(principalOverride.trim() || interestOverride.trim()
-            ? {
-                principal_amount: parseDecimal(principalOverride).toFixed(2),
-                interest_amount: parseDecimal(interestOverride).toFixed(2),
-              }
-            : { total_payment: parseDecimal(totalPayment).toFixed(2) }),
+          ...(hasPrincipalOverride
+            ? { principal_amount: parseDecimal(principalOverride).toFixed(2) }
+            : {}),
+          ...(hasInterestOverride
+            ? { interest_amount: parseDecimal(interestOverride).toFixed(2) }
+            : {}),
+          ...(!hasPrincipalOverride || !hasInterestOverride
+            ? { total_payment: parseDecimal(totalPayment).toFixed(2) }
+            : {}),
         };
         try {
           await bomcadApi.booksOp(activeTenant, "books.loans.payment", payPayload);
@@ -1396,6 +1488,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
         queryClient.invalidateQueries({ queryKey: ["books-loan-amortization", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["schedule-f", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
       onClose();
