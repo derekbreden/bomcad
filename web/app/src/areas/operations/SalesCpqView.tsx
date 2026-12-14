@@ -1848,6 +1848,49 @@ export function SalesCpqView() {
     retry: false,
   });
 
+  const openWorkOrdersQuery = useQuery({
+    queryKey: ["master-work-orders", activeTenant],
+    queryFn: () =>
+      bomcadApi.listMaster<Record<string, unknown>>(activeTenant, "work-orders", {
+        company: activeCompany,
+        limit: 250,
+      }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const scheduledWoSupplyForLine = (
+    itemId: string,
+    plantId: string | undefined,
+    dueByIso: string | undefined,
+  ): { qty: number; orders: Array<{ id: string; qty: number; dueDate: string }> } => {
+    const items = openWorkOrdersQuery.data?.items ?? [];
+    const orders: Array<{ id: string; qty: number; dueDate: string }> = [];
+    let total = 0;
+    for (const entry of items) {
+      const data = (entry.data ?? {}) as Record<string, unknown>;
+      const woItem = String(data.item_id ?? data.part_id ?? "");
+      if (woItem !== itemId) continue;
+      const status = String(data.status ?? "").toLowerCase();
+      if (status === "completed" || status === "closed" || status === "cancelled" || status === "canceled") {
+        continue;
+      }
+      const woPlant = String(data.plant_id ?? data.plant ?? "");
+      if (plantId && woPlant && woPlant !== plantId) continue;
+      const dueDate = String(data.due_date ?? data.scheduled_end ?? "");
+      if (dueByIso && dueDate && dueDate > dueByIso) continue;
+      const ordered = parseDecimal(String(data.qty_ordered ?? data.quantity ?? "0"));
+      const completed = parseDecimal(String(data.qty_completed ?? "0"));
+      const rem = Math.max(0, ordered - completed);
+      if (rem > 0) {
+        total += rem;
+        orders.push({ id: String(data.id ?? entry.id), qty: rem, dueDate });
+      }
+    }
+    orders.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    return { qty: total, orders };
+  };
+
   const readinessSummaryQuery = useQuery({
     queryKey: ["sales-orders-readiness", activeTenant, activeCompany],
     queryFn: () => bomcadApi.getSalesOrdersReadinessSummary(activeTenant, activeCompany),
@@ -5073,7 +5116,7 @@ export function SalesCpqView() {
             }}
           >
             <Calendar size={12} />
-            <span>Check ATP</span>
+            <span>Check availability</span>
           </button>
 
           <button
@@ -5526,7 +5569,7 @@ export function SalesCpqView() {
                                   onClick: () => void handleDownloadOrderAckPdf(ord),
                                 },
                                 {
-                                  label: "Check ATP",
+                                  label: "Check availability",
                                   onClick: () => {
                                     const firstLine = ord.lines?.[0];
                                     setAtpInitial({
@@ -5803,7 +5846,7 @@ export function SalesCpqView() {
                 );
                 return {
                   kind: "atp",
-                  label: "Check ATP",
+                  label: "Check availability",
                   testId: "so-action-next-step",
                   onClick: () => {
                     setAtpInitial({
@@ -5872,10 +5915,6 @@ export function SalesCpqView() {
             };
 
             const primaryNextStep = resolvePrimaryNextStep();
-            const blockedSummaryLabel =
-              detailWarnCount > 0
-                ? `${detailErrCount} blocker${detailErrCount === 1 ? "" : "s"} · ${detailWarnCount} warning${detailWarnCount === 1 ? "" : "s"}`
-                : `${detailErrCount} blocker${detailErrCount === 1 ? "" : "s"}`;
 
             return (
               <>
@@ -5917,10 +5956,25 @@ export function SalesCpqView() {
                           {formatMoney(orderTotal, activeSelectedOrder.currency)}
                         </div>
                         {shipBlocked ? (
-                          <span className="status-signal err">
-                            <span className="dot" />
-                            <span>{blockedSummaryLabel}</span>
-                          </span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <span className="status-signal err">
+                              <span className="dot" />
+                              <span>
+                                {detailErrCount} blocker{detailErrCount === 1 ? "" : "s"}
+                              </span>
+                            </span>
+                            {detailWarnCount > 0 && (
+                              <span
+                                style={{
+                                  fontSize: "var(--fs-sm)",
+                                  fontWeight: 500,
+                                  color: "var(--warn-ink)",
+                                }}
+                              >
+                                · {detailWarnCount} warning{detailWarnCount === 1 ? "" : "s"}
+                              </span>
+                            )}
+                          </div>
                         ) : !shipClosed && activeDiagnostics?.can_ship && detailWarnCount > 0 ? (
                           <span className="status-signal warn">
                             <span className="dot" />
@@ -6357,7 +6411,7 @@ export function SalesCpqView() {
                                             (matchedLine?.item_id ?? blocker.target_id),
                                         );
                                       return {
-                                        label: "Check Multi-Plant ATP →",
+                                        label: "Check other plants →",
                                         run: () => {
                                           setAtpInitial({
                                             partId:
@@ -6488,6 +6542,65 @@ export function SalesCpqView() {
                                   };
 
                                   const primaryAction = resolveBlockerAction();
+                                  const stockLineForBlocker =
+                                    code === "STOCK_SHORTAGE" || code === "STOCK_PARTIAL_SHORTAGE"
+                                      ? (activeSelectedOrder.lines ?? []).find(
+                                          (l) => l.item_id === blocker.target_id,
+                                        ) ?? activeSelectedOrder.lines?.[0]
+                                      : undefined;
+                                  const stockAvailForBlocker = stockLineForBlocker
+                                    ? activeDiagnostics.line_availability.find(
+                                        (a) => a.line_no === stockLineForBlocker.line_no,
+                                      )
+                                    : undefined;
+                                  const woSupplyForBlocker = stockLineForBlocker
+                                    ? scheduledWoSupplyForLine(
+                                        stockLineForBlocker.item_id,
+                                        activeSelectedOrder.plant_id,
+                                        stockLineForBlocker.requested_date ||
+                                          activeSelectedOrder.requested_date ||
+                                          undefined,
+                                      )
+                                    : null;
+                                  const rawShortfallNum = parseDecimal(
+                                    stockAvailForBlocker?.shortfall ?? "0",
+                                  );
+                                  const onHandNum = parseDecimal(
+                                    stockAvailForBlocker?.available ?? "0",
+                                  );
+                                  const openQtyNum = parseDecimal(
+                                    stockAvailForBlocker?.qty_open ??
+                                      stockLineForBlocker?.qty_ordered ??
+                                      "0",
+                                  );
+                                  const netShortfallNum =
+                                    woSupplyForBlocker && woSupplyForBlocker.qty > 0
+                                      ? Math.max(0, rawShortfallNum - woSupplyForBlocker.qty)
+                                      : rawShortfallNum;
+                                  const shipByLabel =
+                                    stockLineForBlocker?.requested_date ||
+                                    activeSelectedOrder.requested_date
+                                      ? formatShortDate(
+                                          stockLineForBlocker?.requested_date ||
+                                            activeSelectedOrder.requested_date ||
+                                            "",
+                                        )
+                                      : "";
+                                  const woRefsText = woSupplyForBlocker?.orders
+                                    .map((w) =>
+                                      w.dueDate
+                                        ? `${w.id}, due ${formatShortDate(w.dueDate)}`
+                                        : w.id,
+                                    )
+                                    .join("; ");
+                                  const unifiedStockDesc =
+                                    stockLineForBlocker &&
+                                    woSupplyForBlocker &&
+                                    woSupplyForBlocker.qty > 0
+                                      ? netShortfallNum > 0
+                                        ? `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""} at plant ${activeSelectedOrder.plant_id}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) leaves a net shortfall of ${netShortfallNum} ea. Split this line, check other plants, or expedite ${netShortfallNum} ea.`
+                                        : `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) covers the order.`
+                                      : null;
 
                                   return (
                                     <div
@@ -6505,10 +6618,16 @@ export function SalesCpqView() {
                                         </span>
                                       </div>
                                       <div className="issue-desc">
-                                        {blocker.detail}
-                                        {blocker.suggested_action
-                                          ? ` ${blocker.suggested_action}`
-                                          : ""}
+                                        {unifiedStockDesc ? (
+                                          unifiedStockDesc
+                                        ) : (
+                                          <>
+                                            {blocker.detail}
+                                            {blocker.suggested_action
+                                              ? ` ${blocker.suggested_action}`
+                                              : ""}
+                                          </>
+                                        )}
                                         {blocker.owner_name && blocker.owner_contact
                                           ? ` (${blocker.owner_name}, ${blocker.owner_contact})`
                                           : ""}
@@ -6567,10 +6686,10 @@ export function SalesCpqView() {
 
                     <hr className="drawer-divider" />
 
-                    {/* Line Items & ATP */}
+                    {/* Line items */}
                     <div>
                       <h3 className="drawer-section-title">
-                        Line Items &amp; ATP ({(activeSelectedOrder.lines ?? []).length})
+                        Line items ({(activeSelectedOrder.lines ?? []).length})
                       </h3>
                       <div className="table-wrap">
                         <table
@@ -6582,8 +6701,8 @@ export function SalesCpqView() {
                               <th>Part</th>
                               <th className="r">Qty</th>
                               <th>Stock</th>
-                              <th className="r">Ext</th>
-                              <th className="r" style={{ width: 82 }}>
+                              <th className="r">Amount</th>
+                              <th className="r" style={{ width: 46 }}>
                                 Action
                               </th>
                             </tr>
@@ -6595,12 +6714,28 @@ export function SalesCpqView() {
                               );
                               const ext =
                                 parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
-                              const stockStatus = avail?.status ?? "available";
+                              const woSupply = scheduledWoSupplyForLine(
+                                line.item_id,
+                                activeSelectedOrder.plant_id,
+                                line.requested_date || activeSelectedOrder.requested_date || undefined,
+                              );
+                              const rawShortfall = parseDecimal(avail?.shortfall ?? "0");
+                              const netShortfall =
+                                woSupply.qty > 0
+                                  ? Math.max(0, rawShortfall - woSupply.qty)
+                                  : rawShortfall;
+                              const stockStatus =
+                                avail?.status === "available" || (avail && netShortfall <= 0)
+                                  ? "available"
+                                  : avail?.status ?? "available";
                               const isConfiguredMto = Boolean(
                                 line.is_configured_mto || line.configured_sku,
                               );
                               const mtoKey = `${activeSelectedOrder.id}:${line.line_no}`;
                               const isReleasingMto = releasingMtoLineKey === mtoKey;
+                              const firstWoDue = woSupply.orders[0]?.dueDate
+                                ? formatShortDate(woSupply.orders[0].dueDate)
+                                : "";
 
                               return (
                                 <tr
@@ -6641,51 +6776,60 @@ export function SalesCpqView() {
                                     </div>
                                   </td>
                                   <td className="r mono num nowrap" style={{ fontSize: "12px" }}>
-                                    {line.qty_ordered} {line.unit.toUpperCase()}
+                                    {line.qty_ordered} {line.unit.toLowerCase()}
                                   </td>
                                   <td>
                                     <span
                                       className={`status-signal ${
                                         stockStatus === "available"
                                           ? "ok"
-                                          : stockStatus === "partial"
-                                            ? "warn"
-                                            : "err"
+                                          : netShortfall > 0 && woSupply.qty > 0
+                                            ? "err"
+                                            : stockStatus === "partial"
+                                              ? "warn"
+                                              : "err"
                                       }`}
                                     >
                                       <span className="dot" />
                                       <span>
                                         {avail
                                           ? stockStatus === "available"
-                                            ? `${avail.available} avail`
-                                            : `Short ${avail.shortfall}`
+                                            ? woSupply.qty > 0
+                                              ? "Covered"
+                                              : `${avail.available} avail`
+                                            : `Short ${netShortfall}`
                                           : "Scheduled"}
                                       </span>
                                     </span>
+                                    {woSupply.qty > 0 && (
+                                      <div className="cell-muted num" style={{ fontSize: 11, marginTop: 1 }}>
+                                        {woSupply.qty} in prod{firstWoDue ? ` · ${firstWoDue}` : ""}
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="r num money" style={{ fontSize: "12.5px" }}>
                                     {formatMoney(ext, activeSelectedOrder.currency)}
                                   </td>
                                   <td className="r" onClick={(e) => e.stopPropagation()}>
                                     <RowActionMenu
-                                      primary={{
-                                        label: "ATP",
-                                        testId: `so-line-atp-${line.line_no}`,
-                                        onClick: () => {
-                                          setAtpInitial({
-                                            partId: line.item_id,
-                                            description: line.description,
-                                            requestedPlant: activeSelectedOrder.plant_id,
-                                            qtyRequested: avail?.qty_open || line.qty_ordered,
-                                            requestedDate:
-                                              line.requested_date ||
-                                              activeSelectedOrder.requested_date,
-                                            salesOrderId: activeSelectedOrder.id,
-                                          });
-                                          setAtpModalOpen(true);
-                                        },
-                                      }}
                                       overflow={[
+                                        {
+                                          label: "Check availability",
+                                          testId: `so-line-atp-${line.line_no}`,
+                                          onClick: () => {
+                                            setAtpInitial({
+                                              partId: line.item_id,
+                                              description: line.description,
+                                              requestedPlant: activeSelectedOrder.plant_id,
+                                              qtyRequested: avail?.qty_open || line.qty_ordered,
+                                              requestedDate:
+                                                line.requested_date ||
+                                                activeSelectedOrder.requested_date,
+                                              salesOrderId: activeSelectedOrder.id,
+                                            });
+                                            setAtpModalOpen(true);
+                                          },
+                                        },
                                         ...(!shipClosed &&
                                         isLiveServerConnected &&
                                         !caps.is_agent &&
@@ -6763,9 +6907,9 @@ export function SalesCpqView() {
 
                     <hr className="drawer-divider" />
 
-                    {/* Delivery, credit, and partners */}
+                    {/* Delivery, credit, and addresses */}
                     <div data-testid="so-partners-addresses-card">
-                      <h3 className="drawer-section-title">Delivery, Credit &amp; Partners</h3>
+                      <h3 className="drawer-section-title">Delivery, credit &amp; addresses</h3>
                       <div className="kv-list">
                         <span className="kv-k">Order Date</span>
                         <span

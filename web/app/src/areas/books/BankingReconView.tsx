@@ -2386,12 +2386,13 @@ export function BankingReconView() {
               </div>
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="btn"
                 style={{
                   minHeight: 28,
-                  padding: "3px 8px",
+                  height: 28,
+                  padding: "0 10px",
                   fontSize: 12,
-                  color: regFrom || regTo || showDateFilter ? "var(--ink-primary)" : "var(--ink-muted)",
+                  color: regFrom || regTo || showDateFilter ? "var(--ink-primary)" : "var(--ink-secondary)",
                 }}
                 onClick={() => setShowDateFilter((v) => !v)}
                 aria-expanded={showDateFilter || Boolean(regFrom || regTo)}
@@ -2443,8 +2444,8 @@ export function BankingReconView() {
                     minHeight: 28,
                     padding: "3px 8px",
                     fontSize: 12,
-                    color: showQuickEntry ? "var(--ink-secondary)" : "var(--accent-ink)",
-                    fontWeight: 500,
+                    color: showQuickEntry ? "var(--ink-muted)" : "var(--accent-ink)",
+                    fontWeight: 450,
                   }}
                   onClick={() => setShowQuickEntry((v) => !v)}
                   data-testid="checkbook-toggle-quick-entry"
@@ -2500,164 +2501,16 @@ export function BankingReconView() {
             </div>
           )}
 
-          {showQuickEntry && (
-            <div
-              data-testid="checkbook-quick-entry-row"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                padding: "6px 8px",
-                background: "var(--bg-subtle)",
-                border: "1px solid var(--line-default)",
-                borderRadius: "var(--radius-md)",
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleQuickEntrySubmit();
-                }
-              }}
-            >
-              <input
-                type="date"
-                className="input num"
-                style={{ width: 128, flexShrink: 0, height: 28, padding: "2px 6px", fontSize: 12 }}
-                value={qeDate}
-                onChange={(e) => setQeDate(e.target.value)}
-                aria-label="Quick entry date"
-                disabled={!caps.can_post_journal}
-              />
-              <input
-                className="input num"
-                style={{ width: 70, flexShrink: 0, height: 28, padding: "2px 7px", fontSize: 12 }}
-                placeholder="Check #"
-                value={qeRef}
-                onChange={(e) => setQeRef(e.target.value)}
-                aria-label="Quick entry check number"
-                data-testid="quick-entry-ref"
-                disabled={!caps.can_post_journal}
-              />
-              <input
-                className="input"
-                style={{ flex: 1, minWidth: 160, height: 28, padding: "2px 8px", fontSize: 12.5 }}
-                placeholder="Payee or description…"
-                value={qePayee}
-                onChange={(e) => setQePayee(e.target.value)}
-                aria-label="Quick entry payee"
-                data-testid="quick-entry-payee"
-                disabled={!caps.can_post_journal}
-              />
-              <select
-                className="select"
-                style={{
-                  width: 164,
-                  flexShrink: 0,
-                  height: 28,
-                  padding: "2px 24px 2px 7px",
-                  fontSize: 12,
-                  color: qeCategory ? "var(--ink-primary)" : "var(--ink-faint)",
-                }}
-                value={qeCategory}
-                onChange={(e) => setQeCategory(e.target.value)}
-                aria-label="Quick entry category"
-                data-testid="quick-entry-category"
-                disabled={!caps.can_post_journal}
-              >
-                <option value="">Category</option>
-                {quickEntryCategoryOptions.map((opt) => (
-                  <option key={opt.code} value={opt.code}>
-                    {opt.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                className="input"
-                style={{ width: 96, flexShrink: 0, height: 28, padding: "2px 7px", fontSize: 12 }}
-                placeholder="Enterprise"
-                value={qeEnterprise}
-                onChange={(e) => setQeEnterprise(e.target.value)}
-                aria-label="Quick entry enterprise"
-                disabled={!caps.can_post_journal}
-              />
-              <input
-                className="input num"
-                style={{
-                  width: 80,
-                  flexShrink: 0,
-                  height: 28,
-                  padding: "2px 7px",
-                  fontSize: 12,
-                  textAlign: "right",
-                }}
-                placeholder={isLiabilityRegister ? "Charge" : "Payment"}
-                value={qePayment}
-                onChange={(e) => {
-                  setQePayment(e.target.value);
-                  if (e.target.value) setQeDeposit("");
-                }}
-                aria-label={isLiabilityRegister ? "Quick entry charge" : "Quick entry payment"}
-                data-testid="quick-entry-payment"
-                disabled={!caps.can_post_journal}
-              />
-              <input
-                className="input num"
-                style={{
-                  width: 80,
-                  flexShrink: 0,
-                  height: 28,
-                  padding: "2px 7px",
-                  fontSize: 12,
-                  textAlign: "right",
-                }}
-                placeholder={isLiabilityRegister ? "Payment" : "Deposit"}
-                value={qeDeposit}
-                onChange={(e) => {
-                  const nextVal = e.target.value;
-                  setQeDeposit(nextVal);
-                  if (nextVal) {
-                    setQePayment("");
-                    if (!isLiabilityRegister && parseDecimal(nextVal) > 0 && isExpenseAccountCode(qeCategory)) {
-                      setQeCategory("");
-                    }
-                  }
-                }}
-                aria-label={isLiabilityRegister ? "Quick entry payment" : "Quick entry deposit"}
-                data-testid="quick-entry-deposit"
-                disabled={!caps.can_post_journal}
-              />
-              <button
-                type="button"
-                className="btn"
-                style={{ height: 28, minHeight: 28, padding: "0 11px", fontSize: 12, flexShrink: 0 }}
-                disabled={
-                  qePosting ||
-                  !caps.can_post_journal ||
-                  (!qeCategory.trim() && !(isLiabilityRegister && parseDecimal(qeDeposit) > 0))
-                }
-                onClick={() => void handleQuickEntrySubmit()}
-                title={
-                  !qeCategory.trim() && !(isLiabilityRegister && parseDecimal(qeDeposit) > 0)
-                    ? "Select a category to post"
-                    : "Post entry (Enter)"
-                }
-                data-testid="quick-entry-submit-btn"
-              >
-                {qePosting ? "…" : "Post"}
-              </button>
-            </div>
-          )}
-
           <div className="table-wrap" data-testid="checkbook-register-table">
             <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
               <colgroup>
-                <col style={{ width: registerIncludeYear ? 96 : 68 }} />
-                <col style={{ width: 88 }} />
-                <col />
-                <col style={{ width: 146 }} />
-                <col style={{ width: 112 }} />
-                <col style={{ width: 112 }} />
-                <col style={{ width: 52 }} />
+                <col style={{ width: registerIncludeYear ? 96 : 74 }} />
+                <col style={{ width: 94 }} />
+                <col style={{ width: "32%" }} />
+                <col style={{ width: "22%" }} />
+                <col style={{ width: 118 }} />
+                <col style={{ width: 108 }} />
+                <col style={{ width: 62 }} />
               </colgroup>
               <thead>
                 <tr>
@@ -2671,6 +2524,200 @@ export function BankingReconView() {
                 </tr>
               </thead>
               <tbody>
+                {showQuickEntry && (
+                  <tr
+                    data-testid="checkbook-quick-entry-row"
+                    style={{
+                      background: "var(--bg-subtle)",
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleQuickEntrySubmit();
+                      }
+                    }}
+                  >
+                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
+                      <label
+                        className="input num"
+                        style={{
+                          position: "relative",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          width: "100%",
+                          height: 28,
+                          padding: "2px 6px",
+                          fontSize: 12,
+                          color: "var(--ink-primary)",
+                          cursor: caps.can_post_journal ? "pointer" : "default",
+                          overflow: "hidden",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={`Entry date (${qeDate})`}
+                      >
+                        <span>{formatShortDate(qeDate, registerIncludeYear)}</span>
+                        <input
+                          type="date"
+                          value={qeDate}
+                          onChange={(e) => setQeDate(e.target.value)}
+                          aria-label="Quick entry date"
+                          disabled={!caps.can_post_journal}
+                          style={{
+                            position: "absolute",
+                            inset: 0,
+                            opacity: 0,
+                            width: "100%",
+                            height: "100%",
+                            cursor: "pointer",
+                          }}
+                        />
+                      </label>
+                    </td>
+                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
+                      <input
+                        className="input num"
+                        style={{ width: "100%", height: 28, padding: "2px 6px", fontSize: 12 }}
+                        placeholder="Ref / #"
+                        value={qeRef}
+                        onChange={(e) => setQeRef(e.target.value)}
+                        aria-label="Quick entry check number"
+                        data-testid="quick-entry-ref"
+                        disabled={!caps.can_post_journal}
+                      />
+                    </td>
+                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
+                      <input
+                        className="input"
+                        style={{ width: "100%", height: 28, padding: "2px 8px", fontSize: 12.5 }}
+                        placeholder="Payee or description…"
+                        value={qePayee}
+                        onChange={(e) => setQePayee(e.target.value)}
+                        aria-label="Quick entry payee"
+                        data-testid="quick-entry-payee"
+                        disabled={!caps.can_post_journal}
+                      />
+                    </td>
+                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <select
+                          className="select"
+                          style={{
+                            width: "100%",
+                            height: 28,
+                            padding: "2px 24px 2px 7px",
+                            fontSize: 12,
+                            color: qeCategory ? "var(--ink-primary)" : "var(--ink-faint)",
+                          }}
+                          value={qeCategory}
+                          onChange={(e) => setQeCategory(e.target.value)}
+                          aria-label="Quick entry category"
+                          data-testid="quick-entry-category"
+                          disabled={!caps.can_post_journal}
+                        >
+                          <option value="">Category</option>
+                          {quickEntryCategoryOptions.map((opt) => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.name}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          className="input"
+                          style={{ width: "100%", height: 24, padding: "1px 7px", fontSize: 11.5 }}
+                          placeholder="Enterprise (optional)"
+                          value={qeEnterprise}
+                          onChange={(e) => setQeEnterprise(e.target.value)}
+                          aria-label="Quick entry enterprise"
+                          disabled={!caps.can_post_journal}
+                        />
+                      </div>
+                    </td>
+                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <input
+                          className="input num"
+                          style={{
+                            width: "100%",
+                            height: 28,
+                            padding: "2px 7px",
+                            fontSize: 12,
+                            textAlign: "right",
+                          }}
+                          placeholder={isLiabilityRegister ? "− Charge" : "− Payment"}
+                          value={qePayment}
+                          onChange={(e) => {
+                            setQePayment(e.target.value);
+                            if (e.target.value) setQeDeposit("");
+                          }}
+                          aria-label={isLiabilityRegister ? "Quick entry charge" : "Quick entry payment"}
+                          data-testid="quick-entry-payment"
+                          disabled={!caps.can_post_journal}
+                        />
+                        <input
+                          className="input num"
+                          style={{
+                            width: "100%",
+                            height: 24,
+                            padding: "1px 7px",
+                            fontSize: 11.5,
+                            textAlign: "right",
+                          }}
+                          placeholder={isLiabilityRegister ? "+ Payment" : "+ Deposit"}
+                          value={qeDeposit}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setQeDeposit(nextVal);
+                            if (nextVal) {
+                              setQePayment("");
+                              if (!isLiabilityRegister && parseDecimal(nextVal) > 0 && isExpenseAccountCode(qeCategory)) {
+                                setQeCategory("");
+                              }
+                            }
+                          }}
+                          aria-label={isLiabilityRegister ? "Quick entry payment" : "Quick entry deposit"}
+                          data-testid="quick-entry-deposit"
+                          disabled={!caps.can_post_journal}
+                        />
+                      </div>
+                    </td>
+                    <td
+                      className="align-right num"
+                      style={{
+                        paddingTop: 12,
+                        paddingBottom: 7,
+                        verticalAlign: "top",
+                        color: "var(--ink-faint)",
+                        fontSize: 12,
+                      }}
+                    >
+                      —
+                    </td>
+                    <td
+                      className="align-right"
+                      style={{ paddingTop: 7, paddingBottom: 7, paddingLeft: 2, paddingRight: 6, verticalAlign: "top" }}
+                    >
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
+                        disabled={
+                          qePosting ||
+                          !caps.can_post_journal ||
+                          (!qeCategory.trim() && !(isLiabilityRegister && parseDecimal(qeDeposit) > 0))
+                        }
+                        onClick={() => void handleQuickEntrySubmit()}
+                        title={
+                          !qeCategory.trim() && !(isLiabilityRegister && parseDecimal(qeDeposit) > 0)
+                            ? "Select a category to post"
+                            : "Post entry (Enter)"
+                        }
+                        data-testid="quick-entry-submit-btn"
+                      >
+                        {qePosting ? "…" : "Post"}
+                      </button>
+                    </td>
+                  </tr>
+                )}
                 {liveAuthenticated && registerQuery.isLoading && registerModel.entries.length === 0 ? (
                   <tr>
                     <td colSpan={7} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>

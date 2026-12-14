@@ -291,6 +291,33 @@ function formatPlanningDocumentLabel(refId: string, fallbackDate?: string): {
   return { label: trimmed || "—", isCode: true };
 }
 
+function extractProjectedStockFromMessage(message: string): number | null {
+  const m = /Projected stock\s*\((-?\d+(?:\.\d+)?)\)/i.exec(message);
+  return m ? Number(m[1]) : null;
+}
+
+function isNegativeProjectedStockException(exc: LiveMrpExceptionRow): boolean {
+  const proj = extractProjectedStockFromMessage(exc.message);
+  return proj !== null && proj < 0;
+}
+
+function formatPeggedDemandLabel(rawPeg: string): string {
+  const trimmed = rawPeg.trim();
+  const soLineQty = /^([A-Z0-9]+-[A-Z0-9-]+)-L(\d+)\s*\((\d+(?:\.\d+)?)\)$/i.exec(trimmed);
+  if (soLineQty) {
+    return `For ${soLineQty[1]}, line ${soLineQty[2]} · ${soLineQty[3]} ea`;
+  }
+  const soLine = /^([A-Z0-9]+-[A-Z0-9-]+)-L(\d+)$/i.exec(trimmed);
+  if (soLine) {
+    return `For ${soLine[1]}, line ${soLine[2]}`;
+  }
+  const docQty = /^([A-Z0-9-]+)\s*\((\d+(?:\.\d+)?)\)$/i.exec(trimmed);
+  if (docQty) {
+    return `For ${docQty[1]} · ${docQty[2]} ea`;
+  }
+  return `For ${trimmed}`;
+}
+
 function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
   const raw = exc.message.trim();
   const safetyMatch =
@@ -302,8 +329,10 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
     const safety = Number(safetyMatch[2]);
     const dateStr = formatShortDate(safetyMatch[3]);
     const shortfall = Math.max(0, Math.round((safety - proj) * 100) / 100);
-    const projFmt = proj < 0 ? `−${Math.abs(proj)}` : String(proj);
-    return `Stock falls to ${projFmt} on ${dateStr} (${shortfall} below safety stock)`;
+    if (proj < 0) {
+      return `Short ${Math.abs(proj)} on ${dateStr} (${shortfall} below safety stock of ${safety})`;
+    }
+    return `Stock falls to ${proj} on ${dateStr} (${shortfall} below safety stock)`;
   }
   const deferMatch =
     /^Defer\s+['"]?([^'"]+)['"]?\s+from\s+(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})(.*)$/i.exec(raw);
@@ -317,6 +346,7 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
     return `Cancel ${doc} — no remaining demand`;
   }
   return raw
+    .replace(/\bPlanned order\s+['"]?PLO-[A-Za-z0-9_-]+['"]?/gi, "Planned order")
     .replace(/['"]PLO-[A-Za-z0-9_-]+['"]/g, "planned order")
     .replace(/\bPLO-[A-Za-z0-9_-]+\b/g, "planned order")
     .replace(/['"]BUCKET-(\d{4}-\d{2}-\d{2})['"]/g, (_, d: string) => formatShortDate(d))
@@ -327,13 +357,23 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
 
 function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
   badgeClass: string;
+  badgeLabel: string;
   primaryLabel: string;
   primaryVerb: "expedite" | "defer" | "cancel";
 } {
   const k = exc.kind.toLowerCase();
+  if (isNegativeProjectedStockException(exc)) {
+    return {
+      badgeClass: "badge-red",
+      badgeLabel: "Shortage",
+      primaryLabel: "Create order",
+      primaryVerb: "expedite",
+    };
+  }
   if (k.includes("defer") || k.includes("reschedule_out") || k.includes("push")) {
     return {
       badgeClass: "badge-neutral",
+      badgeLabel: formatEnumLabel(exc.kind),
       primaryLabel: exc.recommendedDate ? `Push to ${formatShortDate(exc.recommendedDate)}` : "Push out",
       primaryVerb: "defer",
     };
@@ -341,6 +381,7 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
   if (k.includes("cancel") || k.includes("excess")) {
     return {
       badgeClass: "badge-neutral",
+      badgeLabel: formatEnumLabel(exc.kind),
       primaryLabel: "Cancel order",
       primaryVerb: "cancel",
     };
@@ -348,6 +389,7 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
   if (k.includes("safety")) {
     return {
       badgeClass: "badge-amber",
+      badgeLabel: formatEnumLabel(exc.kind),
       primaryLabel: "Create order",
       primaryVerb: "expedite",
     };
@@ -355,12 +397,14 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
   if (k.includes("past_due")) {
     return {
       badgeClass: "badge-red",
+      badgeLabel: formatEnumLabel(exc.kind),
       primaryLabel: "Reschedule",
       primaryVerb: "expedite",
     };
   }
   return {
     badgeClass: "badge-red",
+    badgeLabel: formatEnumLabel(exc.kind),
     primaryLabel: "Expedite",
     primaryVerb: "expedite",
   };
@@ -1604,15 +1648,62 @@ export function PlanningApsView() {
     return map;
   }, [md04InboundTransfers]);
 
-  const liveMd07Cockpit = useMemo(
-    () => (isLiveServerConnected ? extractLiveMd07Cockpit(md07Query.data) : null),
-    [md07Query.data, isLiveServerConnected],
-  );
-
-  const liveExceptions = useMemo<LiveMrpExceptionRow[]>(
+  const rawLiveExceptions = useMemo<LiveMrpExceptionRow[]>(
     () => md04Extracted?.exceptions ?? [],
     [md04Extracted],
   );
+
+  const negativeStockPartPlants = useMemo(() => {
+    const set = new Set<string>();
+    for (const exc of rawLiveExceptions) {
+      if (isNegativeProjectedStockException(exc)) {
+        set.add(`${exc.plant}::${exc.partId}`);
+      }
+    }
+    return set;
+  }, [rawLiveExceptions]);
+
+  const liveExceptions = useMemo<LiveMrpExceptionRow[]>(() => {
+    return rawLiveExceptions.filter((exc) => {
+      const k = exc.kind.toLowerCase();
+      if (
+        (k.includes("defer") || k.includes("reschedule_out")) &&
+        negativeStockPartPlants.has(`${exc.plant}::${exc.partId}`)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [rawLiveExceptions, negativeStockPartPlants]);
+
+  const liveMd07Cockpit = useMemo(() => {
+    if (!isLiveServerConnected) return null;
+    const base = extractLiveMd07Cockpit(md07Query.data);
+    if (!base) return null;
+    const adjustedRows = base.rows.map((row) => {
+      if (!negativeStockPartPlants.has(`${row.plantId}::${row.partId}`)) return row;
+      const nextGroups: Record<number, number> = { ...row.exceptionGroupCounts };
+      if (nextGroups[8]) {
+        nextGroups[7] = (nextGroups[7] ?? 0) + nextGroups[8];
+        delete nextGroups[8];
+      }
+      if (nextGroups[5]) {
+        delete nextGroups[5];
+      }
+      return {
+        ...row,
+        actionPriority: "critical" as const,
+        exceptionGroupCounts: nextGroups,
+      };
+    });
+    return {
+      ...base,
+      rows: adjustedRows,
+      criticalCount: adjustedRows.filter((r) => r.actionPriority === "critical").length,
+      warningCount: adjustedRows.filter((r) => r.actionPriority === "warning").length,
+      healthyCount: adjustedRows.filter((r) => r.actionPriority === "healthy").length,
+    };
+  }, [md07Query.data, isLiveServerConnected, negativeStockPartPlants]);
 
   const triageByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -4073,7 +4164,7 @@ export function PlanningApsView() {
                                           background: isSevere
                                             ? "var(--status-red-bg)"
                                             : isWarn
-                                              ? "var(--status-amber-bg)"
+                                              ? "rgba(217, 119, 6, 0.13)"
                                               : "var(--bg-subtle)",
                                           color: isSevere
                                             ? "var(--err-ink)"
@@ -4257,7 +4348,7 @@ export function PlanningApsView() {
                                     }}
                                     title={`Pegged to ${docPeg}`}
                                   >
-                                    Pegged · {docPeg}
+                                    {formatPeggedDemandLabel(docPeg)}
                                   </div>
                                 )}
                                 {omduState && (
@@ -4272,7 +4363,7 @@ export function PlanningApsView() {
                               </td>
                               <td>
                                 <span className={`badge ${triageMeta.badgeClass}`}>
-                                  {formatEnumLabel(exc.kind)}
+                                  {triageMeta.badgeLabel}
                                 </span>
                                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
                                   {humanMessage}
@@ -4304,7 +4395,8 @@ export function PlanningApsView() {
                                 </select>
                               </td>
                               <td className="align-right">
-                                <RowActionMenu
+                                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                                  <RowActionMenu
                                   primary={
                                     canPrimaryVerb
                                       ? {
@@ -4324,6 +4416,7 @@ export function PlanningApsView() {
                                   reserveOverflowSlot
                                   menuLabel={`Actions for ${exc.referenceId}`}
                                 />
+                                </div>
                               </td>
                             </tr>
                           );

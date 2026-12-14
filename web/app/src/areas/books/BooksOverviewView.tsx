@@ -536,19 +536,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                     cy="10"
                     r="8"
                     fill="none"
-                    stroke="var(--line-default)"
-                    strokeWidth="2.2"
-                  />
-                  <circle
-                    cx="10"
-                    cy="10"
-                    r="8"
-                    fill="none"
-                    stroke="var(--accent)"
-                    strokeWidth="2.2"
-                    strokeDasharray="12 50"
-                    strokeLinecap="round"
-                    transform="rotate(-90 10 10)"
+                    stroke="var(--line-control)"
+                    strokeWidth="2"
+                    strokeDasharray="3 3"
                   />
                 </svg>
                 <h2 className="card-title">Setup guide</h2>

@@ -2764,7 +2764,7 @@ export function ReportsCpaView() {
           onClick={() => setReportTab("cpa-close")}
           data-testid="tab-cpa-close"
         >
-          Close
+          Year-end close
         </button>
         {showHanaTab && (
           <button
