@@ -103,18 +103,31 @@ fn item_lead_time_days(item: &ItemRecord, preferred_plant: Option<&str>) -> u32 
         .unwrap_or(0)
 }
 
+pub(crate) fn bom_revision_rank(b: &BomRecord) -> (bool, Option<NaiveDate>, &str, &str) {
+    (
+        b.valid_to.is_none(),
+        b.valid_from,
+        b.revision.as_str(),
+        b.id.as_str(),
+    )
+}
+
 fn select_primary_bom_for_parent<'a>(
     boms: &[&'a BomRecord],
     preferred_rev: Option<&str>,
 ) -> Option<&'a BomRecord> {
     if let Some(rev) = preferred_rev
-        && let Some(found) = boms.iter().copied().find(|b| b.revision.as_str() == rev)
+        && let Some(found) = boms
+            .iter()
+            .copied()
+            .filter(|b| b.revision.as_str().eq_ignore_ascii_case(rev))
+            .max_by(|a, b| bom_revision_rank(a).cmp(&bom_revision_rank(b)))
     {
         return Some(found);
     }
     boms.iter()
         .copied()
-        .max_by(|a, b| a.revision.as_str().cmp(b.revision.as_str()).then(a.id.cmp(&b.id)))
+        .max_by(|a, b| bom_revision_rank(a).cmp(&bom_revision_rank(b)))
 }
 
 fn select_primary_routing_for_part<'a>(

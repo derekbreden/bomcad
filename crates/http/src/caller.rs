@@ -295,6 +295,36 @@ impl TenantContext {
         self.principal.is_agent
     }
 
+    pub fn is_local_owner(&self) -> bool {
+        matches!(
+            self.app.auth().mode(),
+            AuthMode::LocalSingleOwner { owner_user_id, .. }
+                if owner_user_id == &self.principal.user_id
+        )
+    }
+
+    pub fn active_member_count(&self) -> usize {
+        let members = self.tenant_members().unwrap_or_default();
+        let mut count = members.iter().filter(|m| m.user.is_active).count();
+        if let AuthMode::LocalSingleOwner { owner_user_id, .. } = self.app.auth().mode() {
+            let owner_seen = members.iter().any(|m| &m.user.user_id == owner_user_id);
+            if !owner_seen {
+                let owner_active = self
+                    .app
+                    .auth()
+                    .store()
+                    .get_user_by_id(owner_user_id)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|u| u.is_active);
+                if owner_active {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     pub fn workspace_root(&self) -> Option<&Path> {
         self.app.workspace_root()
     }

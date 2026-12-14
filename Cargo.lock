@@ -512,11 +512,14 @@ name = "bomcad-cad-bridge"
 version = "0.1.0"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-fit",
  "bomcad-io",
  "bomcad-ledger",
  "bomcad-master",
  "bomcad-platform-db",
+ "bomcad-print",
  "bomcad-project",
+ "bomcad-query",
  "bomcad-scene",
  "chrono",
  "rust_decimal",
@@ -525,6 +528,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -694,6 +698,7 @@ dependencies = [
 name = "bomcad-ecm"
 version = "0.1.0"
 dependencies = [
+ "bomcad-cad-bridge",
  "bomcad-compare",
  "bomcad-erp-core",
  "bomcad-ledger",
@@ -701,8 +706,10 @@ dependencies = [
  "bomcad-ops",
  "bomcad-platform-db",
  "bomcad-procure",
+ "bomcad-quality",
  "bomcad-scene",
  "chrono",
+ "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -751,12 +758,15 @@ dependencies = [
  "bomcad-erp-core",
  "bomcad-finance",
  "bomcad-ledger",
+ "bomcad-master",
+ "bomcad-platform-db",
  "bomcad-procure",
  "chrono",
  "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -851,12 +861,15 @@ dependencies = [
  "base64 0.22.1",
  "bomcad-auth",
  "bomcad-books",
+ "bomcad-cad-bridge",
  "bomcad-configurator",
  "bomcad-copilots",
  "bomcad-crm",
  "bomcad-docs",
+ "bomcad-ecm",
  "bomcad-erp-core",
  "bomcad-escalations",
+ "bomcad-eto",
  "bomcad-integrations",
  "bomcad-issues",
  "bomcad-ledger",

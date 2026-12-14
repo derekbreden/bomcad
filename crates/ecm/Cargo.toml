@@ -14,15 +14,18 @@ serde.workspace = true
 serde_json.workspace = true
 rust_decimal.workspace = true
 chrono.workspace = true
+rusqlite.workspace = true
 uuid.workspace = true
 bomcad-erp-core.workspace = true
 bomcad-scene.workspace = true
 bomcad-compare.workspace = true
+bomcad-cad-bridge.workspace = true
 bomcad-ledger.workspace = true
 bomcad-master.workspace = true
 bomcad-platform-db.workspace = true
 bomcad-procure.workspace = true
 bomcad-ops.workspace = true
+bomcad-quality.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

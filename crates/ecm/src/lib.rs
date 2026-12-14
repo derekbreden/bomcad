@@ -1,5 +1,5 @@
 //! Revisioned Engineering Change Management (ECM) and the 3D + ERP ECO Blast-Radius Engine
-//! for BOMCAD Horizon 4.
+//! for Bomcad.
 //!
 //! Provides:
 //! - [`revisions`]: Versioned [`PartRevision`] master records, date & natural-serial effectivity
@@ -12,6 +12,8 @@
 //!   [`bomcad_ledger::StockLedger`] / [`bomcad_procure::PurchaseOrder`] / [`bomcad_ops::WorkOrder`]
 //!   blast-radius analyzer with exact fixed-point `Decimal` financial impact and executable
 //!   disposition actions.
+//! - [`service`]: Tenant-scoped ECM workflow governance, ECO lifecycle, CCB sign-offs, checklists,
+//!   comments, work-order cutover, implementation, and 3D compare blast-radius services.
 
 pub mod blast_radius;
 pub mod eco;
@@ -19,6 +21,7 @@ pub mod impact;
 pub mod redlines;
 pub mod revisions;
 pub mod sap_plm;
+pub mod service;
 
 pub use blast_radius::{
     AffectedPoLine, AffectedStockItem, AffectedWorkOrder, BlastRadiusInput, BlastRadiusOptions,

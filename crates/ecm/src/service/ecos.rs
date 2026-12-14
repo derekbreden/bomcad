@@ -1,0 +1,1065 @@
+//! ECO listing, creation, detail aggregation, patching, sales-order linking,
+//! special-order impact, checklist updates, and threaded comments.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bomcad_cad_bridge::service::CompanyOnlyQuery;
+use bomcad_erp_core::{EventEnvelope, EventFilter, EventStore, PartId, Permission, Revision, WbsId};
+use bomcad_ledger::inventory_service::{
+    company_currency, enforce_read, enforce_write, list_all_master, resolve_company_code,
+};
+use bomcad_master::{
+    BomLineRecord, BomRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemRecord,
+    MasterStore, SalesOrderRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+};
+use bomcad_platform_db::{EcoCommentRow, EcoWorkflowRow, TenantDb};
+use bomcad_procure::PoStatus;
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::impact::compute_special_order_eco_impact;
+
+use super::governance::{
+    capture_eco_workflow_snapshot, compute_eco_sla_status, enrich_eco_json_with_sla,
+    ensure_overdue_ccb_stage_escalation, evaluate_checklist_linked_fit_rule_gates,
+    evaluate_eco_fit_rule_gates, evaluate_workflow_approval_progress,
+    load_all_eco_workflow_snapshots, merge_fit_gate_failures, resolve_active_workflow_for_eco,
+    resolve_live_workflow_for_eco, serialize_eco_workflow, supersede_approved_signoffs,
+};
+use super::{
+    ECM_WRITER_ID, EcmCaller, EcmOutcome, EcmServiceError, EcmServiceResult,
+    apply_eco_bom_changes_to_lines, build_revision_bom_lines, enforce_ccb_human_actor,
+    enforce_eco_so_link_write, extract_at_mentions, find_company_eco, hydrate_open_purchase_orders,
+    load_company_ecos, parse_opt_naive_date, parse_process_kind, select_active_bom_for_eco,
+    serialize_eco_checklist_item, serialize_eco_comment, serialize_eco_signoff,
+    validate_eco_bom_changes, validate_eco_routing_changes,
+};
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListEcosQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateEcoRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub eco_id: Option<String>,
+    pub part_id: String,
+    pub from_rev: String,
+    pub to_rev: String,
+    pub title: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub process_kind: Option<String>,
+    #[serde(default)]
+    pub before_file_id: Option<String>,
+    #[serde(default)]
+    pub after_file_id: Option<String>,
+    #[serde(default)]
+    pub affected_op_seq: Option<u32>,
+    #[serde(default)]
+    pub bom_changes: Vec<EcoBomChangeRecord>,
+    #[serde(default)]
+    pub routing_changes: Vec<EcoRoutingChangeRecord>,
+    #[serde(default)]
+    pub effective_date: Option<String>,
+    #[serde(default)]
+    pub sales_order_id: Option<String>,
+    #[serde(default)]
+    pub customer_id: Option<String>,
+    #[serde(default)]
+    pub wbs_id: Option<String>,
+    #[serde(default)]
+    pub source_ncr_id: Option<String>,
+    #[serde(default)]
+    pub source_capa_id: Option<String>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub external_issue_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PatchEcoRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub from_rev: Option<String>,
+    #[serde(default)]
+    pub to_rev: Option<String>,
+    #[serde(default)]
+    pub process_kind: Option<String>,
+    #[serde(default)]
+    pub before_file_id: Option<String>,
+    #[serde(default)]
+    pub after_file_id: Option<String>,
+    #[serde(default)]
+    pub affected_op_seq: Option<u32>,
+    #[serde(default)]
+    pub bom_changes: Option<Vec<EcoBomChangeRecord>>,
+    #[serde(default)]
+    pub routing_changes: Option<Vec<EcoRoutingChangeRecord>>,
+    #[serde(default)]
+    pub effective_date: Option<String>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub external_issue_key: Option<String>,
+    #[serde(default)]
+    pub sales_order_id: Option<String>,
+    #[serde(default)]
+    pub customer_id: Option<String>,
+    #[serde(default)]
+    pub wbs_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LinkEcoSalesOrderRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    pub sales_order_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub customer_notified: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchEcoChecklistItemRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    pub completed: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub required: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostEcoCommentRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    pub body: String,
+}
+
+/// Lists company ECOs enriched with active CCB stage SLA status and overdue escalation IDs.
+pub fn list_ecos(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    query: &ListEcosQuery,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let lane_filter = query
+        .lane
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let ecos_raw: Vec<EcoRecord> = load_company_ecos(db, &company)?
+        .into_iter()
+        .filter(|e| status_filter.is_none_or(|st| e.status.eq_ignore_ascii_case(st)))
+        .filter(|e| {
+            lane_filter
+                .is_none_or(|ln| e.lane.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(ln)))
+        })
+        .collect();
+
+    let snapshots = load_all_eco_workflow_snapshots(db, &company)?;
+    let live_workflows: BTreeMap<String, EcoWorkflowRow> = db
+        .list_eco_workflows(&company, None)?
+        .into_iter()
+        .map(|w| (w.workflow_id.clone(), w))
+        .collect();
+    let submitted_events = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("eco".to_string()),
+        event_type: Some("eco.submitted".to_string()),
+        ..Default::default()
+    })?;
+    let mut submitted_at_by_eco: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    for ev in submitted_events {
+        let entry = submitted_at_by_eco
+            .entry(ev.aggregate_id.clone())
+            .or_insert(ev.occurred_at);
+        if ev.occurred_at > *entry {
+            *entry = ev.occurred_at;
+        }
+    }
+
+    let now_utc = Utc::now();
+    let mut ecos: Vec<Value> = Vec::with_capacity(ecos_raw.len());
+    for eco in &ecos_raw {
+        let wf_opt = snapshots
+            .get(&eco.eco_id)
+            .filter(|snap| {
+                eco.workflow_id
+                    .as_deref()
+                    .is_none_or(|wid| wid == snap.workflow_id)
+            })
+            .or_else(|| {
+                eco.workflow_id
+                    .as_deref()
+                    .and_then(|wid| live_workflows.get(wid))
+            });
+        let signoffs = if eco.status.eq_ignore_ascii_case("in_review") {
+            db.list_eco_signoffs(&company, &eco.eco_id)?
+        } else {
+            Vec::new()
+        };
+        let mut sla = compute_eco_sla_status(
+            eco,
+            wf_opt,
+            &signoffs,
+            submitted_at_by_eco.get(&eco.eco_id).copied(),
+            now_utc,
+        );
+        if sla.is_overdue {
+            sla.escalation_id =
+                ensure_overdue_ccb_stage_escalation(db, &company, eco, wf_opt, &sla, now_utc)?;
+        }
+        ecos.push(enrich_eco_json_with_sla(eco, &sla));
+    }
+
+    Ok(EcmOutcome::ok(json!({
+        "company": company.as_str(),
+        "ecos": ecos,
+    })))
+}
+
+/// Creates a new draft ECO, capturing an immutable workflow snapshot when a workflow is attached.
+pub fn create_eco(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    req: CreateEcoRequest,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+
+    let part_id = req.part_id.trim();
+    if part_id.is_empty() {
+        return Err(EcmServiceError::Validation(
+            "part_id must not be empty".into(),
+        ));
+    }
+    if req.title.trim().is_empty() {
+        return Err(EcmServiceError::Validation(
+            "title must not be empty".into(),
+        ));
+    }
+    let _ = parse_process_kind(req.process_kind.as_deref())?;
+    validate_eco_bom_changes(&req.bom_changes)?;
+    validate_eco_routing_changes(&req.routing_changes)?;
+
+    let effective_date = parse_opt_naive_date(req.effective_date.as_deref(), "effective_date")?;
+    let due_date = parse_opt_naive_date(req.due_date.as_deref(), "due_date")?;
+
+    let eco_id = match req
+        .eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db.next_sequence(&format!("ECO-{}", company.as_str()))?;
+            format!("ECO-{}-{seq:04}", Utc::now().format("%Y"))
+        }
+    };
+
+    let trim_opt = |opt: Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    let eco = EcoRecord {
+        eco_id: eco_id.clone(),
+        company: company.clone(),
+        part_id: PartId::new(part_id),
+        from_rev: Revision::new(req.from_rev.trim()),
+        to_rev: Revision::new(req.to_rev.trim()),
+        title: req.title.trim().to_string(),
+        reason: trim_opt(req.reason),
+        status: "draft".to_string(),
+        process_kind: trim_opt(req.process_kind).or_else(|| Some("subtractive_cnc".to_string())),
+        before_file_id: trim_opt(req.before_file_id),
+        after_file_id: trim_opt(req.after_file_id),
+        affected_op_seq: req.affected_op_seq,
+        held_work_orders: Vec::new(),
+        stale_nc_programs: Vec::new(),
+        bom_changes: req.bom_changes,
+        effective_date,
+        routing_changes: req.routing_changes,
+        sales_order_id: trim_opt(req.sales_order_id),
+        customer_id: trim_opt(req.customer_id),
+        wbs_id: trim_opt(req.wbs_id).map(WbsId::new),
+        source_ncr_id: trim_opt(req.source_ncr_id),
+        source_capa_id: trim_opt(req.source_capa_id),
+        workflow_id: trim_opt(req.workflow_id),
+        lane: trim_opt(req.lane),
+        priority: trim_opt(req.priority),
+        assignee: trim_opt(req.assignee),
+        due_date,
+        external_issue_key: trim_opt(req.external_issue_key),
+        drafted_by: Some(caller.user_id.to_string()),
+        rejected_reason: None,
+        changes_requested_note: None,
+        created_at: Some(Utc::now().to_rfc3339()),
+    };
+
+    db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &caller.actor.id,
+        ECM_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.created",
+        serde_json::to_value(&eco)
+            .map_err(|e| EcmServiceError::Internal(format!("serializing eco.created: {e}")))?,
+    );
+    db.append(&[ev])?;
+
+    let mut workflow_version: Option<u32> = None;
+    if eco.workflow_id.is_some()
+        && let Some(wf) = resolve_live_workflow_for_eco(db, &company, &eco, false)?
+    {
+        let snap = capture_eco_workflow_snapshot(db, &company, &caller.actor.id, &eco_id, &wf)?;
+        workflow_version = Some(snap.version);
+    }
+
+    let notify = json!({
+        "kind": "eco.created",
+        "company": company.as_str(),
+        "eco_id": eco_id,
+        "part_id": part_id,
+        "actor": caller.actor.id,
+    });
+    Ok(EcmOutcome::with_event(
+        json!({
+            "eco_id": eco.eco_id,
+            "eco": eco,
+            "workflow_version": workflow_version,
+        }),
+        notify,
+    ))
+}
+
+/// Returns the full ECO workbench detail: workflow, SLA, signoffs, checklist, comments, audit
+/// events, BOM before/after preview, open WO/PO exposure, fit-rule checks, and special-order impact.
+pub fn get_eco_detail(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    eco_id: &str,
+    query: &CompanyOnlyQuery,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let eco = find_company_eco(db, &company, eco_id)?;
+    let workflow = resolve_active_workflow_for_eco(db, &company, &eco, true)?;
+    let signoffs = db.list_eco_signoffs(&company, eco_id)?;
+    let checklist = db.list_eco_checklist_items(&company, eco_id)?;
+    let comments_raw = db.list_eco_comments(&company, eco_id)?;
+    let comments: Vec<Value> = comments_raw.iter().map(serialize_eco_comment).collect();
+
+    let boms = list_all_master::<BomRecord>(db, &company)?;
+    let current_bom_lines: Vec<BomLineRecord> = select_active_bom_for_eco(&boms, &eco)
+        .map(|b| b.lines.clone())
+        .unwrap_or_default();
+
+    let all_items = list_all_master::<ItemRecord>(db, &company)?;
+    let cost_by_part: BTreeMap<String, Decimal> = all_items
+        .iter()
+        .map(|i| (i.id.as_str().to_string(), i.standard_unit_cost_6dp))
+        .collect();
+    let effective_date = eco
+        .effective_date
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let before_bom = build_revision_bom_lines(&current_bom_lines, effective_date, &cost_by_part);
+    let mut simulated_after_lines = current_bom_lines.clone();
+    if !eco.bom_changes.is_empty() {
+        apply_eco_bom_changes_to_lines(
+            &mut simulated_after_lines,
+            &eco.bom_changes,
+            effective_date,
+            eco.effective_date.is_some(),
+        );
+    }
+    let after_bom = build_revision_bom_lines(&simulated_after_lines, effective_date, &cost_by_part);
+
+    let currency = company_currency(db, &company)?;
+    let mut impacted_parts: BTreeSet<String> = BTreeSet::new();
+    impacted_parts.insert(eco.part_id.as_str().to_string());
+    for ch in &eco.bom_changes {
+        if !ch.part_id.as_str().trim().is_empty() {
+            impacted_parts.insert(ch.part_id.as_str().trim().to_string());
+        }
+        if let Some(ref repl) = ch.replacement_part_id
+            && !repl.as_str().trim().is_empty()
+        {
+            impacted_parts.insert(repl.as_str().trim().to_string());
+        }
+    }
+    let open_pos = hydrate_open_purchase_orders(db, &company, currency, Vec::new())?;
+    let mut open_po_exposure: Vec<Value> = Vec::new();
+    for po in &open_pos {
+        if matches!(
+            po.status,
+            PoStatus::Received | PoStatus::Closed | PoStatus::Cancelled
+        ) {
+            continue;
+        }
+        for line in &po.lines {
+            let open_qty = (line.ordered_qty - line.received_qty).max(Decimal::ZERO);
+            if open_qty > Decimal::ZERO && impacted_parts.contains(line.part_id.as_str()) {
+                let exposure_val = (open_qty * line.unit_price).round_dp(2);
+                open_po_exposure.push(json!({
+                    "po_id": po.id,
+                    "vendor_id": po.vendor_id.as_str(),
+                    "status": po.status,
+                    "line_no": line.line_no,
+                    "part_id": line.part_id.as_str(),
+                    "description": line.description,
+                    "ordered_qty": line.ordered_qty.to_string(),
+                    "received_qty": line.received_qty.to_string(),
+                    "open_qty": open_qty.to_string(),
+                    "unit": line.unit,
+                    "unit_price": line.unit_price.to_string(),
+                    "open_exposure_value": exposure_val.to_string(),
+                    "currency": po.currency,
+                    "expected_delivery": line.expected_delivery.map(|d| d.to_string()),
+                }));
+            }
+        }
+    }
+
+    let open_work_orders: Vec<WorkOrderRecord> = list_all_master::<WorkOrderRecord>(db, &company)?
+        .into_iter()
+        .filter(|wo| {
+            !matches!(
+                wo.status,
+                MasterWorkOrderStatus::Completed
+                    | MasterWorkOrderStatus::Closed
+                    | MasterWorkOrderStatus::Cancelled
+            ) && (wo.item_id == eco.part_id
+                || wo
+                    .components
+                    .iter()
+                    .any(|c| impacted_parts.contains(c.part_id.as_str())))
+        })
+        .collect();
+
+    let mut raw_audit_events = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_id: Some(eco_id.to_string()),
+        ..Default::default()
+    })?;
+    let eco_typed_events = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("eco".to_string()),
+        ..Default::default()
+    })?;
+    let mut seen_event_ids: BTreeSet<String> = raw_audit_events
+        .iter()
+        .map(|e| e.id.to_string())
+        .collect();
+    for ev in eco_typed_events {
+        let mentions_eco = ev.aggregate_id == eco_id
+            || ev
+                .payload
+                .get("eco_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id == eco_id);
+        if mentions_eco && seen_event_ids.insert(ev.id.to_string()) {
+            raw_audit_events.push(ev);
+        }
+    }
+    raw_audit_events.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.seq.cmp(&b.seq)));
+    let submitted_at = raw_audit_events
+        .iter()
+        .filter(|e| e.event_type == "eco.submitted")
+        .map(|e| e.occurred_at)
+        .max();
+    let audit_events: Vec<Value> = raw_audit_events
+        .into_iter()
+        .map(|ev| {
+            let actor_name = caller.resolve_optional_actor_display_name(&ev.actor_id);
+            json!({
+                "id": ev.id.to_string(),
+                "seq": ev.seq,
+                "event_type": ev.event_type,
+                "aggregate_type": ev.aggregate_type,
+                "aggregate_id": ev.aggregate_id,
+                "actor_id": ev.actor_id,
+                "actor_name": actor_name,
+                "occurred_at": ev.occurred_at.to_rfc3339(),
+                "recorded_at": ev.recorded_at.to_rfc3339(),
+                "payload": ev.payload,
+            })
+        })
+        .collect();
+
+    let now_utc = Utc::now();
+    let mut sla = compute_eco_sla_status(&eco, workflow.as_ref(), &signoffs, submitted_at, now_utc);
+    if sla.is_overdue {
+        sla.escalation_id = ensure_overdue_ccb_stage_escalation(
+            db,
+            &company,
+            &eco,
+            workflow.as_ref(),
+            &sla,
+            now_utc,
+        )?;
+    }
+    let enriched_eco = enrich_eco_json_with_sla(&eco, &sla);
+
+    let progress = evaluate_workflow_approval_progress(
+        db,
+        &company,
+        &eco,
+        workflow.as_ref(),
+        &signoffs,
+        &checklist,
+    )?;
+    let fit_gate_failures = merge_fit_gate_failures(
+        evaluate_eco_fit_rule_gates(db, &company, &eco)?,
+        evaluate_checklist_linked_fit_rule_gates(
+            db,
+            &company,
+            &eco,
+            workflow.as_ref(),
+            &checklist,
+        )?,
+    );
+    let resolve_actor = |uid: &str, fb: Option<&str>| caller.resolve_actor_display_name(uid, fb);
+    let special_order_impact =
+        compute_special_order_eco_impact(db, &company, &eco, &resolve_actor)?;
+
+    let serialized_signoffs: Vec<Value> = signoffs
+        .iter()
+        .map(|s| serialize_eco_signoff(caller, s))
+        .collect();
+    let serialized_checklist: Vec<Value> = checklist
+        .iter()
+        .map(|c| serialize_eco_checklist_item(caller, c))
+        .collect();
+
+    Ok(EcmOutcome::ok(json!({
+        "company": company.as_str(),
+        "eco": enriched_eco,
+        "sla": sla,
+        "workflow": workflow.as_ref().map(serialize_eco_workflow),
+        "signoffs": serialized_signoffs,
+        "checklist": serialized_checklist,
+        "comments": comments,
+        "audit_events": audit_events,
+        "current_bom_lines": current_bom_lines,
+        "before_bom": before_bom,
+        "after_bom": after_bom,
+        "open_work_orders": open_work_orders,
+        "open_po_exposure": open_po_exposure,
+        "fit_gate_failures": fit_gate_failures,
+        "special_order_impact": special_order_impact,
+        "approval_progress": {
+            "ready_to_approve": progress.ready_to_approve && fit_gate_failures.is_empty(),
+            "remaining_stages": progress.remaining_stages,
+            "incomplete_required_checklist_items": progress.incomplete_required_checklist_items,
+            "incomplete_required_checklist_count": progress.incomplete_required_checklist_count,
+            "missing_required_artifacts": progress.missing_required_artifacts,
+            "missing_required_artifact_reasons": progress.missing_required_artifact_reasons,
+            "fit_gate_failures": fit_gate_failures,
+        },
+    })))
+}
+
+/// Explicitly links an ECO to a customer sales order and recomputes special-order impact.
+pub fn link_sales_order(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    eco_id: &str,
+    query: &CompanyOnlyQuery,
+    req: LinkEcoSalesOrderRequest,
+) -> EcmServiceResult<EcmOutcome> {
+    let company_hint = req.company.as_deref().or(query.company.as_deref());
+    let company = resolve_company_code(db, caller.actor, company_hint)?;
+    enforce_eco_so_link_write(caller, &company)?;
+
+    let sales_order_id = req.sales_order_id.trim();
+    if sales_order_id.is_empty() {
+        return Err(EcmServiceError::Validation(
+            "sales_order_id must not be empty".into(),
+        ));
+    }
+
+    let eco = find_company_eco(db, &company, eco_id)?;
+    let so = db
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, sales_order_id))?
+        .filter(|s| s.data.company == company)
+        .map(|s| s.data)
+        .ok_or_else(|| {
+            EcmServiceError::NotFound(format!(
+                "Sales order '{sales_order_id}' not found in company '{}'",
+                company.as_str()
+            ))
+        })?;
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let customer_notified = req.customer_notified.unwrap_or(false);
+    let linked_by_name =
+        caller.resolve_actor_display_name(caller.user_id, Some(caller.display_name));
+    let linked_at = Utc::now().to_rfc3339();
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &caller.actor.id,
+        ECM_WRITER_ID,
+        "eco",
+        &eco.eco_id,
+        "eco.sales_order_linked",
+        json!({
+            "eco_id": eco.eco_id,
+            "sales_order_id": so.id,
+            "customer_id": so.customer_id.as_str(),
+            "reason": reason,
+            "customer_notified": customer_notified,
+            "linked_by": caller.user_id,
+            "linked_by_name": linked_by_name,
+            "linked_at": linked_at,
+        }),
+    );
+    db.append(&[ev])?;
+
+    let resolve_actor = |uid: &str, fb: Option<&str>| caller.resolve_actor_display_name(uid, fb);
+    let special_order_impact =
+        compute_special_order_eco_impact(db, &company, &eco, &resolve_actor)?;
+
+    let notify = json!({
+        "kind": "eco.sales_order_linked",
+        "company": company.as_str(),
+        "eco_id": eco.eco_id,
+        "sales_order_id": so.id,
+        "customer_notified": customer_notified,
+        "actor": caller.user_id,
+        "actor_name": linked_by_name,
+    });
+    Ok(EcmOutcome::with_event(
+        json!({
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "sales_order_id": so.id,
+            "customer_id": so.customer_id.as_str(),
+            "reason": reason,
+            "customer_notified": customer_notified,
+            "linked_by": caller.user_id,
+            "linked_by_name": linked_by_name,
+            "linked_at": linked_at,
+            "special_order_impact": special_order_impact,
+        }),
+        notify,
+    ))
+}
+
+/// Computes live material, labor, margin, and schedule impact of an ECO on open sales orders.
+pub fn get_special_order_impact(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    eco_id: &str,
+    query: &CompanyOnlyQuery,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let eco = find_company_eco(db, &company, eco_id)?;
+    let resolve_actor = |uid: &str, fb: Option<&str>| caller.resolve_actor_display_name(uid, fb);
+    let impact = compute_special_order_eco_impact(db, &company, &eco, &resolve_actor)?;
+    Ok(EcmOutcome::ok(impact))
+}
+
+/// Patches metadata or substantive fields on an unimplemented ECO, superseding prior sign-offs
+/// when substantive technical content changes.
+pub fn patch_eco(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    eco_id: &str,
+    req: PatchEcoRequest,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+
+    let mut eco = find_company_eco(db, &company, eco_id)?;
+    let status_lower = eco.status.trim().to_ascii_lowercase();
+    if status_lower == "implemented" {
+        return Err(EcmServiceError::conflict("Implemented ECOs are immutable"));
+    }
+    let touches_substantive = req.title.is_some()
+        || req.reason.is_some()
+        || req.part_id.is_some()
+        || req.from_rev.is_some()
+        || req.to_rev.is_some()
+        || req.process_kind.is_some()
+        || req.before_file_id.is_some()
+        || req.after_file_id.is_some()
+        || req.affected_op_seq.is_some()
+        || req.bom_changes.is_some()
+        || req.routing_changes.is_some()
+        || req.effective_date.is_some()
+        || req.workflow_id.is_some()
+        || req.lane.is_some()
+        || req.sales_order_id.is_some()
+        || req.customer_id.is_some();
+    if !matches!(status_lower.as_str(), "draft" | "changes_requested") && touches_substantive {
+        return Err(EcmServiceError::conflict(format!(
+            "ECO cannot be modified while in status '{}'; request changes first to edit substantive fields",
+            eco.status
+        )));
+    }
+
+    if let Some(ref pid) = req.part_id {
+        let trimmed = pid.trim();
+        if trimmed.is_empty() {
+            return Err(EcmServiceError::Validation(
+                "part_id must not be empty".into(),
+            ));
+        }
+        eco.part_id = PartId::new(trimmed);
+    }
+    if let Some(ref title) = req.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(EcmServiceError::Validation(
+                "title must not be empty".into(),
+            ));
+        }
+        eco.title = trimmed.to_string();
+    }
+    if let Some(ref reason) = req.reason {
+        let trimmed = reason.trim();
+        eco.reason = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(ref from_rev) = req.from_rev
+        && !from_rev.trim().is_empty()
+    {
+        eco.from_rev = Revision::new(from_rev.trim());
+    }
+    if let Some(ref to_rev) = req.to_rev
+        && !to_rev.trim().is_empty()
+    {
+        eco.to_rev = Revision::new(to_rev.trim());
+    }
+    if let Some(ref pk) = req.process_kind {
+        let _ = parse_process_kind(Some(pk.as_str()))?;
+        eco.process_kind = Some(pk.trim().to_string());
+    }
+    if let Some(ref bf) = req.before_file_id {
+        eco.before_file_id = (!bf.trim().is_empty()).then(|| bf.trim().to_string());
+    }
+    if let Some(ref af) = req.after_file_id {
+        eco.after_file_id = (!af.trim().is_empty()).then(|| af.trim().to_string());
+    }
+    if let Some(op_seq) = req.affected_op_seq {
+        eco.affected_op_seq = Some(op_seq);
+    }
+    if let Some(bom_changes) = req.bom_changes {
+        validate_eco_bom_changes(&bom_changes)?;
+        eco.bom_changes = bom_changes;
+    }
+    if let Some(routing_changes) = req.routing_changes {
+        validate_eco_routing_changes(&routing_changes)?;
+        eco.routing_changes = routing_changes;
+    }
+    if let Some(ref eff) = req.effective_date {
+        eco.effective_date = parse_opt_naive_date(Some(eff.as_str()), "effective_date")?;
+    }
+    let prev_workflow_id = eco.workflow_id.clone();
+    if let Some(ref wf) = req.workflow_id {
+        eco.workflow_id = (!wf.trim().is_empty()).then(|| wf.trim().to_string());
+    }
+    if let Some(ref lane) = req.lane {
+        eco.lane = (!lane.trim().is_empty()).then(|| lane.trim().to_string());
+    }
+    if let Some(ref prio) = req.priority {
+        eco.priority = (!prio.trim().is_empty()).then(|| prio.trim().to_string());
+    }
+    if let Some(ref assignee) = req.assignee {
+        eco.assignee = (!assignee.trim().is_empty()).then(|| assignee.trim().to_string());
+    }
+    if let Some(ref due) = req.due_date {
+        eco.due_date = parse_opt_naive_date(Some(due.as_str()), "due_date")?;
+    }
+    if let Some(ref key) = req.external_issue_key {
+        eco.external_issue_key = (!key.trim().is_empty()).then(|| key.trim().to_string());
+    }
+    if let Some(ref so) = req.sales_order_id {
+        eco.sales_order_id = (!so.trim().is_empty()).then(|| so.trim().to_string());
+    }
+    if let Some(ref cust) = req.customer_id {
+        eco.customer_id = (!cust.trim().is_empty()).then(|| cust.trim().to_string());
+    }
+    if let Some(ref wbs) = req.wbs_id {
+        eco.wbs_id = (!wbs.trim().is_empty()).then(|| WbsId::new(wbs.trim()));
+    }
+
+    db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
+
+    let superseded_signoffs = if touches_substantive {
+        supersede_approved_signoffs(db, &company, eco_id)?
+    } else {
+        0
+    };
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &caller.actor.id,
+        ECM_WRITER_ID,
+        "eco",
+        eco_id,
+        "eco.updated",
+        serde_json::to_value(&eco)
+            .map_err(|e| EcmServiceError::Internal(format!("serializing eco.updated: {e}")))?,
+    );
+    db.append(&[ev])?;
+
+    if eco.workflow_id != prev_workflow_id
+        && eco.workflow_id.is_some()
+        && let Some(wf) = resolve_live_workflow_for_eco(db, &company, &eco, false)?
+    {
+        let _ = capture_eco_workflow_snapshot(db, &company, &caller.actor.id, eco_id, &wf)?;
+    }
+
+    let notify = json!({
+        "kind": "eco.updated",
+        "company": company.as_str(),
+        "eco_id": eco_id,
+        "actor": caller.user_id,
+    });
+    Ok(EcmOutcome::with_event(
+        json!({
+            "eco": eco,
+            "superseded_signoffs": superseded_signoffs,
+        }),
+        notify,
+    ))
+}
+
+/// Updates completion state (and optionally label/required status) of an ECO checklist item.
+pub fn patch_checklist_item(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    eco_id: &str,
+    item_id: &str,
+    req: PatchEcoChecklistItemRequest,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+
+    let mut eco = find_company_eco(db, &company, eco_id)?;
+    let existing_items = db.list_eco_checklist_items(&company, eco_id)?;
+    let mut item = existing_items
+        .into_iter()
+        .find(|c| c.id == item_id)
+        .ok_or_else(|| {
+            EcmServiceError::NotFound(format!(
+                "checklist item '{item_id}' not found on ECO '{eco_id}'"
+            ))
+        })?;
+
+    if req.required.is_some() || req.label.is_some() {
+        enforce_write(lc, &company, None, Permission::ApproveEco)?;
+    }
+    let status_lower = eco.status.trim().to_ascii_lowercase();
+    if matches!(
+        status_lower.as_str(),
+        "approved" | "implemented" | "released" | "rejected"
+    ) {
+        return Err(EcmServiceError::conflict(format!(
+            "Cannot modify checklist items on an ECO in '{}' status",
+            eco.status
+        )));
+    }
+    if status_lower == "in_review" && item.required && req.required == Some(false) {
+        return Err(EcmServiceError::conflict(
+            "Cannot downgrade a required checklist item while ECO is in review",
+        ));
+    }
+
+    item.completed = req.completed;
+    if req.completed {
+        item.completed_by = Some(caller.user_id.to_string());
+        item.completed_at = Some(Utc::now().to_rfc3339());
+    } else {
+        item.completed_by = None;
+        item.completed_at = None;
+    }
+    if let Some(ref lbl) = req.label
+        && !lbl.trim().is_empty()
+    {
+        item.label = lbl.trim().to_string();
+    }
+    if let Some(required) = req.required {
+        item.required = required;
+    }
+
+    db.upsert_eco_checklist_item(&item)?;
+
+    let mut auto_approved = false;
+    if eco.status.eq_ignore_ascii_case("in_review") {
+        let workflow = resolve_active_workflow_for_eco(db, &company, &eco, true)?;
+        let signoffs = db.list_eco_signoffs(&company, eco_id)?;
+        let checklist = db.list_eco_checklist_items(&company, eco_id)?;
+        let progress = evaluate_workflow_approval_progress(
+            db,
+            &company,
+            &eco,
+            workflow.as_ref(),
+            &signoffs,
+            &checklist,
+        )?;
+        let fit_gate_failures = merge_fit_gate_failures(
+            evaluate_eco_fit_rule_gates(db, &company, &eco)?,
+            evaluate_checklist_linked_fit_rule_gates(
+                db,
+                &company,
+                &eco,
+                workflow.as_ref(),
+                &checklist,
+            )?,
+        );
+        if progress.ready_to_approve && fit_gate_failures.is_empty() {
+            eco.status = "approved".to_string();
+            auto_approved = true;
+            db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
+        }
+    }
+
+    Ok(EcmOutcome::ok(json!({
+        "item": serialize_eco_checklist_item(caller, &item),
+        "eco": eco,
+        "auto_approved": auto_approved,
+    })))
+}
+
+/// Lists threaded review comments on an ECO.
+pub fn list_comments(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    eco_id: &str,
+    query: &CompanyOnlyQuery,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let _ = find_company_eco(db, &company, eco_id)?;
+    let rows = db.list_eco_comments(&company, eco_id)?;
+    let comments: Vec<Value> = rows.iter().map(serialize_eco_comment).collect();
+
+    Ok(EcmOutcome::ok(json!({
+        "company": company.as_str(),
+        "eco_id": eco_id,
+        "comments": comments,
+    })))
+}
+
+/// Appends a threaded review comment (with `@mention` extraction) to an ECO.
+pub fn create_comment(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    eco_id: &str,
+    req: PostEcoCommentRequest,
+) -> EcmServiceResult<EcmOutcome> {
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_ccb_human_actor(caller, &company, "post comments on engineering change orders")?;
+
+    let _ = find_company_eco(db, &company, eco_id)?;
+    let comment_body = req.body.trim();
+    if comment_body.is_empty() {
+        return Err(EcmServiceError::Validation(
+            "comment body must not be empty".into(),
+        ));
+    }
+
+    let mentions = extract_at_mentions(comment_body);
+    let row = EcoCommentRow {
+        id: format!("CMT-{}", Uuid::now_v7()),
+        eco_id: eco_id.to_string(),
+        company: company.clone(),
+        author_id: caller.user_id.to_string(),
+        author_name: caller.display_name.to_string(),
+        body: comment_body.to_string(),
+        mentions_json: serde_json::to_string(&mentions).unwrap_or_else(|_| "[]".into()),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    db.insert_eco_comment(&row)?;
+
+    let notify = json!({
+        "kind": "eco.comment_added",
+        "company": company.as_str(),
+        "eco_id": eco_id,
+        "comment_id": row.id,
+        "author_id": row.author_id,
+        "author_name": row.author_name,
+        "body": row.body,
+        "mentions": mentions,
+    });
+    Ok(EcmOutcome::with_event(
+        json!({ "comment": serialize_eco_comment(&row) }),
+        notify,
+    ))
+}

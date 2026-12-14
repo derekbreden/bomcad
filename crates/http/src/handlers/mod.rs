@@ -5,6 +5,7 @@ pub mod cad_pdm;
 pub mod configurator;
 pub mod crm;
 pub mod docs;
+pub mod ecm;
 pub mod escalations;
 pub mod eto;
 pub mod finance;

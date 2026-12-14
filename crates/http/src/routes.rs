@@ -2,10 +2,10 @@ use axum::Router;
 
 use crate::caller::Gate;
 use crate::handlers::{
-    analyzers, auth, cad_geometry, cad_pdm, configurator, crm, docs, escalations, eto, finance,
-    hana, integrations, issues, ledger, maintenance, master, mes, migrations, mrp, odata, ops,
-    ops_work_orders, procure, proposals, quality, sales_orders, sales_workbench, system, tenants,
-    wms,
+    analyzers, auth, cad_geometry, cad_pdm, configurator, crm, docs, ecm, escalations, eto,
+    finance, hana, integrations, issues, ledger, maintenance, master, mes, migrations, mrp, odata,
+    ops, ops_work_orders, procure, proposals, quality, sales_orders, sales_workbench, system,
+    tenants, wms,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -386,6 +386,29 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/eto/projects", get(eto::get_eto_projects), Gate::tenant_read(), doc("eto", "list_eto_projects", "List Engineer-to-Order WBS projects with progressive BOM maturity and earned value"))
         .route("/api/tenants/{tenant}/eto/projects", post(eto::post_eto_project), Gate::tenant_human_write(), doc("eto", "create_eto_project", "Create an Engineer-to-Order WBS project with optional progressive BOM lines"))
         .route("/api/tenants/{tenant}/eto/projects/{id}/phase", post(eto::post_eto_project_phase), Gate::tenant_human_write(), doc("eto", "update_eto_project_phase", "Update WBS phase progress or freeze progressive BOM lines on an ETO project"))
+        // Engineering Change Management (ECM) Workflows, ECO Governance & 3D Compare Blast-Radius
+        .route("/api/tenants/{tenant}/cad/compare-eco", post(ecm::post_cad_compare_eco), Gate::tenant_read(), doc("ecm", "compare_cad_eco", "Compare two 3D CAD revisions and compute live ERP ECO blast radius"))
+        .route("/api/tenants/{tenant}/ecm/workflows", get(ecm::get_ecm_workflows), Gate::tenant_read(), doc("ecm", "list_ecm_workflows", "List ECO approval workflow templates, seeding defaults on first read"))
+        .route("/api/tenants/{tenant}/ecm/workflows", post(ecm::post_ecm_workflow), Gate::tenant_human_any(bomcad_ecm::service::PERMS_APPROVE_ECO), doc("ecm", "create_ecm_workflow", "Create a custom ECO approval workflow template"))
+        .route("/api/tenants/{tenant}/ecm/workflows/audit", get(ecm::get_ecm_workflows_audit), Gate::tenant_read(), doc("ecm", "list_ecm_workflows_audit", "List chronological ECO workflow creation, edit, and deletion audit events"))
+        .route("/api/tenants/{tenant}/ecm/workflows/{workflow_id}", put(ecm::put_ecm_workflow), Gate::tenant_human_any(bomcad_ecm::service::PERMS_APPROVE_ECO), doc("ecm", "update_ecm_workflow", "Update an ECO workflow template and increment its version"))
+        .route("/api/tenants/{tenant}/ecm/workflows/{workflow_id}", delete(ecm::delete_ecm_workflow), Gate::tenant_human_any(bomcad_ecm::service::PERMS_APPROVE_ECO), doc("ecm", "delete_ecm_workflow", "Delete an ECO workflow template when no open ECO references it"))
+        .route("/api/tenants/{tenant}/ecm/ecos", get(ecm::get_ecm_ecos), Gate::tenant_read(), doc("ecm", "list_ecm_ecos", "List Engineering Change Orders with active CCB stage SLA tracking"))
+        .route("/api/tenants/{tenant}/ecm/ecos", post(ecm::post_ecm_eco), Gate::tenant_human_write(), doc("ecm", "create_ecm_eco", "Create a draft Engineering Change Order with BOM and routing redlines"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}", patch(ecm::patch_ecm_eco), Gate::tenant_human_write(), doc("ecm", "patch_ecm_eco", "Update fields on a draft or changes-requested Engineering Change Order"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/detail", get(ecm::get_ecm_eco_detail), Gate::tenant_read(), doc("ecm", "get_ecm_eco_detail", "Get full ECO workbench detail including workflow, SLA, sign-offs, BOM preview, and impact"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/submit", post(ecm::post_ecm_eco_submit), Gate::tenant_human_write(), doc("ecm", "submit_ecm_eco", "Submit a draft ECO into CCB review with workflow snapshot and checklist seeding"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/approve", post(ecm::post_ecm_eco_approve), Gate::tenant_human_any(bomcad_ecm::service::PERMS_APPROVE_ECO), doc("ecm", "approve_ecm_eco", "Approve an ECO after enforcing SoD, sign-offs, checklist, artifacts, and fit rules"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/reject", post(ecm::post_ecm_eco_reject), Gate::tenant_human_any(bomcad_ecm::service::PERMS_CCB_REVIEWER), doc("ecm", "reject_ecm_eco", "Reject an in-review ECO with an auditable reason"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/request-changes", post(ecm::post_ecm_eco_request_changes), Gate::tenant_human_any(bomcad_ecm::service::PERMS_CCB_REVIEWER), doc("ecm", "request_changes_ecm_eco", "Return an in-review ECO for author revisions and supersede prior sign-offs"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/implement", post(ecm::post_ecm_eco_implement), Gate::tenant_human_any(bomcad_ecm::service::PERMS_APPROVE_ECO), doc("ecm", "implement_ecm_eco", "Atomically implement an approved ECO across BOMs, routings, WOs, PRs, and PDM files"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/signoff", post(ecm::post_ecm_eco_signoff), Gate::tenant_human_roles(bomcad_ecm::service::ROLES_CCB_HUMAN), doc("ecm", "signoff_ecm_eco", "Record an individual CCB stage sign-off with role isolation and sequential stage checks"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/checklist/{item_id}", patch(ecm::patch_ecm_eco_checklist_item), Gate::tenant_human_write(), doc("ecm", "patch_ecm_eco_checklist_item", "Update completion or requirements on an ECO checklist item"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/comments", get(ecm::get_ecm_eco_comments), Gate::tenant_read(), doc("ecm", "list_ecm_eco_comments", "List threaded review comments on an Engineering Change Order"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/comments", post(ecm::post_ecm_eco_comment), Gate::tenant_human_roles(bomcad_ecm::service::ROLES_CCB_HUMAN), doc("ecm", "post_ecm_eco_comment", "Append a threaded review comment with @mentions to an Engineering Change Order"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/push-work-orders", post(ecm::post_ecm_eco_push_work_orders), Gate::tenant_human_any(bomcad_ecm::service::PERMS_PUSH_WORK_ORDERS), doc("ecm", "push_ecm_eco_work_orders", "Push approved ECO BOM redlines to open work orders while protecting issued WIP"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/link-sales-order", post(ecm::post_ecm_eco_link_sales_order), Gate::tenant_human_any(bomcad_ecm::service::PERMS_ECO_SO_LINK), doc("ecm", "link_ecm_eco_sales_order", "Explicitly link an ECO to a customer sales order and recompute special-order impact"))
+        .route("/api/tenants/{tenant}/ecm/ecos/{id}/special-order-impact", get(ecm::get_ecm_eco_special_order_impact), Gate::tenant_read(), doc("ecm", "get_ecm_eco_special_order_impact", "Compute live material, labor, margin, and delivery-slip impact of an ECO on open sales orders"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.
