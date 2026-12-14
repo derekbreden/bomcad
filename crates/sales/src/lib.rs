@@ -16,6 +16,7 @@ pub mod job_quote;
 pub mod master;
 pub mod order;
 pub mod sap_sd;
+pub mod workbench;
 
 pub use atp::{
     AllocationLeg, AtpQuery, FulfillmentLegKind, FulfillmentPath, GlobalAtpNetwork,

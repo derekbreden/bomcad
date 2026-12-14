@@ -10,6 +10,7 @@ repository.workspace = true
 axum.workspace = true
 base64.workspace = true
 bomcad-auth.workspace = true
+bomcad-configurator.workspace = true
 bomcad-copilots.workspace = true
 bomcad-crm.workspace = true
 bomcad-erp-core.workspace = true
@@ -18,6 +19,7 @@ bomcad-integrations.workspace = true
 bomcad-issues.workspace = true
 bomcad-master.workspace = true
 bomcad-platform-db.workspace = true
+bomcad-sales.workspace = true
 bomcad-samples.workspace = true
 bomcad-sap-bridge = { workspace = true, features = ["postgres"] }
 bomcad-wire.workspace = true

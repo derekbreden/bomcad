@@ -2,8 +2,8 @@ use axum::Router;
 
 use crate::caller::Gate;
 use crate::handlers::{
-    analyzers, auth, crm, escalations, hana, integrations, issues, master, migrations, odata,
-    proposals, system, tenants,
+    analyzers, auth, configurator, crm, escalations, hana, integrations, issues, master,
+    migrations, odata, proposals, sales_workbench, system, tenants,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -171,6 +171,35 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/hana/compare-source", get(hana::get_compare_source), Gate::tenant_read(), doc("hana", "get_hana_compare_source", "Compare live sandbox totals against HANA baseline or mounted source"))
         .route("/api/tenants/{tenant}/hana/compare-source", post(hana::post_compare_source), Gate::tenant_read(), doc("hana", "post_hana_compare_source", "Compare live sandbox against an explicit read-only HANA source"))
         .route("/api/tenants/{tenant}/hana/reset-snapshot", post(hana::reset_snapshot), Gate::tenant_human_any(hana::PERMS_HANA_ADMIN), doc("hana", "reset_hana_snapshot", "Revert local sandbox deltas and restore the imported HANA baseline"))
+        // 3D Variant Configurator (CPQ)
+        .route("/api/tenants/{tenant}/configurator/families", get(configurator::list_families), Gate::tenant_read(), doc("configurator", "list_configurator_families", "List built-in and active tenant-defined configurable product families"))
+        .route("/api/tenants/{tenant}/configurator/configure", post(configurator::configure_variant), Gate::tenant_any(bomcad_sales::workbench::PERMS_CONFIGURE_QUOTE, true), doc("configurator", "configure_variant", "Solve a variant configuration with Super-BOM, routing, VK11 pricing, ATP, and 3D fit check"))
+        .route("/api/tenants/{tenant}/configurator/evaluate", post(configurator::configure_variant), Gate::tenant_any(bomcad_sales::workbench::PERMS_CONFIGURE_QUOTE, true), doc("configurator", "evaluate_variant", "Evaluate a variant configuration with Super-BOM, routing, VK11 pricing, ATP, and 3D fit check"))
+        .route("/api/tenants/{tenant}/configurator/domains", post(configurator::evaluate_domains), Gate::tenant_read(), doc("configurator", "evaluate_configurator_domains", "Evaluate allowed option domains and pruned-option explanations for a product family"))
+        .route("/api/tenants/{tenant}/configurator/custom-families", get(configurator::list_custom_families), Gate::tenant_read(), doc("configurator", "list_custom_families", "List tenant-defined custom product families"))
+        .route("/api/tenants/{tenant}/configurator/custom-families", post(configurator::create_custom_family), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_CUSTOM_FAMILY_WRITE), doc("configurator", "create_custom_family", "Create a tenant-defined custom product family"))
+        .route("/api/tenants/{tenant}/configurator/custom-families/{code}", get(configurator::get_custom_family), Gate::tenant_read(), doc("configurator", "get_custom_family", "Get one tenant-defined custom product family"))
+        .route("/api/tenants/{tenant}/configurator/custom-families/{code}", put(configurator::update_custom_family), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_CUSTOM_FAMILY_WRITE), doc("configurator", "update_custom_family", "Update a tenant-defined custom product family"))
+        .route("/api/tenants/{tenant}/configurator/custom-families/{code}", delete(configurator::delete_custom_family), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_CUSTOM_FAMILY_WRITE), doc("configurator", "delete_custom_family", "Delete a tenant-defined custom product family"))
+        // Sales Workbench
+        .route("/api/tenants/{tenant}/sales/orders/readiness-summary", get(sales_workbench::get_readiness_summary), Gate::tenant_read(), doc("sales", "get_sales_orders_readiness_summary", "Batch-evaluate readiness blockers across all open sales orders"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/diagnostics", get(sales_workbench::get_order_diagnostics), Gate::tenant_read(), doc("sales", "get_sales_order_diagnostics", "Evaluate credit, stock, pricing, and engineering blockers for a sales order"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/blocks", post(sales_workbench::post_order_blocks), Gate::tenant_human_write(), doc("sales", "update_sales_order_blocks", "Update or request governed approval release for sales order credit, delivery, or billing blocks"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/request-pricing-approval", post(sales_workbench::post_request_pricing_approval), Gate::tenant_human_write(), doc("sales", "request_pricing_approval", "Stage a commercial margin-floor pricing approval proposal for Finance"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/split-line", post(sales_workbench::post_split_line), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_ORDER_RESCUE_WRITE), doc("sales", "split_sales_order_line", "Split a sales order line into a ship-now quantity and backorder schedule or child order"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/swap-sku", post(sales_workbench::post_swap_sku), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_ORDER_RESCUE_WRITE), doc("sales", "swap_sales_order_line_sku", "Replace a sales order line item with a validated catalog substitute"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/plant", patch(sales_workbench::patch_line_plant), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_ORDER_RESCUE_WRITE), doc("sales", "override_sales_order_line_plant", "Override the fulfillment plant for a single sales order line"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/reconfigure", post(sales_workbench::post_reconfigure_line), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_RECONFIGURE_WRITE), doc("sales", "reconfigure_sales_order_line", "Reconfigure a 3D variant sales order line in place with live fit and pricing checks"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/notes", post(sales_workbench::post_order_note), Gate::tenant_human_write(), doc("sales", "add_sales_order_note", "Append a structured note, escalation, or workaround to a sales order"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/notes/{note_id}", patch(sales_workbench::patch_order_note), Gate::tenant_human_write(), doc("sales", "patch_sales_order_note", "Update status, assignment, priority, or summary on a sales order note"))
+        .route("/api/tenants/{tenant}/sales/orders/{id}/notes/{note_id}/resolve", post(sales_workbench::post_resolve_order_note), Gate::tenant_human_write(), doc("sales", "resolve_sales_order_note", "Toggle or set the resolved state of a sales order note"))
+        .route("/api/tenants/{tenant}/sales/escalations", get(sales_workbench::get_escalations), Gate::tenant_read(), doc("sales", "list_sales_escalations", "List the cross-order sales escalations and workarounds queue"))
+        .route("/api/tenants/{tenant}/sales/customers/{id}/360", get(sales_workbench::get_customer_360), Gate::tenant_read(), doc("sales", "get_customer_360", "Aggregate B2B customer profile, credit exposure, quotes, orders, invoices, and history"))
+        .route("/api/tenants/{tenant}/sales/atp", post(sales_workbench::post_atp), Gate::tenant_read(), doc("sales", "evaluate_sales_atp", "Run multi-plant ATP and finite-capacity CTP evaluation against live stock and capacity"))
+        .route("/api/tenants/{tenant}/sales/atp/stage-rescue-sto", post(sales_workbench::post_stage_rescue_sto), Gate::tenant_write(), doc("sales", "stage_rescue_sto", "Stage an inter-plant rescue stock transfer order into the approval queue"))
+        .route("/api/tenants/{tenant}/sales/price-lists", get(sales_workbench::get_price_lists), Gate::tenant_read(), doc("sales", "list_sales_price_lists", "List persisted commercial price lists"))
+        .route("/api/tenants/{tenant}/sales/price-lists", post(sales_workbench::post_price_list), Gate::tenant_human_any(bomcad_sales::workbench::PERMS_PRICE_LIST_WRITE), doc("sales", "upsert_sales_price_list", "Create or update a tiered commercial price list"))
+        .route("/api/tenants/{tenant}/sales/price-lookup", post(sales_workbench::post_price_lookup), Gate::tenant_read(), doc("sales", "lookup_sales_price", "Resolve volume-tier pricing, customer discounts, and margin-floor enforcement"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

@@ -9,8 +9,9 @@ use serde_json::{Map, Value as JsonValue, json};
 
 use crate::caller::SessionCookie;
 use crate::envelope::{
-    ApiCreatedResult, ApiError, ApiResult, BinaryReply, JsonBody, OptionalJsonBody, PathParams,
-    QueryParams, RawBody, RawJson, RawQuery, RawReply, SseReply, VersionSpec,
+    ApiAcceptedResult, ApiCreatedResult, ApiError, ApiOkOrAcceptedResult, ApiResult, BinaryReply,
+    JsonBody, OptionalJsonBody, PathParams, QueryParams, RawBody, RawJson, RawQuery, RawReply,
+    SseReply, VersionSpec,
 };
 use crate::handlers::auth::{
     DeletedReply, LoginRequest, LogoutReply, LoopbackExchangeRequest, MeReply, MembershipView,
@@ -65,6 +66,10 @@ pub enum ResponseContract {
         status: u16,
         data_schema: JsonValue,
     },
+    EnvelopeStatuses {
+        statuses: &'static [u16],
+        data_schema: JsonValue,
+    },
     RawJson {
         status: u16,
         schema: JsonValue,
@@ -73,10 +78,13 @@ pub enum ResponseContract {
 }
 
 impl ResponseContract {
-    pub fn status(&self) -> u16 {
+    pub fn statuses(&self) -> &[u16] {
         match self {
-            Self::Envelope { status, .. } | Self::RawJson { status, .. } => *status,
-            Self::Binary => 200,
+            Self::Envelope { status, .. } | Self::RawJson { status, .. } => {
+                std::slice::from_ref(status)
+            }
+            Self::EnvelopeStatuses { statuses, .. } => statuses,
+            Self::Binary => &[200],
         }
     }
 }
@@ -170,6 +178,24 @@ impl<T: ApiSchema> ContractReply for ApiCreatedResult<T> {
     fn describe_reply(reg: &mut SchemaRegistry) -> ResponseContract {
         ResponseContract::Envelope {
             status: 201,
+            data_schema: T::schema(reg),
+        }
+    }
+}
+
+impl<T: ApiSchema> ContractReply for ApiAcceptedResult<T> {
+    fn describe_reply(reg: &mut SchemaRegistry) -> ResponseContract {
+        ResponseContract::Envelope {
+            status: 202,
+            data_schema: T::schema(reg),
+        }
+    }
+}
+
+impl<T: ApiSchema> ContractReply for ApiOkOrAcceptedResult<T> {
+    fn describe_reply(reg: &mut SchemaRegistry) -> ResponseContract {
+        ResponseContract::EnvelopeStatuses {
+            statuses: &[200, 202],
             data_schema: T::schema(reg),
         }
     }

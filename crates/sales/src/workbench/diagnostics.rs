@@ -1,0 +1,1612 @@
+//! Single-source-of-truth sales order diagnostics and batch readiness evaluation.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bomcad_erp_core::{CompanyCode, CustomerId, EventFilter, EventStore, Permission, Role};
+use bomcad_ledger::StockLedger;
+use bomcad_master::{
+    CompanyRecord, CustomerRecord, EcoRecord, ItemKind, ItemRecord, MasterStore, SalesOrderRecord,
+    SalesOrderStatus, StoredEntity, has_master_schema,
+};
+use bomcad_platform_db::{DocumentRow, TenantDb};
+use chrono::{NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::master::{PriceList, SalesMasterCatalog};
+use crate::workbench::{
+    WorkbenchCaller, WorkbenchError, WorkbenchMember, WorkbenchResult, check_permission,
+    default_owner_role, effective_line_plant, is_address_populated, is_open_sales_order_status,
+    list_all_master, list_all_master_stored, load_sales_order_for_company, open_ar_from_documents,
+    resolve_company_code, resolved_payer_id, sales_order_open_value, sales_order_total_value,
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SalesOrderCustomerSummary {
+    pub id: String,
+    pub name: String,
+    pub payer_id: String,
+    pub payer_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_limit: Option<String>,
+    pub credit_hold: bool,
+    pub open_ar_estimate: String,
+    pub open_so_backlog: String,
+    pub order_total: String,
+    pub total_exposure: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_block: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_block: Option<String>,
+    pub tax_exempt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exemption_cert_no: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SalesOrderLineAvailability {
+    pub line_no: u32,
+    pub item_id: String,
+    pub part_id: String,
+    pub description: String,
+    pub unit: String,
+    pub fulfillment_plant_id: String,
+    pub qty_ordered: String,
+    pub qty_shipped: String,
+    pub qty_open: String,
+    pub on_hand: String,
+    pub available: String,
+    pub shortfall: String,
+    pub status: String,
+    pub is_configured_mto: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SalesOrderBlocker {
+    pub code: String,
+    pub severity: String,
+    pub department: String,
+    pub title: String,
+    pub detail: String,
+    pub suggested_action: String,
+    pub owner_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_contact: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SalesOrderDiagnosticsResult {
+    pub company: String,
+    pub order: SalesOrderRecord,
+    pub customer: SalesOrderCustomerSummary,
+    pub line_availability: Vec<SalesOrderLineAvailability>,
+    pub blockers: Vec<SalesOrderBlocker>,
+    pub can_ship: bool,
+    pub can_release: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+}
+
+struct DiagnosticsCompanySnapshot {
+    company: CompanyCode,
+    company_contact: Option<String>,
+    members: Vec<WorkbenchMember>,
+    ledger: StockLedger,
+    ecos: Vec<EcoRecord>,
+    customers_by_id: BTreeMap<String, CustomerRecord>,
+    customers_by_code: BTreeMap<String, CustomerRecord>,
+    items_by_id: BTreeMap<String, StoredEntity<ItemRecord>>,
+    items_by_sku: BTreeMap<String, StoredEntity<ItemRecord>>,
+    all_orders: Vec<SalesOrderRecord>,
+    invoice_docs: Vec<DocumentRow>,
+    price_catalog: SalesMasterCatalog,
+    pricing_approved_orders: BTreeSet<String>,
+}
+
+impl DiagnosticsCompanySnapshot {
+    fn load(db: &TenantDb, company: &CompanyCode) -> WorkbenchResult<Self> {
+        Self::load_with_members(db, company, Vec::new())
+    }
+
+    fn load_with_members(
+        db: &TenantDb,
+        company: &CompanyCode,
+        members: Vec<WorkbenchMember>,
+    ) -> WorkbenchResult<Self> {
+        let company_contact = db
+            .with_reader(|conn| {
+                if !has_master_schema(conn)? {
+                    return Ok(None);
+                }
+                Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                    .and_then(|s| s.data.email))
+            })
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+
+        let ledger = StockLedger::project(db, company)?;
+        let ecos: Vec<EcoRecord> = db
+            .with_reader(|conn| {
+                if !has_master_schema(conn)? {
+                    return Ok(Vec::new());
+                }
+                MasterStore::list_ecos(conn, company.as_str())
+            })
+            .unwrap_or_default();
+
+        let customers = list_all_master::<CustomerRecord>(db, company)?;
+        let mut customers_by_id = BTreeMap::new();
+        let mut customers_by_code = BTreeMap::new();
+        for c in customers {
+            if !c.code.trim().is_empty() {
+                customers_by_code.insert(c.code.to_ascii_uppercase(), c.clone());
+            }
+            customers_by_id.insert(c.id.as_str().to_string(), c);
+        }
+
+        let item_envs = list_all_master_stored::<ItemRecord>(db, company, true)?;
+        let mut items_by_id = BTreeMap::new();
+        let mut items_by_sku = BTreeMap::new();
+        for env in item_envs {
+            if !env.data.sku.trim().is_empty() {
+                items_by_sku.insert(env.data.sku.to_ascii_uppercase(), env.clone());
+            }
+            items_by_id.insert(env.data.id.as_str().to_string(), env);
+        }
+
+        let all_orders = list_all_master::<SalesOrderRecord>(db, company)?;
+        let invoice_docs = db
+            .query_documents(company, Some("invoice"), None)
+            .unwrap_or_default();
+        let price_catalog =
+            SalesMasterCatalog::rebuild_from_store(db, Some(company)).unwrap_or_default();
+        let pricing_approved_orders: BTreeSet<String> = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("so".to_string()),
+                event_type: Some("so.pricing_approved".to_string()),
+                ..Default::default()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|ev| {
+                let id = ev
+                    .payload
+                    .get("sales_order_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ev.aggregate_id.trim());
+                (!id.is_empty()).then(|| id.to_string())
+            })
+            .collect();
+
+        Ok(Self {
+            company: company.clone(),
+            company_contact,
+            members,
+            ledger,
+            ecos,
+            customers_by_id,
+            customers_by_code,
+            items_by_id,
+            items_by_sku,
+            all_orders,
+            invoice_docs,
+            price_catalog,
+            pricing_approved_orders,
+        })
+    }
+
+    fn resolve_customer(&self, id_or_code: &str) -> Option<&CustomerRecord> {
+        let trimmed = id_or_code.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.customers_by_id
+            .get(trimmed)
+            .or_else(|| self.customers_by_code.get(&trimmed.to_ascii_uppercase()))
+    }
+
+    fn resolve_item(&self, id_or_sku: &str) -> Option<&StoredEntity<ItemRecord>> {
+        let trimmed = id_or_sku.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.items_by_id
+            .get(trimmed)
+            .or_else(|| self.items_by_sku.get(&trimmed.to_ascii_uppercase()))
+    }
+
+    fn member_is_eligible(&self, m: &WorkbenchMember) -> bool {
+        m.is_active
+            && !m.roles.is_empty()
+            && !m.roles.iter().all(|r| *r == Role::Agent)
+            && (m.allowed_companies.is_empty()
+                || m.allowed_companies.iter().any(|c| c == &self.company))
+            && !m.display_name.trim().is_empty()
+            && !m.display_name.trim().eq_ignore_ascii_case("local-owner")
+            && !m.user_id.trim().eq_ignore_ascii_case("local-owner")
+    }
+
+    fn resolve_member_by_ref(&self, raw: &str) -> Option<&WorkbenchMember> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.members
+            .iter()
+            .filter(|m| self.member_is_eligible(m))
+            .find(|m| {
+                m.user_id.eq_ignore_ascii_case(trimmed)
+                    || m.email.eq_ignore_ascii_case(trimmed)
+                    || m.display_name.trim().eq_ignore_ascii_case(trimmed)
+            })
+    }
+
+    fn resolve_department_member(&self, department: &str) -> Option<&WorkbenchMember> {
+        let primary_roles: &[Role] = match department {
+            "Finance" | "Pricing" => &[Role::Accountant],
+            "Engineering" => &[Role::Engineer],
+            "Operations" => &[
+                Role::Planner,
+                Role::WarehouseOperator,
+                Role::ShopFloorOperator,
+                Role::Buyer,
+            ],
+            "Sales" => &[Role::SalesRep],
+            "Master Data" => &[Role::Admin],
+            _ => &[Role::SalesRep],
+        };
+        for role in primary_roles {
+            if let Some(found) = self
+                .members
+                .iter()
+                .filter(|m| self.member_is_eligible(m))
+                .find(|m| {
+                    !m.is_local_owner
+                        && m.roles.contains(role)
+                        && (!m.roles.contains(&Role::Admin) || *role == Role::Admin)
+                })
+            {
+                return Some(found);
+            }
+        }
+        for role in primary_roles {
+            if let Some(found) = self
+                .members
+                .iter()
+                .filter(|m| self.member_is_eligible(m))
+                .find(|m| !m.is_local_owner && m.roles.contains(role))
+            {
+                return Some(found);
+            }
+        }
+        if let Some(admin) = self
+            .members
+            .iter()
+            .filter(|m| self.member_is_eligible(m))
+            .find(|m| !m.is_local_owner && m.roles.contains(&Role::Admin))
+        {
+            return Some(admin);
+        }
+        self.members
+            .iter()
+            .filter(|m| self.member_is_eligible(m))
+            .find(|m| {
+                primary_roles.iter().any(|r| m.roles.contains(r))
+                    || m.roles.contains(&Role::Admin)
+            })
+    }
+
+    fn default_owner(&self, department: &str) -> (String, Option<String>) {
+        if let Some(member) = self.resolve_department_member(department) {
+            let contact = (!member.email.trim().is_empty())
+                .then(|| member.email.trim().to_string())
+                .or_else(|| self.company_contact.clone());
+            return (member.display_name.trim().to_string(), contact);
+        }
+        let name = match department {
+            "Master Data" => "Master Data Team",
+            "Pricing" => "Pricing & Commercial Desk",
+            "Finance" => "Credit & Finance Team",
+            "Engineering" => "Engineering Control",
+            "Operations" => "Operations & Fulfillment",
+            _ => "Sales Operations",
+        };
+        (name.to_string(), self.company_contact.clone())
+    }
+}
+
+pub(crate) fn is_blocking_material_status(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "01" | "02"
+            | "04"
+            | "blocked"
+            | "hold"
+            | "blocked_for_sales"
+            | "blocked_all"
+            | "discontinued"
+            | "obsolete"
+            | "prototype"
+            | "z1"
+            | "z2"
+            | "z4"
+    ) || norm.contains("block")
+        || norm.contains("hold")
+        || norm.contains("obsolete")
+        || norm.contains("discont")
+}
+
+pub(crate) fn is_engineering_block_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "02"
+        || lower.starts_with("02 ")
+        || lower.starts_with("02-")
+        || lower.starts_with("02:")
+        || lower.contains("eng")
+        || lower.contains("eco")
+        || lower.contains("cad")
+        || lower.contains("design")
+        || lower.contains("drawing")
+        || lower.contains("spec")
+}
+
+pub(crate) fn is_finance_delivery_block_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "01"
+        || lower.starts_with("01 ")
+        || lower.starts_with("01-")
+        || lower.starts_with("01:")
+        || lower.contains("credit")
+        || lower.contains("finance")
+        || lower.contains("billing")
+        || lower.contains("revenue")
+        || lower.contains("payment")
+        || lower.contains("prepay")
+        || lower.contains("ar ")
+        || lower.starts_with("ar-")
+        || lower.contains("tax")
+}
+
+pub(crate) fn configured_variant_clash_reason(cfg: &Value) -> Option<String> {
+    let obj = cfg.as_object()?;
+    let is_blocked_label = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "blocked"
+                | "blocked_by_geometry"
+                | "invalid_constraints"
+                | "invalid"
+                | "clash"
+                | "clashing"
+                | "fail"
+                | "failed"
+        )
+    };
+
+    if let Some(fit_st) = obj.get("fit_status").and_then(Value::as_str)
+        && is_blocked_label(fit_st)
+    {
+        return Some(format!("3D fit status is '{fit_st}'"));
+    }
+    if let Some(st) = obj.get("status").and_then(Value::as_str)
+        && is_blocked_label(st)
+    {
+        return Some(format!("configuration status is '{st}'"));
+    }
+    for key in ["clashes", "clash_count", "interference_count"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(n) = val.as_u64()
+                && n > 0
+            {
+                return Some(format!("{n} 3D clash(es) detected"));
+            }
+            if let Some(n) = val.as_i64()
+                && n > 0
+            {
+                return Some(format!("{n} 3D clash(es) detected"));
+            }
+            if let Some(arr) = val.as_array()
+                && !arr.is_empty()
+            {
+                return Some(format!("{} 3D clash(es) detected", arr.len()));
+            }
+        }
+    }
+    for key in ["geometry_violations", "constraint_violations", "violations"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            return Some(format!("{} configuration/geometry violation(s)", arr.len()));
+        }
+    }
+    if let Some(fit_results) = obj.get("fit_results").and_then(Value::as_array) {
+        let failed = fit_results
+            .iter()
+            .filter(|r| {
+                r.get("passed").and_then(Value::as_bool) == Some(false)
+                    || r.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_blocked_label)
+            })
+            .count();
+        if failed > 0 {
+            return Some(format!("{failed} 3D clearance/fit check(s) failed"));
+        }
+    }
+    None
+}
+
+fn evaluate_order_with_snapshot(
+    snap: &DiagnosticsCompanySnapshot,
+    order: &SalesOrderRecord,
+) -> SalesOrderDiagnosticsResult {
+    let today = Utc::now().date_naive();
+    let customer = snap.resolve_customer(order.customer_id.as_str());
+    let explicit_payer_id = order
+        .partners
+        .as_ref()
+        .and_then(|p| p.payer_customer_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CustomerId::new);
+    let payer_id = explicit_payer_id
+        .clone()
+        .unwrap_or_else(|| order.customer_id.clone());
+    let payer_customer = snap.resolve_customer(payer_id.as_str()).or(customer);
+
+    let order_total = sales_order_total_value(order).round_dp(2);
+    let this_order_open_value = if is_open_sales_order_status(order.status) {
+        sales_order_open_value(order).round_dp(2)
+    } else {
+        Decimal::ZERO
+    };
+
+    let open_ar_estimate =
+        open_ar_from_documents(&snap.invoice_docs, &payer_id, payer_customer).round_dp(2);
+    let other_open_so_backlog: Decimal = snap
+        .all_orders
+        .iter()
+        .filter(|other| other.id != order.id && is_open_sales_order_status(other.status))
+        .filter(|other| {
+            let other_payer = resolved_payer_id(other);
+            other_payer.as_str().eq_ignore_ascii_case(payer_id.as_str())
+                || payer_customer.is_some_and(|pc| {
+                    other_payer.as_str().eq_ignore_ascii_case(pc.id.as_str())
+                        || other_payer.as_str().eq_ignore_ascii_case(&pc.code)
+                })
+        })
+        .map(sales_order_open_value)
+        .sum::<Decimal>()
+        .round_dp(2);
+    let open_so_backlog = (other_open_so_backlog + this_order_open_value).round_dp(2);
+    let total_exposure = (open_ar_estimate + open_so_backlog).round_dp(2);
+
+    let mut line_availability = Vec::with_capacity(order.lines.len());
+    let mut blockers: Vec<SalesOrderBlocker> = Vec::new();
+
+    let push_blocker = |blockers: &mut Vec<SalesOrderBlocker>,
+                        code: &str,
+                        severity: &str,
+                        department: &str,
+                        title: String,
+                        detail: String,
+                        suggested_action: String,
+                        owner_override: Option<String>,
+                        target_route: Option<&str>,
+                        target_id: Option<String>| {
+        let (default_owner, default_contact) = snap.default_owner(department);
+        let (owner_name, owner_contact) = match owner_override {
+            Some(raw) => {
+                if let Some(member) = snap.resolve_member_by_ref(&raw) {
+                    let email = (!member.email.trim().is_empty())
+                        .then(|| member.email.trim().to_string())
+                        .or(default_contact);
+                    (member.display_name.trim().to_string(), email)
+                } else {
+                    (raw, default_contact)
+                }
+            }
+            None => (default_owner, default_contact),
+        };
+        blockers.push(SalesOrderBlocker {
+            code: code.to_string(),
+            severity: severity.to_string(),
+            department: department.to_string(),
+            title,
+            detail,
+            suggested_action,
+            owner_name,
+            owner_role: Some(default_owner_role(department)),
+            owner_contact,
+            target_route: target_route.map(ToOwned::to_owned),
+            target_id,
+        });
+    };
+
+    if order.status == SalesOrderStatus::Cancelled {
+        push_blocker(
+            &mut blockers,
+            "ORDER_CANCELLED",
+            "error",
+            "Sales",
+            "Sales order is cancelled".to_string(),
+            format!("Order {} has been cancelled and cannot be shipped.", order.id),
+            "Create a new sales order if the customer still needs these items.".to_string(),
+            None,
+            Some("ops.sales"),
+            Some(order.id.clone()),
+        );
+    }
+
+    if let Some(req_date) = order.requested_date
+        && req_date < order.order_date
+    {
+        push_blocker(
+            &mut blockers,
+            "INVALID_REQUESTED_DATE",
+            "error",
+            "Sales",
+            format!(
+                "Requested delivery date ({}) precedes order date ({})",
+                req_date, order.order_date
+            ),
+            format!(
+                "Requested delivery date ({}) precedes order date ({}) on order {}.",
+                req_date, order.order_date, order.id
+            ),
+            format!(
+                "Reschedule the requested delivery date on order {} to a valid date on or after {}.",
+                order.id, order.order_date
+            ),
+            None,
+            Some("ops.sales"),
+            Some(order.id.clone()),
+        );
+    }
+
+    if customer.is_none() {
+        push_blocker(
+            &mut blockers,
+            "UNKNOWN_CUSTOMER",
+            "error",
+            "Master Data",
+            format!("Customer '{}' is not registered", order.customer_id.as_str()),
+            format!(
+                "Order {} references customer '{}', which does not exist in customer master data.",
+                order.id,
+                order.customer_id.as_str()
+            ),
+            "Create the customer record in Master Data or assign this order to a valid customer."
+                .to_string(),
+            None,
+            Some("ops.master"),
+            Some(order.customer_id.as_str().to_string()),
+        );
+    }
+    if let Some(ref exp_payer) = explicit_payer_id
+        && snap.resolve_customer(exp_payer.as_str()).is_none()
+    {
+        push_blocker(
+            &mut blockers,
+            "UNKNOWN_PAYER",
+            "error",
+            "Master Data",
+            format!("Payer account '{}' is not registered", exp_payer.as_str()),
+            format!(
+                "Order {} designates payer '{}', which does not exist in customer master data.",
+                order.id,
+                exp_payer.as_str()
+            ),
+            "Register the payer account in Master Data or update the order's payer partner."
+                .to_string(),
+            None,
+            Some("ops.master"),
+            Some(exp_payer.as_str().to_string()),
+        );
+    }
+
+    // Payer credit checks: account hold, order credit block, and credit limit vs total exposure.
+    let order_credit_status = order
+        .credit_status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let payer_credit_hold = payer_customer.is_some_and(|c| c.credit_hold);
+    let payer_credit_limit = payer_customer.and_then(|c| c.credit_limit);
+    let payer_label = payer_customer
+        .map(|c| c.name.as_str())
+        .unwrap_or(payer_id.as_str());
+
+    if order_credit_status.as_deref() == Some("blocked") {
+        push_blocker(
+            &mut blockers,
+            "CREDIT_BLOCKED",
+            "error",
+            "Finance",
+            "Credit hold active on order".to_string(),
+            format!(
+                "Order {} is currently marked credit-blocked (order total {} {}, open receivables {} {}, open order backlog {} {}).",
+                order.id,
+                order_total,
+                order.currency,
+                open_ar_estimate,
+                order.currency,
+                open_so_backlog,
+                order.currency
+            ),
+            "Have Finance review customer balance and release the credit hold on this order."
+                .to_string(),
+            None,
+            Some("ops.review"),
+            Some(order.id.clone()),
+        );
+    } else if order_credit_status.as_deref() == Some("released") {
+        if payer_credit_hold
+            || payer_credit_limit
+                .is_some_and(|limit| order_total > limit || total_exposure > limit)
+        {
+            push_blocker(
+                &mut blockers,
+                "CREDIT_RELEASED_OVERRIDE",
+                "warning",
+                "Finance",
+                "Credit release override applied".to_string(),
+                format!(
+                    "Finance released order {} to proceed even though payer {} has an active credit warning or limit threshold.",
+                    order.id, payer_label
+                ),
+                "Monitor payment collection closely after shipment and invoicing.".to_string(),
+                None,
+                Some("ops.review"),
+                Some(order.id.clone()),
+            );
+        }
+    } else {
+        if payer_credit_hold {
+            push_blocker(
+                &mut blockers,
+                "CUSTOMER_CREDIT_HOLD",
+                "error",
+                "Finance",
+                "Customer account is on credit hold".to_string(),
+                format!(
+                    "Payer account {} ({}) is on credit hold and cannot receive shipments until cleared.",
+                    payer_label,
+                    payer_id.as_str()
+                ),
+                "Contact Finance to collect overdue invoices or release credit for this order."
+                    .to_string(),
+                None,
+                Some("ops.review"),
+                Some(order.id.clone()),
+            );
+        }
+        if let Some(limit) = payer_credit_limit
+            && (order_total > limit || total_exposure > limit)
+        {
+            let over_by = (total_exposure - limit)
+                .max(order_total - limit)
+                .round_dp(2);
+            push_blocker(
+                &mut blockers,
+                "CREDIT_LIMIT_EXCEEDED",
+                "error",
+                "Finance",
+                "Payer exposure exceeds credit limit".to_string(),
+                format!(
+                    "Payer {} has {} {} in open receivables plus {} {} in open sales orders (including this {} {} order), bringing total exposure to {} {} — {} {} above the {} {} credit limit.",
+                    payer_label,
+                    open_ar_estimate,
+                    order.currency,
+                    open_so_backlog,
+                    order.currency,
+                    order_total,
+                    order.currency,
+                    total_exposure,
+                    order.currency,
+                    over_by,
+                    order.currency,
+                    limit,
+                    order.currency
+                ),
+                "Request a deposit, collect open invoices, or route a credit release request to Finance Approvals."
+                    .to_string(),
+                None,
+                Some("ops.review"),
+                Some(order.id.clone()),
+            );
+        }
+    }
+
+    // Tax-exempt customer with blank exemption certificate number.
+    let mut checked_tax_ids: BTreeSet<String> = BTreeSet::new();
+    for cust_opt in [customer, payer_customer] {
+        if let Some(cust) = cust_opt
+            && checked_tax_ids.insert(cust.id.as_str().to_string())
+            && cust.tax_exempt
+            && cust
+                .exemption_cert_no
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            push_blocker(
+                &mut blockers,
+                "MISSING_TAX_EXEMPTION_CERT",
+                "error",
+                "Finance",
+                "Tax exemption certificate missing".to_string(),
+                format!(
+                    "Customer {} ({}) is flagged tax-exempt, but no exemption certificate number is recorded.",
+                    cust.name,
+                    cust.id.as_str()
+                ),
+                "Collect the signed exemption certificate and record its certificate number on the customer profile."
+                    .to_string(),
+                None,
+                Some("ops.sales"),
+                Some(cust.id.as_str().to_string()),
+            );
+        }
+    }
+
+    // Delivery and billing blocks at order and customer levels.
+    if let Some(block) = order
+        .delivery_block
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let dept = if is_engineering_block_text(block) {
+            "Engineering"
+        } else if is_finance_delivery_block_text(block) {
+            "Finance"
+        } else {
+            "Operations"
+        };
+        let target_route = if dept == "Engineering" {
+            "eng.eco"
+        } else if dept == "Finance" {
+            "ops.review"
+        } else {
+            "ops.sales"
+        };
+        push_blocker(
+            &mut blockers,
+            "ORDER_DELIVERY_BLOCK",
+            "error",
+            dept,
+            "Delivery block set on sales order".to_string(),
+            format!("Order {} has an active delivery block: \"{}\".", order.id, block),
+            format!(
+                "Confirm readiness with {dept} and clear the delivery block before shipping."
+            ),
+            None,
+            Some(target_route),
+            Some(order.id.clone()),
+        );
+    }
+    if let Some(block) = customer
+        .and_then(|c| c.delivery_block.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_blocker(
+            &mut blockers,
+            "CUSTOMER_DELIVERY_BLOCK",
+            "error",
+            "Sales",
+            "Delivery block on customer account".to_string(),
+            format!(
+                "Customer {} has an account-wide delivery block: \"{}\".",
+                customer
+                    .map(|c| c.name.as_str())
+                    .unwrap_or(order.customer_id.as_str()),
+                block
+            ),
+            "Review the customer account with Sales and lift the account delivery block."
+                .to_string(),
+            None,
+            Some("ops.sales"),
+            Some(order.customer_id.as_str().to_string()),
+        );
+    }
+    if let Some(block) = order
+        .billing_block
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_blocker(
+            &mut blockers,
+            "ORDER_BILLING_BLOCK",
+            "error",
+            "Finance",
+            "Billing block set on sales order".to_string(),
+            format!("Order {} has an active billing block: \"{}\".", order.id, block),
+            "Verify pricing, PO terms, or tax details and clear the billing block with Finance."
+                .to_string(),
+            None,
+            Some("ops.review"),
+            Some(order.id.clone()),
+        );
+    }
+    if let Some(block) = payer_customer
+        .and_then(|c| c.billing_block.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_blocker(
+            &mut blockers,
+            "CUSTOMER_BILLING_BLOCK",
+            "error",
+            "Finance",
+            "Billing block on customer account".to_string(),
+            format!(
+                "Customer {} has an account-wide billing block: \"{}\".",
+                payer_label, block
+            ),
+            "Resolve billing details on the customer account with Finance.".to_string(),
+            None,
+            Some("ops.review"),
+            Some(payer_id.as_str().to_string()),
+        );
+    }
+
+    // Order completeness checks (line items, ship-to, bill-to).
+    if order.lines.is_empty() {
+        push_blocker(
+            &mut blockers,
+            "MISSING_LINE_ITEMS",
+            "error",
+            "Sales",
+            "No line items on sales order".to_string(),
+            format!("Order {} does not contain any products or services.", order.id),
+            "Add at least one line item before confirming or shipping.".to_string(),
+            None,
+            Some("ops.sales"),
+            Some(order.id.clone()),
+        );
+    }
+    let ship_to_partner = order
+        .partners
+        .as_ref()
+        .and_then(|p| p.ship_to_customer_id.as_deref())
+        .and_then(|id| snap.resolve_customer(id));
+    let bill_to_partner = order
+        .partners
+        .as_ref()
+        .and_then(|p| p.bill_to_customer_id.as_deref())
+        .and_then(|id| snap.resolve_customer(id));
+    let effective_ship_to = order
+        .ship_to
+        .as_ref()
+        .or_else(|| ship_to_partner.and_then(|c| c.shipping_address.as_ref()))
+        .or_else(|| customer.and_then(|c| c.shipping_address.as_ref()));
+    if !is_address_populated(effective_ship_to) {
+        push_blocker(
+            &mut blockers,
+            "MISSING_SHIP_TO",
+            "error",
+            "Sales",
+            "Shipping address is missing".to_string(),
+            format!(
+                "Order {} has no shipping address on the order or customer profile.",
+                order.id
+            ),
+            "Add a ship-to address on the sales order or update the customer's shipping address."
+                .to_string(),
+            None,
+            Some("ops.sales"),
+            Some(order.id.clone()),
+        );
+    }
+    let effective_bill_to = order
+        .bill_to
+        .as_ref()
+        .or_else(|| bill_to_partner.and_then(|c| c.billing_address.as_ref()))
+        .or_else(|| payer_customer.and_then(|c| c.billing_address.as_ref()))
+        .or_else(|| customer.and_then(|c| c.billing_address.as_ref()));
+    if !is_address_populated(effective_bill_to) {
+        push_blocker(
+            &mut blockers,
+            "MISSING_BILL_TO",
+            "warning",
+            "Sales",
+            "Billing address is missing".to_string(),
+            format!(
+                "Order {} has no billing address on the order or customer profile.",
+                order.id
+            ),
+            "Add a bill-to address before generating the customer invoice.".to_string(),
+            None,
+            Some("ops.sales"),
+            Some(order.id.clone()),
+        );
+    }
+
+    let active_price_list: Option<&PriceList> = customer
+        .and_then(|c| c.price_list_id.as_deref())
+        .and_then(|pl_id| snap.price_catalog.price_lists.get(pl_id))
+        .filter(|pl| pl.is_effective_on(today))
+        .or_else(|| {
+            snap.price_catalog
+                .price_lists
+                .values()
+                .find(|pl| pl.is_effective_on(today))
+        });
+
+    // Pricing overrides come only from executed `so.pricing_approved` events in the event store.
+    let pricing_override_approved = snap.pricing_approved_orders.contains(&order.id);
+
+    let mut seen_eco_holds: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_item_blocks: BTreeSet<String> = BTreeSet::new();
+
+    for line in &order.lines {
+        let qty_open = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+        let stored_item = snap.resolve_item(line.item_id.as_str());
+
+        if line.unit_price <= Decimal::ZERO {
+            push_blocker(
+                &mut blockers,
+                "INVALID_UNIT_PRICE",
+                "error",
+                "Pricing",
+                format!(
+                    "Missing or zero unit price on line {} ({})",
+                    line.line_no,
+                    line.item_id.as_str()
+                ),
+                format!(
+                    "Line {} ({}) has unit price {} {}, which must be greater than zero.",
+                    line.line_no,
+                    line.item_id.as_str(),
+                    line.unit_price,
+                    order.currency
+                ),
+                "Enter a valid selling price from the customer price list before releasing this order."
+                    .to_string(),
+                None,
+                Some("ops.sales"),
+                Some(order.id.clone()),
+            );
+        } else if let Some(pl) = active_price_list
+            && let Some(entry) = pl
+                .entries
+                .get(&line.item_id)
+                .or_else(|| stored_item.and_then(|s| pl.entries.get(&s.data.id)))
+        {
+            let tier_list_price = entry.list_price_for_qty(line.qty_ordered);
+            let floor_price = (tier_list_price
+                * (Decimal::from(100) - entry.max_discount_pct)
+                / Decimal::from(100))
+            .round_dp(2);
+            if line.unit_price < floor_price {
+                if pricing_override_approved {
+                    push_blocker(
+                        &mut blockers,
+                        "PRICING_OVERRIDE_APPROVED",
+                        "warning",
+                        "Pricing",
+                        format!(
+                            "Approved pricing override on line {} ({})",
+                            line.line_no,
+                            line.item_id.as_str()
+                        ),
+                        format!(
+                            "Finance approved a margin-floor override for line {} ({} {} vs floor {} {} on price list '{}').",
+                            line.line_no,
+                            line.unit_price.round_dp(2),
+                            order.currency,
+                            floor_price,
+                            order.currency,
+                            pl.name
+                        ),
+                        "Proceed with shipment under the recorded commercial pricing approval."
+                            .to_string(),
+                        None,
+                        Some("ops.sales"),
+                        Some(order.id.clone()),
+                    );
+                } else {
+                    push_blocker(
+                        &mut blockers,
+                        "BELOW_MARGIN_FLOOR",
+                        "error",
+                        "Pricing",
+                        format!(
+                            "Line {} ({}) is priced below margin floor",
+                            line.line_no,
+                            line.item_id.as_str()
+                        ),
+                        format!(
+                            "Line {} unit price ({} {}) is below the minimum allowed price of {} {} (max discount {}% off {} {} on price list '{}').",
+                            line.line_no,
+                            line.unit_price.round_dp(2),
+                            order.currency,
+                            floor_price,
+                            order.currency,
+                            entry.max_discount_pct,
+                            tier_list_price.round_dp(2),
+                            pl.currency,
+                            pl.name
+                        ),
+                        "Raise the line unit price to meet the price-list floor or request commercial pricing approval."
+                            .to_string(),
+                        None,
+                        Some("ops.sales"),
+                        Some(order.id.clone()),
+                    );
+                }
+            }
+        } else if let Some(item_env) = stored_item
+            && item_env.data.standard_unit_cost_6dp > Decimal::ZERO
+            && line.unit_price < item_env.data.standard_unit_cost_6dp
+        {
+            push_blocker(
+                &mut blockers,
+                "BELOW_STANDARD_COST",
+                "warning",
+                "Pricing",
+                format!(
+                    "Line {} ({}) is priced below standard unit cost",
+                    line.line_no,
+                    line.item_id.as_str()
+                ),
+                format!(
+                    "Line {} unit price ({} {}) is below standard unit cost ({} {}).",
+                    line.line_no,
+                    line.unit_price.round_dp(2),
+                    order.currency,
+                    item_env.data.standard_unit_cost_6dp.round_dp(2),
+                    order.currency
+                ),
+                "Review selling price and margin with Pricing before shipping.".to_string(),
+                None,
+                Some("ops.sales"),
+                Some(order.id.clone()),
+            );
+        }
+
+        if stored_item.is_none() && !line.is_configured_mto {
+            push_blocker(
+                &mut blockers,
+                "UNCATALOGED_SKU",
+                "error",
+                "Master Data",
+                format!("Uncataloged SKU {}", line.item_id.as_str()),
+                format!(
+                    "Line {} references '{}', which does not exist in the item catalog and is not flagged as a configured make-to-order item.",
+                    line.line_no,
+                    line.item_id.as_str()
+                ),
+                "Register the part in Master Data or replace this line with a cataloged SKU."
+                    .to_string(),
+                None,
+                Some("ops.master"),
+                Some(line.item_id.as_str().to_string()),
+            );
+        }
+
+        if line.is_configured_mto
+            && let Some(ref cfg) = line.configuration_json
+            && let Some(clash_reason) = configured_variant_clash_reason(cfg)
+        {
+            let sku_label = line
+                .configured_sku
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(line.item_id.as_str());
+            push_blocker(
+                &mut blockers,
+                "CONFIGURED_VARIANT_CLASH",
+                "error",
+                "Engineering",
+                format!(
+                    "Configured variant clash on line {} ({})",
+                    line.line_no, sku_label
+                ),
+                format!(
+                    "Configured make-to-order line {} ({}) cannot be released because {}.",
+                    line.line_no, sku_label, clash_reason
+                ),
+                "Open the 3D Configurator to adjust options and resolve all geometry/rule violations, or request an Engineering ETO review."
+                    .to_string(),
+                None,
+                Some("ops.sales"),
+                Some(order.id.clone()),
+            );
+        }
+
+        let line_backorder_date = line
+            .configuration_json
+            .as_ref()
+            .and_then(|v| v.get("backorder_requested_date"))
+            .and_then(Value::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+        if let Some(bad_line_date) = line_backorder_date
+            .filter(|d| *d < order.order_date)
+            .or_else(|| line.requested_date.filter(|d| *d < order.order_date))
+        {
+            push_blocker(
+                &mut blockers,
+                "INVALID_REQUESTED_DATE",
+                "error",
+                "Sales",
+                format!(
+                    "Requested delivery date ({}) precedes order date ({}) on line {}",
+                    bad_line_date, order.order_date, line.line_no
+                ),
+                format!(
+                    "Requested delivery date ({}) precedes order date ({}) on line {} ({}).",
+                    bad_line_date,
+                    order.order_date,
+                    line.line_no,
+                    line.item_id.as_str()
+                ),
+                format!(
+                    "Reschedule line {} to a valid delivery date on or after {}.",
+                    line.line_no, order.order_date
+                ),
+                None,
+                Some("ops.sales"),
+                Some(order.id.clone()),
+            );
+        }
+
+        let line_plant = effective_line_plant(order, line);
+        let is_non_inventory = stored_item.is_some_and(|s| {
+            matches!(s.data.kind, ItemKind::Service | ItemKind::NonInventory)
+        });
+        let exempt_from_stock = line.is_configured_mto || is_non_inventory;
+
+        let plant_summary =
+            snap.ledger
+                .summary_filtered(&line.item_id, Some(&line_plant), None);
+        let on_hand = plant_summary.total_on_hand;
+        let available = plant_summary.available;
+        let shortfall = if exempt_from_stock || qty_open <= Decimal::ZERO {
+            Decimal::ZERO
+        } else {
+            (qty_open - available).max(Decimal::ZERO)
+        };
+        let status = if qty_open <= Decimal::ZERO || exempt_from_stock || shortfall <= Decimal::ZERO
+        {
+            "available"
+        } else if available > Decimal::ZERO {
+            "partial"
+        } else {
+            "short"
+        };
+
+        line_availability.push(SalesOrderLineAvailability {
+            line_no: line.line_no,
+            item_id: line.item_id.as_str().to_string(),
+            part_id: line.item_id.as_str().to_string(),
+            description: line.description.clone(),
+            unit: line.unit.to_string(),
+            fulfillment_plant_id: line_plant.as_str().to_string(),
+            qty_ordered: line.qty_ordered.to_string(),
+            qty_shipped: line.qty_shipped.to_string(),
+            qty_open: qty_open.to_string(),
+            on_hand: on_hand.to_string(),
+            available: available.to_string(),
+            shortfall: shortfall.to_string(),
+            status: status.to_string(),
+            is_configured_mto: line.is_configured_mto,
+        });
+
+        if !exempt_from_stock && shortfall > Decimal::ZERO {
+            let all_plants_available = snap.ledger.part_summary(&line.item_id).available;
+            let other_plant_avail = (all_plants_available - available).max(Decimal::ZERO);
+            let (suggested_action, target_route) = if other_plant_avail > Decimal::ZERO {
+                (
+                    format!(
+                        "{other_plant_avail} {} available in another plant — run Multi-Plant ATP to stage a rescue stock transfer or switch this line's fulfillment plant for {}.",
+                        line.unit,
+                        line.item_id.as_str()
+                    ),
+                    "ops.inventory",
+                )
+            } else if available > Decimal::ZERO {
+                (
+                    format!(
+                        "Split this line to ship {available} {} now and backorder {shortfall} {}, or expedite purchasing/production.",
+                        line.unit, line.unit
+                    ),
+                    "ops.planning",
+                )
+            } else {
+                (
+                    format!(
+                        "Check MRP supply, swap to an approved substitute SKU, or receive purchase orders for {} before shipping.",
+                        line.item_id.as_str()
+                    ),
+                    "ops.planning",
+                )
+            };
+            let severity = "error";
+            let title = if available > Decimal::ZERO {
+                format!("Partial stock available for {}", line.item_id.as_str())
+            } else {
+                format!("Out of stock for {}", line.item_id.as_str())
+            };
+            push_blocker(
+                &mut blockers,
+                if available > Decimal::ZERO {
+                    "STOCK_PARTIAL_SHORTAGE"
+                } else {
+                    "STOCK_SHORTAGE"
+                },
+                severity,
+                "Operations",
+                title,
+                format!(
+                    "Line {} ({}) needs {} {} at plant {}, but only {} {} is available (shortfall: {} {}).",
+                    line.line_no,
+                    line.item_id.as_str(),
+                    qty_open,
+                    line.unit,
+                    line_plant.as_str(),
+                    available,
+                    line.unit,
+                    shortfall,
+                    line.unit
+                ),
+                suggested_action,
+                None,
+                Some(target_route),
+                Some(line.item_id.as_str().to_string()),
+            );
+        }
+
+        if let Some(item_env) = stored_item {
+            let plant_mmsta = item_env
+                .data
+                .plant_mrp
+                .get(line_plant.as_str())
+                .and_then(|m| m.material_status.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let global_mmsta = item_env
+                .data
+                .material_status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(mmsta) = plant_mmsta.or(global_mmsta)
+                && is_blocking_material_status(mmsta)
+                && seen_item_blocks.insert(format!("mmsta:{}", line.item_id.as_str()))
+            {
+                push_blocker(
+                    &mut blockers,
+                    "MATERIAL_STATUS_BLOCKED",
+                    "error",
+                    "Engineering",
+                    format!(
+                        "Material status '{}' blocks sales for {}",
+                        mmsta,
+                        line.item_id.as_str()
+                    ),
+                    format!(
+                        "Line {} references part {} ({}), whose material status is '{}' at plant {} and blocks sales order release.",
+                        line.line_no,
+                        line.item_id.as_str(),
+                        item_env.data.name,
+                        mmsta,
+                        line_plant.as_str()
+                    ),
+                    "Have Engineering review the part lifecycle status and clear the material block before shipping."
+                        .to_string(),
+                    None,
+                    Some("eng.parts"),
+                    Some(line.item_id.as_str().to_string()),
+                );
+            }
+
+            let item_status = item_env.status.trim().to_ascii_lowercase();
+            if matches!(
+                item_status.as_str(),
+                "archived" | "inactive" | "blocked" | "hold" | "discontinued"
+            ) && seen_item_blocks.insert(format!("status:{}", line.item_id.as_str()))
+            {
+                push_blocker(
+                    &mut blockers,
+                    "ITEM_INACTIVE",
+                    "error",
+                    "Engineering",
+                    format!("Item {} is inactive", line.item_id.as_str()),
+                    format!(
+                        "Line {} references part {} ({}), whose status is '{}' and cannot be shipped.",
+                        line.line_no,
+                        line.item_id.as_str(),
+                        item_env.data.name,
+                        item_env.status
+                    ),
+                    "Restore the part or replace this line with an active released part."
+                        .to_string(),
+                    None,
+                    Some("eng.parts"),
+                    Some(line.item_id.as_str().to_string()),
+                );
+            }
+
+            if let Some(plant_mrp) = item_env.data.plant_mrp.get(line_plant.as_str())
+                && let Some(disc_date) = plant_mrp.discontinuation_date
+                && disc_date <= today
+                && seen_item_blocks.insert(format!("disc:{}", line.item_id.as_str()))
+            {
+                let followup = plant_mrp
+                    .followup_item_id
+                    .as_ref()
+                    .map(|f| format!(" Switch to follow-up part {}.", f.as_str()))
+                    .unwrap_or_default();
+                push_blocker(
+                    &mut blockers,
+                    "ITEM_DISCONTINUED",
+                    "error",
+                    "Engineering",
+                    format!(
+                        "Item {} is discontinued at plant {}",
+                        line.item_id.as_str(),
+                        line_plant.as_str()
+                    ),
+                    format!(
+                        "Part {} on line {} was discontinued on {} at plant {}.",
+                        line.item_id.as_str(),
+                        line.line_no,
+                        disc_date,
+                        line_plant.as_str()
+                    ),
+                    format!("Confirm replacement part with Engineering.{followup}"),
+                    None,
+                    Some("eng.parts"),
+                    Some(line.item_id.as_str().to_string()),
+                );
+            }
+        }
+
+        for eco in &snap.ecos {
+            if eco.part_id != line.item_id {
+                continue;
+            }
+            let eco_status = eco.status.trim().to_ascii_lowercase();
+            if matches!(
+                eco_status.as_str(),
+                "implemented" | "rejected" | "cancelled" | "closed"
+            ) {
+                continue;
+            }
+            let dedupe_key = (eco.eco_id.clone(), line.item_id.as_str().to_string());
+            if !seen_eco_holds.insert(dedupe_key) {
+                continue;
+            }
+            let held_wo_note = if eco.held_work_orders.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ({} work order(s) currently on hold)",
+                    eco.held_work_orders.len()
+                )
+            };
+            push_blocker(
+                &mut blockers,
+                "ENGINEERING_ECO_HOLD",
+                "error",
+                "Engineering",
+                format!(
+                    "Open engineering change {} on {}",
+                    eco.eco_id,
+                    eco.part_id.as_str()
+                ),
+                format!(
+                    "Engineering change {} (\"{}\", Rev {} -> {}, status: {}) is open for part {} on line {}{}.",
+                    eco.eco_id,
+                    eco.title,
+                    eco.from_rev.as_str(),
+                    eco.to_rev.as_str(),
+                    eco.status,
+                    eco.part_id.as_str(),
+                    line.line_no,
+                    held_wo_note
+                ),
+                format!(
+                    "Coordinate with Engineering to complete and implement {} before releasing shipment.",
+                    eco.eco_id
+                ),
+                eco.assignee.clone().filter(|s| !s.trim().is_empty()),
+                Some("eng.eco"),
+                Some(eco.eco_id.clone()),
+            );
+        }
+    }
+
+    let error_count = blockers.iter().filter(|b| b.severity == "error").count();
+    let warning_count = blockers.iter().filter(|b| b.severity == "warning").count();
+    let can_ship = error_count == 0;
+
+    let customer_summary = SalesOrderCustomerSummary {
+        id: order.customer_id.as_str().to_string(),
+        name: customer
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| order.customer_id.as_str().to_string()),
+        payer_id: payer_id.as_str().to_string(),
+        payer_name: payer_label.to_string(),
+        credit_limit: payer_credit_limit.map(|d| d.round_dp(2).to_string()),
+        credit_hold: payer_credit_hold,
+        open_ar_estimate: open_ar_estimate.to_string(),
+        open_so_backlog: open_so_backlog.to_string(),
+        order_total: order_total.to_string(),
+        total_exposure: total_exposure.to_string(),
+        delivery_block: customer
+            .and_then(|c| c.delivery_block.clone())
+            .filter(|s| !s.trim().is_empty()),
+        billing_block: payer_customer
+            .and_then(|c| c.billing_block.clone())
+            .filter(|s| !s.trim().is_empty()),
+        tax_exempt: customer.is_some_and(|c| c.tax_exempt)
+            || payer_customer.is_some_and(|c| c.tax_exempt),
+        exemption_cert_no: customer
+            .and_then(|c| c.exemption_cert_no.clone())
+            .or_else(|| payer_customer.and_then(|c| c.exemption_cert_no.clone()))
+            .filter(|s| !s.trim().is_empty()),
+    };
+
+    SalesOrderDiagnosticsResult {
+        company: snap.company.as_str().to_string(),
+        order: order.clone(),
+        customer: customer_summary,
+        line_availability,
+        blockers,
+        can_ship,
+        can_release: can_ship,
+        error_count,
+        warning_count,
+    }
+}
+
+/// Evaluates all readiness blockers and line availability for one sales order.
+pub fn evaluate_sales_order_diagnostics(
+    db: &TenantDb,
+    company: &str,
+    order: &SalesOrderRecord,
+) -> WorkbenchResult<SalesOrderDiagnosticsResult> {
+    let co = CompanyCode::new(company);
+    let snap = DiagnosticsCompanySnapshot::load(db, &co)?;
+    Ok(evaluate_order_with_snapshot(&snap, order))
+}
+
+/// Evaluates readiness blockers for one sales order while resolving blocker owners against
+/// active tenant members.
+pub fn evaluate_sales_order_diagnostics_with_members(
+    db: &TenantDb,
+    company: &str,
+    order: &SalesOrderRecord,
+    members: Vec<WorkbenchMember>,
+) -> WorkbenchResult<SalesOrderDiagnosticsResult> {
+    let co = CompanyCode::new(company);
+    let snap = DiagnosticsCompanySnapshot::load_with_members(db, &co, members)?;
+    Ok(evaluate_order_with_snapshot(&snap, order))
+}
+
+/// Evaluates readiness diagnostics for one sales order after checking caller company and plant scope.
+pub fn get_sales_order_diagnostics(
+    db: &TenantDb,
+    caller: &WorkbenchCaller<'_>,
+    so_id: &str,
+    company_opt: Option<&str>,
+    members: Vec<WorkbenchMember>,
+) -> WorkbenchResult<SalesOrderDiagnosticsResult> {
+    let company = resolve_company_code(db, caller.actor, company_opt)?;
+    check_permission(caller.actor, Permission::ReadAll, &company, None)?;
+
+    let stored = load_sales_order_for_company(db, &company, so_id)?;
+    let order = stored.data;
+    if !caller.actor.can_access_scope(&company, Some(&order.plant_id)) {
+        return Err(WorkbenchError::Forbidden(format!(
+            "plant '{}' is outside caller scope",
+            order.plant_id.as_str()
+        )));
+    }
+
+    evaluate_sales_order_diagnostics_with_members(db, company.as_str(), &order, members)
+}
+
+/// Batch-evaluates sales order readiness across all open sales orders visible to the caller.
+pub fn get_sales_orders_readiness_summary(
+    db: &TenantDb,
+    caller: &WorkbenchCaller<'_>,
+    company_opt: Option<&str>,
+    members: Vec<WorkbenchMember>,
+) -> WorkbenchResult<Value> {
+    let company = resolve_company_code(db, caller.actor, company_opt)?;
+    check_permission(caller.actor, Permission::ReadAll, &company, None)?;
+
+    let snap = DiagnosticsCompanySnapshot::load_with_members(db, &company, members)?;
+    let mut open_orders = 0usize;
+    let mut ready_to_ship = 0usize;
+    let mut needs_attention = 0usize;
+    let mut open_order_value = Decimal::ZERO;
+    let mut by_order: BTreeMap<String, Value> = BTreeMap::new();
+
+    for order in &snap.all_orders {
+        if !is_open_sales_order_status(order.status) {
+            continue;
+        }
+        if !caller.actor.can_access_scope(&company, Some(&order.plant_id)) {
+            continue;
+        }
+        open_orders += 1;
+        open_order_value += sales_order_open_value(order);
+
+        let diag = evaluate_order_with_snapshot(&snap, order);
+        if diag.can_ship {
+            ready_to_ship += 1;
+        } else {
+            needs_attention += 1;
+        }
+        let top_blocker = diag
+            .blockers
+            .iter()
+            .find(|b| b.severity == "error")
+            .or_else(|| diag.blockers.first());
+        let mut blocker_departments: Vec<String> = Vec::new();
+        for b in &diag.blockers {
+            if b.severity == "error" && !blocker_departments.contains(&b.department) {
+                blocker_departments.push(b.department.clone());
+            }
+        }
+        for b in &diag.blockers {
+            if b.severity != "error" && !blocker_departments.contains(&b.department) {
+                blocker_departments.push(b.department.clone());
+            }
+        }
+
+        by_order.insert(
+            order.id.clone(),
+            json!({
+                "can_ship": diag.can_ship,
+                "can_release": diag.can_release,
+                "error_count": diag.error_count,
+                "warning_count": diag.warning_count,
+                "top_blocker_code": top_blocker.map(|b| b.code.as_str()),
+                "top_blocker_department": top_blocker.map(|b| b.department.as_str()),
+                "top_blocker_title": top_blocker.map(|b| b.title.as_str()),
+                "blocker_departments": blocker_departments,
+            }),
+        );
+    }
+
+    Ok(json!({
+        "company": company.as_str(),
+        "open_orders": open_orders,
+        "ready_to_ship": ready_to_ship,
+        "needs_attention": needs_attention,
+        "open_order_value": open_order_value.round_dp(2).to_string(),
+        "by_order": by_order,
+    }))
+}

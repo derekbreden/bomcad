@@ -20,9 +20,12 @@ pub mod invoice_match;
 pub mod mrp_hydration;
 pub mod proposal_bus;
 pub mod queue;
+pub mod sales_hooks;
 pub mod sap_repair;
 pub mod service;
 pub mod shortage;
+
+pub use sales_hooks::CopilotSalesWorkbenchHooks;
 
 pub use analyzers::{
     CallerExpediteQuoteInput, CallerSubstituteInput, InvoiceMatchAnalyzerInput,

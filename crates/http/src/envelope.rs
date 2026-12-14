@@ -110,6 +110,68 @@ impl<T: Serialize> IntoResponse for ApiCreated<T> {
     }
 }
 
+/// HTTP 202 Accepted JSON response wrapped in [`ApiSuccessEnvelope`].
+pub struct ApiAccepted<T> {
+    data: T,
+    tenant_id: Option<String>,
+}
+
+impl<T: Serialize> ApiAccepted<T> {
+    pub fn new(data: T) -> Self {
+        Self {
+            data,
+            tenant_id: None,
+        }
+    }
+
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant.into());
+        self
+    }
+}
+
+impl<T: Serialize> IntoResponse for ApiAccepted<T> {
+    fn into_response(self) -> Response {
+        render_envelope(StatusCode::ACCEPTED, self.data, self.tenant_id, Vec::new())
+    }
+}
+
+/// HTTP 200 OK or 202 Accepted JSON response wrapped in [`ApiSuccessEnvelope`].
+pub struct ApiOkOrAccepted<T> {
+    status: StatusCode,
+    data: T,
+    tenant_id: Option<String>,
+}
+
+impl<T: Serialize> ApiOkOrAccepted<T> {
+    pub fn ok(data: T) -> Self {
+        Self {
+            status: StatusCode::OK,
+            data,
+            tenant_id: None,
+        }
+    }
+
+    pub fn accepted(data: T) -> Self {
+        Self {
+            status: StatusCode::ACCEPTED,
+            data,
+            tenant_id: None,
+        }
+    }
+
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant.into());
+        self
+    }
+}
+
+impl<T: Serialize> IntoResponse for ApiOkOrAccepted<T> {
+    fn into_response(self) -> Response {
+        render_envelope(self.status, self.data, self.tenant_id, Vec::new())
+    }
+}
+
 fn render_envelope<T: Serialize>(
     status: StatusCode,
     data: T,
@@ -394,6 +456,8 @@ impl IntoResponse for ApiError {
 
 pub type ApiResult<T> = Result<ApiOk<T>, ApiError>;
 pub type ApiCreatedResult<T> = Result<ApiCreated<T>, ApiError>;
+pub type ApiAcceptedResult<T> = Result<ApiAccepted<T>, ApiError>;
+pub type ApiOkOrAcceptedResult<T> = Result<ApiOkOrAccepted<T>, ApiError>;
 
 /// JSON body extractor returning canonical `422 VALIDATION_ERROR` envelopes on parse failure.
 pub struct JsonBody<T>(pub T);

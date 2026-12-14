@@ -1,0 +1,641 @@
+//! Sales order block updates, credit release RBAC, and commercial pricing approval staging.
+
+use bomcad_configurator::deserialize_opt_decimal_flex;
+use bomcad_erp_core::contracts::{ProposalSource, WorkspaceArea};
+use bomcad_erp_core::{EventEnvelope, EventStore, Permission};
+use bomcad_master::{MasterStore, SalesOrderNoteRecord};
+use bomcad_platform_db::TenantDb;
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::workbench::diagnostics::is_engineering_block_text;
+use crate::workbench::notes::normalize_escalation_department;
+use crate::workbench::{
+    SALES_WORKBENCH_WRITER_ID, SalesProposalStageInput, SalesWorkbenchHooks, WorkbenchCaller,
+    WorkbenchError, WorkbenchResult, check_permission, deserialize_tri_state_opt_string,
+    ensure_human_actor, load_sales_order_for_company, normalize_opt_text, resolve_company_code,
+};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateSalesOrderBlocksRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_tri_state_opt_string")]
+    pub delivery_block: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_tri_state_opt_string")]
+    pub billing_block: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_tri_state_opt_string")]
+    pub credit_status: Option<Option<String>>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub department: Option<String>,
+    #[serde(default)]
+    pub request_approval: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlocksUpdateOutcome {
+    pub accepted_for_approval: bool,
+    pub payload: Value,
+    pub events: Vec<Value>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct RequestPricingApprovalRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub line_no: Option<u32>,
+    #[serde(default, alias = "part_id")]
+    pub item_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal_flex")]
+    pub approved_margin_pct: Option<Decimal>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PricingApprovalOutcome {
+    pub payload: Value,
+    pub events: Vec<Value>,
+}
+
+/// Applies direct block/credit updates for authorized Finance or Engineering actors, or stages
+/// governed approval proposals (`202 Accepted`) when the caller lacks release authority or
+/// explicitly requests approval routing.
+pub fn update_sales_order_blocks(
+    db: &TenantDb,
+    tenant: &str,
+    caller: &WorkbenchCaller<'_>,
+    so_id: &str,
+    req: UpdateSalesOrderBlocksRequest,
+    hooks: &dyn SalesWorkbenchHooks,
+) -> WorkbenchResult<BlocksUpdateOutcome> {
+    ensure_human_actor(caller, "modify sales order blocks or notes")?;
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    check_permission(caller.actor, Permission::WriteDraft, &company, None)?;
+
+    if req.delivery_block.is_none() && req.billing_block.is_none() && req.credit_status.is_none() {
+        return Err(WorkbenchError::Validation(
+            "provide at least one of delivery_block, billing_block, or credit_status".into(),
+        ));
+    }
+
+    let stored = load_sales_order_for_company(db, &company, so_id)?;
+    check_permission(
+        caller.actor,
+        Permission::WriteDraft,
+        &company,
+        Some(&stored.data.plant_id),
+    )?;
+
+    let parsed_credit_status: Option<Option<String>> = match req.credit_status {
+        None => None,
+        Some(raw_opt) => match normalize_opt_text(raw_opt) {
+            None => Some(None),
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                match lower.as_str() {
+                    "ok" | "blocked" | "released" => Some(Some(lower)),
+                    _ => {
+                        return Err(WorkbenchError::Validation(
+                            "credit_status must be 'ok', 'blocked', or 'released'".into(),
+                        ));
+                    }
+                }
+            }
+        },
+    };
+    let parsed_delivery_block: Option<Option<String>> = req.delivery_block.map(normalize_opt_text);
+    let parsed_billing_block: Option<Option<String>> = req.billing_block.map(normalize_opt_text);
+
+    let current_credit = stored
+        .data
+        .credit_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let was_credit_blocked = current_credit.is_some_and(|s| s.eq_ignore_ascii_case("blocked"));
+    let was_credit_released = current_credit.is_some_and(|s| s.eq_ignore_ascii_case("released"));
+    let requested_credit = parsed_credit_status.as_ref().and_then(|o| o.as_deref());
+    let is_granting_credit_release = requested_credit == Some("released") && !was_credit_released;
+    let is_clearing_credit = is_granting_credit_release
+        || (was_credit_blocked
+            && (matches!(requested_credit, Some("ok" | "released"))
+                || matches!(parsed_credit_status, Some(None))));
+
+    let live_billing_block = stored
+        .data
+        .billing_block
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let live_delivery_block = stored
+        .data
+        .delivery_block
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let is_clearing_billing =
+        matches!(parsed_billing_block, Some(None)) && live_billing_block.is_some();
+    let is_clearing_delivery =
+        matches!(parsed_delivery_block, Some(None)) && live_delivery_block.is_some();
+
+    // Classify Engineering vs Finance from the persisted delivery block when one is active.
+    let is_eng_delivery_block = match live_delivery_block {
+        Some(live) => is_engineering_block_text(live),
+        None => req
+            .department
+            .as_deref()
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("engineering")),
+    };
+
+    let has_finance_release_perm = caller.actor.has_permission(Permission::PostJournal)
+        || caller.actor.has_permission(Permission::ManageFinanceMaster);
+    let has_eng_release_perm = caller.actor.has_permission(Permission::ApproveEco);
+
+    let has_live_finance_delivery_block =
+        live_delivery_block.is_some_and(|live| !is_engineering_block_text(live));
+    if !has_finance_release_perm {
+        if has_live_finance_delivery_block
+            && let Some(Some(ref new_del)) = parsed_delivery_block
+            && live_delivery_block.is_some_and(|live| !live.eq_ignore_ascii_case(new_del))
+        {
+            return Err(WorkbenchError::Forbidden(
+                "Cannot overwrite an active Finance delivery block without Finance authorization (Accountant or Admin)."
+                    .into(),
+            ));
+        }
+        if live_billing_block.is_some()
+            && let Some(Some(ref new_bill)) = parsed_billing_block
+            && live_billing_block.is_some_and(|live| !live.eq_ignore_ascii_case(new_bill))
+        {
+            return Err(WorkbenchError::Forbidden(
+                "Cannot overwrite an active billing block without Finance authorization (Accountant or Admin)."
+                    .into(),
+            ));
+        }
+    }
+
+    let needs_finance_credit_approval =
+        is_clearing_credit && (!has_finance_release_perm || req.request_approval);
+    let needs_finance_billing_approval =
+        is_clearing_billing && (!has_finance_release_perm || req.request_approval);
+    let needs_eng_delivery_approval = is_clearing_delivery
+        && is_eng_delivery_block
+        && (!has_eng_release_perm || req.request_approval);
+    let needs_finance_delivery_approval = is_clearing_delivery
+        && !is_eng_delivery_block
+        && (!has_finance_release_perm || req.request_approval);
+    let needs_finance_approval = needs_finance_credit_approval
+        || needs_finance_billing_approval
+        || needs_finance_delivery_approval;
+    let needs_eng_approval = needs_eng_delivery_approval;
+
+    let reason_clean = normalize_opt_text(req.reason);
+
+    if needs_finance_approval || needs_eng_approval {
+        let mut updated = stored.data;
+        let note_seq = db.next_sequence(&format!("NOTE-{}", company.as_str()))?;
+        let note_id = format!("NOTE-{note_seq:04}");
+
+        let mut staged_proposals = Vec::new();
+        let reason_text = reason_clean.clone().unwrap_or_else(|| {
+            format!(
+                "Release requested by {} for sales order {}",
+                caller.display_label(),
+                updated.id
+            )
+        });
+
+        if needs_finance_credit_approval {
+            let payload_val = json!({
+                "sales_order_id": &updated.id,
+                "customer_id": updated.customer_id.as_str(),
+                "reason": &reason_text,
+                "note_id": &note_id,
+                "approved_credit_override": Value::Null,
+                "clear_customer_credit_hold": false,
+            });
+            let rec = hooks.stage_proposal(
+                db,
+                caller.actor,
+                SalesProposalStageInput {
+                    area: WorkspaceArea::Books,
+                    kind: "credit_release".to_string(),
+                    company: company.clone(),
+                    plant: Some(updated.plant_id.clone()),
+                    title: format!("Credit release request for {}", updated.id),
+                    summary: reason_text.clone(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: payload_val,
+                    tenant_slug: tenant.to_string(),
+                },
+            )?;
+            staged_proposals.push(rec);
+        }
+
+        if needs_finance_billing_approval
+            || needs_eng_delivery_approval
+            || needs_finance_delivery_approval
+        {
+            let clear_del = needs_eng_delivery_approval || needs_finance_delivery_approval;
+            let clear_bill = needs_finance_billing_approval;
+            let block_kind = match (clear_del, clear_bill) {
+                (true, true) => "both",
+                (true, false) => "delivery",
+                (false, true) => "billing",
+                (false, false) => "delivery",
+            };
+            let block_scope = if clear_del && is_eng_delivery_block {
+                "engineering"
+            } else {
+                "finance"
+            };
+            let (area, dept_label) = if block_scope == "engineering" {
+                (WorkspaceArea::Operations, "Engineering")
+            } else {
+                (WorkspaceArea::Books, "Finance")
+            };
+
+            let mut payload_val = json!({
+                "sales_order_id": &updated.id,
+                "block_kind": block_kind,
+                "clear_delivery_block": clear_del,
+                "clear_billing_block": clear_bill,
+                "reason": &reason_text,
+                "note_id": &note_id,
+                "department": dept_label,
+                "block_scope": block_scope,
+            });
+            if clear_del
+                && let Some(ref current_del_block) = updated.delivery_block
+                && let Some(obj) = payload_val.as_object_mut()
+            {
+                obj.insert(
+                    "delivery_block_code".to_string(),
+                    Value::String(current_del_block.clone()),
+                );
+            }
+            let rec = hooks.stage_proposal(
+                db,
+                caller.actor,
+                SalesProposalStageInput {
+                    area,
+                    kind: "block_release".to_string(),
+                    company: company.clone(),
+                    plant: Some(updated.plant_id.clone()),
+                    title: format!("Block release request ({block_kind}) for {}", updated.id),
+                    summary: reason_text.clone(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: payload_val,
+                    tenant_slug: tenant.to_string(),
+                },
+            )?;
+            staged_proposals.push(rec);
+        }
+
+        let primary = staged_proposals
+            .first()
+            .ok_or_else(|| {
+                WorkbenchError::Internal("failed staging release approval proposal".into())
+            })?
+            .clone();
+        let proposal_ids: Vec<String> = staged_proposals.iter().map(|p| p.id.clone()).collect();
+
+        let (target_dept, linked_code, msg) = if needs_eng_approval && !needs_finance_approval {
+            (
+                "Engineering".to_string(),
+                "ORDER_DELIVERY_BLOCK",
+                "Routed to Engineering Approvals queue for sign-off",
+            )
+        } else {
+            (
+                "Finance".to_string(),
+                if needs_finance_credit_approval {
+                    "CREDIT_LIMIT_EXCEEDED"
+                } else if needs_finance_billing_approval {
+                    "ORDER_BILLING_BLOCK"
+                } else {
+                    "ORDER_DELIVERY_BLOCK"
+                },
+                "Routed to Finance Approvals queue for sign-off",
+            )
+        };
+
+        let escalation_note = SalesOrderNoteRecord {
+            id: note_id,
+            created_at: Utc::now().to_rfc3339(),
+            author: caller.display_label(),
+            department: Some(target_dept.clone()),
+            kind: "escalation".to_string(),
+            body: format!(
+                "Release request staged for {target_dept} approval ({}) — {}",
+                primary.id, reason_text
+            ),
+            resolved: false,
+            status: "open".to_string(),
+            assignee: Some(format!("{target_dept} Approvals")),
+            priority: Some("high".to_string()),
+            linked_blocker_code: Some(linked_code.to_string()),
+            workaround_summary: None,
+            proposal_id: Some(primary.id.clone()),
+        };
+        updated.notes.push(escalation_note.clone());
+
+        db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+
+        let mut events = Vec::new();
+        for rec in &staged_proposals {
+            events.push(json!({
+                "kind": "proposal.created",
+                "proposal_id": &rec.id,
+                "area": &rec.area,
+                "proposal_kind": &rec.kind,
+                "company": &rec.company,
+                "status": &rec.status,
+                "actor": &caller.actor.id,
+            }));
+        }
+        events.push(json!({
+            "kind": "so.note_added",
+            "company": company.as_str(),
+            "sales_order_id": &updated.id,
+            "note_id": &escalation_note.id,
+            "note_kind": "escalation",
+            "proposal_id": &primary.id,
+            "actor": &caller.actor.id,
+        }));
+
+        return Ok(BlocksUpdateOutcome {
+            accepted_for_approval: true,
+            payload: json!({
+                "staged_for_approval": true,
+                "proposal_id": &primary.id,
+                "proposal_ids": proposal_ids,
+                "proposal": &primary.proposal_json,
+                "order": &updated,
+                "sales_order": &updated,
+                "audit_note": &escalation_note,
+                "message": msg,
+            }),
+            events,
+        });
+    }
+
+    let mut updated = stored.data;
+    let mut change_parts: Vec<String> = Vec::new();
+    let mut touched_finance = false;
+    let mut touched_ops = false;
+
+    if let Some(normalized) = parsed_delivery_block {
+        match &normalized {
+            Some(val) => change_parts.push(format!("Delivery block set to \"{val}\"")),
+            None => change_parts.push("Delivery block cleared".to_string()),
+        }
+        updated.delivery_block = normalized;
+        touched_ops = true;
+    }
+
+    if let Some(normalized) = parsed_billing_block {
+        match &normalized {
+            Some(val) => change_parts.push(format!("Billing block set to \"{val}\"")),
+            None => change_parts.push("Billing block cleared".to_string()),
+        }
+        updated.billing_block = normalized;
+        touched_finance = true;
+    }
+
+    if let Some(normalized) = parsed_credit_status {
+        match &normalized {
+            Some(val) => change_parts.push(format!("Credit status set to \"{val}\"")),
+            None => change_parts.push("Credit status cleared".to_string()),
+        }
+        updated.credit_status = normalized;
+        touched_finance = true;
+    }
+
+    let mut audit_body = change_parts.join("; ");
+    if let Some(ref reason) = reason_clean {
+        audit_body.push_str(" — ");
+        audit_body.push_str(reason);
+    }
+
+    let department = normalize_escalation_department(req.department).or_else(|| {
+        if touched_finance {
+            Some("Finance".to_string())
+        } else if touched_ops && is_eng_delivery_block {
+            Some("Engineering".to_string())
+        } else if touched_ops {
+            Some("Operations".to_string())
+        } else {
+            Some("Sales".to_string())
+        }
+    });
+
+    let note_seq = db.next_sequence(&format!("NOTE-{}", company.as_str()))?;
+    let audit_note = SalesOrderNoteRecord {
+        id: format!("NOTE-{note_seq:04}"),
+        created_at: Utc::now().to_rfc3339(),
+        author: caller.display_label(),
+        department,
+        kind: "note".to_string(),
+        body: audit_body.clone(),
+        resolved: false,
+        status: "open".to_string(),
+        assignee: None,
+        priority: None,
+        linked_blocker_code: None,
+        workaround_summary: None,
+        proposal_id: None,
+    };
+    updated.notes.push(audit_note.clone());
+
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &caller.actor.id,
+        SALES_WORKBENCH_WRITER_ID,
+        "so",
+        so_id,
+        "so.blocks_updated",
+        json!({
+            "sales_order_id": &updated.id,
+            "delivery_block": &updated.delivery_block,
+            "billing_block": &updated.billing_block,
+            "credit_status": &updated.credit_status,
+            "summary": &audit_body,
+        }),
+    );
+    db.append(&[ev])?;
+
+    Ok(BlocksUpdateOutcome {
+        accepted_for_approval: false,
+        payload: json!({
+            "staged_for_approval": false,
+            "order": &updated,
+            "sales_order": &updated,
+            "audit_note": &audit_note,
+        }),
+        events: vec![json!({
+            "kind": "so.blocks_updated",
+            "company": company.as_str(),
+            "sales_order_id": &updated.id,
+            "delivery_block": &updated.delivery_block,
+            "billing_block": &updated.billing_block,
+            "credit_status": &updated.credit_status,
+            "actor": &caller.actor.id,
+        })],
+    })
+}
+
+/// Stages a commercial pricing margin-floor override proposal into Finance Approvals (`202 Accepted`)
+/// and attaches an escalation note linking the proposal ID to the sales order.
+pub fn request_pricing_approval(
+    db: &TenantDb,
+    tenant: &str,
+    caller: &WorkbenchCaller<'_>,
+    so_id: &str,
+    req: RequestPricingApprovalRequest,
+    hooks: &dyn SalesWorkbenchHooks,
+) -> WorkbenchResult<PricingApprovalOutcome> {
+    ensure_human_actor(caller, "request commercial pricing approvals")?;
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    check_permission(caller.actor, Permission::WriteDraft, &company, None)?;
+
+    let stored = load_sales_order_for_company(db, &company, so_id)?;
+    check_permission(
+        caller.actor,
+        Permission::WriteDraft,
+        &company,
+        Some(&stored.data.plant_id),
+    )?;
+
+    let target_line = req
+        .line_no
+        .and_then(|ln| stored.data.lines.iter().find(|l| l.line_no == ln))
+        .or_else(|| {
+            req.item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|id| {
+                    stored
+                        .data
+                        .lines
+                        .iter()
+                        .find(|l| l.item_id.as_str().eq_ignore_ascii_case(id))
+                })
+        })
+        .or_else(|| stored.data.lines.first());
+
+    let resolved_line_no = req.line_no.or_else(|| target_line.map(|l| l.line_no));
+    let resolved_item_id = normalize_opt_text(req.item_id)
+        .or_else(|| target_line.map(|l| l.item_id.as_str().to_string()));
+
+    let mut updated = stored.data;
+    let note_seq = db.next_sequence(&format!("NOTE-{}", company.as_str()))?;
+    let note_id = format!("NOTE-{note_seq:04}");
+
+    let reason_text = normalize_opt_text(req.reason).unwrap_or_else(|| {
+        let item_suffix = resolved_item_id
+            .as_deref()
+            .map(|id| format!(" ({id})"))
+            .unwrap_or_default();
+        format!(
+            "Commercial pricing margin-floor override requested by {} for sales order {}{}",
+            caller.display_label(),
+            updated.id,
+            item_suffix
+        )
+    });
+
+    let payload_val = json!({
+        "sales_order_id": &updated.id,
+        "customer_id": updated.customer_id.as_str(),
+        "line_no": resolved_line_no,
+        "item_id": &resolved_item_id,
+        "approved_margin_pct": req.approved_margin_pct,
+        "reason": &reason_text,
+        "note_id": &note_id,
+    });
+
+    let proposal = hooks.stage_proposal(
+        db,
+        caller.actor,
+        SalesProposalStageInput {
+            area: WorkspaceArea::Books,
+            kind: "pricing_approval".to_string(),
+            company: company.clone(),
+            plant: Some(updated.plant_id.clone()),
+            title: format!("Pricing margin-floor approval for {}", updated.id),
+            summary: reason_text.clone(),
+            source: ProposalSource::Human,
+            required_roles: vec![],
+            payload: payload_val,
+            tenant_slug: tenant.to_string(),
+        },
+    )?;
+
+    let escalation_note = SalesOrderNoteRecord {
+        id: note_id,
+        created_at: Utc::now().to_rfc3339(),
+        author: caller.display_label(),
+        department: Some("Pricing".to_string()),
+        kind: "escalation".to_string(),
+        body: format!(
+            "Pricing override staged for Finance approval ({}) — {}",
+            proposal.id, reason_text
+        ),
+        resolved: false,
+        status: "open".to_string(),
+        assignee: Some("Finance Approvals".to_string()),
+        priority: Some("high".to_string()),
+        linked_blocker_code: Some("BELOW_MARGIN_FLOOR".to_string()),
+        workaround_summary: None,
+        proposal_id: Some(proposal.id.clone()),
+    };
+    updated.notes.push(escalation_note.clone());
+
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+
+    Ok(PricingApprovalOutcome {
+        payload: json!({
+            "staged_for_approval": true,
+            "proposal_id": &proposal.id,
+            "proposal": &proposal.proposal_json,
+            "order": &updated,
+            "sales_order": &updated,
+            "audit_note": &escalation_note,
+            "message": "Routed to Finance Approvals queue for commercial pricing sign-off",
+        }),
+        events: vec![
+            json!({
+                "kind": "proposal.created",
+                "proposal_id": &proposal.id,
+                "area": &proposal.area,
+                "proposal_kind": &proposal.kind,
+                "company": &proposal.company,
+                "status": &proposal.status,
+                "actor": &caller.actor.id,
+            }),
+            json!({
+                "kind": "so.note_added",
+                "company": company.as_str(),
+                "sales_order_id": &updated.id,
+                "note_id": &escalation_note.id,
+                "note_kind": "escalation",
+                "proposal_id": &proposal.id,
+                "actor": &caller.actor.id,
+            }),
+        ],
+    })
+}

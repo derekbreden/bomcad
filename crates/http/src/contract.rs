@@ -118,7 +118,8 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                         "schema": schema
                     }
                 }),
-                ResponseContract::Envelope { data_schema, .. } => json!({
+                ResponseContract::Envelope { data_schema, .. }
+                | ResponseContract::EnvelopeStatuses { data_schema, .. } => json!({
                     "application/json": {
                         "schema": {
                             "allOf": [
@@ -136,13 +137,16 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
             };
 
             let mut responses = Map::new();
-            responses.insert(
-                entry.contract.response.status().to_string(),
-                json!({
-                    "description": "Success",
-                    "content": ok_content,
-                }),
-            );
+            for &status in entry.contract.response.statuses() {
+                let desc = if status == 202 { "Accepted" } else { "Success" };
+                responses.insert(
+                    status.to_string(),
+                    json!({
+                        "description": desc,
+                        "content": ok_content.clone(),
+                    }),
+                );
+            }
             responses.insert(
                 "default".into(),
                 json!({

@@ -32,6 +32,7 @@ fn fill_path(template: &str, tenant: &str) -> String {
             "project_key" => out.push_str("ENG"),
             "issue_key" => out.push_str("ENG-999"),
             "provider" => out.push_str("stripe"),
+            "line_no" => out.push('1'),
             _ => {
                 out.push_str(param);
                 out.push_str("-missing");

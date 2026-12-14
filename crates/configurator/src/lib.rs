@@ -7,6 +7,7 @@
 pub mod catalog;
 pub mod custom_family;
 pub mod error;
+pub mod families;
 pub mod geometry;
 pub mod model;
 pub mod solver;
@@ -20,6 +21,11 @@ pub use custom_family::{
     DynamicProductFamily, DynamicSolidPrimitive, DynamicSolidSpec, FamilySummary,
 };
 pub use error::{ConfiguratorError, ConfiguratorResult, ConstraintViolation};
+pub use families::{
+    ConfiguratorFamilyInfo, decimal_from_json, deserialize_decimal_flex,
+    deserialize_opt_decimal_flex, list_configurator_families, list_scoped_configurator_families,
+    parse_configuration_selections, resolve_family,
+};
 pub use geometry::{
     Axis, ConfiguredQuote, ConfiguredQuoteEngine, FitCheckResult, FitCheckSpec, GeometryViolation,
     ParametricBuild, ParametricGeometryBuilder, QuoteStatus, box_solid, cylinder_solid,

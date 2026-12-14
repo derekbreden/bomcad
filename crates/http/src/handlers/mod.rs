@@ -1,5 +1,6 @@
 pub mod analyzers;
 pub mod auth;
+pub mod configurator;
 pub mod crm;
 pub mod escalations;
 pub mod hana;
@@ -9,5 +10,6 @@ pub mod master;
 pub mod migrations;
 pub mod odata;
 pub mod proposals;
+pub mod sales_workbench;
 pub mod system;
 pub mod tenants;
