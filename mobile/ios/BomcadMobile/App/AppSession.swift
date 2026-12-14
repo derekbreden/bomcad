@@ -68,7 +68,7 @@ final class AppSession {
     var materialsBuildQuantity: Int = 1
     private(set) var deepLinkNavigationNonce: Int = 0
 
-    // Preserved Operations & `/api/v2/*` tenant context
+    // Operations & tenant context
     private(set) var health: ServerHealth?
     private(set) var v2User: V2AuthMeResponse?
     private(set) var v2Tenants: [V2TenantSummary] = []
@@ -346,9 +346,9 @@ final class AppSession {
 
         if let token = resolvedToken, !token.isEmpty {
             KeychainTokenStore.save(token: token, forProfileID: profile.id)
-            // If connected to a v2 single-owner loopback server, exchange token for HttpOnly session cookie
+            // If connected to a single-owner loopback server, exchange token for HttpOnly session cookie
             // inside the persistent WKWebsiteDataStore so WKWebView requests authenticate seamlessly.
-            if !launchedOffline, initialHealth?.isV2 == true, initialHealth?.loopbackEnabled == true {
+            if !launchedOffline, initialHealth?.loopbackEnabled == true {
                 if let (_, cookies) = try? await client.exchangeLoopbackToken(token) {
                     for cookie in cookies {
                         await dataStore.httpCookieStore.setCookie(cookie)
@@ -450,7 +450,6 @@ final class AppSession {
             group.addTask { await self.refreshHealth() }
             group.addTask { await self.refreshV2TenantsAndIdentity() }
             group.addTask { await self.refreshEngineering() }
-            group.addTask { await self.refreshBooksVaults() }
         }
         reconcileActiveAreaWithCapabilities()
     }
@@ -504,17 +503,19 @@ final class AppSession {
                 }
             }
 
-            // Populate Books vaults from v2 tenants if legacy `/api/books/vaults` didn't return entries.
-            if booksVaults.isEmpty && !list.tenants.isEmpty {
-                booksVaults = list.tenants.map(\.asBooksVaultEntry)
-                booksProbeSucceeded = true
-                booksError = nil
-                if selectedBooksVaultSlug == nil {
-                    selectedBooksVaultSlug = activeTenantSlug ?? booksVaults.first?.slug
-                }
-                if let slug = selectedBooksVaultSlug {
-                    webController?.selectBooksVault(slug)
-                }
+            // Populate Books company vaults directly from authorized tenants.
+            booksVaults = list.tenants.map(\.asBooksVaultEntry)
+            booksProbeSucceeded = !list.tenants.isEmpty
+            booksError = nil
+            if let current = selectedBooksVaultSlug,
+               booksVaults.contains(where: { $0.slug == current })
+            {
+                selectedBooksVaultSlug = current
+            } else {
+                selectedBooksVaultSlug = activeTenantSlug ?? booksVaults.first?.slug
+            }
+            if let slug = selectedBooksVaultSlug {
+                webController?.selectBooksVault(slug)
             }
         } catch let error as BomcadAPIError {
             if error.requiresSignIn {
@@ -559,50 +560,9 @@ final class AppSession {
     }
 
     func refreshBooksVaults() async {
-        guard let apiClient else { return }
         isLoadingBooksVaults = true
         defer { isLoadingBooksVaults = false }
-
-        do {
-            let list = try await apiClient.fetchBooksVaults()
-            booksVaults = list.vaults
-            booksProbeSucceeded = true
-            booksError = nil
-            if let current = selectedBooksVaultSlug,
-               list.vaults.contains(where: { $0.slug == current })
-            {
-                selectedBooksVaultSlug = current
-            } else {
-                selectedBooksVaultSlug = list.vaults.first?.slug
-            }
-            if let slug = selectedBooksVaultSlug {
-                webController?.selectBooksVault(slug)
-            }
-        } catch let error as BomcadAPIError {
-            // On v2 servers where `/api/books/vaults` returns 404, keep tenant-backed Books vaults alive.
-            if error.isNotFound && (health?.isV2 == true || !v2Tenants.isEmpty) {
-                if !v2Tenants.isEmpty {
-                    booksVaults = v2Tenants.map(\.asBooksVaultEntry)
-                    booksProbeSucceeded = true
-                    booksError = nil
-                    if selectedBooksVaultSlug == nil {
-                        selectedBooksVaultSlug = activeTenantSlug ?? booksVaults.first?.slug
-                    }
-                }
-            } else {
-                booksError = error
-                if error.isPermissionDenied || error.isNotFound {
-                    booksProbeSucceeded = false
-                    booksVaults = []
-                    selectedBooksVaultSlug = nil
-                }
-                if error.requiresSignIn {
-                    requiresServerSignIn = true
-                }
-            }
-        } catch {
-            booksError = .networkFailure(error.localizedDescription)
-        }
+        await refreshV2TenantsAndIdentity()
         reconcileActiveAreaWithCapabilities()
     }
 
@@ -845,7 +805,7 @@ final class AppSession {
         guard let apiClient else {
             throw BomcadAPIError.networkFailure("Not connected to a Bomcad server.")
         }
-        let targetTenant = activeTenantSlug ?? (health?.isV2 == true ? request.vault : nil)
+        let targetTenant = activeTenantSlug ?? request.vault
         let record = try await apiClient.ingestReceipt(request, tenantSlug: targetTenant)
         showToast("Receipt \(record.receiptID) attached to Books.")
         if activeArea == .books {

@@ -133,7 +133,7 @@ struct EngineeringModelsTests {
         #expect(MaterialsCSVExporter.suggestedFilename(for: plan) == "PM-0001-materials-x5.csv")
     }
 
-    @Test("Evaluates standalone Books & Operations on v2 servers without an open CAD project")
+    @Test("Evaluates standalone Books & Operations without an open CAD project")
     func capabilityGatedAreasStandaloneBooksAndOps() {
         #expect(WorkArea.engineering.contextCaption == "Project folder")
         #expect(WorkArea.operations.contextCaption == "Workspace")
@@ -147,26 +147,26 @@ struct EngineeringModelsTests {
         #expect(AreaCapabilities.canSwitchOperationsCompany(companyCount: 1) == false)
         #expect(AreaCapabilities.canSwitchOperationsCompany(companyCount: 2) == true)
 
-        // Pure v2 Books + Operations server with NO CAD project open (`/api/engineering` -> 404, legacy `/api/books/vaults` -> 404)
-        let v2Health = ServerHealth(status: "ok", apiVersion: "v2", version: "2.0.0", storageBackend: "sqlite_wal")
-        let v2NoCadCaps = AreaCapabilities.evaluate(
-            health: v2Health,
+        // Books + Operations server with no CAD project open (`/api/engineering` -> 404)
+        let tenantHealth = ServerHealth(status: "ok", version: "2.0.1", storageBackend: "sqlite_wal")
+        let noCadCaps = AreaCapabilities.evaluate(
+            health: tenantHealth,
             engineeringLoaded: false,
             engineeringError: .notFound("No CAD project open"),
             booksLoaded: false,
-            booksError: .notFound("Legacy vaults not mounted"),
+            booksError: nil,
             requiresServerSignIn: false,
             hasAuthorizedTenants: true
         )
-        #expect(v2NoCadCaps.availableAreas == [.operations, .books])
-        #expect(v2NoCadCaps.booksAvailable)
-        #expect(v2NoCadCaps.operationsAvailable)
-        #expect(!v2NoCadCaps.engineeringAvailable)
-        #expect(v2NoCadCaps.canSwitchArea)
-        #expect(v2NoCadCaps.resolvedArea(preferring: .engineering) == .operations)
-        #expect(v2NoCadCaps.resolvedArea(preferring: .books) == .books)
+        #expect(noCadCaps.availableAreas == [.operations, .books])
+        #expect(noCadCaps.booksAvailable)
+        #expect(noCadCaps.operationsAvailable)
+        #expect(!noCadCaps.engineeringAvailable)
+        #expect(noCadCaps.canSwitchArea)
+        #expect(noCadCaps.resolvedArea(preferring: .engineering) == .operations)
+        #expect(noCadCaps.resolvedArea(preferring: .books) == .books)
 
-        // Headless CAD-only legacy server hides Operations and Books
+        // Headless CAD-only server hides Operations and Books
         let cadOnlyHealth = ServerHealth(status: "ok", webERPAvailable: false)
         let cadOnlyCaps = AreaCapabilities.evaluate(
             health: cadOnlyHealth,

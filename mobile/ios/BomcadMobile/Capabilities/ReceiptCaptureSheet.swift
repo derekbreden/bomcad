@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import BomcadMobileCore
 
-/// Native iOS/iPadOS receipt attachment sheet for Bomcad Books (`POST /api/books/op/books.receipts.ingest`).
+/// Native iOS/iPadOS receipt attachment sheet for Bomcad Books (`POST /api/tenants/{tenant}/books/op/books.receipts.ingest`).
 /// Supports Camera capture, Photo Library (`PhotosPicker`), and Files import (`.fileImporter`),
 /// runs on-device Vision/PDFKit text extraction, and requires explicit user confirmation before uploading.
 struct ReceiptCaptureSheet: View {

@@ -444,9 +444,7 @@ impl RouteTable {
             router = axum::Router::route(router, path, mr);
         }
 
-        router
-            .fallback(route_not_found_handler)
-            .with_state(app)
+        router.with_state(app)
     }
 }
 
@@ -473,10 +471,6 @@ fn attach_method(
         Method::DELETE => mr.delete(run),
         other => panic!("unsupported HTTP method in RouteTable: {other}"),
     }
-}
-
-async fn route_not_found_handler() -> Response {
-    ApiError::not_found("NOT_FOUND", "no route matches this path").into_response()
 }
 
 async fn method_not_allowed_handler() -> Response {

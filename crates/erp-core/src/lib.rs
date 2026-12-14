@@ -10,11 +10,10 @@
 //!   [`EventStore`] backends:
 //!   - [`JsonlSqliteStore`] (Tier 1 solo/maker: conflict-free sharded Git JSONL + local SQLite WAL index)
 //!   - [`SqliteWalServerStore`] (Tier 2–4 embedded ACID factory server store)
-//!   - [`PostgresEventStoreSpec`] (Tier 3–4 Postgres DDL + SQL contract)
 //!   - [`InMemoryEventStore`] (branchable what-if simulations)
 //! - Canonical [`JournalEntry`], [`DimensionTags`], [`TaxInvoice`], [`CompliancePack`], and
 //!   [`EInvoiceTransport`] contracts.
-//! - Frozen cross-domain Wave 2 contracts ([`BusinessProfile`], [`WorkspaceArea`],
+//! - Cross-domain ERP contracts ([`BusinessProfile`], [`WorkspaceArea`],
 //!   [`CompanyBranding`], [`StockBucketKind`], [`JournalPoster`], [`StockMovementService`],
 //!   [`DocumentRenderer`], [`ProposalRecord`], [`DeepLink`]).
 

@@ -39,7 +39,7 @@ public enum AppDensityMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Visual tokens aligned with `app/DESIGN.md` and `web/erp/styles.css`.
+/// Visual tokens aligned with `app/DESIGN.md` and `web/app`.
 enum BomcadTheme {
     /// Bomcad signature teal `#007A76`.
     static let accent = Color(red: 0.0, green: 0.478, blue: 0.463)

@@ -2,7 +2,7 @@ import Foundation
 import BomcadMobileCore
 
 /// Generates origin-verified, main-frame-only JavaScript injected into the connected
-/// Bomcad server's `web/app` (and legacy `web/erp`) views so:
+/// Bomcad server's `web/app` views so:
 /// 1. Native iOS owns the single navigation hierarchy without duplicated topbar/sidebar chrome.
 /// 2. 2×2 `Comfortable | Dense × Light | Dark` display settings stay synchronized across native and web.
 /// 3. `window.bomcadNative` exposes the identical cross-platform native bridge (`scanBarcode()`,
@@ -131,7 +131,7 @@ enum WebChromeInjection {
             }));
           } catch (_) {}
 
-          // 1. Single-hierarchy CSS: hide duplicated web/app (.topbar, .sidebar) and legacy web/erp chrome.
+          // 1. Single-hierarchy CSS: hide duplicated web/app (.topbar, .sidebar) chrome.
           const styleText = `
             :root[data-embed="native"] {
               --topbar-height: 0px !important;
@@ -189,7 +189,7 @@ enum WebChromeInjection {
           }
 
           // 2. 2x2 Display synchronization (`Comfortable | Dense` x `Light | Dark` + System)
-          //    aligned with both unified `web/app` (`data-theme`, `data-density`) and legacy `web/erp`.
+          //    aligned with unified `web/app` (`data-theme`, `data-density`).
           function applyDisplay(mode, density) {
             try {
               const root = document.documentElement;

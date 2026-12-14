@@ -45,7 +45,7 @@ struct BomcadAPIClientTests {
 
             if request.url?.path == "/api/status" {
                 let body = """
-                {"ok":true,"data":{"status":"ok","api_version":"v2","version":"2.0.1","auth_mode":"local_single_owner","storage_backend":"sqlite_wal","loopback_enabled":true}}
+                {"ok":true,"data":{"status":"ok","version":"2.0.1","auth_mode":"local_single_owner","storage_backend":"sqlite_wal","loopback_enabled":true}}
                 """
                 let resp = HTTPURLResponse(
                     url: request.url!,

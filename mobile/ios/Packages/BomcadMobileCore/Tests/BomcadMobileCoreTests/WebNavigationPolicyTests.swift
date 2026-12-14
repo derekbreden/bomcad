@@ -4,7 +4,7 @@ import Testing
 
 @Suite("WebNavigationPolicy, WebBridgeProtocol & NativeBridgeProtocol")
 struct WebNavigationPolicyTests {
-    @Test("Allows configured server pages, turns v1/v2 export endpoints into downloads, blocks external origins")
+    @Test("Allows configured server pages, turns tenant export endpoints into downloads, blocks external origins")
     func navigationConfinement() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com")
 
@@ -23,10 +23,10 @@ struct WebNavigationPolicyTests {
                 == .download(accountantZip)
         )
 
-        let backup = URL(string: "https://bomcad.example.com/api/books/vault/download?vault=shop")!
+        let checkPdf = URL(string: "https://bomcad.example.com/api/tenants/shop/books/checks/CHK-1/pdf")!
         #expect(
-            WebNavigationPolicy.decideNavigation(url: backup, isMainFrame: true, configuredServer: server)
-                == .download(backup)
+            WebNavigationPolicy.decideNavigation(url: checkPdf, isMainFrame: true, configuredServer: server)
+                == .download(checkPdf)
         )
 
         let external = URL(string: "https://attacker.example.net/phish")!

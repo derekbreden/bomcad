@@ -1,16 +1,5 @@
 import Foundation
 
-/// Live response payload of `GET /api/books/vaults`.
-public struct BooksVaultList: Equatable, Sendable, Codable {
-    public let count: Int
-    public let vaults: [BooksVaultEntry]
-
-    public init(count: Int, vaults: [BooksVaultEntry]) {
-        self.count = count
-        self.vaults = vaults
-    }
-}
-
 public struct BooksVaultEntry: Identifiable, Equatable, Hashable, Sendable, Codable {
     public var id: String { slug }
     public let slug: String
@@ -75,7 +64,7 @@ public struct BooksVaultMeta: Equatable, Hashable, Sendable, Codable {
     }
 }
 
-/// Request body for `POST /api/books/op/books.receipts.ingest`.
+/// Request body for `POST /api/tenants/{tenant}/books/op/books.receipts.ingest`.
 /// Preserves owner confirmation (`confirmed: true`) and server-side RBAC sign-off.
 public struct BooksReceiptIngestRequest: Equatable, Sendable, Encodable {
     public let vault: String
@@ -117,7 +106,7 @@ public struct BooksReceiptIngestRequest: Equatable, Sendable, Encodable {
     }
 }
 
-/// Response record returned by `POST /api/books/op/books.receipts.ingest`.
+/// Response record returned by `POST /api/tenants/{tenant}/books/op/books.receipts.ingest`.
 public struct BooksReceiptRecord: Identifiable, Equatable, Sendable, Codable {
     public var id: String { receiptID }
     public let receiptID: String

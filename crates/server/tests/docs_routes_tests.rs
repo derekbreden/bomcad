@@ -1190,7 +1190,7 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     .await;
     assert_valid_inline_pdf(st, &hdrs, &capa_pdf, "GET /quality/capas/{id}/8d.pdf");
 
-    // Confirm total route count reflects the 20 new PDF routes (241 operations).
+    // Confirm OpenAPI spec includes the full set of operations.
     let op_count: usize = spec["paths"]
         .as_object()
         .map(|paths| {

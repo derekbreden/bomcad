@@ -273,7 +273,7 @@ impl Authorizer {
 }
 
 /// Server-computed UI & API capability flags derived directly from [`Actor`] roles and `is_agent`.
-/// Emitted per-tenant in `GET /api/v2/auth/me` so frontend views and backend routes share a single
+/// Emitted per-tenant in `GET /api/auth/me` so frontend views and backend routes share a single
 /// source of truth and never drift into role-specific `403` traps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityMap {

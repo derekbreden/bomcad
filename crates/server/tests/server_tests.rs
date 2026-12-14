@@ -595,6 +595,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "NOT_FOUND");
+    assert!(body["error"]["request_id"].is_string());
     assert_eq!(
         body["error"]["request_id"].as_str(),
         hdrs.get("x-request-id").and_then(|v| v.to_str().ok())

@@ -118,7 +118,7 @@ pub fn run_migrate(
             let fmt = QuickBooksFormat::from_str(&format).map_err(|e| anyhow::anyhow!("{e}"))?;
             let ccy = Currency::new(&currency).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-            let (db, books_dir, resolved_company) =
+            let (db, resolved_company) =
                 open_migration_target(&data_dir, &tenant, company.as_deref(), commit)?;
 
             let mut opts = QuickBooksImportOptions {
@@ -135,13 +135,8 @@ pub fn run_migrate(
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            let report = QuickBooksImporter::import_path(
-                &input_path,
-                &db,
-                books_dir.as_deref(),
-                &opts,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let report = QuickBooksImporter::import_path(&input_path, &db, None, &opts)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
 
             let ok = report.balanced
                 && report.tied_out_to_source
@@ -178,7 +173,7 @@ pub fn run_migrate(
             let b1_path = b1_dir.as_ref().map(|p| resolve_path(cwd, p));
             let ccy = Currency::new(&currency).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-            let (db, _books_dir, resolved_company) =
+            let (db, resolved_company) =
                 open_migration_target(&data_dir, &tenant, company.as_deref(), commit)?;
 
             let mut opts = SapCutoverOptions {
@@ -239,30 +234,12 @@ fn resolve_registry_root(data_dir: &Path) -> PathBuf {
     }
 }
 
-fn sanitize_company_dir_name(code: &str) -> String {
-    let clean: String = code
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "default".to_string()
-    } else {
-        clean
-    }
-}
-
 fn open_migration_target(
     data_dir: &Path,
     tenant_slug: &str,
     requested_company: Option<&str>,
     commit: bool,
-) -> Result<(std::sync::Arc<TenantDb>, Option<PathBuf>, CompanyCode)> {
+) -> Result<(std::sync::Arc<TenantDb>, CompanyCode)> {
     let reg_root = resolve_registry_root(data_dir);
     if !commit {
         // Pure dry-run: zero disk directories or SQLite files created.
@@ -283,7 +260,7 @@ fn open_migration_target(
         let mem = std::sync::Arc::new(
             TenantDb::open_in_memory().map_err(|e| anyhow::anyhow!("{e}"))?,
         );
-        return Ok((mem, None, company));
+        return Ok((mem, company));
     }
 
     let registry = TenantRegistry::open(&reg_root).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -296,13 +273,7 @@ fn open_migration_target(
         .map(CompanyCode::new)
         .or_else(|| infer_existing_company(&db))
         .unwrap_or_else(|| CompanyCode::new("US01"));
-    let tenant_dir = registry
-        .tenant_dir(tenant_slug)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let books_dir = tenant_dir
-        .join("books_vaults")
-        .join(sanitize_company_dir_name(company.as_str()));
-    Ok((db, Some(books_dir), company))
+    Ok((db, company))
 }
 
 fn infer_existing_company(db: &TenantDb) -> Option<CompanyCode> {
@@ -642,6 +613,15 @@ mod tests {
                 .join("voss-farms")
                 .join("workspace.sqlite")
                 .is_file()
+        );
+        assert!(
+            !data_root
+                .join(".bomcad")
+                .join("tenants")
+                .join("voss-farms")
+                .join("books_vaults")
+                .exists(),
+            "QuickBooks migration writes exclusively to workspace.sqlite"
         );
     }
 

@@ -21,14 +21,14 @@ pub struct TransferIdPath {
     pub id: String,
 }
 
-fn ops_caller(ctx: &TenantContext) -> OpsCaller<'_> {
+pub(crate) fn ops_caller(ctx: &TenantContext) -> OpsCaller<'_> {
     OpsCaller {
         actor: ctx.actor(),
         is_agent: ctx.is_agent(),
     }
 }
 
-fn map_ops_err(err: OpsServiceError) -> ApiError {
+pub(crate) fn map_ops_err(err: OpsServiceError) -> ApiError {
     match err {
         OpsServiceError::Validation(msg) => ApiError::validation(msg),
         OpsServiceError::NotFound(msg) => ApiError::not_found("NOT_FOUND", msg),

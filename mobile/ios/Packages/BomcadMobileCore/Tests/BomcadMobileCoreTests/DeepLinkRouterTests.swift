@@ -18,7 +18,7 @@ struct DeepLinkRouterTests {
         ))
         #expect(DeepLinkRouter.hash(for: printDest) == "#engineering/parts?part=PM-0002&mode=print&layer=42")
 
-        // Default mode=3d and layer=1 omit redundant query parameters matching web/erp/lib/navigation.js.
+        // Default mode=3d and layer=1 omit redundant query parameters matching web/app.
         let defaultDest = DeepLinkRouter.parseHash("#engineering/parts?part=PM-0001&mode=3d&layer=1")
         #expect(DeepLinkRouter.hash(for: defaultDest) == "#engineering/parts?part=PM-0001")
     }

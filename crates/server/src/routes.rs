@@ -411,10 +411,10 @@ pub fn build_router(app: App) -> Router {
     let web_dir = app.web_dir().map(std::path::Path::to_path_buf);
     let viewer_dir = app.viewer_dir().map(std::path::Path::to_path_buf);
     let serve_assets = app.serve_assets();
-    let api = route_table()
-        .into_router(app)
-        .layer(axum::middleware::from_fn(move |req, next| {
+    let api = route_table().into_router(app);
+    crate::assets::attach_static_assets(api, web_dir, viewer_dir, serve_assets).layer(
+        axum::middleware::from_fn(move |req, next| {
             crate::cors_and_request_id(cors.clone(), req, next)
-        }));
-    crate::assets::attach_static_assets(api, web_dir, viewer_dir, serve_assets)
+        }),
+    )
 }

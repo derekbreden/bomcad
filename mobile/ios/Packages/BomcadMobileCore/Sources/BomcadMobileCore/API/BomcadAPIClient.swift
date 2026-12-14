@@ -5,7 +5,7 @@ private struct APIEnvelope<T: Decodable>: Decodable {
     let data: T?
 }
 
-private struct V2StructuredError: Decodable {
+private struct StructuredApiError: Decodable {
     let code: String?
     let message: String?
 }
@@ -13,7 +13,7 @@ private struct V2StructuredError: Decodable {
 private struct ErrorOnlyEnvelope: Decodable {
     let ok: Bool?
     let errorString: String?
-    let errorObject: V2StructuredError?
+    let errorObject: StructuredApiError?
     let message: String?
 
     enum CodingKeys: String, CodingKey {
@@ -27,7 +27,7 @@ private struct ErrorOnlyEnvelope: Decodable {
         if let str = try? c.decodeIfPresent(String.self, forKey: .error) {
             errorString = str
             errorObject = nil
-        } else if let obj = try? c.decodeIfPresent(V2StructuredError.self, forKey: .error) {
+        } else if let obj = try? c.decodeIfPresent(StructuredApiError.self, forKey: .error) {
             errorString = nil
             errorObject = obj
         } else {
@@ -197,10 +197,6 @@ public final class BomcadAPIClient: Sendable {
             throw BomcadAPIError.invalidEndpoint("/api/engineering/model")
         }
         return try await downloadSameOriginResource(url: url, fallbackFilename: "\(part).mesh")
-    }
-
-    public func fetchBooksVaults() async throws -> BooksVaultList {
-        try await requestJSON(method: "GET", path: "/api/books/vaults")
     }
 
     public func ingestReceipt(_ payload: BooksReceiptIngestRequest, tenantSlug: String? = nil) async throws -> BooksReceiptRecord {

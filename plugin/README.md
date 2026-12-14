@@ -24,7 +24,7 @@ They never directly post journals, invoices, vendor bills, purchase orders, work
 
 ## Two Ways to Connect: Local Workspace vs. Draft-Only Agent Token (`bca_...`)
 
-1. **Local open-file MCP (`bomcad mcp` via plugin or stdio)** — Reads your local CAD project folders and open-file tenant SQLite vaults (`<workspace>/.bomcad/v2/tenants/<slug>/workspace.sqlite` or standalone `vault_path`) directly with no separate server required. When `bomcad serve` is running against the same workspace, its SQLite watcher picks up newly staged proposals and pushes live SSE updates to the open UI automatically.
+1. **Local open-file MCP (`bomcad mcp` via plugin or stdio)** — Reads your local CAD project folders and open-file tenant SQLite vaults (`<workspace>/.bomcad/tenants/<slug>/workspace.sqlite` or standalone `vault_path`) directly with no separate server required. When `bomcad serve` is running against the same workspace, its SQLite watcher picks up newly staged proposals and pushes live SSE updates to the open UI automatically.
 2. **In-app Agents button + Draft-Only Agent Token (`bca_...`)** — Click **Agents** in the Bomcad web/desktop workbench (or **Settings › Agents** on Mac) to mint a tenant-scoped `bca_...` token (enforcing `Role::Agent`: read + draft proposals only, cannot approve or execute) and copy ready-to-use commands or environment variables:
 
 ```sh

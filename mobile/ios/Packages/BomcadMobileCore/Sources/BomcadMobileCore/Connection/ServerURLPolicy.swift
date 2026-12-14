@@ -364,7 +364,7 @@ public enum ServerURLPolicy {
         return candidate == server.origin
     }
 
-    /// Resolves a server-relative API or asset path (e.g. `/api/v2/health`) strictly
+    /// Resolves a server-relative API or asset path (e.g. `/api/status`) strictly
     /// within the configured server's origin and optional mount prefix.
     /// Rejects scheme-relative (`//evil.com`), cross-origin URLs, or credentialed URLs.
     public static func resolveEndpoint(

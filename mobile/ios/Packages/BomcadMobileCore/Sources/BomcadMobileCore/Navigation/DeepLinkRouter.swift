@@ -1,6 +1,6 @@
 import Foundation
 
-/// Bidirectional parser and serializer matching Bomcad's browser deep links (`web/erp/lib/navigation.js`).
+/// Bidirectional parser and serializer matching Bomcad's browser deep links (`web/app`).
 ///
 /// Supported browser deep-link hashes:
 /// - `#engineering/parts?part=PM-0001&mode=fit&a=SolidA&b=SolidB`
@@ -10,7 +10,7 @@ import Foundation
 /// - `#books/review`, `#books/money_out`, `#books/money_in`, `#books/banking`, `#books/builds_close`
 /// - `#overview`, `#copilots`, `#configurator`, `#eto-ecm`, `#mrp`, `#ledger`, `#mes`, `#wms-pm`, `#sap-atp`, `#field`, `#finance`, `#compliance`
 ///
-/// Security invariant (matching `web/erp/lib/navigation.js`):
+/// Security invariant (matching `web/app` navigation):
 /// A URL can name a view inside the connected workspace. It NEVER grants access,
 /// embeds credentials, switches servers silently, or selects a private company vault.
 public enum DeepLinkRouter {
@@ -136,7 +136,7 @@ public enum DeepLinkRouter {
         return nil
     }
 
-    /// Serializes a destination into the canonical browser `#hash` matching `web/erp/lib/navigation.js`.
+    /// Serializes a destination into the canonical browser `#hash` matching `web/app`.
     public static func hash(for destination: BomcadDestination) -> String {
         switch destination {
         case .engineering(let loc):

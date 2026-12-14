@@ -23,11 +23,10 @@ Different tool groups take different location arguments — every path argument 
 1. **CAD project & model tools** (`project`, `parts`, `part`, `bom`, `link`, `picture`, `measure`, `compare`, `fit`, `print`, `checks`, `pick`, `view_3d`, `open_model_file`, `viewer_bytes`, `cnc_analyze_part`):
    - Pass `project` (absolute folder holding `bomcad.toml` or model files; the engine re-reads any changed file before answering) or `scene` (one model file: `.mesh`, `.step`, `.stp`, `.glb`, `.gltf`, `.stl`, `.3mf`, `.obj`). `cnc_analyze_gcode` takes `path` (an NC file) or inline `gcode`.
    - Paths in replies are relative to the project root; lengths are millimetres and volumes are mm³ in the world frame (+Z up). `link` and `picture` support `compare`, `was`, and `wipe` ([links](../link/LINKS.md)) and every visual reply includes a clickable `link`.
-2. **Open-file tenant database tools (`tenant_dir`)** — all `books_*`, `master_search`, `proposals_list`, all 11 `propose_*`, `remnants_list`, `work_order_costing`, `quality_coc_status`, `eco_blast_radius`, `mrp_*`, `hana_*`, and live v2 `erp_*`:
+2. **Open-file tenant database tools (`tenant_dir`)** — all `books_*`, `master_search`, `proposals_list`, all 11 `propose_*`, `remnants_list`, `work_order_costing`, `quality_coc_status`, `eco_blast_radius`, `mrp_*`, `hana_*`, and live `erp_*`:
    - Pass `tenant_dir` as the absolute path to the tenant directory containing `workspace.sqlite` (and optional `company` code when a tenant holds multiple companies):
-     - **Standard `bomcad serve --workspace <workspace>` layout**: `<workspace>/.bomcad/v2/tenants/<slug>` (database file is `<workspace>/.bomcad/v2/tenants/<slug>/workspace.sqlite`).
-     - **Custom data root (`BOMCAD_DATA_DIR`)**: `$BOMCAD_DATA_DIR/v2/tenants/<slug>` (database file is `$BOMCAD_DATA_DIR/v2/tenants/<slug>/workspace.sqlite`).
-     - **Read-only bare CAD Git checkouts** (where Bomcad writes zero files inside the CAD repo): `$HOME/.local/share/bomcad/v2-workspaces/<hash>/v2/tenants/<slug>`.
+     - **Standard `bomcad serve --workspace <workspace>` layout**: `<workspace>/.bomcad/tenants/<slug>` (database file is `<workspace>/.bomcad/tenants/<slug>/workspace.sqlite`).
+     - **Custom data root (`BOMCAD_DATA_DIR`)**: `$BOMCAD_DATA_DIR/tenants/<slug>` (database file is `$BOMCAD_DATA_DIR/tenants/<slug>/workspace.sqlite`).
 3. **Standalone Books vaults (`vault_path`)**:
    - Books read tools (`books_*`) also accept `vault_path` pointing to a standalone Books company directory containing `vault.json` + `server.sqlite`.
 4. **Stateless calculation & reference tools**:

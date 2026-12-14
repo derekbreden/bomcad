@@ -1,6 +1,6 @@
 import Foundation
 
-/// `/api/v2/auth/*` and `/api/v2/tenants` wire models matching `contracts/openapi_v2.yaml`.
+/// `/api/auth/*` and `/api/tenants` wire models matching `contracts/openapi.yaml`.
 
 public struct V2UserRecord: Equatable, Hashable, Sendable, Codable {
     public let userID: String
@@ -65,7 +65,7 @@ public struct V2TenantMembership: Equatable, Hashable, Sendable, Codable {
     }
 }
 
-/// Response payload of `GET /api/v2/auth/me`.
+/// Response payload of `GET /api/auth/me`.
 public struct V2AuthMeResponse: Equatable, Sendable, Codable {
     public let user: V2UserRecord?
     public let userID: String
@@ -115,7 +115,7 @@ public struct V2AuthMeResponse: Equatable, Sendable, Codable {
     }
 }
 
-/// Response payload of `POST /api/v2/auth/loopback-exchange` and `POST /api/v2/auth/login`.
+/// Response payload of `POST /api/auth/loopback-exchange` and `POST /api/auth/login`.
 public struct V2AuthSessionResponse: Equatable, Sendable, Codable {
     public let user: V2UserRecord?
     public let tenants: [String]
@@ -149,7 +149,7 @@ public struct V2AuthSessionResponse: Equatable, Sendable, Codable {
     }
 }
 
-/// Single tenant entry from `GET /api/v2/tenants`.
+/// Single tenant entry from `GET /api/tenants`.
 public struct V2TenantSummary: Identifiable, Equatable, Hashable, Sendable, Codable {
     public var id: String { slug }
     public let slug: String
@@ -213,7 +213,7 @@ public struct V2TenantSummary: Identifiable, Equatable, Hashable, Sendable, Coda
     }
 }
 
-/// Response payload of `GET /api/v2/tenants`.
+/// Response payload of `GET /api/tenants`.
 public struct V2TenantListResponse: Equatable, Sendable, Codable {
     public let tenants: [V2TenantSummary]
 

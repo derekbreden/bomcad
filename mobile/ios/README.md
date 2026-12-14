@@ -1,10 +1,10 @@
 # Bomcad for iOS and iPadOS
 
-Standalone native SwiftUI client for iPhone and iPad (`mobile/ios/`) hosting Bomcad's unified `/api/v2/*` platform and offline-first `web/app` PWA across Engineering, Operations, and Books.
+Standalone native SwiftUI client for iPhone and iPad (`mobile/ios/`) hosting Bomcad's unified `/api/*` platform and offline-first `web/app` PWA across Engineering, Operations, and Books.
 
 ## Architecture
 
-- **`Packages/BomcadMobileCore`** — Multi-platform Swift 6 package (iOS 17+ and macOS 14+) containing transport & LAN trust policy, deterministic persistent data-store identifiers, `window.bomcadNative` bridge protocol parsing, deep-link routing, origin confinement, `/api/v2/*` + Engineering/Books API models, HTTP transport, and CSV export so unit tests run directly with `swift test` without an iOS Simulator runtime.
+- **`Packages/BomcadMobileCore`** — Multi-platform Swift 6 package (iOS 17+ and macOS 14+) containing transport & LAN trust policy, deterministic persistent data-store identifiers, `window.bomcadNative` bridge protocol parsing, deep-link routing, origin confinement, `/api/*` + Engineering/Books API models, HTTP transport, and CSV export so unit tests run directly with `swift test` without an iOS Simulator runtime.
 - **`BomcadMobile`** — Native SwiftUI app targeting iPhone and iPad (`TARGETED_DEVICE_FAMILY: "1,2"`):
   - **Single-hierarchy navigation**:
     - **iPad (regular width)**: `NavigationSplitView` sidebar matching Bomcad's unified hierarchy (`Engineering`, `Operations`, `Books` -> `Project folder`, `Workspace`, `Company` directly underneath -> destinations).
@@ -20,7 +20,7 @@ Standalone native SwiftUI client for iPhone and iPad (`mobile/ios/`) hosting Bom
       - `window.bomcadNative.captureReceiptPhoto(options?)` — native `UIImagePickerController` / `PHPickerViewController` capture returning upright, downscaled, binary-safe RFC 4648 JPEG base64 + optional on-device Vision OCR text.
   - **Native Engineering & Exports**:
     - Live catalog (`GET /api/engineering`), Part Detail (`3D | Print | Fit`), native Materials / Build Planner with RFC 4180 CSV export, `.mesh` downloads, Quick Look, Save to Files, and Share.
-    - Native Books Receipt Capture sheet uploading directly to `POST /api/v2/tenants/{tenant}/books/op/books.receipts.ingest` (with legacy fallback).
+    - Native Books Receipt Capture sheet uploading directly to `POST /api/tenants/{tenant}/books/op/books.receipts.ingest`.
 
 ## Transport, LAN Trust & Security Model
 

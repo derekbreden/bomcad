@@ -21,10 +21,10 @@ Bomcad follows a **Human + Native Agent Harness** model: there is no in-app AI c
 ## 2. Locate the tenant database (`tenant_dir` or `vault_path`)
 
 Pass one of:
-- `tenant_dir` — absolute path to the tenant vault folder holding `workspace.sqlite` (typically `<workspace>/.bomcad/v2/tenants/<slug>`, or `$BOMCAD_DATA_DIR/v2/tenants/<slug>`), plus optional `company`.
+- `tenant_dir` — absolute path to the tenant vault folder holding `workspace.sqlite` (typically `<workspace>/.bomcad/tenants/<slug>`, or `$BOMCAD_DATA_DIR/tenants/<slug>`), plus optional `company`.
 - `vault_path` — absolute path to a standalone Books company directory holding `vault.json` + `server.sqlite`.
 
-Never guess paths: ask the user or inspect `<workspace>/.bomcad/v2/tenants/` if `tenant_dir` is not already in context.
+Never guess paths: ask the user or inspect `<workspace>/.bomcad/tenants/` if `tenant_dir` is not already in context.
 
 ## 3. Query live Books, Master Data & costing state (strictly read-only)
 

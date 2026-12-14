@@ -34,13 +34,13 @@ Use the `bomcad` MCP server to inspect hardware projects, show live 3D views ins
 
 - `cnc_analyze_part` — deterministic 3D CNC manufacturability, OBB billet sizing, standard imperial/metric bar-stock recommendation, hole/pocket/DFM extraction, alloy machinability (`6061-T6`, `7075-T6`, `316L`, `17-4PH`, `4140`, `Ti-6Al-4V`, `Inconel 718`, etc.), and lathe turning cycle-time analysis (`scene` or `project` + `model`).
 - `cnc_analyze_gcode` — parses Fanuc/Haas/Mazak/Siemens NC G-code (`path` or inline `gcode`) for tool table, RPMs, feeds, Z-depths, rapid/cutting distances, estimated cycle time, and CAD SHA-256 staleness against `cad_path` or `expected_cad_sha256`.
-- `remnants_list` — checks live bar-stock remnants in a tenant's `workspace.sqlite` (`tenant_dir` at `<workspace>/.bomcad/v2/tenants/<slug>`) including remaining usable length, heat number, rack location, MTR attachment, and DFARS compliance.
+- `remnants_list` — checks live bar-stock remnants in a tenant's `workspace.sqlite` (`tenant_dir` at `<workspace>/.bomcad/tenants/<slug>`) including remaining usable length, heat number, rack location, MTR attachment, and DFARS compliance.
 - `quote_matrix_evaluate` — evaluates mutually exclusive multi-quantity CNC RFQ tiers (setup/CAM/FAI NRE amortization, attended vs. lights-out spindle rates, carbide tooling, outside-processing min-lot floors, scrap, target margin).
 - `eco_blast_radius` — combines live `TenantDb` stock, open POs, and open WOs with before/after 3D CAD models to quantify subtractive-CNC rework impossibility, per-op WIP splits, scrap write-offs, Customer Change Order quote deltas, and concrete dispositions.
 
 ## 5. Staging 3D-verified Engineering proposals into Approvals
 
-Pass `tenant_dir` (absolute path to `<workspace>/.bomcad/v2/tenants/<slug>` containing `workspace.sqlite`). Both tools fail closed on any 3D interference/clash and append **only** a `proposal.created` record into `proj_proposals`:
+Pass `tenant_dir` (absolute path to `<workspace>/.bomcad/tenants/<slug>` containing `workspace.sqlite`). Both tools fail closed on any 3D interference/clash and append **only** a `proposal.created` record into `proj_proposals`:
 
 - `propose_eco` — stage an Engineering Change Order (`eco_id`, `part_id`, `from_revision`, `to_revision`, `reason`, optional `bom_changes`, and `cad_project` + `fit_id` or `fit_a`/`fit_b` + `run_compare: true`).
 - `propose_bom_substitute` — stage a BOM substitute swap (`parent_part_id`, `original_part_id`, `substitute_part_id`), gated by live 3D `bomcad-fit` clearance checking (`cad_project` + `fit_id` or `fit_a`/`fit_b`) or verified `measured_min_gap_mm` / `measured_interference_mm3`.

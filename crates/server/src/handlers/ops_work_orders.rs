@@ -1,4 +1,3 @@
-use axum::http::StatusCode;
 use bomcad_ops::service::execution::{
     CancelWorkOrderBody, CompleteWorkOrderBody, ConfirmWorkOrderBody, OutsideProcessReceiveBody,
     OutsideProcessSendBody, RescheduleWorkOrderBody, ScrapRemakeBody, WorkOrderRemnantReturnBody,
@@ -15,18 +14,17 @@ use bomcad_ops::service::work_orders::{
     get_work_order_availability, get_work_order_costing, list_work_orders, release_work_order,
     update_work_order_components,
 };
-use bomcad_ops::service::{OpsCaller, OpsServiceError};
-use serde::Deserialize;
-use serde_json::Value as JsonValue;
-
 use crate::caller::TenantContext;
 use crate::envelope::{
-    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, OptionalJsonBody,
-    PathParams, QueryParams,
+    ApiCreated, ApiCreatedResult, ApiOk, ApiResult, JsonBody, OptionalJsonBody, PathParams,
+    QueryParams,
 };
+use crate::handlers::ops::{map_ops_err, ops_caller};
 use crate::schema::{
     ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str,
 };
+use serde::Deserialize;
+use serde_json::Value as JsonValue;
 
 #[derive(Debug, Deserialize)]
 pub struct WorkOrderIdPath {
@@ -37,30 +35,6 @@ pub struct WorkOrderIdPath {
 pub struct SalesOrderLinePath {
     pub id: String,
     pub line_no: u32,
-}
-
-fn ops_caller(ctx: &TenantContext) -> OpsCaller<'_> {
-    OpsCaller {
-        actor: ctx.actor(),
-        is_agent: ctx.is_agent(),
-    }
-}
-
-fn map_ops_err(err: OpsServiceError) -> ApiError {
-    match err {
-        OpsServiceError::Validation(msg) => ApiError::validation(msg),
-        OpsServiceError::NotFound(msg) => ApiError::not_found("NOT_FOUND", msg),
-        OpsServiceError::Forbidden(msg) => ApiError::forbidden("INSUFFICIENT_PERMISSION", msg),
-        OpsServiceError::Conflict(msg) => {
-            ApiError::custom(StatusCode::CONFLICT, "CONFLICT", msg, None)
-        }
-        OpsServiceError::Unprocessable {
-            code,
-            message,
-            details,
-        } => ApiError::custom(StatusCode::UNPROCESSABLE_ENTITY, code, message, details),
-        OpsServiceError::Erp(e) => e.into(),
-    }
 }
 
 impl QuerySchema for ListWorkOrdersQuery {

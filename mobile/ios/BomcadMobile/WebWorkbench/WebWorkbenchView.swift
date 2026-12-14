@@ -12,7 +12,7 @@ struct WKWebViewRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
-/// Hosts the connected server's live web/erp views inside the native iOS/iPadOS hierarchy
+/// Hosts the connected server's live `web/app` views inside the native iOS/iPadOS hierarchy
 /// with duplicated web topbar/sidebar hidden and origin confinement enforced.
 struct WebWorkbenchView: View {
     let controller: BomcadWebViewController

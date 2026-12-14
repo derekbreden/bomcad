@@ -231,21 +231,6 @@ fn journal_entry_validation_and_reversal() {
     assert!(bad.validate_balanced().is_err());
 }
 
-#[test]
-fn postgres_spec_builds_parameterized_queries() {
-    assert!(PostgresEventStoreSpec::MIGRATION_V1.contains("CREATE TABLE IF NOT EXISTS erp_events"));
-    let (sql, params) = PostgresEventStoreSpec::build_query_sql(&EventFilter {
-        company: Some(CompanyCode::from("DE01")),
-        aggregate_type: Some("journal".into()),
-        limit: Some(50),
-        ..Default::default()
-    });
-    assert!(sql.contains("company = $1"));
-    assert!(sql.contains("aggregate_type = $2"));
-    assert!(sql.contains("LIMIT 50"));
-    assert_eq!(params, vec!["DE01", "journal"]);
-}
-
 proptest! {
     #[test]
     fn prop_money_addition_is_commutative_and_reversible(a in -1_000_000_00i64..1_000_000_00i64, b in -1_000_000_00i64..1_000_000_00i64) {

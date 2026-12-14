@@ -1,6 +1,6 @@
 import Foundation
 
-/// Response payload inside `GET /api/v2/health` or legacy `GET /api/health` (`{ ok: true, data: ... }`).
+/// Response payload inside `GET /api/status` (`{ ok: true, data: ... }`).
 public struct ServerHealth: Equatable, Sendable, Codable {
     public let status: String
     public let apiVersion: String?
@@ -52,10 +52,6 @@ public struct ServerHealth: Equatable, Sendable, Codable {
     public var isHealthy: Bool {
         let lower = status.lowercased()
         return lower == "ok" || lower == "healthy"
-    }
-
-    public var isV2: Bool {
-        apiVersion?.lowercased() == "v2"
     }
 
     public var displayWorkspaceName: String {

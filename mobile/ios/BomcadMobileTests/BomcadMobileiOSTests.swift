@@ -193,14 +193,14 @@ final class BomcadMobileiOSTests: XCTestCase {
 
         let session = AppSession(profileStore: store)
 
-        // 1. Pure v2 Books + Operations server with NO open CAD project (`/api/engineering` 404).
+        // 1. Books + Operations server with no open CAD project (`/api/engineering` 404).
         session.applyCapabilitySnapshot(
-            health: ServerHealth(status: "ok", apiVersion: "v2", version: "2.0.0", storageBackend: "sqlite_wal"),
+            health: ServerHealth(status: "ok", version: "2.0.1", storageBackend: "sqlite_wal"),
             engineeringManifest: nil,
             engineeringError: .notFound("No CAD project"),
             booksVaults: [],
             booksProbeSucceeded: false,
-            booksError: .notFound("v1 vaults not mounted"),
+            booksError: nil,
             v2Tenants: [
                 V2TenantSummary(slug: "green-lawn", companies: [CompanySummary(code: "US01"), CompanySummary(code: "CA01")]),
             ]
@@ -214,7 +214,7 @@ final class BomcadMobileiOSTests: XCTestCase {
         // 2. Multi-tenant Books enables company switcher chevron.
         let manifest = EngineeringManifest(project: "Pump Mount", roots: ["PM-0001"], parts: [])
         session.applyCapabilitySnapshot(
-            health: ServerHealth(status: "ok", apiVersion: "v2", version: "2.0.0"),
+            health: ServerHealth(status: "ok", version: "2.0.1"),
             engineeringManifest: manifest,
             engineeringError: nil,
             v2Tenants: [

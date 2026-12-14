@@ -48,7 +48,7 @@ public enum WorkArea: String, CaseIterable, Identifiable, Sendable, Codable {
 }
 
 /// Capability-gated 3-Area availability and single-vs-multi scope switching rules
-/// derived from `/api/v2/health`, `/api/v2/tenants`, `/api/engineering`, and `/api/books/vaults`.
+/// derived from `/api/status`, `/api/tenants`, and `/api/engineering`.
 public struct AreaCapabilities: Equatable, Sendable {
     public let engineeringAvailable: Bool
     public let operationsAvailable: Bool
@@ -81,18 +81,9 @@ public struct AreaCapabilities: Equatable, Sendable {
             )
         }
 
-        let isV2 = health?.isV2 == true || hasAuthorizedTenants
-        let webERP = isV2 || (health?.webERPAvailable ?? true)
+        let webERP = hasAuthorizedTenants || (health?.webERPAvailable ?? true)
         let engUnavailable = !engineeringLoaded && Self.isCapabilityDenial(engineeringError)
-
-        // On Bomcad v2 servers, Books works directly for every tenant without needing an open CAD project
-        // or legacy `/api/books/vaults` probe unless explicitly forbidden (403).
-        let booksDenied: Bool
-        if isV2 {
-            booksDenied = booksError?.isPermissionDenied == true
-        } else {
-            booksDenied = !webERP || (!booksLoaded && Self.isCapabilityDenial(booksError))
-        }
+        let booksDenied = !webERP || booksError?.isPermissionDenied == true
 
         return AreaCapabilities(
             engineeringAvailable: !engUnavailable,
