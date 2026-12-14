@@ -163,12 +163,23 @@ const MACRS_10_150DB_MQ: [&[&str]; 4] = [
 #[serde(rename_all = "snake_case")]
 pub enum DepreciationTaxRegime {
     /// TCJA phase-down baseline (2025: 40% bonus, $1,250,000 §179; 2026: 20% bonus, $1,290,000 §179).
-    #[default]
-    #[serde(alias = "tcja", alias = "tcja_phase_down")]
+    #[serde(alias = "tcja", alias = "tcja_2017", alias = "tcja_phase_down")]
     TcjaPhaseDown,
-    /// OBBBA (2025) restored 100% bonus depreciation and $2,500,000 §179 limit ($4,000,000 phaseout).
+    /// OBBBA (2025) restored 100% bonus depreciation (after Jan 19, 2025) and $2,500,000 §179 limit ($4,000,000 phaseout).
+    #[default]
     #[serde(alias = "obbba", alias = "obbba_2025", alias = "2025_obbba")]
     Obbba2025,
+}
+
+impl DepreciationTaxRegime {
+    /// Default statutory federal depreciation regime for `tax_year`: OBBBA for 2025+ and TCJA prior to 2025.
+    pub fn default_for_year(tax_year: i32) -> Self {
+        if tax_year >= 2025 {
+            Self::Obbba2025
+        } else {
+            Self::TcjaPhaseDown
+        }
+    }
 }
 
 /// Statutory IRC § 168(k) Bonus Depreciation phase-down rate by in-service tax year (TCJA baseline).
@@ -195,6 +206,29 @@ pub fn statutory_bonus_depreciation_rate_for_regime(
                 Decimal::new(100, 2)
             } else {
                 statutory_bonus_depreciation_rate(tax_year)
+            }
+        }
+    }
+}
+
+/// Statutory IRC § 168(k) Bonus Depreciation rate for an asset placed in service on `in_service_date`.
+/// Under OBBBA (2025), 100% bonus depreciation applies to property acquired and placed in service
+/// after January 19, 2025 (`>= 2025-01-20`); property on or before `2025-01-19` uses the TCJA
+/// phase-down schedule.
+pub fn statutory_bonus_depreciation_rate_for_date(
+    in_service_date: NaiveDate,
+    regime: DepreciationTaxRegime,
+) -> Decimal {
+    let obbba_cutoff = NaiveDate::from_ymd_opt(2025, 1, 19).expect("valid OBBBA cutoff date");
+    match regime {
+        DepreciationTaxRegime::TcjaPhaseDown => {
+            statutory_bonus_depreciation_rate(in_service_date.year())
+        }
+        DepreciationTaxRegime::Obbba2025 => {
+            if in_service_date > obbba_cutoff {
+                Decimal::new(100, 2)
+            } else {
+                statutory_bonus_depreciation_rate(in_service_date.year())
             }
         }
     }
@@ -261,7 +295,7 @@ impl StatutoryDepreciationOptions {
             statutory_bonus_depreciation_rate_for_regime(tax_year, DepreciationTaxRegime::Obbba2025);
         Self {
             tax_year,
-            default_regime: DepreciationTaxRegime::TcjaPhaseDown,
+            default_regime: DepreciationTaxRegime::default_for_year(tax_year),
             tcja_section_179_max: tcja_179,
             tcja_section_179_phaseout: tcja_po,
             tcja_bonus_rate: tcja_bonus,
@@ -299,9 +333,13 @@ fn calendar_quarter(date: NaiveDate) -> usize {
 #[serde(rename_all = "snake_case")]
 pub enum DepreciationMethod {
     StraightLine,
+    #[serde(alias = "macrs_3_200db", alias = "macrs3_200db", alias = "macrs_3_200")]
     Macrs3,
+    #[serde(alias = "macrs_5_200db", alias = "macrs5_200db", alias = "macrs_5_200")]
     Macrs5,
+    #[serde(alias = "macrs_7_200db", alias = "macrs7_200db", alias = "macrs_7_200")]
     Macrs7,
+    #[serde(alias = "macrs_10_200db", alias = "macrs10_200db", alias = "macrs_10_200")]
     Macrs10,
     Macrs15,
     Macrs20,
@@ -650,6 +688,8 @@ pub struct FixedAsset {
     pub useful_life_months: u32,
     #[serde(with = "rust_decimal::serde::str")]
     pub section_179_election: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub section_179_carryforward: Decimal,
     #[serde(default)]
     pub bonus_depreciation_elected: bool,
     #[serde(
@@ -1381,6 +1421,7 @@ pub fn register_fixed_asset_v2(
         method: payload.method,
         useful_life_months: payload.useful_life_months,
         section_179_election: payload.section_179_election,
+        section_179_carryforward: Decimal::ZERO,
         bonus_depreciation_elected: payload.bonus_depreciation_elected,
         bonus_depreciation_rate_override: payload.bonus_depreciation_rate_override,
         tax_regime: payload.tax_regime,
@@ -1454,6 +1495,33 @@ pub fn compute_asset_year_depreciation_detailed(
     sec179_allowed_override: Option<Decimal>,
     currency: Currency,
 ) -> (Decimal, Decimal, Decimal, u32, &'static str) {
+    compute_asset_year_depreciation_with_carryforward(
+        asset,
+        tax_year,
+        prior_accumulated,
+        disposal_date,
+        use_mid_quarter,
+        sec179_allowed_override,
+        None,
+        Decimal::ZERO,
+        None,
+        currency,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_asset_year_depreciation_with_carryforward(
+    asset: &FixedAsset,
+    tax_year: i32,
+    prior_accumulated: Decimal,
+    disposal_date: Option<NaiveDate>,
+    use_mid_quarter: bool,
+    sec179_allowed_override: Option<Decimal>,
+    sec179_elected_basis_reduction: Option<Decimal>,
+    sec179_reserved_carryforward: Decimal,
+    run_tax_regime: Option<DepreciationTaxRegime>,
+    currency: Currency,
+) -> (Decimal, Decimal, Decimal, u32, &'static str) {
     if matches!(
         asset.livestock_class,
         LivestockClass::RaisedBreeding | LivestockClass::FeederResale
@@ -1495,13 +1563,19 @@ pub fn compute_asset_year_depreciation_detailed(
 
     match asset.method {
         DepreciationMethod::Section179 => {
-            if recovery_year == 1 {
-                let desired = sec179_allowed_override.unwrap_or(asset.cost_basis);
-                let sec179 = desired.min(depreciable_cap);
-                (norm_ccy(sec179, currency), Decimal::ZERO, Decimal::ZERO, 1, "S179")
+            let desired = if recovery_year == 1 {
+                sec179_allowed_override.unwrap_or(asset.cost_basis)
             } else {
-                (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, recovery_year, "S179")
-            }
+                sec179_allowed_override.unwrap_or(Decimal::ZERO)
+            };
+            let sec179 = desired.min(depreciable_cap);
+            (
+                norm_ccy(sec179, currency),
+                Decimal::ZERO,
+                Decimal::ZERO,
+                recovery_year,
+                "S179",
+            )
         }
         DepreciationMethod::StraightLine => {
             let total_depreciable = (asset.cost_basis - asset.salvage_value).max(Decimal::ZERO);
@@ -1549,32 +1623,41 @@ pub fn compute_asset_year_depreciation_detailed(
         }
         macrs => {
             let idx = (recovery_year - 1) as usize;
-            let raw_sec179 = sec179_allowed_override.unwrap_or(asset.section_179_election);
             let sec179_this_year = if recovery_year == 1 {
-                norm_ccy(raw_sec179.min(depreciable_cap), currency)
+                let allowed = sec179_allowed_override.unwrap_or(asset.section_179_election);
+                norm_ccy(allowed.min(depreciable_cap), currency)
             } else {
-                Decimal::ZERO
+                let allowed = sec179_allowed_override.unwrap_or(Decimal::ZERO);
+                norm_ccy(allowed.min(depreciable_cap), currency)
             };
+            // IRC § 179(b)(3) / Form 4562: depreciable basis for Bonus & MACRS is reduced by
+            // the full elected § 179 amount (current-year allowed plus income-limited carryforward).
+            let elected_sec179 = sec179_elected_basis_reduction.unwrap_or(asset.section_179_election);
 
             let bonus_rate = if asset.bonus_depreciation_elected
                 && macrs.is_bonus_eligible()
                 && !asset.is_real_property
             {
-                let regime = asset.tax_regime.unwrap_or_default();
+                let regime = asset
+                    .tax_regime
+                    .or(run_tax_regime)
+                    .unwrap_or_else(|| {
+                        DepreciationTaxRegime::default_for_year(asset.in_service_date.year())
+                    });
                 asset
                     .bonus_depreciation_rate_override
                     .unwrap_or_else(|| {
-                        statutory_bonus_depreciation_rate_for_regime(
-                            asset.in_service_date.year(),
-                            regime,
-                        )
+                        statutory_bonus_depreciation_rate_for_date(asset.in_service_date, regime)
                     })
             } else {
                 Decimal::ZERO
             };
-            let basis_after_179 = (asset.cost_basis - raw_sec179).max(Decimal::ZERO);
+            let basis_after_179 = (asset.cost_basis - elected_sec179).max(Decimal::ZERO);
             let bonus_total = norm_ccy(basis_after_179 * bonus_rate, currency);
-            let remaining_after_179 = (depreciable_cap - sec179_this_year).max(Decimal::ZERO);
+            let remaining_after_179 = (depreciable_cap
+                - sec179_this_year
+                - sec179_reserved_carryforward.max(Decimal::ZERO))
+            .max(Decimal::ZERO);
             let bonus_this_year = if recovery_year == 1 {
                 norm_ccy(bonus_total.min(remaining_after_179), currency)
             } else {
@@ -1725,7 +1808,9 @@ pub fn post_depreciation_run_v2(
     let mid_quarter_triggered_this_year = mq_by_year.get(&req.tax_year).copied().unwrap_or(false);
 
     // IRC § 179 annual statutory limit & phaseout cap for assets placed in service in `req.tax_year`.
-    let run_regime = req.tax_regime.unwrap_or_default();
+    let run_regime = req
+        .tax_regime
+        .unwrap_or_else(|| DepreciationTaxRegime::default_for_year(req.tax_year));
     let (sec179_max, sec179_phaseout) =
         statutory_section_179_limits_for_regime(req.tax_year, run_regime);
     let total_sec179_eligible_placed: Decimal = assets
@@ -1742,9 +1827,41 @@ pub fn post_depreciation_run_v2(
         .map(|a| a.cost_basis)
         .sum();
     let phaseout_reduction = (total_sec179_eligible_placed - sec179_phaseout).max(Decimal::ZERO);
-    let mut remaining_sec179_cap = (sec179_max - phaseout_reduction).max(Decimal::ZERO);
-    if let Some(income_cap) = req.business_income_limit {
-        remaining_sec179_cap = remaining_sec179_cap.min(income_cap.max(Decimal::ZERO));
+    let mut remaining_dollar_cap = (sec179_max - phaseout_reduction).max(Decimal::ZERO);
+    let mut remaining_income_cap = req.business_income_limit.map(|v| v.max(Decimal::ZERO));
+
+    // Collect prior-year § 179 deductions and ending carryforwards per asset from earlier runs.
+    #[derive(Default)]
+    struct PriorSec179State {
+        prior_deducted: Decimal,
+        prior_carryforward: Decimal,
+        has_prior_run: bool,
+    }
+    let mut prior_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("books_depreciation_run".to_string()),
+            event_type: Some("books.depreciation_posted".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            serde_json::from_value::<DepreciationRunResult>(ev.payload)
+                .ok()
+                .filter(|r| r.tax_year < req.tax_year)
+                .map(|r| (r.tax_year, ev.seq, r))
+        })
+        .collect();
+    prior_runs.sort_by_key(|(yr, seq, _)| (*yr, *seq));
+    let mut prior_179_by_asset: BTreeMap<String, PriorSec179State> = BTreeMap::new();
+    for (_, _, run) in prior_runs {
+        for line in run.lines {
+            let st = prior_179_by_asset.entry(line.asset_id).or_default();
+            st.prior_deducted += line.section_179_amount;
+            st.prior_carryforward = line.section_179_carryforward;
+            st.has_prior_run = true;
+        }
     }
 
     let mut lines = Vec::new();
@@ -1761,78 +1878,134 @@ pub fn post_depreciation_run_v2(
             continue;
         }
         let disp_date = asset.disposal.as_ref().map(|d| d.disposal_date);
+        if disp_date.is_some_and(|d| d.year() < req.tax_year) {
+            continue;
+        }
+        let same_year_personal_disposal = disp_date
+            .is_some_and(|d| d.year() == asset.in_service_date.year())
+            && !matches!(
+                asset.method,
+                DepreciationMethod::StraightLine
+                    | DepreciationMethod::Macrs27_5MidMonth
+                    | DepreciationMethod::Macrs39MidMonth
+            );
         let use_mq = mq_by_year
             .get(&asset.in_service_date.year())
             .copied()
             .unwrap_or(false);
 
-        let desired_179 = if req.tax_year == asset.in_service_date.year() {
-            if asset.method == DepreciationMethod::Section179 {
-                asset.cost_basis
+        let (allowed_179_opt, elected_basis_reduction, line_carryforward) =
+            if req.tax_year == asset.in_service_date.year() && !same_year_personal_disposal {
+                let desired_179 = if asset.method == DepreciationMethod::Section179 {
+                    asset.cost_basis
+                } else {
+                    asset.section_179_election
+                };
+                if desired_179 > Decimal::ZERO {
+                    let elected = desired_179.min(remaining_dollar_cap);
+                    remaining_dollar_cap = (remaining_dollar_cap - elected).max(Decimal::ZERO);
+                    let allowed = match remaining_income_cap.as_mut() {
+                        Some(inc) => {
+                            let take = elected.min(*inc);
+                            *inc = (*inc - take).max(Decimal::ZERO);
+                            take
+                        }
+                        None => elected,
+                    };
+                    let cf = round_ccy((elected - allowed).max(Decimal::ZERO), ccy);
+                    total_sec179_carryforward += cf;
+                    (Some(allowed), elected, cf)
+                } else {
+                    (None, Decimal::ZERO, Decimal::ZERO)
+                }
+            } else if req.tax_year > asset.in_service_date.year() {
+                let hist = prior_179_by_asset.get(&asset.asset_id);
+                let prior_cf = hist.map(|h| h.prior_carryforward).unwrap_or(Decimal::ZERO);
+                let prior_ded = hist.map(|h| h.prior_deducted).unwrap_or(Decimal::ZERO);
+                let elected_basis = if hist.is_some_and(|h| h.has_prior_run) {
+                    prior_ded + prior_cf
+                } else if asset.method == DepreciationMethod::Section179 {
+                    asset.cost_basis
+                } else {
+                    asset.section_179_election
+                };
+                if prior_cf > Decimal::ZERO {
+                    let cap_by_basis =
+                        (asset.cost_basis - asset.accumulated_depreciation).max(Decimal::ZERO);
+                    let eligible_cf = prior_cf.min(remaining_dollar_cap).min(cap_by_basis);
+                    let allowed_cf = match remaining_income_cap.as_mut() {
+                        Some(inc) => {
+                            let take = eligible_cf.min(*inc);
+                            *inc = (*inc - take).max(Decimal::ZERO);
+                            take
+                        }
+                        None => eligible_cf,
+                    };
+                    remaining_dollar_cap = (remaining_dollar_cap - allowed_cf).max(Decimal::ZERO);
+                    let rem_cf = round_ccy((prior_cf - allowed_cf).max(Decimal::ZERO), ccy);
+                    total_sec179_carryforward += rem_cf;
+                    (Some(allowed_cf), elected_basis, rem_cf)
+                } else {
+                    (None, elected_basis, Decimal::ZERO)
+                }
             } else {
-                asset.section_179_election
-            }
-        } else {
-            Decimal::ZERO
-        };
-        let (allowed_179_opt, line_carryforward) = if desired_179 > Decimal::ZERO {
-            let allowed = desired_179.min(remaining_sec179_cap);
-            remaining_sec179_cap = (remaining_sec179_cap - allowed).max(Decimal::ZERO);
-            let cf = round_ccy(desired_179 - allowed, ccy);
-            total_sec179_carryforward += cf;
-            (Some(allowed), cf)
-        } else {
-            (None, Decimal::ZERO)
-        };
+                (None, Decimal::ZERO, Decimal::ZERO)
+            };
 
-        let (sec179, bonus, regular, rec_yr, conv) = compute_asset_year_depreciation_detailed(
-            asset,
-            req.tax_year,
-            asset.accumulated_depreciation,
-            disp_date,
-            use_mq,
-            allowed_179_opt,
-            ccy,
-        );
+        let (sec179, bonus, regular, rec_yr, conv) =
+            compute_asset_year_depreciation_with_carryforward(
+                asset,
+                req.tax_year,
+                asset.accumulated_depreciation,
+                disp_date,
+                use_mq,
+                allowed_179_opt,
+                Some(elected_basis_reduction),
+                line_carryforward,
+                Some(run_regime),
+                ccy,
+            );
         let total = norm_ccy(sec179 + bonus + regular, ccy);
-        if total <= Decimal::ZERO {
+        if total <= Decimal::ZERO && line_carryforward <= Decimal::ZERO {
             continue;
         }
 
-        let mut dims = DimensionTags::new()
-            .with_tax_line_hint(if sec179 > Decimal::ZERO && bonus > Decimal::ZERO {
-                "Form 4562 Part I Section 179 / Part II Sec 168(k) Bonus / Part III MACRS"
-            } else if sec179 > Decimal::ZERO {
-                "Form 4562 Part I Section 179 / Part III MACRS Depreciation"
-            } else if bonus > Decimal::ZERO {
-                "Form 4562 Part II Sec 168(k) Bonus / Part III MACRS Depreciation"
-            } else {
-                "Form 4562 Depreciation Expense"
-            })
-            .with_custom("asset_id", &asset.asset_id)
-            .with_custom("depreciation_method", asset.method.label())
-            .with_custom("convention", conv)
-            .with_custom("tax_year", req.tax_year.to_string());
-        if let Some(ref ent) = asset.enterprise_tag {
-            dims = dims.with_enterprise(ent.clone());
-        }
+        if total > Decimal::ZERO {
+            let mut dims = DimensionTags::new()
+                .with_tax_line_hint(if sec179 > Decimal::ZERO && bonus > Decimal::ZERO {
+                    "Form 4562 Part I Section 179 / Part II Sec 168(k) Bonus / Part III MACRS"
+                } else if sec179 > Decimal::ZERO {
+                    "Form 4562 Part I Section 179 / Part III MACRS Depreciation"
+                } else if bonus > Decimal::ZERO {
+                    "Form 4562 Part II Sec 168(k) Bonus / Part III MACRS Depreciation"
+                } else {
+                    "Form 4562 Depreciation Expense"
+                })
+                .with_custom("asset_id", &asset.asset_id)
+                .with_custom("depreciation_method", asset.method.label())
+                .with_custom("convention", conv)
+                .with_custom("tax_year", req.tax_year.to_string());
+            if let Some(ref ent) = asset.enterprise_tag {
+                dims = dims.with_enterprise(ent.clone());
+            }
 
-        let memo = format!(
-            "TY{} depreciation ({} yr {} {}) — {} [{}]",
-            req.tax_year,
-            asset.method.label(),
-            rec_yr,
-            conv,
-            asset.name,
-            asset.asset_id
-        );
-        je_lines.push(
-            JournalLine::debit(depr_acct.clone(), total, ccy, memo.clone())
-                .with_dimensions(dims.clone()),
-        );
-        je_lines.push(
-            JournalLine::credit(accum_acct.clone(), total, ccy, memo).with_dimensions(dims),
-        );
+            let memo = format!(
+                "TY{} depreciation ({} yr {} {}) — {} [{}]",
+                req.tax_year,
+                asset.method.label(),
+                rec_yr,
+                conv,
+                asset.name,
+                asset.asset_id
+            );
+            je_lines.push(
+                JournalLine::debit(depr_acct.clone(), total, ccy, memo.clone())
+                    .with_dimensions(dims.clone()),
+            );
+            je_lines.push(
+                JournalLine::credit(accum_acct.clone(), total, ccy, memo).with_dimensions(dims),
+            );
+        }
 
         let ending_accum = norm_ccy(asset.accumulated_depreciation + total, ccy);
         let ending_basis = norm_ccy(asset.cost_basis - ending_accum, ccy);
@@ -2523,6 +2696,7 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
                         method: p.method,
                         useful_life_months: p.useful_life_months,
                         section_179_election: p.section_179_election,
+                        section_179_carryforward: Decimal::ZERO,
                         bonus_depreciation_elected: p.bonus_depreciation_elected,
                         bonus_depreciation_rate_override: p.bonus_depreciation_rate_override,
                         tax_regime: p.tax_regime,
@@ -2559,19 +2733,27 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
         }
     }
 
-    let mut depr_events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_depreciation_run".to_string()),
-        event_type: Some("books.depreciation_posted".to_string()),
-        ..Default::default()
-    })?;
-    depr_events.sort_by_key(|ev| ev.seq);
+    let mut depr_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("books_depreciation_run".to_string()),
+            event_type: Some("books.depreciation_posted".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .map(|ev| {
+            let run: DepreciationRunResult = serde_json::from_value(ev.payload)?;
+            Ok((run.tax_year, ev.seq, run))
+        })
+        .collect::<ErpResult<Vec<_>>>()?;
+    depr_runs.sort_by_key(|(yr, seq, _)| (*yr, *seq));
 
-    for ev in depr_events {
-        let run: DepreciationRunResult = serde_json::from_value(ev.payload)?;
+    for (_, _, run) in depr_runs {
         for line in run.lines {
             if let Some(asset) = map.get_mut(&line.asset_id) {
                 asset.accumulated_depreciation += line.total_depreciation;
+                asset.section_179_carryforward = line.section_179_carryforward;
                 if !asset.depreciated_tax_years.contains(&run.tax_year) {
                     asset.depreciated_tax_years.push(run.tax_year);
                 }
@@ -2598,6 +2780,7 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
         if let Some(d) = full_disposals.remove(&asset.asset_id) {
             asset.status = "disposed".to_string();
             asset.net_book_value = Decimal::ZERO;
+            asset.section_179_carryforward = Decimal::ZERO;
             if asset.remaining_head_count.is_some() {
                 asset.remaining_head_count = Some(0);
             }
@@ -2616,20 +2799,37 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
 pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<FixedAssetSchedule> {
     let assets = list_fixed_assets(ws)?;
 
-    // Collect posted depreciation per `(asset_id, year)` so prior vs current-year amounts are exact.
+    // Collect posted depreciation per `(asset_id, year)` and prior § 179 carryforward state.
     let mut posted_by_asset_year: BTreeMap<(String, i32), Decimal> = BTreeMap::new();
-    let depr_events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_depreciation_run".to_string()),
-        event_type: Some("books.depreciation_posted".to_string()),
-        ..Default::default()
-    })?;
-    for ev in depr_events {
-        let run: DepreciationRunResult = serde_json::from_value(ev.payload)?;
+    let mut prior_179_by_asset: BTreeMap<String, (Decimal, Decimal, bool)> = BTreeMap::new();
+    let mut depr_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("books_depreciation_run".to_string()),
+            event_type: Some("books.depreciation_posted".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .map(|ev| {
+            let run: DepreciationRunResult = serde_json::from_value(ev.payload)?;
+            Ok((run.tax_year, ev.seq, run))
+        })
+        .collect::<ErpResult<Vec<_>>>()?;
+    depr_runs.sort_by_key(|(yr, seq, _)| (*yr, *seq));
+    for (_, _, run) in depr_runs {
         for line in run.lines {
             *posted_by_asset_year
-                .entry((line.asset_id, run.tax_year))
+                .entry((line.asset_id.clone(), run.tax_year))
                 .or_insert(Decimal::ZERO) += line.total_depreciation;
+            if run.tax_year < tax_year {
+                let st = prior_179_by_asset
+                    .entry(line.asset_id)
+                    .or_insert((Decimal::ZERO, Decimal::ZERO, false));
+                st.0 += line.section_179_amount;
+                st.1 = line.section_179_carryforward;
+                st.2 = true;
+            }
         }
     }
 
@@ -2676,8 +2876,32 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
                     .get(&asset.in_service_date.year())
                     .copied()
                     .unwrap_or(false);
-                let (s179, bonus, reg, _, _) = compute_asset_year_depreciation_detailed(
-                    &asset, tax_year, beg_accum, disp_date, use_mq, None, ccy,
+                let (prior_ded, prior_cf, has_prior) = prior_179_by_asset
+                    .get(&asset.asset_id)
+                    .copied()
+                    .unwrap_or((Decimal::ZERO, Decimal::ZERO, false));
+                let allowed_override =
+                    if tax_year > asset.in_service_date.year() && prior_cf > Decimal::ZERO {
+                        Some(prior_cf)
+                    } else {
+                        None
+                    };
+                let elected_basis = if tax_year > asset.in_service_date.year() && has_prior {
+                    Some(prior_ded + prior_cf)
+                } else {
+                    None
+                };
+                let (s179, bonus, reg, _, _) = compute_asset_year_depreciation_with_carryforward(
+                    &asset,
+                    tax_year,
+                    beg_accum,
+                    disp_date,
+                    use_mq,
+                    allowed_override,
+                    elected_basis,
+                    Decimal::ZERO,
+                    None,
+                    ccy,
                 );
                 (round_ccy(s179 + bonus + reg, ccy), false)
             }
@@ -4477,9 +4701,27 @@ pub(crate) fn collect_1099_summary_and_journals(
     };
 
     let is_1099_eligible_account = |code: &AccountCode| -> bool {
-        if let Some(acct) = catalog.get(code)
-            && acct.role == AccountRole::Contractors1099
-        {
+        if let Some(acct) = catalog.get(code) {
+            if acct.role == AccountRole::Contractors1099 {
+                return true;
+            }
+            let name_lc = acct.name.to_ascii_lowercase();
+            let hint_lc = acct
+                .tax_line_hint
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(code.as_str(), "6240" | "6250")
+                && (is_ag_farm
+                    || name_lc.contains("repair")
+                    || name_lc.contains("maintenance")
+                    || name_lc.contains("rent")
+                    || hint_lc.contains("24a")
+                    || hint_lc.contains("line 25"))
+            {
+                return true;
+            }
+        } else if matches!(code.as_str(), "6240" | "6250") {
             return true;
         }
         if is_ag_farm
@@ -4519,12 +4761,15 @@ pub(crate) fn collect_1099_summary_and_journals(
         if is_medical_1099_account(code) {
             return Form1099Type::MiscMedical;
         }
-        let is_rent = code.as_str() == "6245"
+        let is_rent = matches!(code.as_str(), "6240" | "6245")
             || catalog.get(code).is_some_and(|a| {
+                let name_lc = a.name.to_ascii_lowercase();
                 a.tax_line_hint
                     .as_deref()
-                    .is_some_and(|h| h.contains("24b") || h.contains("Rent"))
-                    || a.name.to_ascii_lowercase().contains("cash rent")
+                    .is_some_and(|h| h.contains("24a") || h.contains("24b") || h.contains("Rent"))
+                    || name_lc.contains("cash rent")
+                    || name_lc.contains("equipment rent")
+                    || (name_lc.contains("machinery") && name_lc.contains("rent"))
             });
         if is_rent {
             Form1099Type::MiscRent
@@ -5130,6 +5375,8 @@ pub struct Iris1099Row {
     pub recipient_tin: String,
     pub recipient_address: String,
     pub box_1_amount: String,
+    #[serde(default)]
+    pub box_6_amount: String,
     pub w9_on_file: bool,
 }
 
@@ -5170,7 +5417,7 @@ pub fn build_1099_iris_export(
     let mut rows = Vec::new();
     let mut missing_w9 = Vec::new();
     let mut csv = String::from(
-        "TaxYear,FormType,PayerName,PayerTIN,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,W9OnFile\n",
+        "TaxYear,FormType,PayerName,PayerTIN,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,Box6Amount,W9OnFile\n",
     );
 
     let esc = |s: &str| -> String {
@@ -5181,10 +5428,10 @@ pub fn build_1099_iris_export(
         }
     };
 
-    for (form_code, list) in [
-        ("1099-NEC", &summary.nec_vendors),
-        ("1099-MISC", &summary.misc_rent_vendors),
-        ("1099-MISC Box 6", &summary.misc_medical_vendors),
+    for (form_code, is_box_6, list) in [
+        ("1099-NEC", false, &summary.nec_vendors),
+        ("1099-MISC", false, &summary.misc_rent_vendors),
+        ("1099-MISC Box 6", true, &summary.misc_medical_vendors),
     ] {
         for v in list {
             if !v.w9_on_file {
@@ -5192,8 +5439,13 @@ pub fn build_1099_iris_export(
             }
             let addr = addr_by_id.get(&v.vendor_id).cloned().unwrap_or_default();
             let amt_str = format!("{:.2}", v.reportable_amount);
+            let (box_1_amount, box_6_amount) = if is_box_6 {
+                (String::new(), amt_str)
+            } else {
+                (amt_str, String::new())
+            };
             csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{}\n",
                 tax_year,
                 form_code,
                 esc(&payer_name),
@@ -5202,7 +5454,8 @@ pub fn build_1099_iris_export(
                 esc(&v.legal_name),
                 esc(&v.tin_or_ein),
                 esc(&addr),
-                amt_str,
+                box_1_amount,
+                box_6_amount,
                 v.w9_on_file
             ));
             rows.push(Iris1099Row {
@@ -5212,7 +5465,8 @@ pub fn build_1099_iris_export(
                 recipient_legal_name: v.legal_name.clone(),
                 recipient_tin: v.tin_or_ein.clone(),
                 recipient_address: addr,
-                box_1_amount: amt_str,
+                box_1_amount,
+                box_6_amount,
                 w9_on_file: v.w9_on_file,
             });
         }
@@ -6090,7 +6344,7 @@ mod tests {
                 enterprise_tag: None,
                 serial_or_vin: None,
                 declining_balance_pct: None,
-                tax_regime: None,
+                tax_regime: Some(DepreciationTaxRegime::TcjaPhaseDown),
                 notes: "Opt-in 2026 20% bonus depreciation".into(),
                 sign_off: owner(),
             },
@@ -7094,5 +7348,439 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dep_run.lines[0].regular_depreciation, dec("14290.00"));
+    }
+
+    #[test]
+    fn section_179_business_income_carryforward_prevents_double_deduction_and_recovers_in_later_years()
+    {
+        let (_tmp, ws) = new_vault();
+
+        // Asset 1: $100,000 7-yr tractor with full $100,000 § 179 election and 100% OBBBA bonus enabled.
+        register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "CF-FULL-179".into(),
+                name: "Row Crop Tractor".into(),
+                category: "machinery".into(),
+                in_service_date: d(2025, 4, 1),
+                cost_basis: dec("100000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: Some(dec("100000.00")),
+                bonus_depreciation_elected: true,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: None,
+                enterprise_tag: None,
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "Full § 179 election tested under income cap".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let yr1 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "CF-2025".into(),
+                tax_year: 2025,
+                posting_date: d(2025, 12, 31),
+                asset_ids: vec!["CF-FULL-179".into()],
+                business_income_limit: Some(dec("30000.00")),
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(yr1.lines.len(), 1);
+        assert_eq!(yr1.lines[0].section_179_amount, dec("30000.00"));
+        assert_eq!(yr1.lines[0].bonus_depreciation_amount, Decimal::ZERO);
+        assert_eq!(yr1.lines[0].regular_depreciation, Decimal::ZERO);
+        assert_eq!(yr1.lines[0].total_depreciation, dec("30000.00"));
+        assert_eq!(yr1.lines[0].section_179_carryforward, dec("70000.00"));
+        assert_eq!(yr1.section_179_carryforward, dec("70000.00"));
+
+        let after_yr1 = list_fixed_assets(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.asset_id == "CF-FULL-179")
+            .unwrap();
+        assert_eq!(after_yr1.accumulated_depreciation, dec("30000.00"));
+        assert_eq!(after_yr1.section_179_carryforward, dec("70000.00"));
+
+        let yr2 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "CF-2026".into(),
+                tax_year: 2026,
+                posting_date: d(2026, 12, 31),
+                asset_ids: vec!["CF-FULL-179".into()],
+                business_income_limit: Some(dec("50000.00")),
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(yr2.lines[0].section_179_amount, dec("50000.00"));
+        assert_eq!(yr2.lines[0].bonus_depreciation_amount, Decimal::ZERO);
+        assert_eq!(yr2.lines[0].regular_depreciation, Decimal::ZERO);
+        assert_eq!(yr2.lines[0].section_179_carryforward, dec("20000.00"));
+        assert_eq!(yr2.lines[0].ending_accumulated_depreciation, dec("80000.00"));
+
+        let yr3 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "CF-2027".into(),
+                tax_year: 2027,
+                posting_date: d(2027, 12, 31),
+                asset_ids: vec!["CF-FULL-179".into()],
+                business_income_limit: None,
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(yr3.lines[0].section_179_amount, dec("20000.00"));
+        assert_eq!(yr3.lines[0].total_depreciation, dec("20000.00"));
+        assert_eq!(yr3.lines[0].section_179_carryforward, Decimal::ZERO);
+        assert_eq!(yr3.lines[0].ending_accumulated_depreciation, dec("100000.00"));
+        assert_eq!(yr3.lines[0].ending_adjusted_basis, Decimal::ZERO);
+
+        let yr4 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "CF-2028".into(),
+                tax_year: 2028,
+                posting_date: d(2028, 12, 31),
+                asset_ids: vec!["CF-FULL-179".into()],
+                business_income_limit: None,
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(yr4.lines.is_empty());
+
+        // Asset 2: partial $60,000 § 179 election + MACRS on remaining $40,000 basis.
+        register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "CF-PARTIAL-179".into(),
+                name: "16-Row Planter".into(),
+                category: "machinery".into(),
+                in_service_date: d(2025, 5, 1),
+                cost_basis: dec("100000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: Some(dec("60000.00")),
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: None,
+                enterprise_tag: None,
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "Partial § 179 with MACRS remainder".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let p1 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "CF-P-2025".into(),
+                tax_year: 2025,
+                posting_date: d(2025, 12, 31),
+                asset_ids: vec!["CF-PARTIAL-179".into()],
+                business_income_limit: Some(dec("20000.00")),
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p1.lines[0].section_179_amount, dec("20000.00"));
+        assert_eq!(p1.lines[0].section_179_carryforward, dec("40000.00"));
+        // MACRS Year 1 applies to $40,000 ($100,000 - $60,000 elected), yielding $5,716.00.
+        assert_eq!(p1.lines[0].regular_depreciation, dec("5716.00"));
+
+        let p2 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "CF-P-2026".into(),
+                tax_year: 2026,
+                posting_date: d(2026, 12, 31),
+                asset_ids: vec!["CF-PARTIAL-179".into()],
+                business_income_limit: Some(dec("100000.00")),
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p2.lines[0].section_179_amount, dec("40000.00"));
+        assert_eq!(p2.lines[0].section_179_carryforward, Decimal::ZERO);
+        assert_eq!(p2.lines[0].regular_depreciation, dec("9796.00"));
+
+        for yr in 2027..=2032 {
+            post_depreciation_run_v2(
+                &ws,
+                PostDepreciationRunV2Request {
+                    run_id: format!("CF-P-{yr}"),
+                    tax_year: yr,
+                    posting_date: d(yr, 12, 31),
+                    asset_ids: vec!["CF-PARTIAL-179".into()],
+                    business_income_limit: None,
+                    tax_regime: None,
+                    sign_off: owner(),
+                },
+            )
+            .unwrap();
+        }
+        let finished = list_fixed_assets(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.asset_id == "CF-PARTIAL-179")
+            .unwrap();
+        assert_eq!(finished.accumulated_depreciation, dec("100000.00"));
+        assert_eq!(finished.net_book_value, Decimal::ZERO);
+    }
+
+    #[test]
+    fn obbba_2025_defaults_for_2025_plus_and_enforces_jan_19_bonus_cutoff() {
+        assert_eq!(
+            StatutoryDepreciationOptions::for_year(2024).default_regime,
+            DepreciationTaxRegime::TcjaPhaseDown
+        );
+        assert_eq!(
+            StatutoryDepreciationOptions::for_year(2025).default_regime,
+            DepreciationTaxRegime::Obbba2025
+        );
+        assert_eq!(
+            StatutoryDepreciationOptions::for_year(2026).default_regime,
+            DepreciationTaxRegime::Obbba2025
+        );
+        assert_eq!(
+            statutory_bonus_depreciation_rate_for_date(d(2024, 6, 15), DepreciationTaxRegime::Obbba2025),
+            dec("0.60")
+        );
+        assert_eq!(
+            statutory_bonus_depreciation_rate_for_date(d(2025, 1, 19), DepreciationTaxRegime::Obbba2025),
+            dec("0.40")
+        );
+        assert_eq!(
+            statutory_bonus_depreciation_rate_for_date(d(2025, 1, 20), DepreciationTaxRegime::Obbba2025),
+            dec("1.00")
+        );
+        assert_eq!(
+            statutory_bonus_depreciation_rate_for_date(d(2026, 2, 1), DepreciationTaxRegime::TcjaPhaseDown),
+            dec("0.20")
+        );
+
+        let (_tmp, ws) = new_vault();
+        for (id, dt, regime) in [
+            ("CUTOFF-JAN19", d(2025, 1, 19), None),
+            ("CUTOFF-JAN20", d(2025, 1, 20), None),
+            (
+                "EXPLICIT-TCJA",
+                d(2025, 6, 15),
+                Some(DepreciationTaxRegime::TcjaPhaseDown),
+            ),
+        ] {
+            register_fixed_asset_v2(
+                &ws,
+                RegisterFixedAssetV2Request {
+                    asset_id: id.into(),
+                    name: id.into(),
+                    category: "machinery".into(),
+                    in_service_date: dt,
+                    cost_basis: dec("10000.00"),
+                    salvage_value: Decimal::ZERO,
+                    method: DepreciationMethod::Macrs5,
+                    useful_life_months: None,
+                    section_179_election: None,
+                    bonus_depreciation_elected: true,
+                    bonus_depreciation_rate_override: None,
+                    is_real_property: false,
+                    head_count: None,
+                    livestock_class: LivestockClass::None,
+                    asset_account: "1500".into(),
+                    funding_account: None,
+                    enterprise_tag: None,
+                    serial_or_vin: None,
+                    declining_balance_pct: None,
+                    tax_regime: regime,
+                    notes: String::new(),
+                    sign_off: owner(),
+                },
+            )
+            .unwrap();
+        }
+
+        let run = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "OBBBA-CUTOFF-2025".into(),
+                tax_year: 2025,
+                posting_date: d(2025, 12, 31),
+                asset_ids: vec![],
+                business_income_limit: None,
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let jan19 = run.lines.iter().find(|l| l.asset_id == "CUTOFF-JAN19").unwrap();
+        let jan20 = run.lines.iter().find(|l| l.asset_id == "CUTOFF-JAN20").unwrap();
+        let tcja = run.lines.iter().find(|l| l.asset_id == "EXPLICIT-TCJA").unwrap();
+        assert_eq!(jan19.bonus_depreciation_amount, dec("4000.00"));
+        assert_eq!(jan20.bonus_depreciation_amount, dec("10000.00"));
+        assert_eq!(jan20.regular_depreciation, Decimal::ZERO);
+        assert_eq!(tcja.bonus_depreciation_amount, dec("4000.00"));
+    }
+
+    #[test]
+    fn unprofiled_repair_6250_and_equipment_rent_6240_flag_1099_and_iris_uses_box6_column() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("AG6250");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-AG6250".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let actor = owner().require_confirmed(&company, "test.6250").unwrap();
+        for (id, acct, amt, payee) in [
+            ("QE-REP-HI", "6250", "2800.00", "Miller Diesel Repair"),
+            ("QE-RENT-HI", "6240", "3100.00", "Valley Equipment Rental"),
+            ("QE-REP-LO", "6250", "450.00", "County Bolt Supply"),
+            ("QE-VET-HI", "6310", "2600.00", "Prairie Animal Clinic"),
+        ] {
+            engine
+                .post_journal(
+                    ws.store(),
+                    &actor,
+                    JournalEntry {
+                        id: id.into(),
+                        company: company.clone(),
+                        posting_date: d(2026, 5, 10),
+                        document_date: d(2026, 5, 10),
+                        period: FiscalPeriod::from_date(d(2026, 5, 10)),
+                        reference: id.into(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines: vec![
+                            JournalLine::debit(acct, dec(amt), Currency::USD, payee)
+                                .with_dimensions(DimensionTags::new().with_custom("payee", payee)),
+                            JournalLine::credit("1100", dec(amt), Currency::USD, "Checking"),
+                        ],
+                        posted_by: actor.id.clone(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let summary = compute_1099_summary(&ws, 2026).unwrap();
+        let repair = summary
+            .nec_vendors
+            .iter()
+            .find(|v| v.legal_name == "Miller Diesel Repair")
+            .expect("high-dollar 6250 repair flagged on 1099-NEC");
+        assert!(repair.missing_w9);
+        assert_eq!(repair.reportable_amount, dec("2800.00"));
+        assert!(summary.missing_w9_vendor_ids.contains(&repair.vendor_id));
+
+        let rent = summary
+            .misc_rent_vendors
+            .iter()
+            .find(|v| v.legal_name == "Valley Equipment Rental")
+            .expect("high-dollar 6240 equipment rent flagged on 1099-MISC Box 1");
+        assert!(rent.missing_w9);
+        assert_eq!(rent.reportable_amount, dec("3100.00"));
+        assert!(summary.missing_w9_vendor_ids.contains(&rent.vendor_id));
+
+        assert!(
+            summary
+                .below_threshold_vendors
+                .iter()
+                .any(|v| v.legal_name == "County Bolt Supply")
+        );
+        assert!(
+            !summary
+                .nec_vendors
+                .iter()
+                .any(|v| v.legal_name == "County Bolt Supply")
+        );
+
+        let iris = build_1099_iris_export(&ws, 2026).unwrap();
+        assert!(
+            iris.csv_content.starts_with(
+                "TaxYear,FormType,PayerName,PayerTIN,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,Box6Amount,W9OnFile\n"
+            ),
+            "{}",
+            iris.csv_content
+        );
+        let vet_row = iris
+            .rows
+            .iter()
+            .find(|r| r.recipient_legal_name == "Prairie Animal Clinic")
+            .expect("vet row in IRIS export");
+        assert_eq!(vet_row.box_1_amount, "");
+        assert_eq!(vet_row.box_6_amount, "2600.00");
+        let rent_row = iris
+            .rows
+            .iter()
+            .find(|r| r.recipient_legal_name == "Valley Equipment Rental")
+            .expect("rent row in IRIS export");
+        assert_eq!(rent_row.box_1_amount, "3100.00");
+        assert_eq!(rent_row.box_6_amount, "");
     }
 }

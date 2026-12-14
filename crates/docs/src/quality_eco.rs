@@ -99,59 +99,37 @@ fn resolve_eco_drafted_by(
 
 fn format_eco_stage_roles(roles: &[String]) -> String {
     let mut labels: Vec<String> = Vec::new();
-    let mut has_domain_role = false;
     for raw in roles {
         let label = match raw.trim().to_ascii_lowercase().as_str() {
-            "engineer" | "engineering" => {
-                has_domain_role = true;
-                "Engineering".to_string()
-            }
-            "quality" | "quality_inspector" | "qa" => {
-                has_domain_role = true;
-                "Quality".to_string()
-            }
-            "manufacturing" | "planner" | "shop_floor_operator" | "operations" => {
-                has_domain_role = true;
-                "Manufacturing".to_string()
-            }
-            "accountant" | "finance" => {
-                has_domain_role = true;
-                "Finance".to_string()
-            }
-            "buyer" | "purchasing" | "procurement" => {
-                has_domain_role = true;
-                "Procurement".to_string()
-            }
-            "sales_rep" | "sales" => {
-                has_domain_role = true;
-                "Sales".to_string()
-            }
+            "engineer" | "engineering" => "Engineering".to_string(),
+            "quality" | "quality_inspector" | "qa" => "Quality".to_string(),
+            "manufacturing" | "operations" => "Manufacturing".to_string(),
+            "planner" => "Planner".to_string(),
+            "shop_floor_operator" | "shop_floor" => "Shop Floor".to_string(),
+            "warehouse_operator" | "warehouse" => "Warehouse".to_string(),
+            "accountant" | "finance" => "Finance".to_string(),
+            "buyer" | "purchasing" | "procurement" => "Procurement".to_string(),
+            "sales_rep" | "sales" => "Sales".to_string(),
             "admin" => "Admin".to_string(),
             "" => continue,
-            other => {
-                has_domain_role = true;
-                other
-                    .split(['_', '-'])
-                    .filter(|w| !w.is_empty())
-                    .map(|w| {
-                        let mut chars = w.chars();
-                        match chars.next() {
-                            Some(first) => {
-                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
-                            }
-                            None => String::new(),
+            other => other
+                .split(['_', '-'])
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
         };
         if !labels.contains(&label) {
             labels.push(label);
         }
-    }
-    if has_domain_role {
-        labels.retain(|l| l != "Admin");
     }
     if labels.is_empty() {
         "CCB".to_string()
@@ -1392,14 +1370,14 @@ pub fn render_capa_8d(
             let matches_capa = ev.aggregate_id == capa.id.as_str()
                 || ev.payload.get("capa_id").and_then(Value::as_str) == Some(capa.id.as_str());
             if matches_capa
-                && let Some(eco) = ev
-                    .payload
-                    .get("linked_eco_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                && let Some(raw_eco) = ev.payload.get("linked_eco_id").and_then(Value::as_str)
             {
-                meta_linked_eco = Some(eco.to_string());
+                let trimmed = raw_eco.trim();
+                meta_linked_eco = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
         }
     }
@@ -1479,4 +1457,42 @@ pub fn render_capa_8d(
     })
     .map_err(|e| DocsError::Validation(format!("8D CAPA PDF failed: {e}")))?;
     Ok(pdf_artifact(bytes, &format!("capa-8d-{}", capa_id.trim())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_eco_stage_roles;
+
+    #[test]
+    fn format_eco_stage_roles_lists_all_configured_roles() {
+        let mfg_roles = vec![
+            "manufacturing".to_string(),
+            "planner".to_string(),
+            "shop_floor_operator".to_string(),
+            "admin".to_string(),
+        ];
+        assert_eq!(
+            format_eco_stage_roles(&mfg_roles),
+            "Manufacturing / Planner / Shop Floor / Admin"
+        );
+
+        let eng_roles = vec!["engineer".to_string(), "admin".to_string()];
+        assert_eq!(format_eco_stage_roles(&eng_roles), "Engineering / Admin");
+
+        let cross_dept = vec![
+            "quality".to_string(),
+            "quality_inspector".to_string(),
+            "buyer".to_string(),
+            "accountant".to_string(),
+            "sales_rep".to_string(),
+            "warehouse_operator".to_string(),
+            "tooling_lead".to_string(),
+        ];
+        assert_eq!(
+            format_eco_stage_roles(&cross_dept),
+            "Quality / Procurement / Finance / Sales / Warehouse / Tooling Lead"
+        );
+
+        assert_eq!(format_eco_stage_roles(&[]), "CCB");
+    }
 }

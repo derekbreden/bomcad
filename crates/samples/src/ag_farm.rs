@@ -223,7 +223,7 @@ pub(crate) fn seed_ag_farm_workspace(
             funding_account: None,
             enterprise_tag: Some("Honeycrisp Orchard".to_string()),
             serial_or_vin: Some("1LV5100MPHH410822".to_string()),
-            declining_balance_pct: Some(150),
+            declining_balance_pct: Some(200),
             tax_regime: None,
             notes: "100 HP narrow-cab orchard tractor for spraying & bin hauling".to_string(),
             sign_off: sign_off.clone(),
@@ -251,7 +251,7 @@ pub(crate) fn seed_ag_farm_workspace(
             funding_account: None,
             enterprise_tag: Some("Row Crops — Corn".to_string()),
             serial_or_vin: Some("EAR-TAG-24-ANGUS".to_string()),
-            declining_balance_pct: Some(150),
+            declining_balance_pct: Some(200),
             tax_regime: None,
             notes: "24-head registered Black Angus breeding herd ($2,250/head purchased basis)"
                 .to_string(),

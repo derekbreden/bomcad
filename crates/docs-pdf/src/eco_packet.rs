@@ -455,12 +455,12 @@ pub fn render_eco_release_packet_pdf_with_signers(
     // 4. CCB Stage Approvals & Sign-Offs Table.
     doc.draw_section_heading("Change Control Board (CCB) Stage Approvals & Sign-Offs");
     let app_cols = vec![
-        TableColumn::new("Stage", 116.0, Align::Left),
-        TableColumn::new("Role", 72.0, Align::Left),
-        TableColumn::new("Reviewer", 88.0, Align::Left),
-        TableColumn::new("Decision", 74.0, Align::Center),
-        TableColumn::new("Timestamp", 76.0, Align::Left),
-        TableColumn::new("Comment", 114.0, Align::Left),
+        TableColumn::new("Stage", 108.0, Align::Left),
+        TableColumn::new("Role", 120.0, Align::Left),
+        TableColumn::new("Reviewer", 74.0, Align::Left),
+        TableColumn::new("Decision", 66.0, Align::Center),
+        TableColumn::new("Timestamp", 64.0, Align::Left),
+        TableColumn::new("Comment", 108.0, Align::Left),
     ];
     let app_rows: Vec<TableRow> = if data.approvals.is_empty() {
         vec![TableRow::texts([

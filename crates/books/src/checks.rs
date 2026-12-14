@@ -444,9 +444,9 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
             )));
         }
         let amt = round_ccy(line.amount, ccy);
-        if amt <= Decimal::ZERO {
+        if amt.is_zero() {
             return Err(ErpError::Validation(format!(
-                "check line {} amount must be positive",
+                "check line {} amount cannot be zero",
                 idx + 1
             )));
         }
@@ -461,7 +461,11 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
             line.memo.trim().to_string()
         };
         let dims = line.dimensions.clone().filter(|d| !d.is_empty());
-        let mut jl = JournalLine::debit(acct.code.clone(), amt, ccy, line_memo.clone());
+        let mut jl = if amt > Decimal::ZERO {
+            JournalLine::debit(acct.code.clone(), amt, ccy, line_memo.clone())
+        } else {
+            JournalLine::credit(acct.code.clone(), amt.abs(), ccy, line_memo.clone())
+        };
         if let Some(ref d) = dims {
             jl = jl.with_dimensions(d.clone());
         }
@@ -472,6 +476,12 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
             memo: line_memo,
             dimensions: dims,
         });
+    }
+    total_amount = round_ccy(total_amount, ccy);
+    if total_amount <= Decimal::ZERO {
+        return Err(ErpError::Validation(format!(
+            "check net total ({total_amount}) must be positive"
+        )));
     }
 
     // Idempotency / duplicate check-number guard.

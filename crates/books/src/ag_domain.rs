@@ -11,7 +11,7 @@
 //!   election, repayment with Marketing Loan Gain `MLG`, LDP, and commodity forfeiture)
 //! - 50/50 Crop-Share Landlord Leases & Splits (Form 4835 — exempt from 1099-MISC Box 1)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -37,6 +37,10 @@ use crate::vault::BooksWorkspace;
 pub const AG_PROGRAM_PAYMENTS_ACCOUNT: &str = "4140";
 /// CCC Commodity Loans Forfeited (Schedule F Line 5b / 5c).
 pub const CCC_LOANS_FORFEITED_ACCOUNT: &str = "4151";
+/// Informational Schedule F Line 5b account for forfeited CCC loans already reported under IRC § 77 (Line 5c = $0.00).
+pub const CCC_SEC77_FORFEITED_MEMO_ACCOUNT: &str = "4153";
+/// Equity memo offset paired with `4153` so IRC § 77 CCC forfeitures keep total equity and Schedule F Line 9 unchanged.
+pub const CCC_SEC77_FORFEITED_OFFSET_ACCOUNT: &str = "3950";
 /// Grain & Crop Inventory account carrying IRC § 77 redeemed commodity tax basis (IRS Pub. 225).
 pub const GRAIN_COMMODITY_BASIS_ACCOUNT: &str = "1350";
 
@@ -568,7 +572,88 @@ pub struct GrainScaleTicketRecord {
     pub enterprise_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_tract: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub section_77_basis_bushels_relieved: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub section_77_basis_relieved: Decimal,
     pub notes: String,
+}
+
+/// Returns `(remaining_bushels, remaining_basis_amount)` of redeemed IRC § 77 CCC commodity
+/// tax basis currently carried in `1350` (`GRAIN_COMMODITY_BASIS_ACCOUNT`) for `commodity`.
+pub fn remaining_section_77_grain_basis(
+    ws: &BooksWorkspace,
+    commodity: &str,
+) -> ErpResult<(Decimal, Decimal)> {
+    let target = commodity.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Ok((Decimal::ZERO, Decimal::ZERO));
+    }
+    let ccy = ws.currency();
+    let loans: BTreeMap<String, CccLoanRecord> = list_ccc_loans(ws)?
+        .into_iter()
+        .map(|l| (l.loan_id.clone(), l))
+        .collect();
+    let settlements = list_ccc_loan_settlements(ws, None)?;
+    let engine = build_finance_engine(ws)?;
+    let reversed_je_ids: BTreeSet<String> = engine
+        .load_journal_entries(ws.store(), ws.company())?
+        .into_iter()
+        .filter_map(|e| e.reverses_entry_id)
+        .collect();
+
+    let mut basis_bushels = Decimal::ZERO;
+    let mut basis_amount = Decimal::ZERO;
+    for s in settlements {
+        if s.settlement_kind != CccSettlementKind::CashRepayment {
+            continue;
+        }
+        if !s.journal_entry_id.is_empty() && reversed_je_ids.contains(&s.journal_entry_id) {
+            continue;
+        }
+        let Some(loan) = loans.get(&s.loan_id) else {
+            continue;
+        };
+        if loan.tax_election != CccLoanTaxElection::Section77Income
+            || !loan.commodity.eq_ignore_ascii_case(&target)
+            || loan.principal_amount <= Decimal::ZERO
+            || s.cash_amount <= Decimal::ZERO
+        {
+            continue;
+        }
+        let bu = if s.redeemed_basis_bushels > Decimal::ZERO {
+            s.redeemed_basis_bushels
+        } else {
+            (loan.pledged_bushels * s.principal_retired / loan.principal_amount).round_dp(3)
+        };
+        basis_bushels += bu;
+        basis_amount = round_ccy(basis_amount + s.cash_amount, ccy);
+    }
+
+    for ticket in list_grain_tickets(ws, None)? {
+        if !ticket.commodity.eq_ignore_ascii_case(&target) {
+            continue;
+        }
+        let basis_je_id = format!("GRAIN-BASIS-{}", ticket.ticket_id);
+        if (!ticket.journal_entry_id.is_empty()
+            && reversed_je_ids.contains(&ticket.journal_entry_id))
+            || reversed_je_ids.contains(&basis_je_id)
+        {
+            continue;
+        }
+        if ticket.section_77_basis_bushels_relieved > Decimal::ZERO
+            || ticket.section_77_basis_relieved > Decimal::ZERO
+        {
+            basis_bushels =
+                (basis_bushels - ticket.section_77_basis_bushels_relieved).max(Decimal::ZERO);
+            basis_amount = round_ccy(
+                (basis_amount - ticket.section_77_basis_relieved).max(Decimal::ZERO),
+                ccy,
+            );
+        }
+    }
+
+    Ok((basis_bushels.round_dp(3), round_ccy(basis_amount, ccy)))
 }
 
 /// Records an elevator grain scale-ticket settlement with full IRS Schedule F gross-up:
@@ -729,6 +814,39 @@ pub fn record_grain_scale_ticket(
         base_dims = base_dims.with_field_tract(ft.clone());
     }
 
+    let (rem_basis_bu, rem_basis_amt) = remaining_section_77_grain_basis(ws, &commodity_norm)?;
+    let (relieved_bushels, basis_relieved) =
+        if rem_basis_bu > Decimal::ZERO && rem_basis_amt > Decimal::ZERO {
+            let bu = net_bushels.min(rem_basis_bu).round_dp(3);
+            let amt = if bu >= rem_basis_bu {
+                rem_basis_amt
+            } else {
+                round_ccy(rem_basis_amt * bu / rem_basis_bu, ccy)
+            };
+            (bu, amt)
+        } else {
+            (Decimal::ZERO, Decimal::ZERO)
+        };
+    if basis_relieved > Decimal::ZERO {
+        ensure_system_books_account(
+            ws,
+            &req.sign_off,
+            GRAIN_COMMODITY_BASIS_ACCOUNT,
+            "Grain & Crop Inventory",
+            AccountType::Asset,
+            AccountRole::Inventory,
+            Some("IRC § 77 Redeemed Commodity Tax Basis (IRS Pub. 225)"),
+        )?;
+    }
+    let mut basis_dims = base_dims.clone();
+    basis_dims.custom.remove("net_bushels");
+    if relieved_bushels > Decimal::ZERO {
+        basis_dims.custom.insert(
+            "section_77_basis_bushels".to_string(),
+            relieved_bushels.to_string(),
+        );
+    }
+
     let (invoice_id, journal_entry_id) = if let Some(defer_date) = req.deferred_payment_date {
         let mut inv_lines = vec![InvoiceLineV2 {
             part_id: format!("GRAIN-{}", commodity_norm.to_ascii_uppercase()),
@@ -783,6 +901,41 @@ pub fn record_grain_scale_ticket(
                 sign_off: req.sign_off.clone(),
             },
         )?;
+        if basis_relieved > Decimal::ZERO {
+            let basis_entry = JournalEntry {
+                id: format!("GRAIN-BASIS-{tid}"),
+                company: ws.company().clone(),
+                posting_date: req.date,
+                document_date: req.date,
+                period: FiscalPeriod::from_date(req.date),
+                reference: format!("GRAIN-BASIS:{tid}"),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(
+                        rev_acct.clone(),
+                        basis_relieved,
+                        ccy,
+                        format!(
+                            "IRC § 77 redeemed CCC grain basis relief — ticket {tid} ({relieved_bushels} bu {commodity_norm})"
+                        ),
+                    )
+                    .with_dimensions(basis_dims.clone()),
+                    JournalLine::credit(
+                        GRAIN_COMMODITY_BASIS_ACCOUNT,
+                        basis_relieved,
+                        ccy,
+                        format!(
+                            "Relieve IRC § 77 CCC grain basis — ticket {tid} ({relieved_bushels} bu {commodity_norm})"
+                        ),
+                    )
+                    .with_dimensions(basis_dims),
+                ],
+                posted_by: actor.id.clone(),
+            };
+            let engine = build_finance_engine(ws)?;
+            engine.post_journal(ws.store(), &actor, basis_entry)?;
+        }
         (Some(inv.invoice_id), inv.journal_entry_id)
     } else {
         let catalog = load_accounts_catalog(ws)?;
@@ -821,6 +974,30 @@ pub fn record_grain_scale_ticket(
                     format!("{label} — ticket {tid}"),
                 )
                 .with_dimensions(base_dims.clone().with_tax_line_hint(*hint)),
+            );
+        }
+        if basis_relieved > Decimal::ZERO {
+            je_lines.push(
+                JournalLine::debit(
+                    rev_acct.clone(),
+                    basis_relieved,
+                    ccy,
+                    format!(
+                        "IRC § 77 redeemed CCC grain basis relief — ticket {tid} ({relieved_bushels} bu {commodity_norm})"
+                    ),
+                )
+                .with_dimensions(basis_dims.clone()),
+            );
+            je_lines.push(
+                JournalLine::credit(
+                    GRAIN_COMMODITY_BASIS_ACCOUNT,
+                    basis_relieved,
+                    ccy,
+                    format!(
+                        "Relieve IRC § 77 CCC grain basis — ticket {tid} ({relieved_bushels} bu {commodity_norm})"
+                    ),
+                )
+                .with_dimensions(basis_dims),
             );
         }
         let entry = JournalEntry {
@@ -880,6 +1057,8 @@ pub fn record_grain_scale_ticket(
         journal_entry_id,
         enterprise_tag: ent_tag,
         field_tract,
+        section_77_basis_bushels_relieved: relieved_bushels,
+        section_77_basis_relieved: basis_relieved,
         notes: req.notes.trim().to_string(),
     };
     let ev = EventEnvelope::new(
@@ -1739,6 +1918,12 @@ pub struct CccLoanSettlementRecord {
     pub interest_paid: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub marketing_loan_gain: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub redeemed_basis_bushels: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub gross_forfeited_line_5b: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub taxable_forfeited_line_5c: Decimal,
     pub journal_entry_id: String,
     pub notes: String,
 }
@@ -1812,6 +1997,10 @@ pub fn settle_ccc_loan(
 
     let mut lines = Vec::new();
     let mut mlg = Decimal::ZERO;
+    let mut redeemed_basis_bushels = Decimal::ZERO;
+    let mut gross_forfeited_line_5b = Decimal::ZERO;
+    let mut taxable_forfeited_line_5c = Decimal::ZERO;
+    let mut je_id_prefix = "CCC-SET";
 
     match req.settlement_kind {
         CccSettlementKind::CashRepayment => {
@@ -1845,6 +2034,8 @@ pub fn settle_ccc_loan(
                     AccountRole::Inventory,
                     Some("IRC § 77 Redeemed Commodity Tax Basis (IRS Pub. 225)"),
                 )?;
+                redeemed_basis_bushels =
+                    (loan.pledged_bushels * princ_ret / loan.principal_amount).round_dp(3);
                 let total_cash_out = round_ccy(cash + interest, ccy);
                 lines.push(
                     JournalLine::debit(
@@ -2001,6 +2192,64 @@ pub fn settle_ccc_loan(
                             .with_tax_line_hint("Schedule F Line 5b (CCC Loans Forfeited)"),
                     ),
                 );
+                gross_forfeited_line_5b = princ_ret;
+                taxable_forfeited_line_5c = princ_ret;
+            } else {
+                if princ_ret > loan.principal_amount {
+                    return Err(ErpError::Validation(format!(
+                        "principal_retired ({princ_ret}) exceeds original CCC loan principal ({})",
+                        loan.principal_amount
+                    )));
+                }
+                // IRC § 77 loan proceeds were taxed on Line 5a at origination. Forfeiture reports
+                // the gross forfeited loan on Schedule F Line 5b while keeping Line 5c at $0.00.
+                ensure_system_books_account(
+                    ws,
+                    &req.sign_off,
+                    CCC_SEC77_FORFEITED_MEMO_ACCOUNT,
+                    "CCC Loans Forfeited (Already Reported Under IRC § 77)",
+                    AccountType::Revenue,
+                    AccountRole::Revenue,
+                    Some("Schedule F Line 5b (CCC Loans Forfeited — Already Reported Under IRC § 77)"),
+                )?;
+                ensure_system_books_account(
+                    ws,
+                    &req.sign_off,
+                    CCC_SEC77_FORFEITED_OFFSET_ACCOUNT,
+                    "IRC § 77 CCC Forfeiture Informational Offset",
+                    AccountType::Equity,
+                    AccountRole::Equity,
+                    Some("Informational offset for IRC § 77 CCC loan forfeited (already reported on Schedule F Line 5a)"),
+                )?;
+                lines.push(
+                    JournalLine::debit(
+                        CCC_SEC77_FORFEITED_OFFSET_ACCOUNT,
+                        princ_ret,
+                        ccy,
+                        format!(
+                            "IRC § 77 CCC forfeiture informational offset (already reported on Line 5a) — {}",
+                            loan.loan_id
+                        ),
+                    )
+                    .with_dimensions(dims.clone()),
+                );
+                lines.push(
+                    JournalLine::credit(
+                        CCC_SEC77_FORFEITED_MEMO_ACCOUNT,
+                        princ_ret,
+                        ccy,
+                        format!(
+                            "CCC loan forfeited — already reported under IRC § 77 (Schedule F Line 5b; Line 5c = $0.00) — {}",
+                            loan.loan_id
+                        ),
+                    )
+                    .with_dimensions(dims.clone().with_tax_line_hint(
+                        "Schedule F Line 5b (CCC Loans Forfeited — Already Reported Under IRC § 77)",
+                    )),
+                );
+                gross_forfeited_line_5b = princ_ret;
+                taxable_forfeited_line_5c = Decimal::ZERO;
+                je_id_prefix = "JE-CCC-FORF";
             }
         }
     }
@@ -2009,7 +2258,7 @@ pub fn settle_ccc_loan(
         String::new()
     } else {
         let entry = JournalEntry {
-            id: format!("CCC-SET-{sid}"),
+            id: format!("{je_id_prefix}-{sid}"),
             company: ws.company().clone(),
             posting_date: req.date,
             document_date: req.date,
@@ -2033,6 +2282,9 @@ pub fn settle_ccc_loan(
         cash_amount: cash,
         interest_paid: interest,
         marketing_loan_gain: mlg,
+        redeemed_basis_bushels,
+        gross_forfeited_line_5b,
+        taxable_forfeited_line_5c,
         journal_entry_id,
         notes: req.notes.trim().to_string(),
     };
@@ -3239,5 +3491,257 @@ mod tests {
             serde_json::from_str::<GrainContractKind>("\"deferred_payment_sec451d\"").unwrap(),
             GrainContractKind::DeferredPaymentSec453
         );
+    }
+
+    #[test]
+    fn ccc_section_77_grain_sale_relieves_1350_basis_and_forfeiture_reports_line_5b_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = std::sync::Arc::new(
+            bomcad_platform_db::TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap(),
+        );
+        let company = bomcad_erp_core::CompanyCode::new("SEC77REL");
+        tenant_db
+            .with_writer_tx(|tx| {
+                bomcad_master::MasterStore::init_schema(tx)?;
+                bomcad_master::MasterStore::seed_coa_for_profile(
+                    tx,
+                    company.as_str(),
+                    bomcad_master::BusinessProfile::AgFarm,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            std::sync::Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(bomcad_master::BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-SEC77REL".into(),
+                date: d(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 1. 2025 IRC § 77 corn loan (5,000 bu @ $2.20 = $11,000) redeemed in 2026 for $10,200 cash.
+        record_ccc_loan(
+            &ws,
+            RecordCccLoanRequest {
+                loan_id: "CCC-CORN-77".into(),
+                date: d(2025, 11, 10),
+                maturity_date: d(2026, 8, 10),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                pledged_bushels: dec("5000"),
+                loan_rate_per_bushel: dec("2.20"),
+                principal_amount: None,
+                apr_percent: dec("5.00"),
+                tax_election: CccLoanTaxElection::Section77Income,
+                deposit_account: "1100".into(),
+                liability_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                notes: "IRC § 77 corn loan".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let repay = settle_ccc_loan(
+            &ws,
+            SettleCccLoanRequest {
+                settlement_id: "CCC-CORN-REPAY".into(),
+                loan_id: "CCC-CORN-77".into(),
+                date: d(2026, 3, 15),
+                settlement_kind: CccSettlementKind::CashRepayment,
+                principal_retired: dec("11000.00"),
+                cash_paid_or_received: dec("10200.00"),
+                interest_paid: dec("75.00"),
+                bank_account: "1100".into(),
+                notes: "Redeem 5,000 bu corn".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(repay.redeemed_basis_bushels, dec("5000.000"));
+        assert_eq!(
+            remaining_section_77_grain_basis(&ws, "corn").unwrap(),
+            (dec("5000.000"), dec("10200.00"))
+        );
+
+        // 2. First sale of 2,000 bu @ $4.50 = $9,000 gross relieves 40% of basis ($4,080.00).
+        let tkt1 = record_grain_scale_ticket(
+            &ws,
+            RecordGrainScaleTicketRequest {
+                ticket_id: "TKT-77-1".into(),
+                date: d(2026, 4, 1),
+                elevator_customer_id: "C-CARGILL".into(),
+                elevator_name: "Cargill Grain".into(),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                bin_id: None,
+                contract_id: None,
+                gross_bushels: dec("2000"),
+                moisture_pct: None,
+                shrink_bushels: Decimal::ZERO,
+                net_bushels: None,
+                price_per_bushel: dec("4.50"),
+                drying_charge: Decimal::ZERO,
+                storage_charge: Decimal::ZERO,
+                checkoff_assessment: Decimal::ZERO,
+                hauling_deduction: Decimal::ZERO,
+                other_deductions: Decimal::ZERO,
+                deferred_payment_date: None,
+                deposit_account: "1100".into(),
+                revenue_account: None,
+                deduction_expense_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                field_tract: None,
+                notes: "First redeemed corn delivery".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(tkt1.section_77_basis_bushels_relieved, dec("2000.000"));
+        assert_eq!(tkt1.section_77_basis_relieved, dec("4080.00"));
+        assert_eq!(
+            remaining_section_77_grain_basis(&ws, "corn").unwrap(),
+            (dec("3000.000"), dec("6120.00"))
+        );
+
+        // 3. Second sale of 4,000 bu @ $4.60 = $18,400 gross relieves remaining 3,000 bu ($6,120.00).
+        let tkt2 = record_grain_scale_ticket(
+            &ws,
+            RecordGrainScaleTicketRequest {
+                ticket_id: "TKT-77-2".into(),
+                date: d(2026, 5, 1),
+                elevator_customer_id: "C-CARGILL".into(),
+                elevator_name: "Cargill Grain".into(),
+                commodity: "corn".into(),
+                crop_year: 2025,
+                bin_id: None,
+                contract_id: None,
+                gross_bushels: dec("4000"),
+                moisture_pct: None,
+                shrink_bushels: Decimal::ZERO,
+                net_bushels: None,
+                price_per_bushel: dec("4.60"),
+                drying_charge: Decimal::ZERO,
+                storage_charge: Decimal::ZERO,
+                checkoff_assessment: Decimal::ZERO,
+                hauling_deduction: Decimal::ZERO,
+                other_deductions: Decimal::ZERO,
+                deferred_payment_date: None,
+                deposit_account: "1100".into(),
+                revenue_account: None,
+                deduction_expense_account: None,
+                enterprise_tag: Some("CORN-2025".into()),
+                field_tract: None,
+                notes: "Remaining redeemed corn plus 1,000 raised bu".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(tkt2.section_77_basis_bushels_relieved, dec("3000.000"));
+        assert_eq!(tkt2.section_77_basis_relieved, dec("6120.00"));
+        assert_eq!(
+            remaining_section_77_grain_basis(&ws, "corn").unwrap(),
+            (dec("0.000"), dec("0.00"))
+        );
+
+        // 4. Separate 2025 IRC § 77 soybean loan forfeited in 2026 reports Line 5b = $10,000, Line 5c = $0.
+        record_ccc_loan(
+            &ws,
+            RecordCccLoanRequest {
+                loan_id: "CCC-SOY-77".into(),
+                date: d(2025, 11, 20),
+                maturity_date: d(2026, 8, 20),
+                commodity: "soybeans".into(),
+                crop_year: 2025,
+                pledged_bushels: dec("2000"),
+                loan_rate_per_bushel: dec("5.00"),
+                principal_amount: None,
+                apr_percent: dec("5.00"),
+                tax_election: CccLoanTaxElection::Section77Income,
+                deposit_account: "1100".into(),
+                liability_account: None,
+                enterprise_tag: Some("BEANS-2025".into()),
+                notes: "IRC § 77 soybean loan".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let forf = settle_ccc_loan(
+            &ws,
+            SettleCccLoanRequest {
+                settlement_id: "CCC-SOY-FORF".into(),
+                loan_id: "CCC-SOY-77".into(),
+                date: d(2026, 8, 20),
+                settlement_kind: CccSettlementKind::CommodityForfeiture,
+                principal_retired: dec("10000.00"),
+                cash_paid_or_received: Decimal::ZERO,
+                interest_paid: Decimal::ZERO,
+                bank_account: "1100".into(),
+                notes: "Forfeited IRC § 77 soybeans".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(forf.gross_forfeited_line_5b, dec("10000.00"));
+        assert_eq!(forf.taxable_forfeited_line_5c, Decimal::ZERO);
+
+        for basis in [
+            crate::types::AccountingBasis::Cash,
+            crate::types::AccountingBasis::Accrual,
+        ] {
+            let sf_2026 = crate::reports::build_schedule_f_report(
+                &ws,
+                d(2026, 1, 1),
+                d(2026, 12, 31),
+                basis,
+            )
+            .unwrap();
+            let line = |code: &str| {
+                sf_2026
+                    .part_i_income
+                    .iter()
+                    .find(|l| l.line == code)
+                    .unwrap()
+                    .amount
+            };
+            // Net Line 2 = ($9,000 + $18,400) - $10,200 relieved § 77 basis = $17,200.00.
+            assert_eq!(line("2"), dec("17200.00"));
+            assert_eq!(line("5b"), dec("10000.00"));
+            assert_eq!(line("5c"), Decimal::ZERO);
+            assert_eq!(sf_2026.gross_farm_income_line_9, dec("17200.00"));
+        }
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
+            .unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit("1350"), Decimal::ZERO);
+        let bs = engine
+            .balance_sheet(ws.store(), ws.company(), d(2026, 12, 31))
+            .unwrap();
+        assert_eq!(bs.total_assets, bs.total_liabilities + bs.total_equity);
     }
 }

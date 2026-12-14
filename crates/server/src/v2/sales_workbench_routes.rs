@@ -4457,8 +4457,13 @@ fn evaluate_order_with_snapshot(
     // #7 (open ECO holds), #9 (stock shortfall exempting MTO/Service/NonInventory).
     let mut seen_eco_holds: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_item_blocks: BTreeSet<String> = BTreeSet::new();
+    let mut remaining_available_by_part_plant: BTreeMap<(String, String), Decimal> =
+        BTreeMap::new();
+    let mut allocated_by_part_plant: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    let mut ordered_lines: Vec<&SalesOrderLineRecord> = order.lines.iter().collect();
+    ordered_lines.sort_by_key(|l| l.line_no);
 
-    for line in &order.lines {
+    for line in ordered_lines {
         let qty_open = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
         let stored_item = snap.resolve_item(line.item_id.as_str());
 
@@ -4683,16 +4688,31 @@ fn evaluate_order_with_snapshot(
         });
         let exempt_from_stock = line.is_configured_mto || is_non_inventory;
 
+        let stock_key = (
+            line.item_id.as_str().to_string(),
+            line_plant.as_str().to_string(),
+        );
         let plant_summary =
             snap.ledger
                 .summary_filtered(&line.item_id, Some(&line_plant), None);
         let on_hand = plant_summary.total_on_hand;
-        let available = plant_summary.available;
+        let plant_total_available = plant_summary.available.max(Decimal::ZERO);
+        let remaining_entry = remaining_available_by_part_plant
+            .entry(stock_key.clone())
+            .or_insert(plant_total_available);
+        let available = *remaining_entry;
         let shortfall = if exempt_from_stock || qty_open <= Decimal::ZERO {
             Decimal::ZERO
         } else {
             (qty_open - available).max(Decimal::ZERO)
         };
+        if !exempt_from_stock && qty_open > Decimal::ZERO {
+            let consumed = qty_open.min(available);
+            *remaining_entry = (available - consumed).max(Decimal::ZERO);
+            *allocated_by_part_plant
+                .entry(stock_key)
+                .or_insert(Decimal::ZERO) += consumed;
+        }
         let status = if qty_open <= Decimal::ZERO || exempt_from_stock || shortfall <= Decimal::ZERO
         {
             "available"
@@ -4720,8 +4740,22 @@ fn evaluate_order_with_snapshot(
         });
 
         if !exempt_from_stock && shortfall > Decimal::ZERO {
-            let all_plants_available = snap.ledger.part_summary(&line.item_id).available;
-            let other_plant_avail = (all_plants_available - available).max(Decimal::ZERO);
+            let all_plants_available = snap
+                .ledger
+                .part_summary(&line.item_id)
+                .available
+                .max(Decimal::ZERO);
+            let other_plants_allocated: Decimal = allocated_by_part_plant
+                .iter()
+                .filter(|((part_id, plant_id), _)| {
+                    part_id == line.item_id.as_str() && plant_id != line_plant.as_str()
+                })
+                .map(|(_, qty)| *qty)
+                .sum();
+            let other_plant_avail = (all_plants_available
+                - plant_total_available
+                - other_plants_allocated)
+                .max(Decimal::ZERO);
             let (suggested_action, target_route) = if other_plant_avail > Decimal::ZERO {
                 (
                     format!(
@@ -5974,8 +6008,8 @@ pub async fn post_sales_order_split_line(
             ship_to: updated.ship_to.clone(),
             status: child_status,
             lines: vec![child_line],
-            delivery_block: None,
-            billing_block: None,
+            delivery_block: updated.delivery_block.clone(),
+            billing_block: updated.billing_block.clone(),
             credit_status: updated.credit_status.clone(),
             partners: updated.partners.clone(),
             notes: Vec::new(),
@@ -12263,5 +12297,235 @@ mod tests {
         let cust_detail = cust_del["detail"].as_str().expect("customer detail");
         assert!(cust_detail.contains("\"Credit Hold\""), "{cust_detail}");
         assert!(!cust_detail.contains("credit_blocked"), "{cust_detail}");
+    }
+
+    #[tokio::test]
+    async fn split_line_tracks_cumulative_stock_and_child_backorder_inherits_holds() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3492).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "split-cumul-holds",
+                "legal_name": "Cumulative Split Hydraulics LLC",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let db = state
+            .open_tenant_for_master("split-cumul-holds")
+            .expect("open tenant db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Milwaukee Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-CUMUL",
+            "company": "US01",
+            "code": "CUMUL",
+            "name": "Northstar Heavy Equipment",
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            },
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-VALVE-30",
+            "company": "US01",
+            "sku": "PART-VALVE-30",
+            "name": "4-Way Hydraulic Valve",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "250.00"
+        }))
+        .expect("item");
+        let so_cumul: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-CUMUL-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-CUMUL",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-VALVE-30",
+                "description": "4-Way Hydraulic Valve",
+                "qty_ordered": "30",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }))
+        .expect("so_cumul");
+        let so_held: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-HELD-2",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-CUMUL",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "engineering_hold",
+            "billing_block": "pricing_hold",
+            "credit_status": "blocked",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-VALVE-30",
+                "description": "4-Way Hydraulic Valve",
+                "qty_ordered": "30",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }))
+        .expect("so_held");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &so_cumul)?;
+            MasterStore::create(tx, &so_held)?;
+            Ok(())
+        })
+        .expect("seed records");
+
+        let (st_mvt, mvt_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/split-cumul-holds/ledger/movements",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "movement_type": "101",
+                "plant": "P100",
+                "part_id": "PART-VALVE-30",
+                "qty": "14",
+                "unit": "ea",
+                "unit_cost": "100.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_mvt, StatusCode::CREATED, "{mvt_res}");
+
+        let (st_s1, s1) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/split-cumul-holds/sales/orders/SO-CUMUL-1/split-line",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "line_no": 1,
+                "ship_now_qty": "14",
+                "backorder_requested_date": "2026-07-05",
+                "split_to_new_order": false
+            })),
+        )
+        .await;
+        assert_eq!(st_s1, StatusCode::OK, "{s1}");
+
+        let avail = s1["data"]["diagnostics"]["line_availability"]
+            .as_array()
+            .expect("line_availability array");
+        assert_eq!(avail.len(), 2);
+        assert_eq!(avail[0]["line_no"], 1);
+        assert_eq!(avail[0]["qty_open"], "14");
+        assert_eq!(avail[0]["available"], "14");
+        assert_eq!(avail[0]["shortfall"], "0");
+        assert_eq!(avail[0]["status"], "available");
+        assert_eq!(avail[1]["line_no"], 2);
+        assert_eq!(avail[1]["qty_open"], "16");
+        assert_eq!(avail[1]["available"], "0");
+        assert_eq!(avail[1]["shortfall"], "16");
+        assert_eq!(avail[1]["status"], "short");
+
+        let blockers = s1["data"]["diagnostics"]["blockers"]
+            .as_array()
+            .expect("blockers array");
+        let stock_blockers: Vec<&Value> = blockers
+            .iter()
+            .filter(|b| b["code"] == "STOCK_SHORTAGE" || b["code"] == "STOCK_PARTIAL_SHORTAGE")
+            .collect();
+        assert_eq!(stock_blockers.len(), 1, "{blockers:?}");
+        assert_eq!(stock_blockers[0]["code"], "STOCK_SHORTAGE");
+        assert_eq!(stock_blockers[0]["severity"], "error");
+        let detail = stock_blockers[0]["detail"].as_str().expect("detail");
+        assert!(detail.contains("Line 2"), "{detail}");
+        let action = stock_blockers[0]["suggested_action"]
+            .as_str()
+            .expect("suggested_action");
+        assert!(!action.contains("another plant"), "{action}");
+
+        let (st_s2, s2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/split-cumul-holds/sales/orders/SO-HELD-2/split-line",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "line_no": 1,
+                "ship_now_qty": "14",
+                "backorder_requested_date": "2026-07-05",
+                "split_to_new_order": true
+            })),
+        )
+        .await;
+        assert_eq!(st_s2, StatusCode::OK, "{s2}");
+        assert_eq!(s2["data"]["child_backorder_order"]["id"], "SO-HELD-2-BO1");
+        assert_eq!(
+            s2["data"]["child_backorder_order"]["delivery_block"],
+            "engineering_hold"
+        );
+        assert_eq!(
+            s2["data"]["child_backorder_order"]["billing_block"],
+            "pricing_hold"
+        );
+        assert_eq!(
+            s2["data"]["child_backorder_order"]["credit_status"],
+            "blocked"
+        );
+
+        let persisted_child = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-HELD-2-BO1"))
+            .expect("read child order")
+            .expect("child order persisted");
+        assert_eq!(
+            persisted_child.data.delivery_block.as_deref(),
+            Some("engineering_hold")
+        );
+        assert_eq!(
+            persisted_child.data.billing_block.as_deref(),
+            Some("pricing_hold")
+        );
+        assert_eq!(
+            persisted_child.data.credit_status.as_deref(),
+            Some("blocked")
+        );
     }
 }

@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, header};
 use bomcad_auth::AuthenticatedPrincipal;
-use bomcad_erp_core::{Authorizer, CompanyCode, Permission};
+use bomcad_erp_core::{Authorizer, CompanyCode, PartId, Permission};
 use bomcad_master::{
     BankConnectionRecord, BomRecord, BusinessProfile, CompanyRecord, CustomerRecord, EntityKind,
     FixedAssetRecord, ItemRecord, ListPage, ListQuery, LoanRecord, MasterEntity, MasterStore,
@@ -25,6 +25,9 @@ use bomcad_master::{
     SalesOrderRecord, SalesOrderStatus, ServiceItemRecord, StoredEntity, TaxProfileRecord,
     UpsertAccountInput, VendorRecord, WarehouseBinRecord, WorkCenterRecord, WorkOrderRecord,
     WorkOrderStatus,
+};
+use bomcad_ops::{
+    OpsEngine, WorkOrder as OpsWorkOrder, WorkOrderId, WorkOrderStatus as OpsWorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
@@ -560,6 +563,369 @@ fn is_bom_or_routing_released(
     Ok(false)
 }
 
+fn load_live_ops_work_order(
+    db: &TenantDb,
+    company: &CompanyCode,
+    wo_id: &str,
+) -> Option<OpsWorkOrder> {
+    let mut ops = OpsEngine::new("master-wo-guard");
+    if ops.replay_orders_from_store(db, Some(company)).is_err() {
+        return None;
+    }
+    ops.work_order(&WorkOrderId::new(wo_id)).cloned()
+}
+
+fn validate_work_order_wip_update(
+    db: &TenantDb,
+    cur: &WorkOrderRecord,
+    incoming: &WorkOrderRecord,
+) -> Result<(), ApiV2Err> {
+    let live_ops = load_live_ops_work_order(db, &cur.company, &cur.id);
+
+    let cur_terminal = matches!(
+        cur.status,
+        WorkOrderStatus::Completed | WorkOrderStatus::Closed | WorkOrderStatus::Cancelled
+    );
+    let ops_terminal = live_ops.as_ref().is_some_and(|op| {
+        matches!(
+            op.status,
+            OpsWorkOrderStatus::Completed | OpsWorkOrderStatus::Closed
+        )
+    });
+    let incoming_open = !matches!(
+        incoming.status,
+        WorkOrderStatus::Completed | WorkOrderStatus::Closed | WorkOrderStatus::Cancelled
+    );
+    if (cur_terminal && incoming.status != cur.status) || (ops_terminal && incoming_open) {
+        return Err(ApiV2Err::conflict_with_details(
+            format!(
+                "Work order '{}' is '{}' and cannot be reopened or changed in status through Master Data. Manage work order lifecycle actions in Work Orders & Shop (COHV).",
+                cur.id,
+                cur.status.as_str()
+            ),
+            json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "existing_status": cur.status.as_str(),
+                "requested_status": incoming.status.as_str(),
+            }),
+        ));
+    }
+
+    if incoming.qty_ordered <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(format!(
+            "Work order '{}' qty_ordered must be greater than zero. Adjust production quantities in Work Orders & Shop (COHV).",
+            cur.id
+        )));
+    }
+
+    let effective_completed = cur.qty_completed.max(
+        live_ops
+            .as_ref()
+            .map_or(Decimal::ZERO, |op| op.completed_qty),
+    );
+    if incoming.qty_ordered < effective_completed {
+        return Err(ApiV2Err::conflict_with_details(
+            format!(
+                "Work order '{}' qty_ordered ({}) cannot be reduced below completed quantity ({}). Manage order quantities in Work Orders & Shop (COHV).",
+                cur.id,
+                incoming.qty_ordered.normalize(),
+                effective_completed.normalize(),
+            ),
+            json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "qty_ordered": incoming.qty_ordered.normalize().to_string(),
+                "qty_completed": effective_completed.normalize().to_string(),
+            }),
+        ));
+    }
+
+    let mut cur_issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    let mut cur_req_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    for comp in &cur.components {
+        *cur_issued_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_issued;
+        *cur_req_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_required;
+    }
+
+    let mut ops_issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    if let Some(ref op) = live_ops {
+        for res in &op.reservations {
+            *ops_issued_by_part
+                .entry(res.part_id.clone())
+                .or_insert(Decimal::ZERO) += res.issued_qty;
+        }
+    }
+
+    let mut inc_issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    let mut inc_req_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    for comp in &incoming.components {
+        *inc_issued_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_issued;
+        *inc_req_by_part
+            .entry(comp.part_id.clone())
+            .or_insert(Decimal::ZERO) += comp.qty_required;
+    }
+
+    let all_comp_parts: BTreeSet<PartId> = cur_issued_by_part
+        .keys()
+        .chain(ops_issued_by_part.keys())
+        .chain(inc_issued_by_part.keys())
+        .cloned()
+        .collect();
+    for part_id in &all_comp_parts {
+        let cur_iss = cur_issued_by_part
+            .get(part_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let ops_iss = ops_issued_by_part
+            .get(part_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let inc_iss = inc_issued_by_part
+            .get(part_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let effective_issued = cur_iss.max(ops_iss);
+
+        if cur_iss > Decimal::ZERO && !inc_req_by_part.contains_key(part_id) {
+            return Err(ApiV2Err::conflict_with_details(
+                format!(
+                    "Component '{}' has {} issued on work order '{}' and cannot be removed via Master Data. Manage kitting and returns in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    cur_iss.normalize(),
+                    cur.id,
+                ),
+                json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "qty_issued": cur_iss.normalize().to_string(),
+                }),
+            ));
+        }
+        if ops_iss > Decimal::ZERO
+            && !inc_req_by_part.contains_key(part_id)
+            && (cur_req_by_part.contains_key(part_id) || !incoming.components.is_empty())
+        {
+            return Err(ApiV2Err::conflict_with_details(
+                format!(
+                    "Component '{}' has {} issued in shop-floor WIP on work order '{}' and cannot be removed via Master Data. Manage kitting and returns in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    ops_iss.normalize(),
+                    cur.id,
+                ),
+                json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "qty_issued": ops_iss.normalize().to_string(),
+                }),
+            ));
+        }
+        if inc_iss != cur_iss {
+            return Err(ApiV2Err::conflict_with_details(
+                format!(
+                    "Component '{}' qty_issued on work order '{}' cannot be modified directly via Master Data (existing {}, requested {}). Post material issues or returns in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    cur.id,
+                    cur_iss.normalize(),
+                    inc_iss.normalize(),
+                ),
+                json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "existing_qty_issued": cur_iss.normalize().to_string(),
+                    "requested_qty_issued": inc_iss.normalize().to_string(),
+                }),
+            ));
+        }
+        if let Some(&inc_req) = inc_req_by_part.get(part_id)
+            && effective_issued > Decimal::ZERO
+            && inc_req < effective_issued
+        {
+            return Err(ApiV2Err::conflict_with_details(
+                format!(
+                    "Component '{}' qty_required ({}) on work order '{}' cannot be reduced below issued quantity ({}). Manage component requirements in Work Orders & Shop (COHV).",
+                    part_id.as_str(),
+                    inc_req.normalize(),
+                    cur.id,
+                    effective_issued.normalize(),
+                ),
+                json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "component_part_id": part_id.as_str(),
+                    "qty_required": inc_req.normalize().to_string(),
+                    "qty_issued": effective_issued.normalize().to_string(),
+                }),
+            ));
+        }
+    }
+
+    let cost_checks = [
+        (
+            "actual_material_cost",
+            cur.actual_material_cost,
+            incoming.actual_material_cost,
+        ),
+        (
+            "actual_labor_cost",
+            cur.actual_labor_cost,
+            incoming.actual_labor_cost,
+        ),
+        (
+            "actual_overhead_cost",
+            cur.actual_overhead_cost,
+            incoming.actual_overhead_cost,
+        ),
+        (
+            "actual_outside_cost",
+            cur.actual_outside_cost,
+            incoming.actual_outside_cost,
+        ),
+        (
+            "actual_scrap_cost",
+            cur.actual_scrap_cost,
+            incoming.actual_scrap_cost,
+        ),
+    ];
+    for (field, cur_val, inc_val) in cost_checks {
+        if inc_val < Decimal::ZERO {
+            return Err(ApiV2Err::validation(format!(
+                "Work order '{}' {field} cannot be negative.",
+                cur.id
+            )));
+        }
+        if cur_val > Decimal::ZERO && inc_val < cur_val {
+            return Err(ApiV2Err::conflict_with_details(
+                format!(
+                    "Work order '{}' {field} ({}) cannot be reduced or zeroed via Master Data (requested {}). Post WIP cost adjustments or settlement in Work Orders & Shop (COHV).",
+                    cur.id,
+                    cur_val.normalize(),
+                    inc_val.normalize(),
+                ),
+                json!({
+                    "entity_kind": "work_order",
+                    "id": cur.id,
+                    "field": field,
+                    "existing": cur_val.normalize().to_string(),
+                    "requested": inc_val.normalize().to_string(),
+                }),
+            ));
+        }
+    }
+
+    let has_any_issued = cur_issued_by_part.values().any(|q| *q > Decimal::ZERO)
+        || ops_issued_by_part.values().any(|q| *q > Decimal::ZERO);
+    let has_any_actual_cost = cur.actual_material_cost != Decimal::ZERO
+        || cur.actual_labor_cost != Decimal::ZERO
+        || cur.actual_overhead_cost != Decimal::ZERO
+        || cur.actual_outside_cost != Decimal::ZERO
+        || cur.actual_scrap_cost != Decimal::ZERO
+        || live_ops.as_ref().is_some_and(|op| {
+            op.wip_material_cost != Decimal::ZERO
+                || op.wip_labor_cost != Decimal::ZERO
+                || op.wip_machine_cost != Decimal::ZERO
+                || op.wip_scrapped_cost != Decimal::ZERO
+                || op.current_wip_balance() != Decimal::ZERO
+        });
+    if incoming.status == WorkOrderStatus::Cancelled
+        && cur.status != WorkOrderStatus::Cancelled
+        && (effective_completed > Decimal::ZERO || has_any_issued || has_any_actual_cost)
+    {
+        return Err(ApiV2Err::conflict_with_details(
+            format!(
+                "Work order '{}' has posted WIP or production activity and cannot be cancelled via Master Data. Use Work Orders & Shop (COHV).",
+                cur.id
+            ),
+            json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "existing_status": cur.status.as_str(),
+                "requested_status": incoming.status.as_str(),
+            }),
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_work_order_wip_archive(db: &TenantDb, cur: &WorkOrderRecord) -> Result<(), ApiV2Err> {
+    let live_ops = load_live_ops_work_order(db, &cur.company, &cur.id);
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    if matches!(
+        cur.status,
+        WorkOrderStatus::Released | WorkOrderStatus::InProgress
+    ) || live_ops.as_ref().is_some_and(|op| {
+        matches!(
+            op.status,
+            OpsWorkOrderStatus::Released
+                | OpsWorkOrderStatus::Kitted
+                | OpsWorkOrderStatus::InProgress
+        )
+    }) {
+        reasons.push("active_work_order_status");
+    }
+
+    if cur.qty_completed > Decimal::ZERO
+        || live_ops
+            .as_ref()
+            .is_some_and(|op| op.completed_qty > Decimal::ZERO)
+    {
+        reasons.push("completed_quantity_posted");
+    }
+
+    if cur.components.iter().any(|c| c.qty_issued > Decimal::ZERO)
+        || live_ops
+            .as_ref()
+            .is_some_and(|op| op.reservations.iter().any(|r| r.issued_qty > Decimal::ZERO))
+    {
+        reasons.push("component_material_issued");
+    }
+
+    if cur.actual_material_cost != Decimal::ZERO
+        || cur.actual_labor_cost != Decimal::ZERO
+        || cur.actual_overhead_cost != Decimal::ZERO
+        || cur.actual_outside_cost != Decimal::ZERO
+        || cur.actual_scrap_cost != Decimal::ZERO
+        || live_ops.as_ref().is_some_and(|op| {
+            op.wip_material_cost != Decimal::ZERO
+                || op.wip_labor_cost != Decimal::ZERO
+                || op.wip_machine_cost != Decimal::ZERO
+                || op.wip_scrapped_cost != Decimal::ZERO
+                || op.current_wip_balance() != Decimal::ZERO
+        })
+    {
+        reasons.push("actual_wip_cost_posted");
+    }
+
+    if !reasons.is_empty() {
+        return Err(ApiV2Err::conflict_with_details(
+            format!(
+                "Work order '{}' cannot be archived because it has active production or WIP activity ({}). Close or cancel it in Work Orders & Shop (COHV).",
+                cur.id,
+                reasons.join(", ")
+            ),
+            json!({
+                "entity_kind": "work_order",
+                "id": cur.id,
+                "status": cur.status.as_str(),
+                "reasons": reasons,
+            }),
+        ));
+    }
+
+    Ok(())
+}
+
 fn validate_master_update_governance(
     db: &TenantDb,
     principal: &AuthenticatedPrincipal,
@@ -737,6 +1103,22 @@ fn validate_master_update_governance(
                         "Buyer approval is required to modify an issued or closed purchase order.",
                     ));
                 }
+            }
+        }
+        EntityKind::WorkOrder => {
+            if let Ok(incoming) = serde_json::from_value::<WorkOrderRecord>(payload.clone())
+                && let Some(existing) = db
+                    .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, path_id))
+                    .map_err(map_erp_err_v2)?
+            {
+                authorize_master_write_erp(
+                    principal,
+                    &existing.data.company,
+                    kind,
+                    MasterWriteAction::Update,
+                )
+                .map_err(map_erp_err_v2)?;
+                validate_work_order_wip_update(db, &existing.data, &incoming)?;
             }
         }
         _ => {}
@@ -1164,6 +1546,21 @@ pub async fn archive_master_entity(
     let db = state
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
+
+    if kind == EntityKind::WorkOrder
+        && let Some(existing) = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, &id))
+            .map_err(map_erp_err_v2)?
+    {
+        authorize_master_write_erp(
+            &principal,
+            &existing.data.company,
+            kind,
+            MasterWriteAction::Archive,
+        )
+        .map_err(map_erp_err_v2)?;
+        validate_work_order_wip_archive(&db, &existing.data)?;
+    }
 
     let (new_version, company_str) = db
         .with_writer_tx(|tx| {
@@ -3331,5 +3728,286 @@ mod tests {
         assert_eq!(r_adm["data"]["data"]["sku"], "PART-MM02-1C");
         assert_eq!(r_adm["data"]["data"]["revision"], "C");
         assert_eq!(r_adm["data"]["data"]["standard_unit_cost_6dp"], "140.000000");
+    }
+
+    #[tokio::test]
+    async fn master_work_order_put_and_archive_enforce_wip_integrity() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "wo-master-wip-co",
+                "company_code": "WM01",
+                "legal_name": "Work Order WIP Guard Co"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        let active_wo = json!({
+            "id": "WO-ACTIVE-WIP",
+            "company": "WM01",
+            "plant_id": "WM01-01",
+            "item_id": "ASSY-100",
+            "revision": "A",
+            "qty_ordered": "10",
+            "qty_completed": "4",
+            "start_date": "2026-06-01",
+            "due_date": "2026-06-15",
+            "status": "in_progress",
+            "actual_material_cost": "250.00",
+            "actual_labor_cost": "120.00",
+            "actual_overhead_cost": "45.00",
+            "actual_outside_cost": "0",
+            "actual_scrap_cost": "10.00",
+            "priority": "normal",
+            "is_rush": false,
+            "components": [
+                {
+                    "part_id": "COMP-1",
+                    "description": "Machined Body",
+                    "qty_required": "20",
+                    "qty_issued": "8",
+                    "unit": "ea"
+                },
+                {
+                    "part_id": "COMP-2",
+                    "description": "O-Ring Seal",
+                    "qty_required": "10",
+                    "qty_issued": "0",
+                    "unit": "ea"
+                }
+            ]
+        });
+        let (st_c1, r_c1) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders",
+            &owner_tok,
+            Some(&active_wo),
+        )
+        .await;
+        assert_eq!(st_c1, StatusCode::CREATED, "{r_c1}");
+
+        let closed_wo = json!({
+            "id": "WO-CLOSED-WIP",
+            "company": "WM01",
+            "plant_id": "WM01-01",
+            "item_id": "ASSY-100",
+            "revision": "A",
+            "qty_ordered": "10",
+            "qty_completed": "10",
+            "start_date": "2026-05-01",
+            "due_date": "2026-05-15",
+            "status": "closed"
+        });
+        let (st_c2, r_c2) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders",
+            &owner_tok,
+            Some(&closed_wo),
+        )
+        .await;
+        assert_eq!(st_c2, StatusCode::CREATED, "{r_c2}");
+
+        let released_wo = json!({
+            "id": "WO-REL-ONLY",
+            "company": "WM01",
+            "plant_id": "WM01-01",
+            "item_id": "ASSY-100",
+            "revision": "A",
+            "qty_ordered": "5",
+            "qty_completed": "0",
+            "start_date": "2026-06-05",
+            "due_date": "2026-06-20",
+            "status": "released"
+        });
+        let (st_c3, r_c3) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders",
+            &owner_tok,
+            Some(&released_wo),
+        )
+        .await;
+        assert_eq!(st_c3, StatusCode::CREATED, "{r_c3}");
+
+        let planned_wo = json!({
+            "id": "WO-CLEAN-ARC",
+            "company": "WM01",
+            "plant_id": "WM01-01",
+            "item_id": "ASSY-100",
+            "revision": "A",
+            "qty_ordered": "5",
+            "qty_completed": "0",
+            "start_date": "2026-06-05",
+            "due_date": "2026-06-20",
+            "status": "planned"
+        });
+        let (st_c4, r_c4) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders",
+            &owner_tok,
+            Some(&planned_wo),
+        )
+        .await;
+        assert_eq!(st_c4, StatusCode::CREATED, "{r_c4}");
+
+        // 1. Reopening a Closed work order via Master PUT -> 409 Conflict.
+        let mut reopen = closed_wo.clone();
+        reopen["status"] = json!("in_progress");
+        let (st_reopen, r_reopen) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-CLOSED-WIP",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1, "data": reopen })),
+        )
+        .await;
+        assert_eq!(st_reopen, StatusCode::CONFLICT, "{r_reopen}");
+
+        // 2. Reducing qty_ordered below qty_completed (4) -> 409; qty_ordered <= 0 -> 422.
+        let mut low_qty = active_wo.clone();
+        low_qty["qty_ordered"] = json!("3");
+        let (st_lq, r_lq) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1, "data": low_qty })),
+        )
+        .await;
+        assert_eq!(st_lq, StatusCode::CONFLICT, "{r_lq}");
+
+        let mut zero_qty = active_wo.clone();
+        zero_qty["qty_ordered"] = json!("0");
+        let (st_zq, r_zq) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1, "data": zero_qty })),
+        )
+        .await;
+        assert_eq!(st_zq, StatusCode::UNPROCESSABLE_ENTITY, "{r_zq}");
+
+        // 3. Direct mutation of component qty_issued -> 409.
+        let mut mut_iss = active_wo.clone();
+        mut_iss["components"][0]["qty_issued"] = json!("0");
+        let (st_mi, r_mi) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1, "data": mut_iss })),
+        )
+        .await;
+        assert_eq!(st_mi, StatusCode::CONFLICT, "{r_mi}");
+
+        // 4. Deleting an issued component -> 409.
+        let mut del_iss = active_wo.clone();
+        del_iss["components"] = json!([active_wo["components"][1].clone()]);
+        let (st_di, r_di) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1, "data": del_iss })),
+        )
+        .await;
+        assert_eq!(st_di, StatusCode::CONFLICT, "{r_di}");
+
+        // 5. Reducing component qty_required below qty_issued (8) -> 409.
+        let mut low_req = active_wo.clone();
+        low_req["components"][0]["qty_required"] = json!("5");
+        let (st_lr, r_lr) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1, "data": low_req })),
+        )
+        .await;
+        assert_eq!(st_lr, StatusCode::CONFLICT, "{r_lr}");
+
+        // 6. Zeroing or reducing actual WIP costs -> 409.
+        for (field, reduced) in [
+            ("actual_material_cost", "0"),
+            ("actual_labor_cost", "50.00"),
+            ("actual_overhead_cost", "0"),
+            ("actual_scrap_cost", "0"),
+        ] {
+            let mut cut_cost = active_wo.clone();
+            cut_cost[field] = json!(reduced);
+            let (st_cc, r_cc) = call_json(
+                &app,
+                Method::PUT,
+                "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP",
+                &owner_tok,
+                Some(&json!({ "expected_version": 1, "data": cut_cost })),
+            )
+            .await;
+            assert_eq!(
+                st_cc,
+                StatusCode::CONFLICT,
+                "reducing '{field}' should return 409: {r_cc}"
+            );
+        }
+
+        // 7. Non-destructive metadata update (priority + due_date) succeeds cleanly.
+        let mut safe_upd = active_wo.clone();
+        safe_upd["priority"] = json!("rush");
+        safe_upd["is_rush"] = json!(true);
+        safe_upd["due_date"] = json!("2026-06-18");
+        let (st_ok, r_ok) = call_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP",
+            &owner_tok,
+            Some(&json!({ "expected_version": 1, "data": safe_upd })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{r_ok}");
+        assert_eq!(r_ok["data"]["version"], 2);
+
+        // 8. Archiving active / WIP / Released work orders returns 409; clean Planned archives cleanly.
+        let (st_arc_wip, r_arc_wip) = call_json(
+            &app,
+            Method::DELETE,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-ACTIVE-WIP?expected_version=2",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_arc_wip, StatusCode::CONFLICT, "{r_arc_wip}");
+
+        let (st_arc_rel, r_arc_rel) = call_json(
+            &app,
+            Method::DELETE,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-REL-ONLY?expected_version=1",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_arc_rel, StatusCode::CONFLICT, "{r_arc_rel}");
+
+        let (st_arc_ok, r_arc_ok) = call_json(
+            &app,
+            Method::DELETE,
+            "/api/v2/tenants/wo-master-wip-co/master/work-orders/WO-CLEAN-ARC?expected_version=1",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_arc_ok, StatusCode::OK, "{r_arc_ok}");
+        assert_eq!(r_arc_ok["data"]["archived"], true);
     }
 }

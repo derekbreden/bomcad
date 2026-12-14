@@ -1591,7 +1591,7 @@ fn seed_ag_farm_workspace(
             funding_account: None,
             enterprise_tag: Some("Honeycrisp Orchard".to_string()),
             serial_or_vin: Some("1LV5100MPHH410822".to_string()),
-            declining_balance_pct: Some(150),
+            declining_balance_pct: Some(200),
             tax_regime: None,
             notes: "100 HP narrow-cab orchard tractor for spraying & bin hauling".to_string(),
             sign_off: sign_off.clone(),
@@ -1620,7 +1620,7 @@ fn seed_ag_farm_workspace(
             funding_account: None,
             enterprise_tag: Some("Row Crops — Corn".to_string()),
             serial_or_vin: Some("EAR-TAG-24-ANGUS".to_string()),
-            declining_balance_pct: Some(150),
+            declining_balance_pct: Some(200),
             tax_regime: None,
             notes: "24-head registered Black Angus breeding herd ($2,250/head purchased basis)"
                 .to_string(),
@@ -5033,10 +5033,16 @@ mod tests {
                         .expect("open ag_farm books workspace");
                     let assets = bomcad_books::list_fixed_assets(&ws).expect("list fixed assets");
                     assert_eq!(assets.len(), 2, "expected 2 seeded farm fixed assets");
+                    let tractor = assets
+                        .iter()
+                        .find(|a| a.asset_id == "FA-CRO-TRACTOR")
+                        .expect("orchard tractor asset");
+                    assert_eq!(tractor.method, bomcad_books::DepreciationMethod::Macrs7);
                     let herd = assets
                         .iter()
                         .find(|a| a.asset_id == "FA-CRO-HERD-01")
                         .expect("breeding beef herd asset");
+                    assert_eq!(herd.method, bomcad_books::DepreciationMethod::Macrs5);
                     assert_eq!(herd.asset_account.as_str(), "1520");
                     assert_eq!(herd.head_count, Some(24));
                     assert_eq!(herd.remaining_head_count, Some(24));

@@ -256,8 +256,8 @@ pub fn split_sales_order_line(
             ship_to: updated.ship_to.clone(),
             status: child_status,
             lines: vec![child_line],
-            delivery_block: None,
-            billing_block: None,
+            delivery_block: updated.delivery_block.clone(),
+            billing_block: updated.billing_block.clone(),
             credit_status: updated.credit_status.clone(),
             partners: updated.partners.clone(),
             notes: Vec::new(),
@@ -1170,4 +1170,135 @@ pub fn reconfigure_sales_order_line(
             "actor": &caller.actor.id,
         })],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, Currency, Role, Unit};
+    use bomcad_master::{CustomerRecord, ItemKind};
+
+    #[test]
+    fn split_sales_order_line_child_backorder_inherits_parent_holds() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-HOLD",
+            "company": "US01",
+            "code": "HOLD",
+            "name": "Northstar Heavy Equipment",
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            },
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-HOLD-01",
+            "company": "US01",
+            "sku": "PART-HOLD-01",
+            "name": "Proportional Control Valve",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "100.00",
+            "default_sell_price": "250.00"
+        }))
+        .expect("item");
+        let parent: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-RESCUE-HOLD-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-HOLD",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "engineering_hold",
+            "billing_block": "pricing_hold",
+            "credit_status": "blocked",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-HOLD-01",
+                "description": "Proportional Control Valve",
+                "qty_ordered": "30",
+                "unit": Unit::Ea,
+                "unit_price": "250.00"
+            }]
+        }))
+        .expect("parent order");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &parent)?;
+            Ok(())
+        })
+        .expect("seed records");
+
+        let actor = Actor {
+            id: "user-shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+        let caller = WorkbenchCaller {
+            actor: &actor,
+            display_name: "Shari Sales",
+            is_agent: false,
+        };
+        let req = SplitSalesOrderLineRequest {
+            company: Some("US01".to_string()),
+            line_no: 1,
+            ship_now_qty: Decimal::from(14),
+            backorder_requested_date: Some("2026-07-05".to_string()),
+            split_to_new_order: true,
+            notes: Some("Move remaining quantity to backorder".to_string()),
+        };
+
+        let outcome = split_sales_order_line(&db, &caller, "SO-RESCUE-HOLD-1", req, Vec::new())
+            .expect("split into child backorder");
+
+        assert_eq!(
+            outcome.payload["child_backorder_order"]["id"],
+            "SO-RESCUE-HOLD-1-BO1"
+        );
+        assert_eq!(
+            outcome.payload["child_backorder_order"]["delivery_block"],
+            "engineering_hold"
+        );
+        assert_eq!(
+            outcome.payload["child_backorder_order"]["billing_block"],
+            "pricing_hold"
+        );
+        assert_eq!(
+            outcome.payload["child_backorder_order"]["credit_status"],
+            "blocked"
+        );
+
+        let persisted = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-RESCUE-HOLD-1-BO1"))
+            .expect("read child backorder")
+            .expect("child backorder exists");
+        assert_eq!(
+            persisted.data.delivery_block.as_deref(),
+            Some("engineering_hold")
+        );
+        assert_eq!(
+            persisted.data.billing_block.as_deref(),
+            Some("pricing_hold")
+        );
+        assert_eq!(persisted.data.credit_status.as_deref(), Some("blocked"));
+        assert_eq!(persisted.data.lines[0].qty_ordered, Decimal::from(16));
+    }
 }

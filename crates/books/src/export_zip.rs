@@ -1844,9 +1844,27 @@ fn build_1099_summary_csv(
 
     let is_ag_farm = is_ag_farm_workspace(ws, catalog);
     let is_1099_account = |code: &AccountCode| -> bool {
-        if let Some(acct) = catalog.get(code)
-            && acct.role == AccountRole::Contractors1099
-        {
+        if let Some(acct) = catalog.get(code) {
+            if acct.role == AccountRole::Contractors1099 {
+                return true;
+            }
+            let name_lc = acct.name.to_ascii_lowercase();
+            let hint_lc = acct
+                .tax_line_hint
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(code.as_str(), "6240" | "6250")
+                && (is_ag_farm
+                    || name_lc.contains("repair")
+                    || name_lc.contains("maintenance")
+                    || name_lc.contains("rent")
+                    || hint_lc.contains("24a")
+                    || hint_lc.contains("line 25"))
+            {
+                return true;
+            }
+        } else if matches!(code.as_str(), "6240" | "6250") {
             return true;
         }
         if is_ag_farm
@@ -1879,12 +1897,15 @@ fn build_1099_summary_csv(
         if is_medical {
             return "1099-MISC Box 6";
         }
-        let is_rent = code.as_str() == "6245"
+        let is_rent = matches!(code.as_str(), "6240" | "6245")
             || catalog.get(code).is_some_and(|a| {
+                let name_lc = a.name.to_ascii_lowercase();
                 a.tax_line_hint
                     .as_deref()
-                    .is_some_and(|h| h.contains("24b") || h.contains("Rent"))
-                    || a.name.to_ascii_lowercase().contains("cash rent")
+                    .is_some_and(|h| h.contains("24a") || h.contains("24b") || h.contains("Rent"))
+                    || name_lc.contains("cash rent")
+                    || name_lc.contains("equipment rent")
+                    || (name_lc.contains("machinery") && name_lc.contains("rent"))
             });
         if is_rent {
             "1099-MISC (Box 1 Rent)"
@@ -3629,7 +3650,7 @@ pub fn build_1099_iris_export_with_branding(
     };
 
     let mut csv_content = String::from(
-        "TaxYear,FormType,PayerName,PayerTIN,PayerAddressLine1,PayerCity,PayerState,PayerPostalCode,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,W9OnFile\n",
+        "TaxYear,FormType,PayerName,PayerTIN,PayerAddressLine1,PayerCity,PayerState,PayerPostalCode,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,Box6Amount,W9OnFile\n",
     );
     let mut xml_content = String::new();
     xml_content.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -3667,8 +3688,22 @@ pub fn build_1099_iris_export_with_branding(
     xml_content.push_str("  <FormDetails>\n");
 
     for row in &base.rows {
+        let form_upper = row.form_type.to_ascii_uppercase();
+        let is_misc = form_upper.contains("MISC");
+        let is_misc_medical =
+            is_misc && (form_upper.contains("BOX 6") || form_upper.contains("MED"));
+        let (csv_box1, csv_box6) = if is_misc_medical {
+            let amt = if !row.box_6_amount.trim().is_empty() {
+                row.box_6_amount.as_str()
+            } else {
+                row.box_1_amount.as_str()
+            };
+            ("", amt)
+        } else {
+            (row.box_1_amount.as_str(), row.box_6_amount.as_str())
+        };
         csv_content.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             row.tax_year,
             esc(&row.form_type),
             esc(&payer_legal_name),
@@ -3681,13 +3716,10 @@ pub fn build_1099_iris_export_with_branding(
             esc(&row.recipient_legal_name),
             esc(&row.recipient_tin),
             esc(&row.recipient_address),
-            esc(&row.box_1_amount),
+            esc(csv_box1),
+            esc(csv_box6),
             row.w9_on_file
         ));
-        let form_upper = row.form_type.to_ascii_uppercase();
-        let is_misc = form_upper.contains("MISC");
-        let is_misc_medical =
-            is_misc && (form_upper.contains("BOX 6") || form_upper.contains("MED"));
         let tag = if is_misc {
             "Form1099MISCDetail"
         } else {
@@ -3700,6 +3732,7 @@ pub fn build_1099_iris_export_with_branding(
         } else {
             "NonemployeeCompAmt"
         };
+        let xml_amt = if is_misc_medical { csv_box6 } else { csv_box1 };
         xml_content.push_str(&format!("    <{tag}>\n"));
         xml_content.push_str(&format!("      <TaxYr>{}</TaxYr>\n", row.tax_year));
         xml_content.push_str(&format!(
@@ -3720,7 +3753,7 @@ pub fn build_1099_iris_export_with_branding(
         ));
         xml_content.push_str(&format!(
             "      <{amt_tag}>{}</{amt_tag}>\n",
-            xml_escape_iris(row.box_1_amount.trim())
+            xml_escape_iris(xml_amt.trim())
         ));
         xml_content.push_str(&format!("    </{tag}>\n"));
     }
@@ -5392,5 +5425,272 @@ mod tests {
         assert!(!csv.contains("DIRECT-platte-veterinary-clinic"), "{csv}");
         assert!(csv.contains("1099-MISC Box 6,2350.00,2000.00,true"), "{csv}");
         assert!(csv.contains("1099-MISC (Box 1 Rent),12000.00,2000.00,true"), "{csv}");
+    }
+
+    #[test]
+    fn iris_1099_branding_routes_medical_to_box6_and_checks_accept_signed_negative_splits() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_master::{BusinessProfile, MasterStore};
+        use bomcad_platform_db::TenantDb;
+        use crate::assets_loans::{
+            Form1099Type, PaymentChannel, RecordVendorPaymentRequest, UpsertVendorTaxProfileRequest,
+            VendorEntityType, record_vendor_1099_payment, upsert_vendor_tax_profile,
+        };
+        use crate::checks::{CheckSplitLine, WriteCheckRequest, write_check};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("IRISBOX6");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+
+        crate::accounts::update_company_branding(
+            &ws,
+            crate::accounts::UpdateCompanyBrandingRequest {
+                legal_name: Some("Prairie Creek Farm LLC".into()),
+                street: Some("420 County Rd 12".into()),
+                city: Some("Wahoo".into()),
+                state: Some("NE".into()),
+                postal_code: Some("68066".into()),
+                country_iso2: Some("US".into()),
+                phone: None,
+                email: None,
+                website: None,
+                tax_id: Some("47-2233445".into()),
+                remit_to_note: None,
+                logo_png_base64: None,
+                show_barcode: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        crate::accounts::record_opening_balances(
+            &ws,
+            crate::accounts::OpeningBalanceRequest {
+                entry_id: "OPEN-BOX6".into(),
+                date: nd(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    crate::accounts::OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("100000.00"),
+                        side: Some("debit".into()),
+                    },
+                    crate::accounts::OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("100000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-VET".into(),
+                legal_name: "Saunders Vet Clinic PC".into(),
+                tin_or_ein: "47-9988776".into(),
+                entity_type: VendorEntityType::CCorp,
+                track_1099: true,
+                form_1099_type: Form1099Type::MiscMedical,
+                is_attorney_or_medical: true,
+                address: Some("100 Main St, Wahoo, NE 68066".into()),
+                w9_on_file: true,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        upsert_vendor_tax_profile(
+            &ws,
+            UpsertVendorTaxProfileRequest {
+                vendor_id: "V-RENT".into(),
+                legal_name: "Merle Novak".into(),
+                tin_or_ein: "505-00-4412".into(),
+                entity_type: VendorEntityType::Individual,
+                track_1099: true,
+                form_1099_type: Form1099Type::MiscRent,
+                is_attorney_or_medical: false,
+                address: Some("RR 2, Wahoo, NE 68066".into()),
+                w9_on_file: true,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        record_vendor_1099_payment(
+            &ws,
+            RecordVendorPaymentRequest {
+                payment_id: "VP-VET-1".into(),
+                vendor_id: "V-VET".into(),
+                date: nd(2026, 4, 15),
+                amount: dec("2600.00"),
+                payment_channel: PaymentChannel::Check,
+                expense_account: "6310".into(),
+                paid_from_account: "1100".into(),
+                enterprise_tag: None,
+                memo: "Herd veterinary care".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        record_vendor_1099_payment(
+            &ws,
+            RecordVendorPaymentRequest {
+                payment_id: "VP-RENT-1".into(),
+                vendor_id: "V-RENT".into(),
+                date: nd(2026, 3, 15),
+                amount: dec("18000.00"),
+                payment_channel: PaymentChannel::Check,
+                expense_account: "6245".into(),
+                paid_from_account: "1100".into(),
+                enterprise_tag: None,
+                memo: "Farmland cash rent".into(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        let iris = build_1099_iris_export_with_branding(&ws, 2026, false).unwrap();
+        assert!(
+            iris.csv_content.starts_with(
+                "TaxYear,FormType,PayerName,PayerTIN,PayerAddressLine1,PayerCity,PayerState,PayerPostalCode,RecipientVendorId,RecipientName,RecipientTIN,RecipientAddress,Box1Amount,Box6Amount,W9OnFile\n"
+            ),
+            "{}",
+            iris.csv_content
+        );
+        let vet_csv_line = iris
+            .csv_content
+            .lines()
+            .find(|l| l.contains("Saunders Vet Clinic PC"))
+            .expect("vet CSV line");
+        assert!(vet_csv_line.ends_with(",,2600.00,true"), "{vet_csv_line}");
+        let rent_csv_line = iris
+            .csv_content
+            .lines()
+            .find(|l| l.contains("Merle Novak"))
+            .expect("rent CSV line");
+        assert!(rent_csv_line.ends_with(",18000.00,,true"), "{rent_csv_line}");
+        assert!(iris.xml_content.contains("<MedicalHealthCarePymtAmt>2600.00</MedicalHealthCarePymtAmt>"));
+        assert!(iris.xml_content.contains("<RentsAmt>18000.00</RentsAmt>"));
+
+        // Written check with signed negative offset split line balances to the exact penny.
+        let chk = write_check(
+            &ws,
+            WriteCheckRequest {
+                check_id: Some("CHK-COOP-OFFSET".into()),
+                check_number: Some("3001".into()),
+                bank_account_code: "1100".into(),
+                date: nd(2026, 6, 1),
+                payee_vendor_id: None,
+                payee_name: "Heartland Farm Co-op".into(),
+                memo: "Seed & fertilizer less patronage credit".into(),
+                lines: vec![
+                    CheckSplitLine {
+                        account_code: "6260".into(),
+                        amount: dec("24594.00"),
+                        memo: "Seed corn order".into(),
+                        dimensions: None,
+                    },
+                    CheckSplitLine {
+                        account_code: "4130".into(),
+                        amount: dec("-320.00"),
+                        memo: "Co-op patronage credit offset".into(),
+                        dimensions: None,
+                    },
+                ],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(chk.total_amount, dec("24274.00"));
+        assert_eq!(chk.lines.len(), 2);
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine.trial_balance(ws.store(), &company, nd(2026, 12, 31)).unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit("6260"), dec("24594.00"));
+        assert_eq!(tb.account_debit_minus_credit("4130"), dec("-320.00"));
+        assert_eq!(
+            tb.account_debit_minus_credit("1100"),
+            dec("100000.00") - dec("2600.00") - dec("18000.00") - dec("24274.00")
+        );
+
+        // Zero-amount lines and non-positive net checks remain rejected.
+        assert!(
+            write_check(
+                &ws,
+                WriteCheckRequest {
+                    check_id: Some("CHK-ZERO-LINE".into()),
+                    check_number: Some("3002".into()),
+                    bank_account_code: "1100".into(),
+                    date: nd(2026, 6, 2),
+                    payee_vendor_id: None,
+                    payee_name: "Zero Line Payee".into(),
+                    memo: String::new(),
+                    lines: vec![
+                        CheckSplitLine {
+                            account_code: "6260".into(),
+                            amount: dec("100.00"),
+                            memo: "Valid".into(),
+                            dimensions: None,
+                        },
+                        CheckSplitLine {
+                            account_code: "4130".into(),
+                            amount: Decimal::ZERO,
+                            memo: "Zero".into(),
+                            dimensions: None,
+                        },
+                    ],
+                    sign_off: owner.clone(),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            write_check(
+                &ws,
+                WriteCheckRequest {
+                    check_id: Some("CHK-NET-NEG".into()),
+                    check_number: Some("3003".into()),
+                    bank_account_code: "1100".into(),
+                    date: nd(2026, 6, 3),
+                    payee_vendor_id: None,
+                    payee_name: "Net Negative Payee".into(),
+                    memo: String::new(),
+                    lines: vec![
+                        CheckSplitLine {
+                            account_code: "6260".into(),
+                            amount: dec("100.00"),
+                            memo: "Charge".into(),
+                            dimensions: None,
+                        },
+                        CheckSplitLine {
+                            account_code: "4130".into(),
+                            amount: dec("-150.00"),
+                            memo: "Oversized credit".into(),
+                            dimensions: None,
+                        },
+                    ],
+                    sign_off: owner,
+                },
+            )
+            .is_err()
+        );
     }
 }

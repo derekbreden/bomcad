@@ -2673,7 +2673,7 @@ struct JiraExportEcoBody {
     issue_type: Option<String>,
     #[serde(default)]
     webhook_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "issue_key", alias = "jira_key")]
     external_issue_key: Option<String>,
     #[serde(default = "default_true_stamp_issue_key")]
     stamp_issue_key: bool,
@@ -2698,9 +2698,9 @@ fn jira_priority_name(priority: Option<&str>) -> &'static str {
 
 /// `POST /api/v2/tenants/{tenant}/integrations/jira/export-eco`
 ///
-/// Formats a JIRA-compatible issue JSON payload (summary, BOM/routing redlines, labels, priority,
-/// and Bomcad deep-link) for an Engineering Change Order, optionally stamping `external_issue_key`
-/// onto the persisted `EcoRecord`.
+/// Formats a Jira issue JSON payload for an Engineering Change Order, links an explicit
+/// `external_issue_key` on the persisted `EcoRecord`, or delivers the payload to an HTTP(S)
+/// `webhook_url` and reports the real delivery result.
 pub async fn post_jira_export_eco(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -2751,12 +2751,13 @@ pub async fn post_jira_export_eco(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    if let Some(ref url) = webhook_url
-        && !(url.starts_with("https://") || url.starts_with("http://"))
-    {
-        return Err(ApiV2Err::validation(
-            "webhook_url must start with https:// or http://",
-        ));
+    if let Some(ref url) = webhook_url {
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err(ApiV2Err::validation(
+                "Webhook URL must start with https:// or http://",
+            ));
+        }
     }
 
     let eco_row = db
@@ -2909,36 +2910,17 @@ pub async fn post_jira_export_eco(
         fields.insert("duedate".to_string(), json!(due.to_string()));
     }
 
-    let resolved_issue_key = if let Some(explicit) = req
+    let supplied_issue_key = req
         .external_issue_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(explicit.to_string())
-    } else if eco.external_issue_key.is_some() {
-        eco.external_issue_key.clone()
-    } else if req.stamp_issue_key {
-        let seq = db
-            .next_sequence(&format!("JIRA-{}-{project_key}", company.as_str()))
-            .map_err(map_erp_err_v2)?;
-        Some(format!("{project_key}-{seq}"))
-    } else {
-        None
-    };
+        .map(ToOwned::to_owned);
+    let mut resolved_issue_key = supplied_issue_key
+        .clone()
+        .or_else(|| eco.external_issue_key.clone());
 
-    let mut stamped = false;
-    if req.stamp_issue_key
-        && let Some(ref key) = resolved_issue_key
-        && eco.external_issue_key.as_deref() != Some(key.as_str())
-    {
-        eco.external_issue_key = Some(key.clone());
-        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
-            .map_err(map_erp_err_v2)?;
-        stamped = true;
-    }
-
-    let jira_payload = json!({
+    let mut jira_payload = json!({
         "fields": Value::Object(fields),
         "bomcad": {
             "tenant": tenant,
@@ -2953,6 +2935,114 @@ pub async fn post_jira_export_eco(
         }
     });
 
+    let mut webhook_delivered = false;
+    let mut webhook_http_status: Option<u16> = None;
+    let mut webhook_error: Option<String> = None;
+    let mut webhook_returned_key = false;
+
+    if let Some(ref url) = webhook_url {
+        match bomcad_integrations::adapters::build_http_client(5) {
+            Ok(client) => match client.post(url.as_str()).json(&jira_payload).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    webhook_http_status = Some(status.as_u16());
+                    let body_text = resp.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        webhook_delivered = true;
+                        if supplied_issue_key.is_none()
+                            && let Ok(parsed) = serde_json::from_str::<Value>(&body_text)
+                            && let Some(returned_key) = parsed
+                                .get("key")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            resolved_issue_key = Some(returned_key.to_string());
+                            webhook_returned_key = true;
+                            if let Some(bomcad_obj) =
+                                jira_payload.get_mut("bomcad").and_then(Value::as_object_mut)
+                            {
+                                bomcad_obj.insert(
+                                    "external_issue_key".to_string(),
+                                    Value::String(returned_key.to_string()),
+                                );
+                            }
+                        }
+                    } else {
+                        let preview: String = body_text.trim().chars().take(240).collect();
+                        webhook_error = Some(if preview.is_empty() {
+                            format!("Webhook receiver returned HTTP {}", status.as_u16())
+                        } else {
+                            format!(
+                                "Webhook receiver returned HTTP {}: {}",
+                                status.as_u16(),
+                                preview
+                            )
+                        });
+                    }
+                }
+                Err(err) => {
+                    webhook_error = Some(format!("Webhook delivery failed: {err}"));
+                }
+            },
+            Err(err) => {
+                webhook_error = Some(format!("Unable to initialize HTTP client: {err}"));
+            }
+        }
+    }
+
+    let should_persist_key =
+        supplied_issue_key.is_some() || (webhook_returned_key && req.stamp_issue_key);
+    let mut stamped = false;
+    if should_persist_key && let Some(ref key) = resolved_issue_key {
+        if eco.external_issue_key.as_deref() != Some(key.as_str()) {
+            eco.external_issue_key = Some(key.clone());
+            db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+                .map_err(map_erp_err_v2)?;
+        }
+        stamped = true;
+    }
+
+    let mode = if webhook_url.is_some() {
+        if webhook_delivered {
+            "webhook_sent"
+        } else {
+            "webhook_failed"
+        }
+    } else if supplied_issue_key.is_some() {
+        "linked"
+    } else {
+        "payload_generated"
+    };
+    let export_status = mode;
+    let message = match mode {
+        "linked" => format!(
+            "Linked Jira issue {} to ECO {}.",
+            resolved_issue_key.as_deref().unwrap_or_default(),
+            eco.eco_id
+        ),
+        "webhook_sent" => {
+            if let Some(ref key) = resolved_issue_key {
+                format!(
+                    "Delivered ECO {} payload to Jira webhook (HTTP {}) and linked issue {}.",
+                    eco.eco_id,
+                    webhook_http_status.unwrap_or(200),
+                    key
+                )
+            } else {
+                format!(
+                    "Delivered ECO {} payload to Jira webhook (HTTP {}).",
+                    eco.eco_id,
+                    webhook_http_status.unwrap_or(200)
+                )
+            }
+        }
+        "webhook_failed" => webhook_error
+            .clone()
+            .unwrap_or_else(|| "Webhook delivery did not succeed.".to_string()),
+        _ => "Prepared Jira issue payload; supply an external issue key to link an existing ticket or configure a webhook URL to deliver.".to_string(),
+    };
+
     let ev = EventEnvelope::new(
         company.clone(),
         None,
@@ -2964,8 +3054,13 @@ pub async fn post_jira_export_eco(
         json!({
             "eco_id": eco.eco_id,
             "project_key": project_key,
+            "mode": mode,
+            "export_status": export_status,
             "external_issue_key": resolved_issue_key,
             "webhook_url": webhook_url,
+            "webhook_delivered": webhook_delivered,
+            "webhook_http_status": webhook_http_status,
+            "webhook_error": webhook_error,
             "stamped": stamped,
         }),
     );
@@ -2977,27 +3072,28 @@ pub async fn post_jira_export_eco(
             "kind": "eco.jira_exported",
             "company": company.as_str(),
             "eco_id": eco.eco_id,
+            "mode": mode,
             "external_issue_key": resolved_issue_key,
+            "webhook_delivered": webhook_delivered,
             "actor": principal.user_id,
         }),
     );
-
-    let export_status = if webhook_url.is_some() {
-        "webhook_payload_ready"
-    } else {
-        "payload_generated"
-    };
 
     ok_v2(json!({
         "company": company.as_str(),
         "eco_id": eco.eco_id,
         "project_key": project_key,
         "issue_type": issue_type,
+        "mode": mode,
+        "export_status": export_status,
         "external_issue_key": resolved_issue_key,
         "stamped": stamped,
+        "webhook_delivered": webhook_delivered,
+        "webhook_http_status": webhook_http_status,
+        "webhook_error": webhook_error,
+        "message": message,
         "deep_link": deep_link,
         "webhook_url": webhook_url,
-        "export_status": export_status,
         "payload": jira_payload,
         "eco": eco,
     }))
@@ -3668,5 +3764,222 @@ mod tests {
             serde_json::from_slice(&to_bytes(del_stripe.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         assert_eq!(del_val["data"]["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn jira_eco_export_never_fabricates_keys_and_delivers_real_webhooks() {
+        use std::sync::Mutex;
+
+        let (app, owner_tok, _agent_tok) = setup_tenant_app().await;
+
+        let eco_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/acme-int/ecm/ecos")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "eco_id": "ECO-JIRA-01",
+                            "part_id": "PUMP-HEAD-1",
+                            "from_rev": "A",
+                            "to_rev": "B",
+                            "title": "Add O-ring chamfer relief"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eco_resp.status(), StatusCode::CREATED);
+
+        let preview_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/acme-int/integrations/jira/export-eco")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "eco_id": "ECO-JIRA-01",
+                            "project_key": "ENG",
+                            "stamp_issue_key": true
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let preview: Value = serde_json::from_slice(
+            &to_bytes(preview_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preview["data"]["mode"], "payload_generated");
+        assert_eq!(preview["data"]["export_status"], "payload_generated");
+        assert!(preview["data"]["external_issue_key"].is_null());
+        assert_eq!(preview["data"]["stamped"], false);
+        assert_eq!(preview["data"]["webhook_delivered"], false);
+        assert!(preview["data"]["webhook_http_status"].is_null());
+        assert!(preview["data"]["webhook_error"].is_null());
+        assert!(preview["data"]["eco"]["external_issue_key"].is_null());
+
+        let bad_scheme = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/acme-int/integrations/jira/export-eco")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "eco_id": "ECO-JIRA-01",
+                            "webhook_url": "ftp://jira.example/hook"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_scheme.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_ok = Arc::clone(&captured);
+        let hook_router = Router::new()
+            .route(
+                "/ok",
+                post(move |body: Bytes| {
+                    let captured_ok = Arc::clone(&captured_ok);
+                    async move {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        *captured_ok.lock().unwrap() = Some(parsed);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(json!({ "id": "10042", "key": "ACME-42" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/fail",
+                post(|| async { (StatusCode::BAD_GATEWAY, "upstream unavailable") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, hook_router).await;
+        });
+
+        let fail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/acme-int/integrations/jira/export-eco")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "eco_id": "ECO-JIRA-01",
+                            "webhook_url": format!("http://{addr}/fail")
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_resp.status(), StatusCode::OK);
+        let fail_val: Value =
+            serde_json::from_slice(&to_bytes(fail_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(fail_val["data"]["mode"], "webhook_failed");
+        assert_eq!(fail_val["data"]["export_status"], "webhook_failed");
+        assert_eq!(fail_val["data"]["webhook_delivered"], false);
+        assert_eq!(fail_val["data"]["webhook_http_status"], 502);
+        assert!(
+            fail_val["data"]["webhook_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("502")
+        );
+        assert!(fail_val["data"]["external_issue_key"].is_null());
+        assert_eq!(fail_val["data"]["stamped"], false);
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/acme-int/integrations/jira/export-eco")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "eco_id": "ECO-JIRA-01",
+                            "webhook_url": format!("http://{addr}/ok")
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_val: Value =
+            serde_json::from_slice(&to_bytes(ok_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(ok_val["data"]["mode"], "webhook_sent");
+        assert_eq!(ok_val["data"]["export_status"], "webhook_sent");
+        assert_eq!(ok_val["data"]["webhook_delivered"], true);
+        assert_eq!(ok_val["data"]["webhook_http_status"], 201);
+        assert!(ok_val["data"]["webhook_error"].is_null());
+        assert_eq!(ok_val["data"]["external_issue_key"], "ACME-42");
+        assert_eq!(ok_val["data"]["stamped"], true);
+        assert_eq!(ok_val["data"]["eco"]["external_issue_key"], "ACME-42");
+        let received_payload = captured.lock().unwrap().clone().expect("webhook received");
+        assert_eq!(received_payload["bomcad"]["eco_id"], "ECO-JIRA-01");
+
+        let manual_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/acme-int/integrations/jira/export-eco")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "eco_id": "ECO-JIRA-01",
+                            "jira_key": "OPS-777"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manual_resp.status(), StatusCode::OK);
+        let manual_val: Value =
+            serde_json::from_slice(&to_bytes(manual_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(manual_val["data"]["mode"], "linked");
+        assert_eq!(manual_val["data"]["export_status"], "linked");
+        assert_eq!(manual_val["data"]["external_issue_key"], "OPS-777");
+        assert_eq!(manual_val["data"]["stamped"], true);
+        assert_eq!(manual_val["data"]["webhook_delivered"], false);
+        assert_eq!(manual_val["data"]["eco"]["external_issue_key"], "OPS-777");
+
+        server_task.abort();
     }
 }

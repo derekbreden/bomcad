@@ -302,8 +302,13 @@ fn load_ncr_meta(
             if meta.work_order_id.is_some() {
                 entry.work_order_id = meta.work_order_id;
             }
-            if meta.linked_eco_id.is_some() {
-                entry.linked_eco_id = meta.linked_eco_id;
+            if let Some(linked) = meta.linked_eco_id {
+                let trimmed = linked.trim();
+                entry.linked_eco_id = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
             if meta.quarantined_in_stock_ledger {
                 entry.quarantined_in_stock_ledger = true;
@@ -484,8 +489,13 @@ fn load_capa_meta(
                 linked_eco_id: None,
                 action_types: BTreeMap::new(),
             });
-            if meta.linked_eco_id.is_some() {
-                entry.linked_eco_id = meta.linked_eco_id;
+            if let Some(linked) = meta.linked_eco_id {
+                let trimmed = linked.trim();
+                entry.linked_eco_id = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
             for (k, v) in meta.action_types {
                 entry.action_types.insert(k, v);
@@ -3801,24 +3811,60 @@ fn capa_8d_has_any_field(d: &Capa8dDisciplines) -> bool {
         || d.d8_team_recognition.is_some()
 }
 
+fn merge_opt_text_field(base: Option<String>, patch: Option<String>) -> Option<String> {
+    match patch {
+        None => base,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+}
+
+fn capa_8d_has_any_patch(d: &Capa8dDisciplines) -> bool {
+    d.d1_team.is_some()
+        || d.d2_problem_statement.is_some()
+        || d.d3_containment.is_some()
+        || d.d4_root_cause_method.is_some()
+        || d.d5_chosen_corrective_action.is_some()
+        || d.d6_implementation_notes.is_some()
+        || d.d7_preventive_measures.is_some()
+        || d.d8_team_recognition.is_some()
+}
+
 fn merge_capa_8d(base: Option<Capa8dDisciplines>, patch: Capa8dDisciplines) -> Capa8dDisciplines {
-    let base = base.unwrap_or_default();
-    let patch = sanitize_capa_8d(patch);
+    let base = sanitize_capa_8d(base.unwrap_or_default());
     Capa8dDisciplines {
-        d1_team: patch.d1_team.or(base.d1_team),
-        d2_problem_statement: patch.d2_problem_statement.or(base.d2_problem_statement),
-        d3_containment: patch.d3_containment.or(base.d3_containment),
-        d4_root_cause_method: patch.d4_root_cause_method.or(base.d4_root_cause_method),
-        d5_chosen_corrective_action: patch
-            .d5_chosen_corrective_action
-            .or(base.d5_chosen_corrective_action),
-        d6_implementation_notes: patch
-            .d6_implementation_notes
-            .or(base.d6_implementation_notes),
-        d7_preventive_measures: patch
-            .d7_preventive_measures
-            .or(base.d7_preventive_measures),
-        d8_team_recognition: patch.d8_team_recognition.or(base.d8_team_recognition),
+        d1_team: merge_opt_text_field(base.d1_team, patch.d1_team),
+        d2_problem_statement: merge_opt_text_field(
+            base.d2_problem_statement,
+            patch.d2_problem_statement,
+        ),
+        d3_containment: merge_opt_text_field(base.d3_containment, patch.d3_containment),
+        d4_root_cause_method: merge_opt_text_field(
+            base.d4_root_cause_method,
+            patch.d4_root_cause_method,
+        ),
+        d5_chosen_corrective_action: merge_opt_text_field(
+            base.d5_chosen_corrective_action,
+            patch.d5_chosen_corrective_action,
+        ),
+        d6_implementation_notes: merge_opt_text_field(
+            base.d6_implementation_notes,
+            patch.d6_implementation_notes,
+        ),
+        d7_preventive_measures: merge_opt_text_field(
+            base.d7_preventive_measures,
+            patch.d7_preventive_measures,
+        ),
+        d8_team_recognition: merge_opt_text_field(
+            base.d8_team_recognition,
+            patch.d8_team_recognition,
+        ),
     }
 }
 
@@ -3870,6 +3916,10 @@ async fn patch_quality_capa_8d(
         .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
     let qe_actor = enforce_quality_or_eng_write(&principal, &company, Some(&existing.plant))?;
 
+    let has_nested_patch = req
+        .disciplines_8d
+        .as_ref()
+        .is_some_and(capa_8d_has_any_patch);
     let mut merged = existing.disciplines_8d.clone();
     if let Some(nested) = req.disciplines_8d {
         merged = Some(merge_capa_8d(merged, nested));
@@ -3884,24 +3934,26 @@ async fn patch_quality_capa_8d(
         d7_preventive_measures: req.d7_preventive_measures,
         d8_team_recognition: req.d8_team_recognition,
     };
+    let has_flat_patch = capa_8d_has_any_patch(&flat_patch);
+    let has_8d_patch = has_nested_patch || has_flat_patch;
+    let has_eco_patch = req.linked_eco_id.is_some();
     let final_8d = merge_capa_8d(merged, flat_patch);
-    if !capa_8d_has_any_field(&final_8d) {
+    if !has_8d_patch && !has_eco_patch {
         return Err(ApiV2Err::bad_request(
-            "Provide at least one 8D discipline field (d1_team..d8_team_recognition)",
+            "Provide at least one 8D discipline field (d1_team..d8_team_recognition) or linked_eco_id",
         ));
     }
 
-    let updated = qe
-        .update_capa_8d(db.as_ref(), &qe_actor, &capa_id, final_8d)
-        .map_err(map_quality_err)?
-        .clone();
+    let updated = if has_8d_patch {
+        qe.update_capa_8d(db.as_ref(), &qe_actor, &capa_id, final_8d)
+            .map_err(map_quality_err)?
+            .clone()
+    } else {
+        existing.clone()
+    };
 
-    if let Some(eco_id) = req
-        .linked_eco_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw_eco_id) = req.linked_eco_id.as_deref() {
+        let trimmed_eco = raw_eco_id.trim();
         let existing_meta = load_capa_meta(&db, &company)?;
         let action_types = existing_meta
             .get(capa_id.as_str())
@@ -3909,7 +3961,7 @@ async fn patch_quality_capa_8d(
             .unwrap_or_default();
         let meta = CapaMetaRecord {
             capa_id: capa_id.as_str().to_string(),
-            linked_eco_id: Some(eco_id.to_string()),
+            linked_eco_id: Some(trimmed_eco.to_string()),
             action_types,
         };
         let meta_env = EventEnvelope::new(

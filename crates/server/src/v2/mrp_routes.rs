@@ -1265,7 +1265,10 @@ pub(crate) fn hydrate_live_tenant_mrp(
                 )
             });
             if master_closed
-                || !matches!(po.status, PoStatus::Approved | PoStatus::PartiallyReceived)
+                || !matches!(
+                    po.status,
+                    PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+                )
             {
                 continue;
             }
@@ -1336,7 +1339,9 @@ pub(crate) fn hydrate_live_tenant_mrp(
         }
         if !matches!(
             po.status,
-            PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived
+            PurchaseOrderStatus::Draft
+                | PurchaseOrderStatus::Issued
+                | PurchaseOrderStatus::PartiallyReceived
         ) {
             continue;
         }
@@ -3361,6 +3366,56 @@ struct ExceptionExecutionOutcome {
     stock_transfer_order: Option<Value>,
 }
 
+fn compute_planned_order_reschedule_dates(
+    action_norm: &str,
+    cur_start: NaiveDate,
+    cur_due: NaiveDate,
+    planning_date: NaiveDate,
+    requested_target: Option<NaiveDate>,
+    fallback_lead_days: i64,
+    ref_id: &str,
+) -> Result<(NaiveDate, NaiveDate), ApiV2Err> {
+    let is_past_due = cur_start < planning_date || cur_due < planning_date;
+    let advance_past_due = matches!(action_norm, "reschedule" | "expedite") && is_past_due;
+    let target = requested_target
+        .or_else(|| (action_norm == "expedite" || advance_past_due).then_some(planning_date))
+        .ok_or_else(|| {
+            ApiV2Err::validation(format!(
+                "{action_norm} on planned order '{ref_id}' requires target_date"
+            ))
+        })?;
+    let existing_span = (cur_due - cur_start).num_days().max(0);
+    let lead_days = if existing_span > 0 {
+        existing_span
+    } else {
+        fallback_lead_days.max(0)
+    };
+    if advance_past_due {
+        let new_start = planning_date.max(target - Duration::days(lead_days));
+        let new_due = target.max(new_start + Duration::days(lead_days));
+        Ok((new_start, new_due))
+    } else {
+        let new_due = target;
+        let new_start = new_due - Duration::days(lead_days);
+        Ok((new_start, new_due))
+    }
+}
+
+fn lookup_item_lead_time_days(db: &TenantDb, part_id: &PartId, plant_id: &PlantId) -> i64 {
+    let Ok(Some(stored)) = db.with_reader(|conn| MasterStore::get::<ItemRecord>(conn, part_id.as_str()))
+    else {
+        return 0;
+    };
+    let Some(settings) = stored.data.plant_mrp.get(plant_id.as_str()) else {
+        return 0;
+    };
+    let days = settings
+        .in_house_production_days
+        .or(settings.planned_delivery_days)
+        .unwrap_or(settings.lead_time_days);
+    i64::from(days).max(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_planned_order_for_exception(
     db: &TenantDb,
@@ -4154,17 +4209,20 @@ pub async fn post_mrp_exception_execute(
                             updated.firmed = false;
                         }
                         "expedite" | "defer" | "reschedule" => {
-                            let new_due = target_date
-                                .or_else(|| (action_norm == "expedite").then_some(planning_date))
-                                .ok_or_else(|| {
-                                    ApiV2Err::validation(format!(
-                                        "{action_norm} on planned order '{ref_id}' requires target_date"
-                                    ))
-                                })?;
+                            let fallback_lead =
+                                lookup_item_lead_time_days(&db, &updated.part_id, &updated.plant_id);
+                            let (new_start, new_due) = compute_planned_order_reschedule_dates(
+                                action_norm.as_str(),
+                                updated.start_date,
+                                updated.due_date,
+                                planning_date,
+                                target_date,
+                                fallback_lead,
+                                ref_id,
+                            )?;
                             target_date = Some(new_due);
-                            let span = (updated.due_date - updated.start_date).num_days().max(0);
+                            updated.start_date = new_start;
                             updated.due_date = new_due;
-                            updated.start_date = new_due - Duration::days(span);
                             updated.firmed = true;
                             updated.status = PlannedOrderStatus::Firmed;
                         }
@@ -4281,25 +4339,27 @@ pub async fn post_mrp_exception_execute(
                             }
                         }
                         "expedite" | "defer" | "reschedule" => {
-                            let new_due = target_date
-                                .or_else(|| {
-                                    live_out
-                                        .exceptions
-                                        .iter()
-                                        .find(|e| e.reference_id == plo.id)
-                                        .and_then(|e| e.recommended_date)
-                                })
-                                .or_else(|| (action_norm == "expedite").then_some(planning_date))
-                                .ok_or_else(|| {
-                                    ApiV2Err::validation(format!(
-                                        "{action_norm} on planned order '{}' requires target_date",
-                                        plo.id
-                                    ))
-                                })?;
+                            let resolved_target = target_date.or_else(|| {
+                                live_out
+                                    .exceptions
+                                    .iter()
+                                    .find(|e| e.reference_id == plo.id)
+                                    .and_then(|e| e.recommended_date)
+                            });
+                            let (_, _, fallback_lead) =
+                                resolve_item_planned_order_spec(hydrated, &rec.part_id, &rec.plant_id);
+                            let (new_start, new_due) = compute_planned_order_reschedule_dates(
+                                action_norm.as_str(),
+                                rec.start_date,
+                                rec.due_date,
+                                planning_date,
+                                resolved_target,
+                                fallback_lead,
+                                &plo.id,
+                            )?;
                             target_date = Some(new_due);
-                            let span = (rec.due_date - rec.start_date).num_days().max(0);
+                            rec.start_date = new_start;
                             rec.due_date = new_due;
-                            rec.start_date = new_due - Duration::days(span);
                             rec.firmed = true;
                             rec.status = PlannedOrderStatus::Firmed;
                             db.with_writer_tx(|tx| {
@@ -8445,7 +8505,7 @@ mod tests {
                         .is_some_and(|r| r.starts_with("BUCKET-"))
             })
             .expect("MAKE-EXC bucket exception");
-        let live_plo_id = md04["data"]["mrp"]["planned_orders"]
+        let initial_buy_plo_id = md04["data"]["mrp"]["planned_orders"]
             .as_array()
             .expect("live planned orders")
             .iter()
@@ -8454,6 +8514,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        assert!(initial_buy_plo_id.starts_with("PLO-"));
 
         // Execute create_order on BUY-EXC BUCKET-* -> Draft PO.
         let (st_b1, r_b1) = send_json(
@@ -8482,7 +8543,25 @@ mod tests {
         );
         assert_eq!(r_b1["data"]["purchase_order"]["status"], "draft");
 
-        // Execute expedite on ephemeral live PLO-* -> persisted and firmed in MasterStore.
+        // Refresh MD04 after Draft PO netting to resolve the live ephemeral PLO-* id.
+        let (st_md04_after, md04_after) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/bucket-plo-co/mrp/md04?company=BP01&planning_date=2026-06-01",
+            &planner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_md04_after, StatusCode::OK, "{md04_after}");
+        let refreshed_live_plo = md04_after["data"]["mrp"]["planned_orders"]
+            .as_array()
+            .expect("live planned orders after draft po")
+            .iter()
+            .find(|p| p["part_id"] == "BUY-EXC" || p["part_id"] == "MAKE-EXC")
+            .expect("ephemeral live PLO after draft po");
+        let refreshed_plo_id = refreshed_live_plo["id"].as_str().unwrap().to_string();
+
+        // Execute expedite on ephemeral live past-due PLO-* -> persisted, firmed, and advanced to planning_date.
         let (st_plo, r_plo) = send_json(
             &app,
             Method::POST,
@@ -8492,7 +8571,7 @@ mod tests {
                 "company": "BP01",
                 "planning_date": "2026-06-01",
                 "exception_code": "past_due",
-                "reference_id": live_plo_id,
+                "reference_id": refreshed_plo_id,
                 "action": "expedite",
                 "target_date": "2026-06-03"
             })),
@@ -8502,14 +8581,20 @@ mod tests {
         assert_eq!(r_plo["data"]["status"], "executed");
         assert_eq!(r_plo["data"]["order_kind"], "planned_order");
         let stored_plo = db
-            .with_reader(|conn| MasterStore::get::<PlannedOrderRecord>(conn, &live_plo_id))
+            .with_reader(|conn| MasterStore::get::<PlannedOrderRecord>(conn, &refreshed_plo_id))
             .unwrap()
             .expect("ephemeral PLO persisted into MasterStore");
         assert!(stored_plo.data.firmed);
         assert_eq!(stored_plo.data.status, PlannedOrderStatus::Firmed);
-        assert_eq!(
-            stored_plo.data.due_date,
-            NaiveDate::from_ymd_opt(2026, 6, 3).unwrap()
+        assert!(
+            stored_plo.data.start_date >= d_plan,
+            "past-due PLO start_date must advance to at least planning_date: {:?}",
+            stored_plo.data
+        );
+        assert!(
+            stored_plo.data.due_date >= NaiveDate::from_ymd_opt(2026, 6, 3).unwrap(),
+            "past-due PLO due_date must advance to preserve lead time: {:?}",
+            stored_plo.data
         );
 
         // Execute create_order on MAKE-EXC BUCKET-* -> WorkOrder with hydrated BOM components.
@@ -8914,5 +8999,449 @@ mod tests {
         assert_eq!(stored_wo.data.components[0].part_id.as_str(), "COMP-HYD");
         assert_eq!(stored_wo.data.components[0].qty_required, Decimal::from(15));
         assert_eq!(stored_wo.data.components[0].qty_issued, Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    async fn past_due_planned_order_reschedule_and_expedite_advance_start_and_due_dates() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open state"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_auth,
+            Some(&json!({
+                "slug": "plo-past-due-co",
+                "legal_name": "Past Due PLO Corp",
+                "company_code": "PD01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_tok, r_tok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &owner_auth,
+            Some(&json!({
+                "name": "planner-pd",
+                "tenant_slug": "plo-past-due-co",
+                "is_agent": false,
+                "roles": ["planner"]
+            })),
+        )
+        .await;
+        assert_eq!(st_tok, StatusCode::CREATED, "{r_tok}");
+        let planner_auth = format!("Bearer {}", r_tok["data"]["token"].as_str().unwrap());
+
+        let db = state
+            .open_tenant_for_master("plo-past-due-co")
+            .expect("open db");
+        let d_plan = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: CompanyCode::new("PD01"),
+                    name: "Milwaukee Main".into(),
+                    address: Default::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            let mut mrp_cfg = BTreeMap::new();
+            mrp_cfg.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    mrp_type: MasterMrpType::PD,
+                    lead_time_days: 7,
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("PUMP-PD"),
+                    company: CompanyCode::new("PD01"),
+                    sku: "PUMP-PD".into(),
+                    name: "Hydraulic Pump".into(),
+                    description: String::new(),
+                    kind: ItemKind::Manufactured,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(120),
+                    default_sell_price: Decimal::from(240),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: mrp_cfg,
+                    revision: Some(Revision::new("A")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("E".into()),
+                },
+            )?;
+            for (id, start, due) in [
+                (
+                    "PLO-PAST-1",
+                    NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                    NaiveDate::from_ymd_opt(2026, 6, 8).unwrap(),
+                ),
+                (
+                    "PLO-PAST-2",
+                    NaiveDate::from_ymd_opt(2026, 6, 5).unwrap(),
+                    NaiveDate::from_ymd_opt(2026, 6, 12).unwrap(),
+                ),
+                (
+                    "PLO-PAST-3",
+                    NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                    NaiveDate::from_ymd_opt(2026, 6, 8).unwrap(),
+                ),
+            ] {
+                MasterStore::create(
+                    tx,
+                    &PlannedOrderRecord {
+                        id: id.into(),
+                        company: CompanyCode::new("PD01"),
+                        plant_id: PlantId::new("P100"),
+                        part_id: PartId::new("PUMP-PD"),
+                        segment: None,
+                        kind: MasterPlannedOrderKind::Make,
+                        qty: Decimal::from(5),
+                        start_date: start,
+                        due_date: due,
+                        firmed: false,
+                        root_pegging_ref: None,
+                        source_plant: None,
+                        status: PlannedOrderStatus::Planned,
+                        converted_ref: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed past-due PLOs");
+
+        // Reschedule past-due PLO-PAST-1 with target inside lead time advances start to planning_date.
+        let (st1, r1) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/plo-past-due-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "PD01",
+                "planning_date": d_plan.to_string(),
+                "exception_code": "06",
+                "reference_id": "PLO-PAST-1",
+                "action": "reschedule",
+                "target_date": "2026-06-12"
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "{r1}");
+        assert_eq!(r1["data"]["planned_order"]["start_date"], "2026-06-10");
+        assert_eq!(r1["data"]["planned_order"]["due_date"], "2026-06-17");
+
+        // Expedite past-due PLO-PAST-2 without target_date advances start to planning_date and due to planning_date + 7.
+        let (st2, r2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/plo-past-due-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "PD01",
+                "planning_date": d_plan.to_string(),
+                "exception_code": "06",
+                "reference_id": "PLO-PAST-2",
+                "action": "expedite"
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "{r2}");
+        assert_eq!(r2["data"]["planned_order"]["start_date"], "2026-06-10");
+        assert_eq!(r2["data"]["planned_order"]["due_date"], "2026-06-17");
+
+        // Reschedule past-due PLO-PAST-3 to a far-future target honors target_date - lead_time.
+        let (st3, r3) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/plo-past-due-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "PD01",
+                "planning_date": d_plan.to_string(),
+                "exception_code": "06",
+                "reference_id": "PLO-PAST-3",
+                "action": "reschedule",
+                "target_date": "2026-06-25"
+            })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "{r3}");
+        assert_eq!(r3["data"]["planned_order"]["start_date"], "2026-06-18");
+        assert_eq!(r3["data"]["planned_order"]["due_date"], "2026-06-25");
+    }
+
+    #[tokio::test]
+    async fn mrp_nets_open_draft_purchase_orders_and_stops_buy_shortage_loop() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("open state"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_auth,
+            Some(&json!({
+                "slug": "draft-po-net-co",
+                "legal_name": "Draft PO Netting Corp",
+                "company_code": "DP01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_tok, r_tok) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &owner_auth,
+            Some(&json!({
+                "name": "planner-dp",
+                "tenant_slug": "draft-po-net-co",
+                "is_agent": false,
+                "roles": ["planner"]
+            })),
+        )
+        .await;
+        assert_eq!(st_tok, StatusCode::CREATED, "{r_tok}");
+        let planner_auth = format!("Bearer {}", r_tok["data"]["token"].as_str().unwrap());
+
+        let db = state
+            .open_tenant_for_master("draft-po-net-co")
+            .expect("open db");
+        let d_plan = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d_due = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: CompanyCode::new("DP01"),
+                    name: "Austin Main".into(),
+                    address: Default::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            let mut buy_mrp = BTreeMap::new();
+            buy_mrp.insert(
+                "P100".to_string(),
+                PlantMrpSettings {
+                    mrp_type: MasterMrpType::PD,
+                    safety_stock: Decimal::ZERO,
+                    lead_time_days: 5,
+                    preferred_vendor_id: Some(VendorId::new("V-BOLT")),
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("BOLT-M8"),
+                    company: CompanyCode::new("DP01"),
+                    sku: "BOLT-M8".into(),
+                    name: "M8 Socket Head Bolt".into(),
+                    description: String::new(),
+                    kind: ItemKind::Purchased,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(2),
+                    default_sell_price: Decimal::from(5),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: None,
+                    plant_mrp: buy_mrp,
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: Some("F".into()),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-DP-1".into(),
+                    company: CompanyCode::new("DP01"),
+                    plant_id: PlantId::new("P100"),
+                    customer_id: CustomerId::new("CUST-DP"),
+                    customer_po: None,
+                    order_date: d_plan,
+                    requested_date: Some(d_due),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: SalesOrderStatus::Confirmed,
+                    lines: vec![SalesOrderLineRecord {
+                        line_no: 10,
+                        item_id: PartId::new("BOLT-M8"),
+                        description: "M8 Socket Head Bolt".into(),
+                        qty_ordered: Decimal::from(20),
+                        qty_shipped: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: Decimal::from(5),
+                        requested_date: Some(d_due),
+                        wbs_id: None,
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
+                    }],
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: None,
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed draft po tenant");
+
+        // Initial MD04 shows a 20-unit Buy planned order for BOLT-M8.
+        let (st_m1, m1) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/draft-po-net-co/mrp/md04?company=DP01&part_id=BOLT-M8&planning_date=2026-06-01",
+            &planner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::OK, "{m1}");
+        let buy_plo_id = m1["data"]["mrp"]["planned_orders"]
+            .as_array()
+            .expect("planned orders")
+            .iter()
+            .find(|p| p["part_id"] == "BOLT-M8")
+            .expect("initial BOLT-M8 PLO")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Planner creates a Draft PO via exception execution.
+        let (st_exec, r_exec) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/draft-po-net-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "DP01",
+                "planning_date": "2026-06-01",
+                "exception_code": "shortage",
+                "reference_id": buy_plo_id,
+                "action": "create_order",
+                "part_id": "BOLT-M8",
+                "plant_id": "P100"
+            })),
+        )
+        .await;
+        assert_eq!(st_exec, StatusCode::OK, "{r_exec}");
+        assert_eq!(r_exec["data"]["purchase_order"]["status"], "draft");
+        let draft_po_id = r_exec["data"]["created_order_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Next MD04 nets the open Draft PO and generates no duplicate planned order.
+        let (st_m2, m2) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/draft-po-net-co/mrp/md04?company=DP01&part_id=BOLT-M8&planning_date=2026-06-01",
+            &planner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_m2, StatusCode::OK, "{m2}");
+        let plos_after = m2["data"]["mrp"]["planned_orders"]
+            .as_array()
+            .expect("planned orders after draft po");
+        assert!(
+            !plos_after.iter().any(|p| p["part_id"] == "BOLT-M8"),
+            "open Draft PO should satisfy BOLT-M8 shortage without regenerating a PLO: {plos_after:?}"
+        );
+        let rows_after = m2["data"]["mrp"]["md04"]["BOLT-M8"]["rows"]
+            .as_array()
+            .expect("md04 rows after draft po");
+        assert!(
+            rows_after.iter().any(|r| {
+                r["reference_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(&draft_po_id))
+            }),
+            "open Draft PO should appear as a scheduled receipt in MD04: {rows_after:?}"
+        );
+
+        // Cancelling the Draft PO restores the shortage and Buy planned order.
+        let (st_can, r_can) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/draft-po-net-co/mrp/exceptions/execute",
+            &planner_auth,
+            Some(&json!({
+                "company": "DP01",
+                "planning_date": "2026-06-01",
+                "reference_id": draft_po_id,
+                "action": "cancel",
+                "reason": "Cancelled draft order"
+            })),
+        )
+        .await;
+        assert_eq!(st_can, StatusCode::OK, "{r_can}");
+
+        let (st_m3, m3) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/draft-po-net-co/mrp/md04?company=DP01&part_id=BOLT-M8&planning_date=2026-06-01",
+            &planner_auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_m3, StatusCode::OK, "{m3}");
+        assert!(
+            m3["data"]["mrp"]["planned_orders"]
+                .as_array()
+                .expect("planned orders after cancel")
+                .iter()
+                .any(|p| p["part_id"] == "BOLT-M8"),
+            "cancelled Draft PO should no longer supply MRP: {m3}"
+        );
     }
 }

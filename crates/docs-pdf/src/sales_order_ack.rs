@@ -418,13 +418,6 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
             .filter(|s| !s.is_empty())
             .map(format_credit_status)
             .unwrap_or_else(|| "Pending Account Review".to_string())
-    } else if !cleared_for_shipment && !is_cancelled {
-        data.credit_status
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(format_credit_status)
-            .unwrap_or_else(|| "Pending Review".to_string())
     } else {
         data.credit_status
             .as_deref()
@@ -850,5 +843,44 @@ mod tests {
         assert!(text.contains("900 Harbor Industrial Blvd"));
         assert!(text.contains("414-555-0100"));
         assert!(text.contains("orders@mhc.example"));
+    }
+
+    #[test]
+    fn sales_order_ack_prints_approved_credit_on_healthy_missing_address_order() {
+        let mut doc = base_ack_doc();
+        doc.credit_status = None;
+        doc.ship_to.street.clear();
+        doc.ship_to.city.clear();
+        doc.ship_to.postal_code.clear();
+        doc.notes
+            .push("Action required before shipment: confirm shipping address.".to_string());
+
+        let bytes = render_sales_order_ack_pdf(&doc).expect("render missing-address SO ack");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(text.contains("ADDRESS REQUIRED"));
+        assert!(text.contains("Credit Status: Approved"));
+        assert!(text.contains("Action required before shipment: confirm shipping address."));
+        assert!(!text.contains("Credit Status: Pending Review"));
+        assert!(!text.contains("Credit Status: Pending Account Review"));
+        assert!(!text.contains("CREDIT REVIEW"));
+        assert!(!text.contains("Pending action required before shipment: pending"));
+    }
+
+    #[test]
+    fn sales_order_ack_confirms_released_credit_override_with_promised_dates() {
+        let mut doc = base_ack_doc();
+        doc.credit_status = Some("Released".to_string());
+
+        let bytes = render_sales_order_ack_pdf(&doc).expect("render released-credit SO ack");
+        let text = extract_pdf_text(&bytes);
+
+        assert!(text.contains("CONFIRMED \u{2014} CLEARED FOR SCHEDULED SHIPMENT"));
+        assert!(text.contains("Credit Status: Released"));
+        assert!(text.contains("2026-05-24"));
+        assert!(!text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(!text.contains("Pending Clearance"));
+        assert!(!text.contains("TBD"));
     }
 }

@@ -1281,7 +1281,7 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         routing_id: Some("RTG-HUB-01".into()),
         start_date: date(2026, 3, 11),
         due_date: date(2026, 3, 20),
-        status: WorkOrderStatus::Released,
+        status: WorkOrderStatus::Planned,
         cad_commit: None,
         quoted_total: Some(d("2100.00")),
         actual_material_cost: d("0"),
@@ -1294,7 +1294,7 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         components: Vec::new(),
     };
     let mut wo2 = wo1.clone();
-    wo2.status = WorkOrderStatus::InProgress;
+    wo2.priority = "high".to_string();
     roundtrip_entity_over_http(&app, &cookie, tenant, "work-orders", &wo1, &wo2).await;
 
     // 14. purchase-orders

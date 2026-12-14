@@ -189,24 +189,49 @@ fn capa_8d_has_any_field(d: &Capa8dDisciplines) -> bool {
         || d.d8_team_recognition.is_some()
 }
 
+fn merge_opt_text_field(base: Option<String>, patch: Option<String>) -> Option<String> {
+    match patch {
+        None => base,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+}
+
 fn merge_capa_8d(base: Option<Capa8dDisciplines>, patch: Capa8dDisciplines) -> Capa8dDisciplines {
     let base = base.unwrap_or_default();
-    let patch = sanitize_capa_8d(patch);
     Capa8dDisciplines {
-        d1_team: patch.d1_team.or(base.d1_team),
-        d2_problem_statement: patch.d2_problem_statement.or(base.d2_problem_statement),
-        d3_containment: patch.d3_containment.or(base.d3_containment),
-        d4_root_cause_method: patch.d4_root_cause_method.or(base.d4_root_cause_method),
-        d5_chosen_corrective_action: patch
-            .d5_chosen_corrective_action
-            .or(base.d5_chosen_corrective_action),
-        d6_implementation_notes: patch
-            .d6_implementation_notes
-            .or(base.d6_implementation_notes),
-        d7_preventive_measures: patch
-            .d7_preventive_measures
-            .or(base.d7_preventive_measures),
-        d8_team_recognition: patch.d8_team_recognition.or(base.d8_team_recognition),
+        d1_team: merge_opt_text_field(base.d1_team, patch.d1_team),
+        d2_problem_statement: merge_opt_text_field(
+            base.d2_problem_statement,
+            patch.d2_problem_statement,
+        ),
+        d3_containment: merge_opt_text_field(base.d3_containment, patch.d3_containment),
+        d4_root_cause_method: merge_opt_text_field(
+            base.d4_root_cause_method,
+            patch.d4_root_cause_method,
+        ),
+        d5_chosen_corrective_action: merge_opt_text_field(
+            base.d5_chosen_corrective_action,
+            patch.d5_chosen_corrective_action,
+        ),
+        d6_implementation_notes: merge_opt_text_field(
+            base.d6_implementation_notes,
+            patch.d6_implementation_notes,
+        ),
+        d7_preventive_measures: merge_opt_text_field(
+            base.d7_preventive_measures,
+            patch.d7_preventive_measures,
+        ),
+        d8_team_recognition: merge_opt_text_field(
+            base.d8_team_recognition,
+            patch.d8_team_recognition,
+        ),
     }
 }
 
@@ -226,6 +251,13 @@ fn serialize_capa_with_names(
             "owner_name".to_string(),
             top_owner_name.map(Value::String).unwrap_or(Value::Null),
         );
+        if obj
+            .get("linked_eco_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            obj.insert("linked_eco_id".to_string(), Value::Null);
+        }
         for key in ["corrective_actions", "preventive_action_items"] {
             if let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) {
                 for item in items {
@@ -686,11 +718,13 @@ pub fn update_capa_8d(
         .cloned()
         .ok_or_else(|| QualityError::NotFound(format!("CAPA '{}' not found", capa_id.as_str())))?;
     let qe_actor = enforce_quality_or_eng_write(caller, &company, Some(&existing.plant))?;
-
-    let mut merged = existing.disciplines_8d.clone();
-    if let Some(nested) = req.disciplines_8d {
-        merged = Some(merge_capa_8d(merged, nested));
+    if existing.status != crate::CapaStatus::Open {
+        return Err(QualityError::Validation(format!(
+            "CAPA '{}' is already closed",
+            capa_id.as_str()
+        )));
     }
+
     let flat_patch = Capa8dDisciplines {
         d1_team: req.d1_team,
         d2_problem_statement: req.d2_problem_statement,
@@ -701,21 +735,32 @@ pub fn update_capa_8d(
         d7_preventive_measures: req.d7_preventive_measures,
         d8_team_recognition: req.d8_team_recognition,
     };
-    let final_8d = merge_capa_8d(merged, flat_patch);
-    if !capa_8d_has_any_field(&final_8d) {
+    let has_any_8d_patch = req
+        .disciplines_8d
+        .as_ref()
+        .is_some_and(capa_8d_has_any_field)
+        || capa_8d_has_any_field(&flat_patch);
+    let has_linked_eco_patch = req.linked_eco_id.is_some();
+    if !has_any_8d_patch && !has_linked_eco_patch {
         return Err(QualityError::BadRequest(
-            "Provide at least one 8D discipline field (d1_team..d8_team_recognition)".into(),
+            "Provide at least one 8D discipline field (d1_team..d8_team_recognition) or linked_eco_id"
+                .into(),
         ));
     }
 
-    let updated = qe.update_capa_8d(db, &qe_actor, &capa_id, final_8d)?.clone();
+    let mut merged = existing.disciplines_8d.clone();
+    if let Some(nested) = req.disciplines_8d {
+        merged = Some(merge_capa_8d(merged, nested));
+    }
+    let final_8d = merge_capa_8d(merged, flat_patch);
+    let updated = if has_any_8d_patch {
+        qe.update_capa_8d(db, &qe_actor, &capa_id, final_8d)?.clone()
+    } else {
+        existing.clone()
+    };
 
-    if let Some(eco_id) = req
-        .linked_eco_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(raw_eco_id) = req.linked_eco_id {
+        let trimmed_eco = raw_eco_id.trim();
         let existing_meta = load_capa_meta(db, &company)?;
         let action_types = existing_meta
             .get(capa_id.as_str())
@@ -723,7 +768,7 @@ pub fn update_capa_8d(
             .unwrap_or_default();
         let meta = CapaMetaRecord {
             capa_id: capa_id.as_str().to_string(),
-            linked_eco_id: Some(eco_id.to_string()),
+            linked_eco_id: Some(trimmed_eco.to_string()),
             action_types,
         };
         let meta_env = EventEnvelope::new(
@@ -1029,5 +1074,127 @@ mod tests {
         assert_eq!(json["corrective_actions"][1]["owner_name"], "Kelly Chen");
         assert!(json["corrective_actions"][2]["owner_name"].is_null());
         assert!(json["preventive_action_items"][0]["owner_name"].is_null());
+    }
+
+    #[test]
+    fn merge_capa_8d_clears_explicit_empty_strings_and_preserves_omitted_fields() {
+        let base = Some(Capa8dDisciplines {
+            d1_team: Some("Kelly, Quinn".to_string()),
+            d2_problem_statement: Some("Spindle runout".to_string()),
+            d3_containment: Some("Quarantine lot".to_string()),
+            d4_root_cause_method: Some("5-Why".to_string()),
+            ..Default::default()
+        });
+        let patch = Capa8dDisciplines {
+            d1_team: Some(String::new()),
+            d2_problem_statement: Some("   ".to_string()),
+            d3_containment: None,
+            d4_root_cause_method: Some("  Ishikawa  ".to_string()),
+            ..Default::default()
+        };
+        let merged = merge_capa_8d(base, patch);
+        assert_eq!(merged.d1_team, None);
+        assert_eq!(merged.d2_problem_statement, None);
+        assert_eq!(merged.d3_containment.as_deref(), Some("Quarantine lot"));
+        assert_eq!(merged.d4_root_cause_method.as_deref(), Some("Ishikawa"));
+    }
+
+    #[test]
+    fn update_capa_8d_clears_fields_and_linked_eco_id() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let caller = QualityCaller {
+            actor: bomcad_erp_core::Actor::system_admin("qa-1"),
+            user_id: "qa-1".to_string(),
+            display_name: "Quinn Quality".to_string(),
+            is_agent: false,
+        };
+        let open_out = open_capa(
+            &db,
+            &caller,
+            &[],
+            CreateCapaBody {
+                company: Some("US01".to_string()),
+                plant: Some("US01-01".to_string()),
+                capa_id: Some("CAPA-CLEAR-1".to_string()),
+                ncr_id: None,
+                ncr_ids: Vec::new(),
+                root_cause: "Bore chatter".to_string(),
+                corrective_action: Some("Regrind collet".to_string()),
+                corrective_actions: Vec::new(),
+                containment_action: None,
+                preventive_actions: Vec::new(),
+                owner: Some("qa-1".to_string()),
+                due_date: Some("2026-07-01".to_string()),
+                opened_at: Some("2026-06-01".to_string()),
+                linked_eco_id: Some("ECO-OLD-1".to_string()),
+                disciplines_8d: Some(Capa8dDisciplines {
+                    d1_team: Some("Kelly, Quinn".to_string()),
+                    d2_problem_statement: Some("Chatter marks on bore".to_string()),
+                    ..Default::default()
+                }),
+            },
+        )
+        .expect("open capa");
+        assert_eq!(open_out.data["capa"]["linked_eco_id"], "ECO-OLD-1");
+        assert_eq!(
+            open_out.data["capa"]["disciplines_8d"]["d1_team"],
+            "Kelly, Quinn"
+        );
+
+        let cleared_out = update_capa_8d(
+            &db,
+            &caller,
+            &[],
+            "CAPA-CLEAR-1",
+            UpdateCapa8dBody {
+                company: Some("US01".to_string()),
+                linked_eco_id: Some(String::new()),
+                d1_team: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .expect("clear 8d field and linked eco");
+        assert!(cleared_out.data["capa"]["linked_eco_id"].is_null());
+        assert!(cleared_out.data["capa"]["disciplines_8d"]["d1_team"].is_null());
+        assert_eq!(
+            cleared_out.data["capa"]["disciplines_8d"]["d2_problem_statement"],
+            "Chatter marks on bore"
+        );
+
+        let listed = list_capas(
+            &db,
+            &caller,
+            &[],
+            &ListCapasQuery {
+                company: Some("US01".to_string()),
+                ncr_id: None,
+            },
+        )
+        .expect("list capas");
+        let item = listed["capas"]
+            .as_array()
+            .expect("capas array")
+            .iter()
+            .find(|c| c["capa_id"] == "CAPA-CLEAR-1")
+            .expect("capa present");
+        assert!(item["linked_eco_id"].is_null());
+        assert!(item["disciplines_8d"]["d1_team"].is_null());
+        assert_eq!(
+            item["disciplines_8d"]["d2_problem_statement"],
+            "Chatter marks on bore"
+        );
+
+        let empty_err = update_capa_8d(
+            &db,
+            &caller,
+            &[],
+            "CAPA-CLEAR-1",
+            UpdateCapa8dBody {
+                company: Some("US01".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("empty patch rejected");
+        assert!(matches!(empty_err, QualityError::BadRequest(_)));
     }
 }

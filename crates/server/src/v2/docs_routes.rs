@@ -5701,18 +5701,35 @@ async fn get_sales_order_acknowledgement_pdf(
     let diagnostics =
         crate::v2::sales_workbench_routes::evaluate_sales_order_diagnostics(&db, company.as_str(), &so)?;
 
-    let has_credit_blocker = diagnostics.customer.credit_hold
+    let credit_released = so
+        .credit_status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "released" | "credit_released"));
+    let has_credit_blocker = (!credit_released && diagnostics.customer.credit_hold)
         || diagnostics.blockers.iter().any(|b| {
-            matches!(
-                b.code.as_str(),
-                "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
-            )
+            b.severity.eq_ignore_ascii_case("error")
+                && matches!(
+                    b.code.as_str(),
+                    "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
+                )
         });
     let credit_status = if has_credit_blocker {
         Some("Pending Account Review".to_string())
     } else {
-        so.credit_status.as_deref().and_then(format_so_credit_status)
+        so.credit_status
+            .as_deref()
+            .and_then(format_so_credit_status)
+            .or_else(|| Some("Approved".to_string()))
     };
+    let has_credit_hold_status = credit_status.as_deref().is_some_and(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        low.contains("hold")
+            || low.contains("block")
+            || low.contains("pending")
+            || low.contains("review")
+            || low.contains("exceed")
+    });
     let delivery_block = so
         .delivery_block
         .clone()
@@ -5724,8 +5741,14 @@ async fn get_sales_order_acknowledgement_pdf(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| diagnostics.customer.billing_block.clone());
 
-    let has_any_blocker = !diagnostics.blockers.is_empty()
+    let has_error_blocker = diagnostics.error_count > 0
+        || diagnostics
+            .blockers
+            .iter()
+            .any(|b| b.severity.eq_ignore_ascii_case("error"));
+    let has_any_blocker = has_error_blocker
         || has_credit_blocker
+        || has_credit_hold_status
         || delivery_block.is_some()
         || billing_block.is_some()
         || !has_ship_to
@@ -5837,50 +5860,51 @@ async fn get_sales_order_acknowledgement_pdf(
     if !is_cancelled && (is_draft || has_any_blocker) {
         let mut pending_actions: Vec<&str> = Vec::new();
         if !has_ship_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_SHIP_TO") {
-            pending_actions.push("shipping address confirmation");
+            pending_actions.push("confirm shipping address");
         }
         if !has_bill_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_BILL_TO") {
-            pending_actions.push("billing address confirmation");
+            pending_actions.push("confirm billing address");
         }
-        if has_credit_blocker {
-            pending_actions.push("credit clearance");
+        if has_credit_blocker || has_credit_hold_status {
+            pending_actions.push("complete credit review");
         }
         if diagnostics
             .blockers
             .iter()
             .any(|b| b.code == "MISSING_TAX_EXEMPTION_CERT")
         {
-            pending_actions.push("tax exemption certificate verification");
+            pending_actions.push("verify tax exemption certificate");
         }
         if delivery_block.is_some() {
-            pending_actions.push("delivery clearance");
+            pending_actions.push("release delivery hold");
         }
         if billing_block.is_some() {
-            pending_actions.push("billing verification");
+            pending_actions.push("clear billing hold");
         }
         let has_other_blocker = diagnostics.blockers.iter().any(|b| {
-            !matches!(
-                b.code.as_str(),
-                "MISSING_SHIP_TO"
-                    | "MISSING_BILL_TO"
-                    | "CREDIT_BLOCKED"
-                    | "CUSTOMER_CREDIT_HOLD"
-                    | "CREDIT_LIMIT_EXCEEDED"
-                    | "MISSING_TAX_EXEMPTION_CERT"
-                    | "ORDER_DELIVERY_BLOCK"
-                    | "CUSTOMER_DELIVERY_BLOCK"
-                    | "ORDER_BILLING_BLOCK"
-                    | "CUSTOMER_BILLING_BLOCK"
-            )
+            b.severity.eq_ignore_ascii_case("error")
+                && !matches!(
+                    b.code.as_str(),
+                    "MISSING_SHIP_TO"
+                        | "MISSING_BILL_TO"
+                        | "CREDIT_BLOCKED"
+                        | "CUSTOMER_CREDIT_HOLD"
+                        | "CREDIT_LIMIT_EXCEEDED"
+                        | "MISSING_TAX_EXEMPTION_CERT"
+                        | "ORDER_DELIVERY_BLOCK"
+                        | "CUSTOMER_DELIVERY_BLOCK"
+                        | "ORDER_BILLING_BLOCK"
+                        | "CUSTOMER_BILLING_BLOCK"
+                )
         });
         if has_other_blocker {
-            pending_actions.push("order schedule and technical verification");
+            pending_actions.push("complete order schedule and technical review");
         }
         if pending_actions.is_empty() {
-            pending_actions.push("final order confirmation");
+            pending_actions.push("complete final order confirmation");
         }
         notes.push(format!(
-            "Pending action required before shipment: pending {}.",
+            "Action required before shipment: {}.",
             pending_actions.join(" / ")
         ));
     }
@@ -6029,59 +6053,37 @@ fn resolve_eco_drafted_by(
 
 fn format_eco_stage_roles(roles: &[String]) -> String {
     let mut labels: Vec<String> = Vec::new();
-    let mut has_domain_role = false;
     for raw in roles {
         let label = match raw.trim().to_ascii_lowercase().as_str() {
-            "engineer" | "engineering" => {
-                has_domain_role = true;
-                "Engineering".to_string()
-            }
-            "quality" | "quality_inspector" | "qa" => {
-                has_domain_role = true;
-                "Quality".to_string()
-            }
-            "manufacturing" | "planner" | "shop_floor_operator" | "operations" => {
-                has_domain_role = true;
-                "Manufacturing".to_string()
-            }
-            "accountant" | "finance" => {
-                has_domain_role = true;
-                "Finance".to_string()
-            }
-            "buyer" | "purchasing" | "procurement" => {
-                has_domain_role = true;
-                "Procurement".to_string()
-            }
-            "sales_rep" | "sales" => {
-                has_domain_role = true;
-                "Sales".to_string()
-            }
+            "engineer" | "engineering" => "Engineering".to_string(),
+            "quality" | "quality_inspector" | "qa" => "Quality".to_string(),
+            "manufacturing" | "operations" => "Manufacturing".to_string(),
+            "planner" => "Planner".to_string(),
+            "shop_floor_operator" | "shop_floor" => "Shop Floor".to_string(),
+            "warehouse_operator" | "warehouse" => "Warehouse".to_string(),
+            "accountant" | "finance" => "Finance".to_string(),
+            "buyer" | "purchasing" | "procurement" => "Procurement".to_string(),
+            "sales_rep" | "sales" => "Sales".to_string(),
             "admin" => "Admin".to_string(),
             "" => continue,
-            other => {
-                has_domain_role = true;
-                other
-                    .split(['_', '-'])
-                    .filter(|w| !w.is_empty())
-                    .map(|w| {
-                        let mut chars = w.chars();
-                        match chars.next() {
-                            Some(first) => {
-                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
-                            }
-                            None => String::new(),
+            other => other
+                .split(['_', '-'])
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
         };
         if !labels.contains(&label) {
             labels.push(label);
         }
-    }
-    if has_domain_role {
-        labels.retain(|l| l != "Admin");
     }
     if labels.is_empty() {
         "CCB".to_string()
@@ -9085,5 +9087,308 @@ mod tests {
         assert!(!pl_text.contains("ECO-DONE"));
         assert!(!pl_text.contains("ECO-REJ"));
         assert!(!pl_text.contains("ECO-CAN"));
+    }
+
+    #[tokio::test]
+    async fn sales_order_ack_confirms_warning_only_overrides_and_shows_approved_credit_when_missing_address() {
+        use axum::http::Method;
+        use bomcad_erp_core::{Actor, EventEnvelope, StorageLocation};
+        use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest};
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3482).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let auth = format!("Bearer {owner_tok}");
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, _, body_t) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &auth,
+            Some(&json!({
+                "slug": "so-ack-overrides",
+                "company_code": "US01",
+                "legal_name": "Midwest Hydraulic Components Inc."
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body_t));
+
+        let db = state
+            .open_tenant_for_master("so-ack-overrides")
+            .expect("open db");
+        let company = CompanyCode::new("US01");
+        let plant = PlantId::new("P100");
+        let actor = Actor::system_admin("seed-admin");
+        let today = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+
+        let plant_rec: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Milwaukee Hydraulic Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .expect("plant");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "VALVE-ACK-01",
+            "company": "US01",
+            "sku": "VALVE-ACK-01",
+            "name": "Proportional Control Valve",
+            "kind": bomcad_master::ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "200.00",
+            "default_sell_price": "500.00"
+        }))
+        .expect("item");
+        let addr_json = json!({
+            "street": "880 Assembly Way",
+            "city": "Appleton",
+            "state": "WI",
+            "postal_code": "54911",
+            "country_iso2": "US"
+        });
+        let cust_hold: CustomerRecord = serde_json::from_value(json!({
+            "id": "C-HOLD-OVR",
+            "company": "US01",
+            "code": "HOLD-OVR",
+            "name": "Northstar Heavy Equipment",
+            "credit_hold": true,
+            "credit_limit": "1000.00",
+            "billing_address": addr_json,
+            "shipping_address": addr_json
+        }))
+        .expect("cust_hold");
+        let cust_healthy: CustomerRecord = serde_json::from_value(json!({
+            "id": "C-PRICE-OVR",
+            "company": "US01",
+            "code": "PRICE-OVR",
+            "name": "Badger Fluid Power",
+            "credit_hold": false,
+            "credit_limit": "50000.00",
+            "price_list_id": "PL-ACK-1",
+            "billing_address": addr_json,
+            "shipping_address": addr_json
+        }))
+        .expect("cust_healthy");
+        let cust_no_ship: CustomerRecord = serde_json::from_value(json!({
+            "id": "C-NO-SHIP",
+            "company": "US01",
+            "code": "NO-SHIP",
+            "name": "Lakeshore Fabrication",
+            "credit_hold": false,
+            "credit_limit": "50000.00",
+            "billing_address": addr_json
+        }))
+        .expect("cust_no_ship");
+
+        let so_cred_ovr: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-CRED-OVR",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "C-HOLD-OVR",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": MasterSalesOrderStatus::Confirmed,
+            "credit_status": "released",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "VALVE-ACK-01",
+                "description": "Proportional Control Valve",
+                "qty_ordered": "5",
+                "unit": Unit::Ea,
+                "unit_price": "500.00",
+                "requested_date": "2026-06-25"
+            }]
+        }))
+        .expect("so_cred_ovr");
+        let so_price_ovr: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-PRICE-OVR",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "C-PRICE-OVR",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": MasterSalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "VALVE-ACK-01",
+                "description": "Proportional Control Valve",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "400.00",
+                "requested_date": "2026-06-25"
+            }]
+        }))
+        .expect("so_price_ovr");
+        let so_missing_addr: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-MISSING-ADDR",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "C-NO-SHIP",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": MasterSalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "VALVE-ACK-01",
+                "description": "Proportional Control Valve",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "500.00",
+                "requested_date": "2026-06-25"
+            }]
+        }))
+        .expect("so_missing_addr");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant_rec)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &cust_hold)?;
+            MasterStore::create(tx, &cust_healthy)?;
+            MasterStore::create(tx, &cust_no_ship)?;
+            MasterStore::create(tx, &so_cred_ovr)?;
+            MasterStore::create(tx, &so_price_ovr)?;
+            MasterStore::create(tx, &so_missing_addr)?;
+            Ok(())
+        })
+        .expect("seed records");
+
+        let policy = LedgerPolicy::default();
+        LedgerService::post_movement(
+            db.as_ref(),
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                StorageLocation::new("WH-MAIN"),
+                PartId::new("VALVE-ACK-01"),
+                Qty::new(Decimal::from(50), Unit::Ea),
+                Decimal::from(200),
+                today,
+                "GR-ACK-50",
+            ),
+        )
+        .expect("receive stock");
+
+        let (st_pl, _, pl_body) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/so-ack-overrides/sales/price-lists",
+            &auth,
+            Some(&json!({
+                "id": "PL-ACK-1",
+                "name": "Standard List",
+                "currency": "USD",
+                "entries": [{
+                    "part_id": "VALVE-ACK-01",
+                    "base_unit_price": "500.00",
+                    "max_discount_pct": "10"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::CREATED, "{}", String::from_utf8_lossy(&pl_body));
+
+        db.append(&[EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            "fin-diane",
+            "test-writer",
+            "so",
+            "SO-PRICE-OVR",
+            "so.pricing_approved",
+            json!({
+                "sales_order_id": "SO-PRICE-OVR",
+                "approved_by": "Diane Accountant"
+            }),
+        )])
+        .expect("append pricing approval");
+
+        let diag_cred = crate::v2::sales_workbench_routes::evaluate_sales_order_diagnostics(
+            &db,
+            company.as_str(),
+            &so_cred_ovr,
+        )
+        .expect("diag cred");
+        assert_eq!(diag_cred.error_count, 0, "{:?}", diag_cred.blockers);
+        assert!(
+            diag_cred
+                .blockers
+                .iter()
+                .any(|b| b.code == "CREDIT_RELEASED_OVERRIDE" && b.severity == "warning")
+        );
+
+        let (st_cred, _, cred_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/so-ack-overrides/sales/orders/SO-CRED-OVR/acknowledgement.pdf",
+            &auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_cred, StatusCode::OK, "{}", String::from_utf8_lossy(&cred_bytes));
+        let cred_text = extract_pdf_text_for_test(&cred_bytes);
+        assert!(cred_text.contains("CONFIRMED \u{2014} CLEARED FOR SCHEDULED SHIPMENT"));
+        assert!(cred_text.contains("Credit Status: Released"));
+        assert!(cred_text.contains("2026-06-25"));
+        assert!(!cred_text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(!cred_text.contains("Pending Clearance"));
+        assert!(!cred_text.contains("TBD"));
+        assert!(!cred_text.contains("Pending Account Review"));
+
+        let diag_price = crate::v2::sales_workbench_routes::evaluate_sales_order_diagnostics(
+            &db,
+            company.as_str(),
+            &so_price_ovr,
+        )
+        .expect("diag price");
+        assert_eq!(diag_price.error_count, 0, "{:?}", diag_price.blockers);
+        assert!(
+            diag_price
+                .blockers
+                .iter()
+                .any(|b| b.code == "PRICING_OVERRIDE_APPROVED" && b.severity == "warning")
+        );
+
+        let (st_price, _, price_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/so-ack-overrides/sales/orders/SO-PRICE-OVR/acknowledgement.pdf",
+            &auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_price, StatusCode::OK, "{}", String::from_utf8_lossy(&price_bytes));
+        let price_text = extract_pdf_text_for_test(&price_bytes);
+        assert!(price_text.contains("CONFIRMED \u{2014} CLEARED FOR SCHEDULED SHIPMENT"));
+        assert!(price_text.contains("Credit Status: Approved"));
+        assert!(price_text.contains("2026-06-25"));
+        assert!(!price_text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(!price_text.contains("Pending Clearance"));
+        assert!(!price_text.contains("TBD"));
+
+        let (st_addr, _, addr_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/so-ack-overrides/sales/orders/SO-MISSING-ADDR/acknowledgement.pdf",
+            &auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_addr, StatusCode::OK, "{}", String::from_utf8_lossy(&addr_bytes));
+        let addr_text = extract_pdf_text_for_test(&addr_bytes);
+        assert!(addr_text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
+        assert!(addr_text.contains("Credit Status: Approved"));
+        assert!(addr_text.contains("Action required before shipment: confirm shipping address."));
+        assert!(!addr_text.contains("Credit Status: Pending Review"));
+        assert!(!addr_text.contains("Credit Status: Pending Account Review"));
+        assert!(!addr_text.contains("Pending action required before shipment: pending"));
     }
 }

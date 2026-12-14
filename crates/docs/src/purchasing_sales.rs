@@ -1044,7 +1044,7 @@ fn format_so_credit_status(raw: &str) -> Option<String> {
         "ok" | "approved" | "cleared" | "pass" | "passed" | "good" => "Approved".to_string(),
         "released" | "credit_released" => "Released".to_string(),
         "hold" | "credit_hold" | "on_hold" | "on_credit_hold" | "blocked" | "credit_blocked"
-        | "credit_exceeded" | "exceeded" => "On Credit Hold".to_string(),
+        | "credit_exceeded" | "exceeded" => "Pending Account Review".to_string(),
         "pending" | "pending_review" | "review" | "credit_review" | "under_review" => {
             "Pending Review".to_string()
         }
@@ -1317,18 +1317,35 @@ pub fn render_sales_order_acknowledgement(
     let diagnostics = evaluate_sales_order_diagnostics(db, company.as_str(), &so)
         .map_err(|e| DocsError::Validation(e.to_string()))?;
 
-    let has_credit_blocker = diagnostics.customer.credit_hold
+    let credit_released = so
+        .credit_status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "released" | "credit_released"));
+    let has_credit_blocker = (!credit_released && diagnostics.customer.credit_hold)
         || diagnostics.blockers.iter().any(|b| {
-            matches!(
-                b.code.as_str(),
-                "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
-            )
+            b.severity.eq_ignore_ascii_case("error")
+                && matches!(
+                    b.code.as_str(),
+                    "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
+                )
         });
     let credit_status = if has_credit_blocker {
-        Some("On Credit Hold".to_string())
+        Some("Pending Account Review".to_string())
     } else {
-        so.credit_status.as_deref().and_then(format_so_credit_status)
+        so.credit_status
+            .as_deref()
+            .and_then(format_so_credit_status)
+            .or_else(|| Some("Approved".to_string()))
     };
+    let has_credit_hold_status = credit_status.as_deref().is_some_and(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        low.contains("hold")
+            || low.contains("block")
+            || low.contains("pending")
+            || low.contains("review")
+            || low.contains("exceed")
+    });
     let delivery_block = so
         .delivery_block
         .clone()
@@ -1340,8 +1357,14 @@ pub fn render_sales_order_acknowledgement(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| diagnostics.customer.billing_block.clone());
 
-    let has_any_blocker = !diagnostics.blockers.is_empty()
+    let has_error_blocker = diagnostics.error_count > 0
+        || diagnostics
+            .blockers
+            .iter()
+            .any(|b| b.severity.eq_ignore_ascii_case("error"));
+    let has_any_blocker = has_error_blocker
         || has_credit_blocker
+        || has_credit_hold_status
         || delivery_block.is_some()
         || billing_block.is_some()
         || !has_ship_to
@@ -1446,50 +1469,51 @@ pub fn render_sales_order_acknowledgement(
     if !is_cancelled && (is_draft || has_any_blocker) {
         let mut pending_actions: Vec<&str> = Vec::new();
         if !has_ship_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_SHIP_TO") {
-            pending_actions.push("shipping address confirmation");
+            pending_actions.push("confirm shipping address");
         }
         if !has_bill_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_BILL_TO") {
-            pending_actions.push("billing address confirmation");
+            pending_actions.push("confirm billing address");
         }
-        if has_credit_blocker {
-            pending_actions.push("credit clearance");
+        if has_credit_blocker || has_credit_hold_status {
+            pending_actions.push("complete credit review");
         }
         if diagnostics
             .blockers
             .iter()
             .any(|b| b.code == "MISSING_TAX_EXEMPTION_CERT")
         {
-            pending_actions.push("tax exemption certificate verification");
+            pending_actions.push("verify tax exemption certificate");
         }
         if delivery_block.is_some() {
-            pending_actions.push("delivery clearance");
+            pending_actions.push("release delivery hold");
         }
         if billing_block.is_some() {
-            pending_actions.push("billing verification");
+            pending_actions.push("clear billing hold");
         }
         let has_other_blocker = diagnostics.blockers.iter().any(|b| {
-            !matches!(
-                b.code.as_str(),
-                "MISSING_SHIP_TO"
-                    | "MISSING_BILL_TO"
-                    | "CREDIT_BLOCKED"
-                    | "CUSTOMER_CREDIT_HOLD"
-                    | "CREDIT_LIMIT_EXCEEDED"
-                    | "MISSING_TAX_EXEMPTION_CERT"
-                    | "ORDER_DELIVERY_BLOCK"
-                    | "CUSTOMER_DELIVERY_BLOCK"
-                    | "ORDER_BILLING_BLOCK"
-                    | "CUSTOMER_BILLING_BLOCK"
-            )
+            b.severity.eq_ignore_ascii_case("error")
+                && !matches!(
+                    b.code.as_str(),
+                    "MISSING_SHIP_TO"
+                        | "MISSING_BILL_TO"
+                        | "CREDIT_BLOCKED"
+                        | "CUSTOMER_CREDIT_HOLD"
+                        | "CREDIT_LIMIT_EXCEEDED"
+                        | "MISSING_TAX_EXEMPTION_CERT"
+                        | "ORDER_DELIVERY_BLOCK"
+                        | "CUSTOMER_DELIVERY_BLOCK"
+                        | "ORDER_BILLING_BLOCK"
+                        | "CUSTOMER_BILLING_BLOCK"
+                )
         });
         if has_other_blocker {
-            pending_actions.push("order schedule and technical verification");
+            pending_actions.push("complete order schedule and technical review");
         }
         if pending_actions.is_empty() {
-            pending_actions.push("final order confirmation");
+            pending_actions.push("complete final order confirmation");
         }
         notes.push(format!(
-            "Pending action required before shipment: pending {}.",
+            "Action required before shipment: {}.",
             pending_actions.join(" / ")
         ));
     }
