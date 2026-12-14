@@ -151,7 +151,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     needsSetup,
     setNeedsSetup,
     authUser,
-    setAuthUser,
+    hydrateAuthSession,
     setIsLiveServerConnected,
     setTenants,
     activeTenant,
@@ -185,8 +185,6 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
   const hydrateAfterAuth = async () => {
     const me = await bomcadApi.authMe();
-    const meEmail = me.email || me.user?.email || "";
-    const meName = me.display_name || me.user?.display_name || meEmail || "Owner";
 
     let resolvedTenants: TenantSummary[] = [];
     try {
@@ -198,7 +196,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
     setNeedsSetup(false);
     setIsLiveServerConnected(true);
-    setAuthUser({ email: meEmail, display_name: meName });
+    hydrateAuthSession(me);
 
     if (resolvedTenants.length > 0) {
       setTenants(resolvedTenants);

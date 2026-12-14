@@ -3,6 +3,7 @@ import { ClipboardCheck } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { useCapabilities } from "../../state/AppStateContext";
 import type {
   ItemRecord,
   PlantRecord,
@@ -66,6 +67,12 @@ export function PoNewRequisitionModal({
   pushToast,
   reportApiError,
 }: PoNewRequisitionModalProps) {
+  const caps = useCapabilities();
+  const canCreateReq =
+    !isLiveServerConnected ||
+    caps.can_create_requisition ||
+    caps.can_edit_planning_params ||
+    caps.can_manage_procurement;
   const [reqId, setReqId] = useState("");
   const [category, setCategory] = useState<ReqCategory>("stock");
   const [itemId, setItemId] = useState("");
@@ -188,7 +195,8 @@ export function PoNewRequisitionModal({
             form="new-requisition-form"
             className="btn btn-primary"
             data-testid="submit-new-requisition-btn"
-            disabled={submitting}
+            disabled={submitting || !canCreateReq}
+            title={!canCreateReq ? "Requires requisition or procurement capability" : undefined}
           >
             <ClipboardCheck size={13} />
             <span>{submitting ? "Creating…" : "Create Requisition"}</span>

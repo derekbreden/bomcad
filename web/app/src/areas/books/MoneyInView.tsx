@@ -5,11 +5,8 @@ import {
   Camera,
   CheckCheck,
   CloudOff,
-  CreditCard,
-  Download,
   FileText,
   Landmark,
-  Package,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -20,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import {
   DEMO_INVOICES,
@@ -27,6 +25,7 @@ import {
   type DemoInvoice,
   type DemoRecurringRoute,
 } from "../../data/demoWorkspace";
+import { formatStatusLabel } from "../../lib/enumLabels";
 import {
   fileToBase64,
   formatMoney,
@@ -43,7 +42,7 @@ import {
   type OfflinePhotoAttachment,
 } from "../../offline/queue";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { VisitAddOnLine, VisitStatus } from "../../types/domain";
 import { ContactsBookPanel } from "./components/ContactsBookPanel";
 import { FarmRegistersPanel } from "./components/FarmRegistersPanel";
@@ -336,6 +335,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     pushToast,
     reportApiError,
   } = useAppState();
+  const caps = useCapabilities();
+  const canPostAr = caps.can_post_invoice || caps.can_post_journal;
+  const canWriteEstimates = caps.can_write_sales || canPostAr;
   const queryClient = useQueryClient();
 
   const profileCfg = useMemo(
@@ -954,18 +956,26 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         meta: { align: "right" },
         cell: ({ row }) => {
           const inv = row.original;
-          return (
-            <div
-              style={{ display: "inline-flex", gap: 3, alignItems: "center", whiteSpace: "nowrap" }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              {inv.status !== "Paid" && inv.status !== "Credit Memo" && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                  title="Record Payment or Share Payment Link"
-                  onClick={() =>
+          const openForPayment = inv.status !== "Paid" && inv.status !== "Credit Memo";
+          const openCreditAction = () => {
+            setCreditInvoice({
+              id: inv.id,
+              customerId: inv.customerId,
+              customer: inv.customer,
+              total: inv.total,
+              balanceDue: inv.balanceDue,
+            });
+            setCreditDrawerOpen(true);
+          };
+
+          if (openForPayment) {
+            return (
+              <RowActionMenu
+                menuLabel={`Actions for invoice ${inv.id}`}
+                primary={{
+                  label: "Pay",
+                  disabled: !canPostAr,
+                  onClick: () =>
                     setPaymentInvoice({
                       id: inv.id,
                       customerId: inv.customerId,
@@ -973,50 +983,48 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                       total: inv.total,
                       balanceDue: inv.balanceDue,
                       paymentLinkUrl: inv.paymentLinkUrl,
-                    })
-                  }
-                >
-                  <CreditCard size={11} />
-                  <span>Pay</span>
-                </button>
-              )}
-              {inv.status !== "Credit Memo" && (
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  style={{ padding: "3px 6px", fontSize: "var(--text-xs)" }}
-                  title="Issue Credit Memo or $0 Warranty RMA"
-                  aria-label={`Credit ${inv.id}`}
-                  onClick={() => {
-                    setCreditInvoice({
-                      id: inv.id,
-                      customerId: inv.customerId,
-                      customer: inv.customer,
-                      total: inv.total,
-                      balanceDue: inv.balanceDue,
-                    });
-                    setCreditDrawerOpen(true);
-                  }}
-                >
-                  <RotateCcw size={12} />
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ padding: "3px 6px", fontSize: "var(--text-xs)" }}
-                title="Download Invoice PDF"
-                aria-label={`Download PDF ${inv.id}`}
-                onClick={() => void handleDownloadInvoicePdf(inv)}
-              >
-                <Download size={12} />
-              </button>
-            </div>
+                    }),
+                }}
+                overflow={[
+                  {
+                    label: "Download Invoice PDF",
+                    onClick: () => void handleDownloadInvoicePdf(inv),
+                  },
+                  {
+                    label: "Issue Credit / RMA",
+                    disabled: !canPostAr,
+                    dividerBefore: true,
+                    onClick: openCreditAction,
+                  },
+                ]}
+              />
+            );
+          }
+
+          return (
+            <RowActionMenu
+              menuLabel={`Actions for invoice ${inv.id}`}
+              primary={{
+                label: "PDF",
+                onClick: () => void handleDownloadInvoicePdf(inv),
+              }}
+              overflow={
+                inv.status !== "Credit Memo"
+                  ? [
+                      {
+                        label: "Issue Credit / RMA",
+                        disabled: !canPostAr,
+                        onClick: openCreditAction,
+                      },
+                    ]
+                  : undefined
+              }
+            />
           );
         },
       },
     ],
-    [activeTenant, isLiveServerConnected],
+    [activeTenant, isLiveServerConnected, canPostAr],
   );
 
   const routeColumns = useMemo<ColumnDef<DemoRecurringRoute, unknown>[]>(
@@ -1067,63 +1075,70 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">
             {isLiveServerConnected && !showServiceTabs
               ? "Money In — Invoices, Estimates, Deposits & Settlements"
               : "Money In — Billing, Invoices & Field Visits"}
           </h1>
-          <p className="view-subtitle">{profileCfg.copy.moneyInSummarySubtitle}</p>
         </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              setInvoicePrefill(null);
-              setCreateInvoiceOpen(true);
-            }}
-            data-testid="new-invoice-btn"
-          >
-            <Plus size={13} />
-            <span>New Invoice</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setCreateEstimateOpen(true)}
-            data-testid="new-estimate-btn"
-          >
-            <FileText size={13} />
-            <span>Estimate</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setDepositDrawerOpen(true)}
-            data-testid="record-deposit-btn"
-          >
-            <Landmark size={13} />
-            <span>Deposit (2400)</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              setCreditInvoice(null);
-              setCreditDrawerOpen(true);
-            }}
-            data-testid="credit-memo-btn"
-          >
-            <RotateCcw size={13} />
-            <span>Credit / RMA</span>
-          </button>
+        <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          {canPostAr && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setInvoicePrefill(null);
+                setCreateInvoiceOpen(true);
+              }}
+              data-testid="new-invoice-btn"
+            >
+              <Plus size={13} />
+              <span>New Invoice</span>
+            </button>
+          )}
+          {canWriteEstimates && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setCreateEstimateOpen(true)}
+              data-testid="new-estimate-btn"
+            >
+              <FileText size={13} />
+              <span>Estimate</span>
+            </button>
+          )}
+          {canPostAr && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setDepositDrawerOpen(true)}
+                data-testid="record-deposit-btn"
+              >
+                <Landmark size={13} />
+                <span>Deposit (2400)</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setCreditInvoice(null);
+                  setCreditDrawerOpen(true);
+                }}
+                data-testid="credit-memo-btn"
+              >
+                <RotateCcw size={13} />
+                <span>Credit / RMA</span>
+              </button>
+            </>
+          )}
           {showServiceTabs && (
             <button
               type="button"
               className="btn btn-primary"
-              disabled={batchReadyCount === 0}
+              disabled={batchReadyCount === 0 || !canPostAr}
               onClick={() => setBatchConfirmOpen(true)}
               data-testid="friday-batch-invoice-btn"
             >
@@ -1334,7 +1349,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                         ? convertedSoId
                           ? `Converted (${convertedSoId})`
                           : "Converted"
-                        : est.status;
+                        : formatStatusLabel(est.status);
 
                       return (
                         <tr key={est.estimate_id}>
@@ -1354,27 +1369,26 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                             </span>
                           </td>
                           <td className="align-right">
-                            <div style={{ display: "inline-flex", gap: 6, flexWrap: "nowrap" }}>
-                              <button
-                                type="button"
-                                className="btn"
-                                disabled={convertingEstId === est.estimate_id || isConverted}
-                                onClick={() => void handleConvertEstimateToSalesOrder(est)}
-                                data-testid={`convert-est-so-${est.estimate_id}`}
-                              >
-                                <Package size={12} />
-                                <span>
-                                  {convertingEstId === est.estimate_id
+                            <RowActionMenu
+                              menuLabel={`Actions for estimate ${est.estimate_id}`}
+                              primary={{
+                                label:
+                                  convertingEstId === est.estimate_id
                                     ? "Creating…"
                                     : isConverted
                                       ? "Converted"
-                                      : "Convert → Sales Order"}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                onClick={() => {
+                                      : "Convert → Sales Order",
+                                disabled:
+                                  convertingEstId === est.estimate_id ||
+                                  isConverted ||
+                                  !canWriteEstimates,
+                                onClick: () => void handleConvertEstimateToSalesOrder(est),
+                                testId: `convert-est-so-${est.estimate_id}`,
+                              }}
+                              secondary={{
+                                label: "Convert → Invoice",
+                                disabled: !canPostAr,
+                                onClick: () => {
                                   setInvoicePrefill({
                                     estimateId: est.estimate_id,
                                     customerId: est.customer_id,
@@ -1383,12 +1397,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                                     estimatedTax: est.estimated_tax,
                                   });
                                   setCreateInvoiceOpen(true);
-                                }}
-                                data-testid={`convert-est-inv-${est.estimate_id}`}
-                              >
-                                Convert → Invoice
-                              </button>
-                            </div>
+                                },
+                                testId: `convert-est-inv-${est.estimate_id}`,
+                              }}
+                            />
                           </td>
                         </tr>
                       );

@@ -14,12 +14,12 @@ import {
   Search,
   ShieldCheck,
   Table2,
-  Trash2,
   Upload,
 } from "lucide-react";
 import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import {
   BKQ_COVERAGE_SUMMARY,
   BKQ_EXTENSION_SEARCH_INDEX,
@@ -30,9 +30,10 @@ import {
   type HanaParityChecksumRow,
   type HanaTableCoverageItem,
 } from "../../data/hanaSandboxData";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { fileToBase64, todayIsoDate } from "../../lib/format";
 import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { HanaImportRequest, HanaSourceKind } from "../../types/domain";
 
 interface ConnectorItem {
@@ -152,6 +153,9 @@ export function IntegrationsImportView() {
     resetHanaSandboxPreview,
     setTenants,
   } = useAppState();
+  const caps = useCapabilities();
+  const canManageIntegrations =
+    caps.is_admin || caps.can_manage_finance_master || caps.can_manage_agents;
   const queryClient = useQueryClient();
 
   const isBkqTenant = isHanaSandboxTenant(activeTenant);
@@ -325,13 +329,14 @@ export function IntegrationsImportView() {
       return integrationsQuery.data.adapters.map((adapter, idx) => {
         const id = String(adapter.id ?? adapter.provider ?? adapter.name ?? `adapter-${idx}`);
         const name = String(adapter.name ?? adapter.provider ?? id);
-        const category = String(adapter.category ?? "Integration");
+        const category = formatEnumLabel(String(adapter.category ?? "Integration"));
         const configured = Boolean(adapter.configured ?? adapter.ready);
-        const detail = String(
+        const rawDetail = String(
           adapter.reason ??
             adapter.status ??
             (configured ? "Configured" : "Not configured"),
         );
+        const detail = rawDetail.includes("_") ? formatStatusLabel(rawDetail) : rawDetail;
         return {
           id,
           name,
@@ -1169,19 +1174,17 @@ export function IntegrationsImportView() {
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Integrations & Migration Import</h1>
-          <p className="view-subtitle">
-            Encrypted tenant credentials, QuickBooks & SAP LTMC 2-step cutover, and Read-Only SAP HANA SQL Full-Copy Sandbox sync.
-          </p>
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">Integrations &amp; Migration Import</h1>
         </div>
-        {showHanaTab && activeTab === "hana" && (
-          <div className="view-actions">
+        {showHanaTab && activeTab === "hana" ? (
+          <div className="page-actions">
             <button
               type="button"
               className="btn"
               data-testid="hana-connect-open-btn"
+              disabled={!canManageIntegrations}
               onClick={() => setHanaConnectOpen(true)}
             >
               <Plug size={13} />
@@ -1202,11 +1205,30 @@ export function IntegrationsImportView() {
               className="btn btn-primary"
               data-testid="hana-reset-snapshot-btn"
               onClick={() => void handleResetSnapshot()}
-              disabled={resettingSnapshot || (isLiveServerConnected && !coverageSummary)}
+              disabled={!canManageIntegrations || resettingSnapshot || (isLiveServerConnected && !coverageSummary)}
             >
               <RotateCcw size={13} />
               <span>{resettingSnapshot ? "Resetting…" : "Reset to HANA Snapshot"}</span>
             </button>
+          </div>
+        ) : (
+          <div className="page-actions">
+            <div className="inline-metric">
+              <span>
+                {connectors.filter((c) => c.status === "Configured").length}/{connectors.length} adapters configured
+              </span>
+            </div>
+            {caps.can_manage_agents && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setAgentConnectOpen(true)}
+                data-testid="integrations-connect-agent-btn"
+              >
+                <Plug size={13} />
+                <span>Connect Agent</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1220,7 +1242,7 @@ export function IntegrationsImportView() {
           onClick={() => setActiveTab("adapters")}
         >
           <Link2 size={13} />
-          <span>Adapters, Vault & File Migration</span>
+          <span>Adapters, Vault &amp; File Migration</span>
         </button>
         {showHanaTab && (
           <button
@@ -1239,109 +1261,83 @@ export function IntegrationsImportView() {
 
       {activeTab === "adapters" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {/* AI Agents & MCP Bridge Card */}
-          <div className="card" data-testid="integrations-agent-mcp-card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <Plug size={14} />
-                <span>AI Agents &amp; MCP (Claude, Codex, Antigravity, OpenCode)</span>
-              </h2>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setAgentConnectOpen(true)}
-                data-testid="integrations-connect-agent-btn"
-              >
-                <Plug size={13} />
-                <span>Connect Agent</span>
-              </button>
-            </div>
-            <div
-              className="card-body"
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 12,
-                flexWrap: "wrap",
-                fontSize: "var(--text-sm)",
-                color: "var(--text-secondary)",
-              }}
-            >
-              <span>
-                Connect your preferred AI agent over MCP using a scoped workspace token. Agents can read books, engineering, and inventory data and stage drafts in{" "}
-                <strong>Approvals</strong> — nothing posts until you approve.
-              </span>
-              <span className="badge badge-teal">Review-Gated MCP</span>
-            </div>
-          </div>
-
           <div className="grid-2">
-            {/* Adapter Readiness Catalog */}
+            {/* Adapter Readiness Catalog — Hairline Table */}
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">
                   <Link2 size={14} />
-                  <span>Adapter Readiness Catalog</span>
+                  <span>Adapters</span>
                 </h2>
-                <span className="badge badge-neutral mono">
-                  {connectors.filter((c) => c.status === "Configured").length}/{connectors.length} configured
+                <span className="cell-muted num">
+                  {connectors.filter((c) => c.status === "Configured").length}/{connectors.length} ready
                 </span>
               </div>
-              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {connectors.length === 0 ? (
-                  <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                    {integrationsQuery.isLoading
-                      ? "Checking connected integrations…"
-                      : "No integration adapters returned."}
-                  </div>
-                ) : (
-                  connectors.map((c) => (
-                    <div
-                      key={c.id}
-                      onClick={() =>
-                        inspect({
-                          id: c.id,
-                          kind: `Integration · ${c.category}`,
-                          area: "operations",
-                          title: c.name,
-                          status: { label: c.status, tone: c.status === "Configured" ? "green" : "neutral" },
-                          deepLink: `bomcad://${activeTenant}/operations/integrations/${c.id}`,
-                          sections: [
-                            {
-                              title: "Adapter Status",
-                              items: [
-                                { label: "Category", value: c.category },
-                                { label: "Readiness", value: c.detail },
-                              ],
-                            },
-                          ],
-                        })
-                      }
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        padding: "8px 10px",
-                        borderRadius: "var(--radius-sm)",
-                        border: "1px solid var(--border-hairline)",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 600 }}>{c.name}</div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          {c.category} · {c.detail}
-                        </div>
-                      </div>
-                      <span className={`badge ${c.status === "Configured" ? "badge-green" : "badge-neutral"}`}>
-                        {c.status === "Configured" && <CheckCircle2 size={11} />}
-                        <span>{c.status}</span>
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
+              {connectors.length === 0 ? (
+                <div className="card-body cell-muted">
+                  {integrationsQuery.isLoading
+                    ? "Checking connected integrations…"
+                    : "No integration adapters returned."}
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Adapter</th>
+                        <th>Category</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {connectors.map((c) => {
+                        const isConfigured = c.status === "Configured";
+                        const statusLabel = formatStatusLabel(c.status);
+                        return (
+                          <tr
+                            key={c.id}
+                            onClick={() =>
+                              inspect({
+                                id: c.id,
+                                kind: `Integration · ${c.category}`,
+                                area: "operations",
+                                title: c.name,
+                                status: { label: statusLabel, tone: isConfigured ? "green" : "neutral" },
+                                deepLink: `bomcad://${activeTenant}/operations/integrations/${c.id}`,
+                                sections: [
+                                  {
+                                    title: "Adapter Status",
+                                    items: [
+                                      { label: "Category", value: c.category },
+                                      { label: "Readiness", value: c.detail },
+                                    ],
+                                  },
+                                ],
+                              })
+                            }
+                          >
+                            <td>
+                              <div className="cell-focal">{c.name}</div>
+                              {c.detail && c.detail !== c.status && (
+                                <div className="cell-muted" style={{ fontSize: "11.5px" }}>
+                                  {c.detail}
+                                </div>
+                              )}
+                            </td>
+                            <td className="cell-secondary">{c.category}</td>
+                            <td>
+                              <span className={`status-signal ${isConfigured ? "ok" : "neutral"}`}>
+                                <span className={`dot${isConfigured ? "" : " hollow"}`} />
+                                <span>{statusLabel}</span>
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
             {/* 2-Step QuickBooks & SAP LTMC Migration Wizard (Dry-Run -> Commit) */}
@@ -1510,7 +1506,7 @@ export function IntegrationsImportView() {
                         type="button"
                         className="btn btn-primary"
                         data-testid="commit-migration-btn"
-                        disabled={!pendingMigration.canCommit || pendingMigration.committed || importing}
+                        disabled={!canManageIntegrations || !pendingMigration.canCommit || pendingMigration.committed || importing}
                         onClick={() => void handleCommitPendingMigration()}
                       >
                         <CheckCircle2 size={13} />
@@ -1556,53 +1552,56 @@ export function IntegrationsImportView() {
                     const busyRow = syncingProvider === def.provider;
                     return (
                       <tr key={def.provider} data-testid={`vault-row-${def.provider}`}>
-                        <td style={{ fontWeight: 650 }}>{def.label}</td>
-                        <td style={{ color: "var(--text-secondary)" }}>{def.category}</td>
+                        <td className="cell-focal">{def.label}</td>
+                        <td className="cell-secondary">{def.category}</td>
                         <td>
-                          <span className={`badge ${configured ? "badge-green" : "badge-neutral"}`}>
-                            {configured ? "Configured" : "Not Configured"}
+                          <span className={`status-signal ${configured ? "ok" : "neutral"}`}>
+                            <span className={`dot${configured ? "" : " hollow"}`} />
+                            <span>{configured ? "Configured" : "Not configured"}</span>
                           </span>
                         </td>
-                        <td className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                        <td className="mono cell-muted" style={{ fontSize: "12px" }}>
                           {cred?.updated_at ?? "—"}
                         </td>
-                        <td className="align-right">
-                          <div style={{ display: "inline-flex", gap: 6 }}>
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={!isLiveServerConnected || busyRow}
-                              onClick={() => openCredentialDrawer(def)}
-                              data-testid={`vault-configure-${def.provider}`}
-                            >
-                              <KeyRound size={12} />
-                              <span>{configured ? "Update Keys" : "Configure"}</span>
-                            </button>
-                            {configured && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  disabled={!isLiveServerConnected || busyRow}
-                                  onClick={() => void handleSyncProvider(def)}
-                                  data-testid={`vault-sync-${def.provider}`}
-                                >
-                                  <RefreshCw size={12} />
-                                  <span>{busyRow ? "Syncing…" : "Sync Now"}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  disabled={!isLiveServerConnected || busyRow}
-                                  onClick={() => void handleDeleteCredential(def)}
-                                  title={`Remove ${def.label} credentials`}
-                                  data-testid={`vault-delete-${def.provider}`}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              </>
-                            )}
-                          </div>
+                        <td className="r">
+                          <RowActionMenu
+                            primary={
+                              configured
+                                ? {
+                                    label: busyRow ? "Syncing…" : "Sync Now",
+                                    disabled: !isLiveServerConnected || !canManageIntegrations || busyRow,
+                                    onClick: () => void handleSyncProvider(def),
+                                    testId: `vault-sync-${def.provider}`,
+                                  }
+                                : {
+                                    label: "Configure",
+                                    disabled: !isLiveServerConnected || !canManageIntegrations || busyRow,
+                                    onClick: () => openCredentialDrawer(def),
+                                    testId: `vault-configure-${def.provider}`,
+                                  }
+                            }
+                            overflow={
+                              configured
+                                ? [
+                                    {
+                                      label: "Update Keys",
+                                      disabled: !isLiveServerConnected || !canManageIntegrations || busyRow,
+                                      onClick: () => openCredentialDrawer(def),
+                                      testId: `vault-configure-${def.provider}`,
+                                    },
+                                    {
+                                      label: "Remove Credentials",
+                                      tone: "danger",
+                                      dividerBefore: true,
+                                      disabled: !isLiveServerConnected || !canManageIntegrations || busyRow,
+                                      onClick: () => void handleDeleteCredential(def),
+                                      testId: `vault-delete-${def.provider}`,
+                                    },
+                                  ]
+                                : []
+                            }
+                            menuLabel={`Actions for ${def.label} credentials`}
+                          />
                         </td>
                       </tr>
                     );

@@ -5,13 +5,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Clock,
   FileSearch,
-  Inbox,
-  Play,
   Plug,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   XCircle,
   Zap,
@@ -19,9 +15,11 @@ import {
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_PROPOSALS, type DemoProposal } from "../../data/demoWorkspace";
+import { formatEnumLabel } from "../../lib/enumLabels";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { BomcadArea, StatusTone } from "../../types/domain";
 
 interface PendingReviewViewProps {
@@ -716,6 +714,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     pushToast,
     reportApiError,
   } = useAppState();
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
   const activeCompany = activeTenantObj?.companies?.[0];
 
@@ -845,7 +844,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     const meta = statusMeta(p);
     inspect({
       id: p.id,
-      kind: `Proposal · ${p.kind}`,
+      kind: `Proposal · ${formatEnumLabel(p.kind)}`,
       area: p.area,
       title: p.title,
       status: {
@@ -1284,14 +1283,69 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Approvals</h1>
-          <p className="view-subtitle">
-            Review drafts staged by your AI agents and automated checks. Nothing posts to your books or orders until you approve.
-          </p>
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">Approvals</h1>
         </div>
-        <div className="view-actions">
+        <div className="page-actions">
+          <div className="inline-metric">
+            <span>{statusCounts.pending} pending · {statusCounts.approved} ready to execute</span>
+          </div>
+          {caps.can_manage_agents && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setAgentConnectOpen(true)}
+              data-testid="approvals-connect-agent-btn"
+              title="Connect Claude, Codex, Antigravity, or OpenCode to stage drafts here"
+            >
+              <Plug size={13} />
+              <span>Connect Agent</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={caps.is_agent || busy || approvableSelected.length === 0}
+            title={
+              caps.is_agent
+                ? "Agent tokens cannot approve proposals; human review is required."
+                : "Approve and execute selected verified drafts"
+            }
+            onClick={() => void handleBatchApprove()}
+            data-testid="batch-approve-btn"
+          >
+            <CheckCheck size={14} />
+            <span>Batch Approve ({approvableSelected.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Automated Checks Strip */}
+      <div className="filter-bar" data-testid="deterministic-analyzers-toolbar">
+        <div className="chip-group" role="group" aria-label="Filter proposals by lifecycle status">
+          {(
+            [
+              ["all", "All", proposals.length],
+              ["pending_approval", "Pending", statusCounts.pending],
+              ["approved", "Approved", statusCounts.approved],
+              ["executed", "Executed", statusCounts.executed],
+              ["rejected", "Rejected", statusCounts.rejected],
+            ] as const
+          ).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              className={`filter-chip${statusFilter === key ? " active" : ""}`}
+              onClick={() => setStatusFilter(key)}
+            >
+              <span>{label}</span>
+              <span className="num cell-muted">{count}</span>
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <div className="segmented" role="group" aria-label="Filter proposals by area">
             {(["all", "engineering", "operations", "books"] as const).map((a) => (
               <button
@@ -1307,133 +1361,71 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           <button
             type="button"
             className="btn"
-            onClick={() => setAgentConnectOpen(true)}
-            data-testid="approvals-connect-agent-btn"
-            title="Connect Claude, Codex, Antigravity, or OpenCode to stage drafts here"
+            data-testid="run-shortage-analyzer-btn"
+            disabled={runningAnalyzer !== null}
+            onClick={() => void handleRunShortageAnalyzer()}
           >
-            <Plug size={13} />
-            <span>Connect Agent</span>
+            {runningAnalyzer === "shortage" ? <RefreshCw size={13} /> : <Zap size={13} />}
+            <span>Shortage Check</span>
           </button>
           <button
             type="button"
-            className="btn btn-primary"
-            disabled={busy || approvableSelected.length === 0}
-            onClick={() => void handleBatchApprove()}
-            data-testid="batch-approve-btn"
+            className="btn"
+            data-testid="run-invoice-match-btn"
+            disabled={runningAnalyzer !== null}
+            onClick={() => setInvoiceMatchOpen(true)}
           >
-            <CheckCheck size={14} />
-            <span>Batch Approve ({approvableSelected.length})</span>
+            <FileSearch size={13} />
+            <span>3-Way Invoice Match</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="run-sap-audit-btn"
+            disabled={runningAnalyzer !== null}
+            onClick={() => void handleRunSapAuditAnalyzer()}
+          >
+            {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
+            <span>SAP Audit</span>
           </button>
         </div>
       </div>
 
-      {/* Automated Checks Toolbar */}
-      <div className="card" data-testid="deterministic-analyzers-toolbar">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Zap size={14} />
-            <span>Run Automated Checks</span>
-          </h2>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="btn"
-              data-testid="run-shortage-analyzer-btn"
-              disabled={runningAnalyzer !== null}
-              onClick={() => void handleRunShortageAnalyzer()}
-            >
-              {runningAnalyzer === "shortage" ? <RefreshCw size={13} /> : <Zap size={13} />}
-              <span>Run Shortage Analyzer</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              data-testid="run-invoice-match-btn"
-              disabled={runningAnalyzer !== null}
-              onClick={() => setInvoiceMatchOpen(true)}
-            >
-              <FileSearch size={13} />
-              <span>Run 3-Way Invoice Match</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              data-testid="run-sap-audit-btn"
-              disabled={runningAnalyzer !== null}
-              onClick={() => void handleRunSapAuditAnalyzer()}
-            >
-              {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
-              <span>Run SAP Shadow Audit</span>
-            </button>
-          </div>
+      {analyzerBanner && (
+        <div
+          className={`banner ${
+            analyzerBanner.tone === "ok"
+              ? "banner-ok"
+              : analyzerBanner.tone === "warn"
+                ? "banner-warn"
+                : "banner-info"
+          }`}
+          data-testid="analyzer-result-banner"
+        >
+          {analyzerBanner.text}
         </div>
-        {analyzerBanner && (
-          <div className="card-body">
-            <div
-              className={`banner ${
-                analyzerBanner.tone === "ok"
-                  ? "banner-ok"
-                  : analyzerBanner.tone === "warn"
-                    ? "banner-warn"
-                    : "banner-info"
-              }`}
-              data-testid="analyzer-result-banner"
-            >
-              {analyzerBanner.text}
-            </div>
-          </div>
-        )}
-      </div>
+      )}
 
       {/* Pending Drafts with 4 Honest Lifecycle States & Expandable Diff Preview */}
       <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Inbox size={14} />
-            <span>Pending Drafts</span>
-          </h2>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div className="segmented" role="group" aria-label="Filter proposals by lifecycle status">
-              {(
-                [
-                  ["all", `All (${proposals.length})`],
-                  ["pending_approval", `Pending Approval (${statusCounts.pending})`],
-                  ["approved", `Approved (${statusCounts.approved})`],
-                  ["executed", `Executed (${statusCounts.executed})`],
-                  ["rejected", `Rejected (${statusCounts.rejected})`],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  className={statusFilter === key ? "active" : ""}
-                  onClick={() => setStatusFilter(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
         <div className="table-wrap">
           <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 26 }} aria-label="Expand" />
-                <th style={{ width: 26 }} aria-label="Select" />
-                <th>Draft</th>
+                <th style={{ width: 28 }} aria-label="Expand" />
+                <th style={{ width: 28 }} aria-label="Select" />
+                <th style={{ width: 148 }}>Draft</th>
                 <th>Action &amp; Summary</th>
-                <th style={{ whiteSpace: "nowrap" }}>Checks</th>
-                <th className="align-right" style={{ whiteSpace: "nowrap" }}>Impact</th>
-                <th>Status</th>
-                <th className="align-right">Actions</th>
+                <th style={{ width: 72, whiteSpace: "nowrap" }}>Checks</th>
+                <th className="r" style={{ width: 108, whiteSpace: "nowrap" }}>Impact</th>
+                <th style={{ width: 196 }}>Status</th>
+                <th className="r" style={{ width: 168 }} />
               </tr>
             </thead>
             <tbody>
               {visible.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
+                  <td colSpan={8} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
                     {proposalsQuery.isLoading
                       ? "Loading pending drafts…"
                       : "No drafts match the selected filters."}
@@ -1451,6 +1443,14 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                   const expanded = expandedIds.has(p.id);
                   const meta = statusMeta(p);
                   const isRowBusy = busy || rowBusyId === p.id;
+                  const signalClass =
+                    p.status === "executed" || (p.status === "pending_approval" && p.verified)
+                      ? "ok"
+                      : p.status === "blocked"
+                        ? "err"
+                        : p.status === "approved" || p.status === "pending_approval"
+                          ? "warn"
+                          : "neutral";
 
                   return (
                     <Fragment key={p.id}>
@@ -1462,7 +1462,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                         <td onClick={(e) => e.stopPropagation()} style={{ paddingRight: 2 }}>
                           <button
                             type="button"
-                            className="btn btn-ghost btn-icon"
+                            className="icon-btn"
                             aria-label={`Toggle details for ${p.id}`}
                             aria-expanded={expanded}
                             onClick={() => toggleExpand(p.id)}
@@ -1473,103 +1473,103 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                         <td onClick={(e) => e.stopPropagation()} style={{ paddingLeft: 2, paddingRight: 4 }}>
                           <input
                             type="checkbox"
-                            disabled={!canApprove}
+                            disabled={caps.is_agent || !canApprove}
                             checked={canApprove && checked}
                             onChange={() => toggleCheck(p.id)}
                             aria-label={`Select ${p.id}`}
                           />
                         </td>
                         <td style={{ whiteSpace: "nowrap" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                            <span className="mono" style={{ fontWeight: 700 }}>{p.id}</span>
+                          <div className="mono" style={{ fontSize: "12.5px", fontWeight: 550 }}>
+                            {p.id}
                           </div>
-                          <div style={{ marginTop: 3 }}>
-                            <span className="badge badge-teal" style={{ textTransform: "capitalize" }}>
-                              {p.area}
-                            </span>
+                          <div className="cell-muted" style={{ fontSize: "11.5px" }}>
+                            {formatEnumLabel(p.area)} · {formatEnumLabel(p.kind)}
                           </div>
                         </td>
-                        <td style={{ minWidth: 160 }}>
-                          <div style={{ fontWeight: 600 }}>{p.title}</div>
-                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                            {p.summary}
+                        <td style={{ minWidth: 180 }}>
+                          <div className="payee-cell">
+                            <span className="payee-name">{p.title}</span>
+                            {p.summary && <span className="payee-memo">{p.summary}</span>}
                           </div>
                         </td>
-                        <td style={{ whiteSpace: "nowrap" }}>
+                        <td className="mono num" style={{ whiteSpace: "nowrap", fontSize: "12.5px" }}>
                           <span
-                            className={`badge mono ${
-                              p.checksPassed === p.checksTotal && p.status !== "blocked"
-                                ? "badge-green"
-                                : "badge-red"
+                            className={`status-signal ${
+                              p.checksPassed === p.checksTotal && p.status !== "blocked" ? "ok" : "err"
                             }`}
                           >
-                            {p.checksPassed}/{p.checksTotal}
+                            <span className="dot" />
+                            <span>
+                              {p.checksPassed}/{p.checksTotal}
+                            </span>
                           </span>
                         </td>
-                        <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
+                        <td className="r mono num" style={{ whiteSpace: "nowrap" }}>
                           {p.impactValue}
                         </td>
                         <td>
-                          <span className={`badge ${meta.badgeClass}`} data-testid={`proposal-status-${p.id}`}>
-                            {p.status === "blocked" && <ShieldAlert size={11} />}
-                            {p.status === "approved" && <Clock size={11} />}
-                            {p.status === "executed" && <CheckCircle2 size={11} />}
-                            {p.status === "rejected" && <XCircle size={11} />}
+                          <span
+                            className={`status-signal ${signalClass}`}
+                            data-testid={`proposal-status-${p.id}`}
+                          >
+                            {p.status === "executed" ? (
+                              <CheckCircle2 size={12} style={{ color: "var(--ok-ink)", flexShrink: 0 }} />
+                            ) : (
+                              <span className="dot" />
+                            )}
                             <span>{meta.label}</span>
                           </span>
                         </td>
-                        <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                          <div
-                            style={{
-                              display: "inline-flex",
-                              gap: 4,
-                              justifyContent: "flex-end",
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            {canApprove && (
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                disabled={isRowBusy}
-                                onClick={() => void handleApproveAndExecuteSingle(p)}
-                                title="Approve and immediately execute this draft"
-                                data-testid={`approve-execute-btn-${p.id}`}
-                              >
-                                <Play size={11} />
-                                <span>Approve</span>
-                              </button>
-                            )}
-                            {canExecute && (
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                disabled={isRowBusy}
-                                onClick={() => void handleExecuteApproved(p)}
-                                title="Execute approved draft"
-                                data-testid={`execute-now-btn-${p.id}`}
-                              >
-                                <Play size={11} />
-                                <span>Execute Now</span>
-                              </button>
-                            )}
-                            {canReject && (
-                              <button
-                                type="button"
-                                className="btn btn-ghost"
-                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={isRowBusy}
-                                onClick={() => openRejectModal(p)}
-                                title="Reject draft with reason"
-                                data-testid={`reject-btn-${p.id}`}
-                              >
-                                <XCircle size={12} />
-                                <span>Reject</span>
-                              </button>
-                            )}
-                          </div>
+                        <td className="r" onClick={(e) => e.stopPropagation()}>
+                          <RowActionMenu
+                            primary={
+                              canApprove
+                                ? {
+                                    label: "Approve",
+                                    disabled: caps.is_agent || isRowBusy,
+                                    onClick: () => void handleApproveAndExecuteSingle(p),
+                                    title: caps.is_agent
+                                      ? "Human reviewer required"
+                                      : "Approve and immediately execute this draft",
+                                    testId: `approve-execute-btn-${p.id}`,
+                                  }
+                                : canExecute
+                                  ? {
+                                      label: "Execute Now",
+                                      disabled: caps.is_agent || isRowBusy,
+                                      onClick: () => void handleExecuteApproved(p),
+                                      title: caps.is_agent
+                                        ? "Human reviewer required"
+                                        : "Execute approved draft",
+                                      testId: `execute-now-btn-${p.id}`,
+                                    }
+                                  : undefined
+                            }
+                            secondary={
+                              canReject
+                                ? {
+                                    label: "Reject",
+                                    tone: "danger",
+                                    disabled: caps.is_agent || isRowBusy,
+                                    onClick: () => openRejectModal(p),
+                                    title: "Reject draft with reason",
+                                    testId: `reject-btn-${p.id}`,
+                                  }
+                                : undefined
+                            }
+                            overflow={[
+                              {
+                                label: expanded ? "Hide diff preview" : "Show diff preview",
+                                onClick: () => toggleExpand(p.id),
+                              },
+                              {
+                                label: "Inspect details",
+                                onClick: () => selectProposal(p),
+                              },
+                            ]}
+                            menuLabel={`Actions for proposal ${p.id}`}
+                          />
                         </td>
                       </tr>
                       {expanded && (
@@ -1577,7 +1577,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                           <td
                             colSpan={8}
                             style={{
-                              background: "var(--bg-panel)",
+                              background: "var(--bg-subtle)",
                               padding: "12px 16px",
                               cursor: "default",
                             }}

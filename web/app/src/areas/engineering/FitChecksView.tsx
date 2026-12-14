@@ -9,18 +9,16 @@ import {
   ScanSearch,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
-  TriangleAlert,
   Upload,
-  XCircle,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
 import { arrayBufferToBase64, formatDualLength } from "../../lib/format";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CadClashPairDto,
   CadClashScanResponse,
@@ -246,6 +244,7 @@ function parseLiveFitResponse(
 
 export function FitChecksView() {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const {
     activeTenant,
     activeTenantObj,
@@ -259,6 +258,12 @@ export function FitChecksView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const canEditEng = !isLiveServerConnected || caps.can_edit_engineering_master;
+  const canRunChecks =
+    !isLiveServerConnected ||
+    caps.can_edit_engineering_master ||
+    caps.can_manage_quality ||
+    caps.can_write_draft;
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const [pose, setPose] = useState<"seated" | "apart">("seated");
   const [selectedId, setSelectedId] = useState<string>(OFFLINE_FIT_PAIRS[0].id);
@@ -329,7 +334,9 @@ export function FitChecksView() {
   const liveCadFiles = useMemo<TenantFileMeta[]>(
     () =>
       (filesQuery.data?.files ?? []).filter(
-        (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
+        (f) =>
+          f.linked_entity_kind !== "configurator_quote" &&
+          (isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename)),
       ),
     [filesQuery.data],
   );
@@ -809,10 +816,7 @@ export function FitChecksView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Fit & Verification Checks</h1>
-          <p className="view-subtitle">
-            Failures listed first in plain sentences — automated 3D interference, tight, and in-range clearance checks across assembly solids.
-          </p>
+          <h1 className="view-title">Fit &amp; Verification Checks</h1>
         </div>
         <div className="view-actions">
           <div className="segmented" role="group" aria-label="Assembly pose">
@@ -842,20 +846,22 @@ export function FitChecksView() {
                     ? `${solidNames.length} ${solidNames.length === 1 ? "solid" : "solids"}`
                     : `${liveCadFiles.length} ${liveCadFiles.length === 1 ? "model" : "models"}`}
               </span>
-              <label className="btn" style={{ cursor: uploadingModel ? "wait" : "pointer" }}>
-                <Upload size={13} />
-                <span>{uploadingModel ? "Uploading…" : "Upload Assembly"}</span>
-                <input
-                  type="file"
-                  accept=".mesh,.glb,.stl,.step,.stp,.3mf"
-                  hidden
-                  disabled={uploadingModel}
-                  onChange={(e) => {
-                    void handleUploadAssembly(e.target.files?.[0] ?? null);
-                    e.currentTarget.value = "";
-                  }}
-                />
-              </label>
+              {canEditEng && (
+                <label className="btn" style={{ cursor: uploadingModel ? "wait" : "pointer" }}>
+                  <Upload size={13} />
+                  <span>{uploadingModel ? "Uploading…" : "Upload Assembly"}</span>
+                  <input
+                    type="file"
+                    accept=".mesh,.glb,.stl,.step,.stp,.3mf"
+                    hidden
+                    disabled={uploadingModel}
+                    onChange={(e) => {
+                      void handleUploadAssembly(e.target.files?.[0] ?? null);
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                </label>
+              )}
             </div>
           </div>
           <div
@@ -971,7 +977,7 @@ export function FitChecksView() {
                   type="button"
                   className="btn"
                   data-testid="run-cad-fit-btn"
-                  disabled={runningFit || !selectedFileId}
+                  disabled={!canRunChecks || runningFit || !selectedFileId}
                   onClick={() => void handleRunLiveFit()}
                 >
                   <Play size={13} />
@@ -981,7 +987,7 @@ export function FitChecksView() {
                   type="button"
                   className="btn btn-primary"
                   data-testid="run-clash-scan-btn"
-                  disabled={runningClashScan || !selectedFileId}
+                  disabled={!canRunChecks || runningClashScan || !selectedFileId}
                   onClick={() => void handleRunClashScan()}
                 >
                   <ScanSearch size={13} />
@@ -1108,11 +1114,16 @@ export function FitChecksView() {
                         </td>
                         <td>
                           <span
-                            className={`badge ${
-                              isClash ? "badge-red" : isTight ? "badge-orange" : "badge-green"
+                            className={`status-signal ${
+                              isClash
+                                ? "status-signal--err"
+                                : isTight
+                                  ? "status-signal--warn"
+                                  : "status-signal--ok"
                             }`}
                           >
-                            {isClash ? "Clash" : isTight ? "Tight" : "Pass"}
+                            <span className="dot" />
+                            <span>{isClash ? "Clash" : isTight ? "Tight" : "Pass"}</span>
                           </span>
                         </td>
                         <td className="align-right mono num nowrap">
@@ -1124,17 +1135,31 @@ export function FitChecksView() {
                             : "0.000"}
                         </td>
                         <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ padding: "2px 6px", fontSize: "var(--text-xs)", whiteSpace: "nowrap" }}
-                            onClick={() =>
-                              openSaveRuleDrawer({ solidA: pair.solid_a, solidB: pair.solid_b })
+                          <RowActionMenu
+                            menuLabel={`Actions for ${pair.solid_a} vs ${pair.solid_b}`}
+                            primary={
+                              canEditEng
+                                ? {
+                                    label: "Save rule",
+                                    onClick: () =>
+                                      openSaveRuleDrawer({ solidA: pair.solid_a, solidB: pair.solid_b }),
+                                  }
+                                : {
+                                    label: "Inspect",
+                                    onClick: () => inspectClashPair(pair),
+                                  }
                             }
-                          >
-                            <Plus size={10} />
-                            <span>Save Rule</span>
-                          </button>
+                            overflow={
+                              canEditEng
+                                ? [
+                                    {
+                                      label: "Inspect measurement",
+                                      onClick: () => inspectClashPair(pair),
+                                    },
+                                  ]
+                                : []
+                            }
+                          />
                         </td>
                       </tr>
                     );
@@ -1155,20 +1180,22 @@ export function FitChecksView() {
               <span>Saved Fit Rules ({savedFitRules.length})</span>
             </h2>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn"
-                data-testid="add-fit-rule-btn"
-                onClick={() => openSaveRuleDrawer()}
-              >
-                <Plus size={12} />
-                <span>Save Fit Rule</span>
-              </button>
+              {canEditEng && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="add-fit-rule-btn"
+                  onClick={() => openSaveRuleDrawer()}
+                >
+                  <Plus size={12} />
+                  <span>Save Fit Rule</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-primary"
                 data-testid="run-all-fit-rules-btn"
-                disabled={runningFitRules || !selectedFileId || savedFitRules.length === 0}
+                disabled={!canRunChecks || runningFitRules || !selectedFileId || savedFitRules.length === 0}
                 onClick={() => void handleRunAllFitRules()}
               >
                 <Play size={12} />
@@ -1260,40 +1287,49 @@ export function FitChecksView() {
                         <td>
                           {latest ? (
                             <span
-                              className={`badge ${latest.passed ? "badge-green" : "badge-red"} mono`}
+                              className={`status-signal ${
+                                latest.passed ? "status-signal--ok" : "status-signal--err"
+                              } mono`}
                               title={latest.summary || latest.error}
                             >
-                              {latest.passed ? "PASS" : "FAIL"}
-                              {latest.least_clearance_mm !== null && latest.least_clearance_mm !== undefined
-                                ? ` (${latest.least_clearance_mm.toFixed(2)} mm)`
-                                : ""}
+                              <span className="dot" />
+                              <span>
+                                {latest.passed ? "Pass" : "Fail"}
+                                {latest.least_clearance_mm !== null && latest.least_clearance_mm !== undefined
+                                  ? ` (${latest.least_clearance_mm.toFixed(2)} mm)`
+                                  : ""}
+                              </span>
                             </span>
                           ) : (
-                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>Not run</span>
+                            <span className="status-signal status-signal--neutral">
+                              <span className="dot" />
+                              <span>Not run</span>
+                            </span>
                           )}
                         </td>
-                        <td className="align-right">
-                          <div style={{ display: "inline-flex", gap: 4 }}>
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
-                              onClick={() => openSaveRuleDrawer({ rule })}
-                            >
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              style={{ padding: "2px 6px", color: "var(--status-red)" }}
-                              disabled={deletingRuleId === rule.rule_id}
-                              data-testid={`delete-fit-rule-btn-${rule.rule_id}`}
-                              aria-label={`Delete rule ${rule.name}`}
-                              onClick={() => void handleDeleteFitRule(rule)}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
+                        <td className="align-right nowrap">
+                          {canEditEng ? (
+                            <RowActionMenu
+                              menuLabel={`Actions for rule ${rule.name}`}
+                              primary={{
+                                label: "Edit",
+                                onClick: () => openSaveRuleDrawer({ rule }),
+                              }}
+                              overflow={[
+                                {
+                                  label: "Delete rule",
+                                  tone: "danger",
+                                  disabled: deletingRuleId === rule.rule_id,
+                                  testId: `delete-fit-rule-btn-${rule.rule_id}`,
+                                  onClick: () => void handleDeleteFitRule(rule),
+                                },
+                              ]}
+                            />
+                          ) : (
+                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              View only
+                            </span>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1305,104 +1341,117 @@ export function FitChecksView() {
         </div>
       )}
 
-      {/* Fit Check Results List */}
-      <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}>
+      {/* Fit Check Results Table */}
+      <div className="card" data-testid="fit-results-card">
+        <div className="card-header">
+          <h2 className="card-title">
+            <Ruler size={14} />
+            <span>Clearance Results ({displayedPairs.length})</span>
+          </h2>
+          <span className="badge badge-neutral mono">Pose: {pose === "seated" ? "Seated" : "Apart"}</span>
+        </div>
         {displayedPairs.length === 0 ? (
-          <div className="card">
-            <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No clearance fit checks recorded in this session yet. Choose Part A, Part B, minimum clearance (mm), and an optional uploaded 3D model above, then click <strong>Run Clearance Fit Check</strong>.
-            </div>
+          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+            No clearance fit checks recorded in this session yet. Choose Solid A, Solid B, minimum clearance (mm), and an uploaded 3D model above, then run a check.
           </div>
         ) : (
-          displayedPairs.map((pair) => {
-            const gap = pose === "seated" ? pair.seatedGapMm : pair.apartGapMm;
-            const isSelected = pair.id === selectedId;
-            const color =
-              pair.status === "interference"
-                ? "var(--status-red)"
-                : pair.status === "tight"
-                  ? "var(--status-orange)"
-                  : pair.status === "unmeasured"
-                    ? "var(--text-muted)"
-                    : "var(--status-green)";
-            return (
-              <div
-                key={pair.id}
-                className="card"
-                data-testid={`fit-result-${pair.id}`}
-                onClick={() => selectPair(pair)}
-                style={{
-                  cursor: "pointer",
-                  borderColor: isSelected ? "var(--selection-amber)" : undefined,
-                  boxShadow: isSelected ? "0 0 0 1px var(--selection-amber)" : undefined,
-                }}
-              >
-                <div
-                  className="card-body"
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 16,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
-                    {pair.status === "interference" ? (
-                      <XCircle size={18} style={{ color, flexShrink: 0, marginTop: 2 }} />
-                    ) : pair.status === "tight" || pair.status === "unmeasured" ? (
-                      <TriangleAlert size={18} style={{ color, flexShrink: 0, marginTop: 2 }} />
-                    ) : (
-                      <CheckCircle2 size={18} style={{ color, flexShrink: 0, marginTop: 2 }} />
-                    )}
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span className="mono" style={{ fontWeight: 700 }}>{pair.id}</span>
-                        <span style={{ fontWeight: 600 }}>{pair.movingPart}</span>
-                        <span style={{ color: "var(--text-muted)" }}>vs</span>
-                        <span>{pair.fixedPart}</span>
-                        <span
-                          className={`badge ${
-                            pair.status === "in_range"
-                              ? "badge-green"
-                              : pair.status === "interference"
-                                ? "badge-red"
-                                : pair.status === "tight"
-                                  ? "badge-orange"
-                                  : "badge-neutral"
-                          }`}
-                        >
-                          {pair.status === "in_range"
-                            ? "PASS"
-                            : pair.status === "interference"
-                              ? "INTERFERENCE"
-                              : pair.status === "tight"
-                                ? "TIGHT"
-                                : "UNMEASURED"}
+          <div className="table-wrap">
+            <table className="data-table" data-testid="fit-results-table">
+              <thead>
+                <tr>
+                  <th>Check</th>
+                  <th>Pair</th>
+                  <th>Verdict</th>
+                  <th className="align-right">Measured Gap</th>
+                  <th className="align-right">Target Window</th>
+                  <th className="align-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {displayedPairs.map((pair) => {
+                  const gap = pose === "seated" ? pair.seatedGapMm : pair.apartGapMm;
+                  const isSelected = pair.id === selectedId;
+                  const signalClass =
+                    pair.status === "in_range"
+                      ? "status-signal--ok"
+                      : pair.status === "interference"
+                        ? "status-signal--err"
+                        : pair.status === "tight"
+                          ? "status-signal--warn"
+                          : "status-signal--neutral";
+                  const statusText =
+                    pair.status === "in_range"
+                      ? "Pass"
+                      : pair.status === "interference"
+                        ? "Interference"
+                        : pair.status === "tight"
+                          ? "Tight"
+                          : "Unmeasured";
+                  return (
+                    <tr
+                      key={pair.id}
+                      data-testid={`fit-result-${pair.id}`}
+                      className={isSelected ? "selected" : undefined}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => selectPair(pair)}
+                    >
+                      <td className="mono nowrap" style={{ fontWeight: 650 }}>
+                        {pair.id}
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>
+                          {pair.movingPart} <span style={{ color: "var(--text-muted)" }}>↔</span> {pair.fixedPart}
+                        </div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          {pair.sentence}
+                        </div>
+                      </td>
+                      <td className="nowrap">
+                        <span className={`status-signal ${signalClass}`}>
+                          <span className="dot" />
+                          <span>{statusText}</span>
                         </span>
-                      </div>
-                      <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)", marginTop: 3 }}>
-                        {pair.sentence}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div style={{ textAlign: "right", minWidth: 190 }}>
-                    <div className="mono num" style={{ fontSize: "var(--text-md)", fontWeight: 700, color }}>
-                      <Ruler size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                      {formatDualLength(gap, unitDisplay)}
-                    </div>
-                    <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                      Target {pair.targetRangeMm[0].toFixed(2)}–{pair.targetRangeMm[1].toFixed(2)} mm
-                      {pair.interferenceMm3 !== undefined && pair.interferenceMm3 > 0
-                        ? ` · Overlap ${pair.interferenceMm3.toFixed(2)} mm³`
-                        : ""}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })
+                      </td>
+                      <td className="align-right mono num nowrap" style={{ fontWeight: 650 }}>
+                        {formatDualLength(gap, unitDisplay)}
+                        {pair.interferenceMm3 !== undefined && pair.interferenceMm3 > 0 && (
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--status-red)", fontWeight: 500 }}>
+                            {pair.interferenceMm3.toFixed(2)} mm³ overlap
+                          </div>
+                        )}
+                      </td>
+                      <td className="align-right mono num nowrap" style={{ color: "var(--text-secondary)" }}>
+                        {pair.targetRangeMm[0].toFixed(2)}–{pair.targetRangeMm[1].toFixed(2)} mm
+                      </td>
+                      <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                        <RowActionMenu
+                          menuLabel={`Actions for ${pair.id}`}
+                          primary={{
+                            label: "Inspect",
+                            onClick: () => selectPair(pair),
+                          }}
+                          overflow={
+                            isLiveServerConnected && canEditEng
+                              ? [
+                                  {
+                                    label: "Save as Fit Rule",
+                                    onClick: () =>
+                                      openSaveRuleDrawer({
+                                        solidA: pair.movingPart,
+                                        solidB: pair.fixedPart,
+                                      }),
+                                  },
+                                ]
+                              : []
+                          }
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 
@@ -1421,96 +1470,100 @@ export function FitChecksView() {
               }`}
             >
               {liveItems.length > 0
-                ? `${liveDigestVerifiedCount} / ${liveItems.length} Items SHA-256 Verified`
+                ? `${liveDigestVerifiedCount} / ${liveItems.length} Verified`
                 : `${liveCadFiles.length} Vault Files Tracked`}
             </span>
           ) : (
-            <span className="badge badge-green">4 / 4 SHA-256 Verified</span>
+            <span className="badge badge-green">4 / 4 Verified</span>
           )}
         </div>
-        <div className="card-body" style={{ display: "grid", gap: 8 }}>
-          {!isLiveServerConnected ? (
-            DEMO_ENGINEERING_PARTS.map((p) => (
-              <div
-                key={p.id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  borderBottom: "1px solid var(--border-hairline)",
-                  paddingBottom: 6,
-                  fontSize: "var(--text-sm)",
-                }}
-              >
-                <span>
-                  <strong className="mono">{p.id}</strong> · {p.name} (Rev {p.revision})
-                </span>
-                <span className="mono" style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>
-                  sha256:{p.cadSha256.slice(0, 20)}…
-                </span>
-              </div>
-            ))
-          ) : liveItems.length === 0 && liveCadFiles.length === 0 ? (
-            <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No CAD items or uploaded 3D files found in <strong className="mono">{activeTenant}</strong> yet.
-            </div>
-          ) : (
-            <>
-              {liveItems.map((it) => {
-                const digest = it.cad_digest?.trim() ?? "";
-                return (
-                  <div
-                    key={it.id}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      borderBottom: "1px solid var(--border-hairline)",
-                      paddingBottom: 6,
-                      fontSize: "var(--text-sm)",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <span>
-                      <strong className="mono">{it.id}</strong> · {it.name}
-                    </span>
-                    {digest ? (
-                      <span className="mono" style={{ color: "var(--status-green)", fontSize: "var(--text-xs)" }}>
-                        sha256:{digest.slice(0, 20)}…
+        {!isLiveServerConnected ? (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Part</th>
+                  <th>Revision</th>
+                  <th>Integrity</th>
+                </tr>
+              </thead>
+              <tbody>
+                {DEMO_ENGINEERING_PARTS.map((p) => (
+                  <tr key={p.id}>
+                    <td>
+                      <span className="mono" style={{ fontWeight: 650 }}>{p.id}</span> · {p.name}
+                    </td>
+                    <td className="mono">Rev {p.revision}</td>
+                    <td title={`SHA-256: ${p.cadSha256}`}>
+                      <span className="status-signal status-signal--ok">
+                        <span className="dot" />
+                        <span>Digest verified</span>
                       </span>
-                    ) : (
-                      <span className="badge badge-neutral mono">No CAD Digest</span>
-                    )}
-                  </div>
-                );
-              })}
-              {liveCadFiles.map((f) => (
-                <div
-                  key={f.file_id}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    borderBottom: "1px solid var(--border-hairline)",
-                    paddingBottom: 6,
-                    fontSize: "var(--text-sm)",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <span>
-                    <strong className="mono">{f.filename}</strong>{" "}
-                    <span className="badge badge-teal mono">Vault File</span>
-                  </span>
-                  <span className="mono" style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>
-                    sha256:{f.sha256.slice(0, 20)}…
-                  </span>
-                </div>
-              ))}
-            </>
-          )}
-        </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : liveItems.length === 0 && liveCadFiles.length === 0 ? (
+          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+            No CAD items or uploaded 3D files found in <strong className="mono">{activeTenant}</strong> yet.
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Part / Vault File</th>
+                  <th>Kind</th>
+                  <th>Integrity</th>
+                </tr>
+              </thead>
+              <tbody>
+                {liveItems.map((it) => {
+                  const digest = it.cad_digest?.trim() ?? "";
+                  return (
+                    <tr key={it.id}>
+                      <td>
+                        <span className="mono" style={{ fontWeight: 650 }}>{it.id}</span> · {it.name}
+                      </td>
+                      <td>
+                        <span className="badge badge-neutral">Part</span>
+                      </td>
+                      <td title={digest ? `SHA-256: ${digest}` : "No CAD digest linked"}>
+                        {digest ? (
+                          <span className="status-signal status-signal--ok">
+                            <span className="dot" />
+                            <span>Digest verified</span>
+                          </span>
+                        ) : (
+                          <span className="status-signal status-signal--neutral">
+                            <span className="dot" />
+                            <span>No CAD digest</span>
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {liveCadFiles.map((f) => (
+                  <tr key={f.file_id}>
+                    <td className="mono" style={{ fontWeight: 650 }}>{f.filename}</td>
+                    <td>
+                      <span className="badge badge-teal">Vault File</span>
+                    </td>
+                    <td title={`SHA-256: ${f.sha256}`}>
+                      <span className="status-signal status-signal--ok">
+                        <span className="dot" />
+                        <span>SHA-256 tracked</span>
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Persisted Fit Run History */}
@@ -1537,50 +1590,64 @@ export function FitChecksView() {
                     <th>Verdict</th>
                     <th>Run By</th>
                     <th>Recorded</th>
+                    <th className="align-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {fitRunHistory.slice(0, 20).map((run) => {
                     const v = (run.verdict || "").toLowerCase();
-                    const tone = v === "pass" ? "badge-green" : v === "warn" ? "badge-orange" : "badge-red";
-                    return (
-                      <tr
-                        key={run.run_id}
-                        style={{ cursor: "pointer" }}
-                        onClick={() =>
-                          inspect({
-                            id: run.run_id,
-                            kind: "Persisted Fit Run",
-                            area: "engineering",
-                            title: `${run.part_id || run.file_id} · ${run.verdict.toUpperCase()}`,
-                            status: {
-                              label: run.verdict.toUpperCase(),
-                              tone: v === "pass" ? "green" : v === "warn" ? "orange" : "red",
-                            },
-                            deepLink: `bomcad://${activeTenant}/engineering/fit/runs/${run.run_id}`,
-                            sections: [
-                              {
-                                title: "Run Metadata",
-                                items: [
-                                  { label: "Run ID", value: run.run_id, mono: true },
-                                  { label: "Part ID", value: run.part_id || "—", mono: true },
-                                  { label: "Model File", value: run.file_id || "—", mono: true },
-                                  { label: "Actor", value: run.actor_id || "—" },
-                                  { label: "Recorded", value: run.created_at.slice(0, 19).replace("T", " "), mono: true },
-                                ],
-                              },
+                    const signalClass =
+                      v === "pass"
+                        ? "status-signal--ok"
+                        : v === "warn" || v === "tight"
+                          ? "status-signal--warn"
+                          : "status-signal--err";
+                    const inspectRun = () =>
+                      inspect({
+                        id: run.run_id,
+                        kind: "Persisted Fit Run",
+                        area: "engineering",
+                        title: `${run.part_id || run.file_id} · ${run.verdict.toUpperCase()}`,
+                        status: {
+                          label: run.verdict.toUpperCase(),
+                          tone: v === "pass" ? "green" : v === "warn" ? "orange" : "red",
+                        },
+                        deepLink: `bomcad://${activeTenant}/engineering/fit/runs/${run.run_id}`,
+                        sections: [
+                          {
+                            title: "Run Metadata",
+                            items: [
+                              { label: "Run ID", value: run.run_id, mono: true },
+                              { label: "Part ID", value: run.part_id || "—", mono: true },
+                              { label: "Model File", value: run.file_id || "—", mono: true },
+                              { label: "Actor", value: run.actor_id || "—" },
+                              { label: "Recorded", value: run.created_at.slice(0, 19).replace("T", " "), mono: true },
                             ],
-                          })
-                        }
-                      >
+                          },
+                        ],
+                      });
+                    return (
+                      <tr key={run.run_id} style={{ cursor: "pointer" }} onClick={inspectRun}>
                         <td className="mono" style={{ fontWeight: 650 }}>{run.run_id}</td>
                         <td className="mono">{run.part_id || "—"}</td>
                         <td>
-                          <span className={`badge ${tone} mono`}>{run.verdict.toUpperCase()}</span>
+                          <span className={`status-signal ${signalClass}`}>
+                            <span className="dot" />
+                            <span>{v === "pass" ? "Pass" : v === "warn" ? "Tight" : "Fail"}</span>
+                          </span>
                         </td>
                         <td>{run.actor_id || "—"}</td>
                         <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
                           {run.created_at.slice(0, 16).replace("T", " ")}
+                        </td>
+                        <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                          <RowActionMenu
+                            menuLabel={`Actions for run ${run.run_id}`}
+                            primary={{
+                              label: "Inspect",
+                              onClick: inspectRun,
+                            }}
+                          />
                         </td>
                       </tr>
                     );

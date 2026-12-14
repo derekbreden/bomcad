@@ -65,13 +65,14 @@ import {
 } from "../../data/hanaSandboxData";
 import {
   formatMoney,
+  normalizeZero,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
   yearStartIsoDate,
 } from "../../lib/format";
 import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { HanaTenantMeta } from "../../types/domain";
 
 interface StatementLine {
@@ -175,7 +176,208 @@ function safeCurrency(raw: unknown, fallback = "USD"): string {
   return /^[A-Z]{3}$/.test(s) ? s : fallback;
 }
 
-function extractLiveStatements(raw: Record<string, unknown> | undefined): StatementsModel | null {
+interface ScheduleFAccountBreakdown {
+  accountCode: string;
+  accountName: string;
+  amount: number;
+}
+
+interface ScheduleFLineModel {
+  line: string;
+  label: string;
+  irsReference: string;
+  amount: number;
+  accounts: ScheduleFAccountBreakdown[];
+}
+
+interface Form4797LineModel {
+  accountCode: string;
+  accountName: string;
+  formPart: string;
+  taxLineHint: string;
+  netAmount: number;
+}
+
+interface ScheduleFModel {
+  from: string;
+  to: string;
+  basis: string;
+  currency: string;
+  partIIncome: ScheduleFLineModel[];
+  grossFarmIncomeLine9: number;
+  partIIExpenses: ScheduleFLineModel[];
+  totalFarmExpensesLine33: number;
+  netFarmProfitLine34: number;
+  form4797Dispositions: Form4797LineModel[];
+  form4797NetTotal: number;
+  totalComprehensiveNetIncome: number;
+}
+
+function extractScheduleF(raw: Record<string, unknown> | undefined): ScheduleFModel | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate =
+    raw.schedule_f && typeof raw.schedule_f === "object"
+      ? (raw.schedule_f as Record<string, unknown>)
+      : raw;
+  if (
+    !Array.isArray(candidate.part_i_income) &&
+    !Array.isArray(candidate.part_ii_expenses) &&
+    candidate.net_farm_profit_line_34 === undefined
+  ) {
+    return null;
+  }
+
+  const mapLines = (arr: unknown): ScheduleFLineModel[] =>
+    Array.isArray(arr)
+      ? (arr as Array<Record<string, unknown>>).map((item) => ({
+          line: String(item.line ?? ""),
+          label: String(item.label ?? ""),
+          irsReference: String(item.irs_reference ?? ""),
+          amount: normalizeZero(parseDecimal((item.amount ?? "0") as string | number)),
+          accounts: Array.isArray(item.accounts)
+            ? (item.accounts as Array<Record<string, unknown>>).map((a) => ({
+                accountCode: String(a.account_code ?? ""),
+                accountName: String(a.account_name ?? ""),
+                amount: normalizeZero(parseDecimal((a.amount ?? "0") as string | number)),
+              }))
+            : [],
+        }))
+      : [];
+
+  const partIIncome = mapLines(candidate.part_i_income);
+  const partIIExpenses = mapLines(candidate.part_ii_expenses);
+  const form4797Dispositions: Form4797LineModel[] = Array.isArray(candidate.form_4797_part_i_iii)
+    ? (candidate.form_4797_part_i_iii as Array<Record<string, unknown>>).map((d) => ({
+        accountCode: String(d.account_code ?? ""),
+        accountName: String(d.account_name ?? ""),
+        formPart: String(d.form_part ?? "Form 4797 Part I / III"),
+        taxLineHint: String(d.tax_line_hint ?? "Capital / Sec. 1231 / Sec. 1245 (Not Subject to SE Tax)"),
+        netAmount: normalizeZero(parseDecimal((d.net_amount ?? "0") as string | number)),
+      }))
+    : [];
+
+  const grossFarmIncomeLine9 = normalizeZero(
+    candidate.gross_farm_income_line_9 !== undefined
+      ? parseDecimal(candidate.gross_farm_income_line_9 as string | number)
+      : partIIncome.reduce((s, l) => s + l.amount, 0),
+  );
+  const totalFarmExpensesLine33 = normalizeZero(
+    candidate.total_farm_expenses_line_33 !== undefined
+      ? parseDecimal(candidate.total_farm_expenses_line_33 as string | number)
+      : partIIExpenses.reduce((s, l) => s + l.amount, 0),
+  );
+  const netFarmProfitLine34 = normalizeZero(
+    candidate.net_farm_profit_line_34 !== undefined
+      ? parseDecimal(candidate.net_farm_profit_line_34 as string | number)
+      : grossFarmIncomeLine9 - totalFarmExpensesLine33,
+  );
+  const form4797NetTotal = normalizeZero(
+    candidate.form_4797_net_total !== undefined
+      ? parseDecimal(candidate.form_4797_net_total as string | number)
+      : form4797Dispositions.reduce((s, d) => s + d.netAmount, 0),
+  );
+  const totalComprehensiveNetIncome = normalizeZero(
+    candidate.total_comprehensive_net_income !== undefined
+      ? parseDecimal(candidate.total_comprehensive_net_income as string | number)
+      : netFarmProfitLine34 + form4797NetTotal,
+  );
+
+  return {
+    from: String(candidate.from ?? ""),
+    to: String(candidate.to ?? ""),
+    basis: String(candidate.basis ?? "cash"),
+    currency: safeCurrency(candidate.currency, "USD"),
+    partIIncome,
+    grossFarmIncomeLine9,
+    partIIExpenses,
+    totalFarmExpensesLine33,
+    netFarmProfitLine34,
+    form4797Dispositions,
+    form4797NetTotal,
+    totalComprehensiveNetIncome,
+  };
+}
+
+function buildPreviewScheduleF(basis: "cash" | "accrual", from: string, to: string): ScheduleFModel {
+  const partIIncome: ScheduleFLineModel[] = [
+    {
+      line: "2",
+      label: "Sales of livestock, produce, grains, and other products you raised",
+      irsReference: "Schedule F Part I, Line 2",
+      amount: basis === "cash" ? 312450 : 348900,
+      accounts: [{ accountCode: "4120", accountName: "Grain & Crop Sales", amount: basis === "cash" ? 312450 : 348900 }],
+    },
+    {
+      line: "4b",
+      label: "Agricultural program payments (taxable amount)",
+      irsReference: "Schedule F Part I, Line 4b",
+      amount: 14200,
+      accounts: [{ accountCode: "4200", accountName: "USDA / Gov Program Payments", amount: 14200 }],
+    },
+  ];
+  const partIIExpenses: ScheduleFLineModel[] = [
+    {
+      line: "16",
+      label: "Fertilizers and lime",
+      irsReference: "Schedule F Part II, Line 16",
+      amount: 64200,
+      accounts: [{ accountCode: "6210", accountName: "Fertilizer & Lime", amount: 64200 }],
+    },
+    {
+      line: "19",
+      label: "Gasoline, fuel, and oil",
+      irsReference: "Schedule F Part II, Line 19",
+      amount: 24800,
+      accounts: [{ accountCode: "6400", accountName: "Fuel & Oil", amount: 24800 }],
+    },
+    {
+      line: "25",
+      label: "Repairs and maintenance",
+      irsReference: "Schedule F Part II, Line 25",
+      amount: 18450,
+      accounts: [{ accountCode: "6280", accountName: "Machinery Repairs & Maintenance", amount: 18450 }],
+    },
+    {
+      line: "26",
+      label: "Seeds and plants",
+      irsReference: "Schedule F Part II, Line 26",
+      amount: 49300,
+      accounts: [{ accountCode: "6200", accountName: "Seed & Planting", amount: 49300 }],
+    },
+  ];
+  const gross = partIIncome.reduce((s, l) => s + l.amount, 0);
+  const exp = partIIExpenses.reduce((s, l) => s + l.amount, 0);
+  const net = gross - exp;
+  const form4797Dispositions: Form4797LineModel[] = [
+    {
+      accountCode: "4900",
+      accountName: "Raised Breeding Livestock Sales (Held ≥24 mo)",
+      formPart: "Form 4797 Part I",
+      taxLineHint: "Sec. 1231 Long-Term Capital Gain — Not Subject to SE Tax",
+      netAmount: 18500,
+    },
+  ];
+  const form4797Net = 18500;
+  return {
+    from,
+    to,
+    basis,
+    currency: "USD",
+    partIIncome,
+    grossFarmIncomeLine9: gross,
+    partIIExpenses,
+    totalFarmExpensesLine33: exp,
+    netFarmProfitLine34: net,
+    form4797Dispositions,
+    form4797NetTotal: form4797Net,
+    totalComprehensiveNetIncome: net + form4797Net,
+  };
+}
+
+function extractLiveStatements(
+  raw: Record<string, unknown> | undefined,
+  isAgFarm = false,
+): StatementsModel | null {
   if (!raw || typeof raw !== "object") return null;
   const income = raw.income_statement as Record<string, unknown> | undefined;
   const bs = raw.balance_sheet as Record<string, unknown> | undefined;
@@ -267,6 +469,69 @@ function extractLiveStatements(raw: Record<string, unknown> | undefined): Statem
   const liabilitiesAll = mapEntries(bs.liabilities as Record<string, string> | undefined);
   const equityAccounts = mapEntries(bs.equity_accounts as Record<string, string> | undefined);
 
+  // Prefer backend classified balance sheet when present so 2510 Operating LOC lands in Current Liabilities.
+  const classified = (raw.balance_sheet_classification ??
+    raw.classified_balance_sheet) as Record<string, unknown> | undefined;
+  const mapClassified = (list: unknown): StatementLine[] =>
+    Array.isArray(list)
+      ? (list as Array<Record<string, unknown>>)
+          .map((item) => ({
+            code: String(item.account_code ?? item.code ?? ""),
+            name: String(
+              item.account_name ??
+                item.name ??
+                nameByCode.get(String(item.account_code ?? "")) ??
+                `GL Account ${String(item.account_code ?? "")}`,
+            ),
+            amount: normalizeZero(parseDecimal((item.balance ?? item.amount ?? "0") as string | number)),
+          }))
+          .filter((l) => l.code.length > 0)
+          .sort((a, b) => a.code.localeCompare(b.code))
+      : [];
+
+  const isCurrentLocCode = (code: string) => code === "2510" || code === "2310";
+  const stripZeroFarmTips = (list: StatementLine[]): StatementLine[] =>
+    isAgFarm ? list.filter((l) => !(l.code === "2250" && Math.abs(l.amount) < 0.005)) : list;
+
+  const hasClassifiedAssets =
+    classified &&
+    (Array.isArray(classified.current_assets) || Array.isArray(classified.long_term_assets));
+  const hasClassifiedLiab =
+    classified &&
+    (Array.isArray(classified.current_liabilities) ||
+      Array.isArray(classified.long_term_liabilities));
+
+  const currentAssets = hasClassifiedAssets
+    ? mapClassified(classified.current_assets)
+    : assetsAll.filter((a) => !a.code.startsWith("15") && !a.code.startsWith("16"));
+  const fixedAssets = hasClassifiedAssets
+    ? mapClassified(classified.long_term_assets)
+    : assetsAll.filter((a) => a.code.startsWith("15") || a.code.startsWith("16"));
+
+  let currentLiabilities = hasClassifiedLiab
+    ? mapClassified(classified.current_liabilities)
+    : liabilitiesAll.filter(
+        (l) => isCurrentLocCode(l.code) || (!l.code.startsWith("25") && !l.code.startsWith("26")),
+      );
+  let longTermLiabilities = hasClassifiedLiab
+    ? mapClassified(classified.long_term_liabilities)
+    : liabilitiesAll.filter(
+        (l) => !isCurrentLocCode(l.code) && (l.code.startsWith("25") || l.code.startsWith("26")),
+      );
+
+  // Guarantee 2510 Operating Line of Credit is never misclassified under Long-Term Liabilities
+  const misplacedLoc = longTermLiabilities.filter((l) => isCurrentLocCode(l.code));
+  if (misplacedLoc.length > 0) {
+    longTermLiabilities = longTermLiabilities.filter((l) => !isCurrentLocCode(l.code));
+    const existingCodes = new Set(currentLiabilities.map((l) => l.code));
+    currentLiabilities = [
+      ...currentLiabilities,
+      ...misplacedLoc.filter((l) => !existingCodes.has(l.code)),
+    ].sort((a, b) => a.code.localeCompare(b.code));
+  }
+  currentLiabilities = stripZeroFarmTips(currentLiabilities);
+  longTermLiabilities = stripZeroFarmTips(longTermLiabilities);
+
   const bankBalMap = (cf?.bank_account_balances ?? {}) as Record<string, string>;
   const cashFlow: CashFlowModel = cf
     ? {
@@ -326,15 +591,15 @@ function extractLiveStatements(raw: Record<string, unknown> | undefined): Statem
     totalOpex: parseDecimal(income.total_opex as string),
     totalFxGainLoss,
     netIncome: parseDecimal(income.net_income as string),
-    currentAssets: assetsAll.filter((a) => !a.code.startsWith("15") && !a.code.startsWith("16")),
-    fixedAssets: assetsAll.filter((a) => a.code.startsWith("15") || a.code.startsWith("16")),
-    totalAssets: parseDecimal(bs.total_assets as string),
-    currentLiabilities: liabilitiesAll.filter((l) => !l.code.startsWith("25") && !l.code.startsWith("26")),
-    longTermLiabilities: liabilitiesAll.filter((l) => l.code.startsWith("25") || l.code.startsWith("26")),
-    totalLiabilities: parseDecimal(bs.total_liabilities as string),
+    currentAssets,
+    fixedAssets,
+    totalAssets: normalizeZero(parseDecimal(bs.total_assets as string)),
+    currentLiabilities,
+    longTermLiabilities,
+    totalLiabilities: normalizeZero(parseDecimal(bs.total_liabilities as string)),
     equityAccounts,
-    currentPeriodNetIncome: parseDecimal(bs.current_period_net_income as string),
-    totalEquity: parseDecimal(bs.total_equity as string),
+    currentPeriodNetIncome: normalizeZero(parseDecimal(bs.current_period_net_income as string)),
+    totalEquity: normalizeZero(parseDecimal(bs.total_equity as string)),
     isBalanced: Boolean(bs.is_balanced),
     cashFlow,
   };
@@ -597,6 +862,7 @@ export function ReportsCpaView() {
     pushToast,
     reportApiError,
   } = appState;
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
   const isBkqTenant = isHanaSandboxTenant(activeTenant);
 
@@ -627,6 +893,7 @@ export function ReportsCpaView() {
   const [taxInfoOpen, setTaxInfoOpen] = useState(false);
   type ReportTabId =
     | "pnl"
+    | "schedule-f"
     | "balance-sheet"
     | "chart-of-accounts"
     | "general-ledger"
@@ -642,6 +909,7 @@ export function ReportsCpaView() {
     if (norm === "coa" || norm === "chart-of-accounts" || norm === "fs00") {
       return "chart-of-accounts";
     }
+    if (norm === "schedule-f" || norm === "schedule_f" || norm === "schedf") return "schedule-f";
     if (norm === "gl" || norm === "general-ledger") return "general-ledger";
     if (norm === "cpa-close" || norm === "close" || norm === "ob52" || norm === "fb50") {
       return "cpa-close";
@@ -662,11 +930,39 @@ export function ReportsCpaView() {
   });
   const [glAccountFilter, setGlAccountFilter] = useState("");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
+  type TaxYearChoice = "2025" | "2026" | "ytd" | "all";
+  const [taxYearChoice, setTaxYearChoice] = useState<TaxYearChoice>("ytd");
   const [fromDate, setFromDate] = useState(yearStartIsoDate);
   const [toDate, setToDate] = useState(todayIsoDate);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [extendedZip, setExtendedZip] = useState<boolean>(() => isAgFarm);
+
+  const handleSelectTaxYear = (choice: TaxYearChoice) => {
+    setTaxYearChoice(choice);
+    if (choice === "2025") {
+      setFromDate("2025-01-01");
+      setToDate("2025-12-31");
+    } else if (choice === "2026") {
+      setFromDate("2026-01-01");
+      setToDate("2026-12-31");
+    } else if (choice === "ytd") {
+      setFromDate(yearStartIsoDate());
+      setToDate(todayIsoDate());
+    } else {
+      setFromDate("2000-01-01");
+      setToDate(todayIsoDate());
+    }
+  };
+
+  const effectiveTaxYear: number | undefined =
+    taxYearChoice === "2025"
+      ? 2025
+      : taxYearChoice === "2026"
+        ? 2026
+        : taxYearChoice === "ytd"
+          ? Number(toDate.slice(0, 4)) || new Date().getFullYear()
+          : undefined;
 
   // Enterprise Acres inline edit state
   const [editingAcresKey, setEditingAcresKey] = useState<string | null>(null);
@@ -790,6 +1086,17 @@ export function ReportsCpaView() {
     queryKey: ["statements", activeTenant, basis, fromDate, toDate],
     queryFn: () => bomcadApi.getStatements(activeTenant, { basis, from: fromDate, to: toDate }),
     enabled: liveAuthenticated && reportTab !== "hana-finance",
+    retry: false,
+  });
+
+  const scheduleFQuery = useQuery({
+    queryKey: ["schedule-f", activeTenant, effectiveTaxYear ?? "all", basis],
+    queryFn: () =>
+      bomcadApi.getScheduleF(activeTenant, {
+        ...(effectiveTaxYear !== undefined ? { tax_year: effectiveTaxYear } : {}),
+        basis,
+      }),
+    enabled: liveAuthenticated && reportTab === "schedule-f",
     retry: false,
   });
 
@@ -1325,8 +1632,18 @@ export function ReportsCpaView() {
     if (!isLiveServerConnected) {
       return buildDemoStatements(basis);
     }
-    return extractLiveStatements(statementsQuery.data);
-  }, [isLiveServerConnected, statementsQuery.data, basis]);
+    return extractLiveStatements(statementsQuery.data, isAgFarm);
+  }, [isLiveServerConnected, statementsQuery.data, basis, isAgFarm]);
+
+  const scheduleFModel = useMemo<ScheduleFModel | null>(() => {
+    if (!isLiveServerConnected) {
+      return buildPreviewScheduleF(basis, fromDate, toDate);
+    }
+    return (
+      extractScheduleF(scheduleFQuery.data) ??
+      extractScheduleF(statementsQuery.data)
+    );
+  }, [isLiveServerConnected, scheduleFQuery.data, statementsQuery.data, basis, fromDate, toDate]);
 
   const bridgeModels = useMemo<{
     accrual: StatementsModel | null;
@@ -1339,10 +1656,10 @@ export function ReportsCpaView() {
       };
     }
     return {
-      accrual: extractLiveStatements(bridgeAccrualQuery.data),
-      cash: extractLiveStatements(bridgeCashQuery.data),
+      accrual: extractLiveStatements(bridgeAccrualQuery.data, isAgFarm),
+      cash: extractLiveStatements(bridgeCashQuery.data, isAgFarm),
     };
-  }, [bridgeAccrualQuery.data, bridgeCashQuery.data, isLiveServerConnected]);
+  }, [bridgeAccrualQuery.data, bridgeCashQuery.data, isLiveServerConnected, isAgFarm]);
 
   const bridgeAccountRows = useMemo(() => {
     const a = bridgeModels.accrual;
@@ -1542,6 +1859,7 @@ export function ReportsCpaView() {
   const invalidateFinanceQueries = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["schedule-f", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ag-enterprise-acres", activeTenant] }),
@@ -1645,20 +1963,116 @@ export function ReportsCpaView() {
     }
   };
 
-  // CSV & Print helpers for all 5 financial statements
+  // CSV & Print helpers for all financial statements
+  const handleExportScheduleFCsv = () => {
+    if (!scheduleFModel) return;
+    const rows: Array<Array<string | number>> = [
+      ...scheduleFModel.partIIncome.map((l) => [
+        "Part I — Farm Income",
+        `Line ${l.line}`,
+        l.label,
+        normalizeZero(l.amount).toFixed(2),
+      ]),
+      [
+        "Subtotal",
+        "Line 9",
+        "Gross Farm Income",
+        normalizeZero(scheduleFModel.grossFarmIncomeLine9).toFixed(2),
+      ],
+      ...scheduleFModel.partIIExpenses.map((l) => [
+        "Part II — Farm Expenses",
+        `Line ${l.line}`,
+        l.label,
+        normalizeZero(l.amount).toFixed(2),
+      ]),
+      [
+        "Subtotal",
+        "Line 33",
+        "Total Farm Expenses",
+        normalizeZero(scheduleFModel.totalFarmExpensesLine33).toFixed(2),
+      ],
+      [
+        "Total",
+        "Line 34",
+        "Net Farm Profit or (Loss)",
+        normalizeZero(scheduleFModel.netFarmProfitLine34).toFixed(2),
+      ],
+      ...scheduleFModel.form4797Dispositions.map((d) => [
+        d.formPart,
+        d.accountCode,
+        `${d.accountName} (${d.taxLineHint})`,
+        normalizeZero(d.netAmount).toFixed(2),
+      ]),
+      [
+        "Subtotal",
+        "Form 4797",
+        "Form 4797 Net Dispositions (Not Subject to SE Tax)",
+        normalizeZero(scheduleFModel.form4797NetTotal).toFixed(2),
+      ],
+      [
+        "Total",
+        "Combined",
+        "Total Comprehensive Net Income",
+        normalizeZero(scheduleFModel.totalComprehensiveNetIncome).toFixed(2),
+      ],
+    ];
+    exportRowsToCsv(
+      `schedule-f-${effectiveTaxYear ?? "all"}-${basis}.csv`,
+      ["Section", "IRS Line / Code", "Description", "Amount"],
+      rows,
+    );
+    pushToast({ tone: "ok", title: "Exported IRS Schedule F CSV" });
+  };
+
+  const handlePrintScheduleF = () => {
+    if (!scheduleFModel) return;
+    const rows: string[][] = [
+      ...scheduleFModel.partIIncome.map((l) => [`Line ${l.line}`, l.label, formatMoney(l.amount)]),
+      ["Line 9", "Gross Farm Income", formatMoney(scheduleFModel.grossFarmIncomeLine9)],
+      ...scheduleFModel.partIIExpenses.map((l) => [`Line ${l.line}`, l.label, formatMoney(l.amount)]),
+      ["Line 33", "Total Farm Expenses", formatMoney(scheduleFModel.totalFarmExpensesLine33)],
+      ["Line 34", "Net Farm Profit or (Loss)", formatMoney(scheduleFModel.netFarmProfitLine34)],
+      ...scheduleFModel.form4797Dispositions.map((d) => [
+        d.accountCode,
+        `${d.accountName} — ${d.formPart}`,
+        formatMoney(d.netAmount),
+      ]),
+      ["Form 4797", "Net Dispositions (Not Subject to SE Tax)", formatMoney(scheduleFModel.form4797NetTotal)],
+      ["Total", "Total Comprehensive Net Income", formatMoney(scheduleFModel.totalComprehensiveNetIncome)],
+    ];
+    printLedgerTable({
+      title: `IRS Schedule F (Form 1040) — ${basis === "cash" ? "Cash Basis" : "Accrual Basis"}`,
+      subtitle: `${activeTenant} · ${scheduleFModel.from || fromDate} to ${scheduleFModel.to || toDate}`,
+      headers: ["Line / Code", "Description", "Amount"],
+      rows,
+      rightAlignCols: [2],
+    });
+  };
+
   const handleExportPnlCsv = () => {
     if (!model) return;
     const rows: Array<Array<string | number>> = [
-      ...model.revenue.map((l) => ["Revenue", l.code, l.name, l.amount.toFixed(2)]),
-      ["Subtotal", "", "Total Revenue", model.totalRevenue.toFixed(2)],
-      ...model.cogs.map((l) => ["COGS", l.code, l.name, l.amount.toFixed(2)]),
-      ["Subtotal", "", "Total COGS", model.totalCogs.toFixed(2)],
-      ["Subtotal", "", "Gross Profit / Margin", model.grossMargin.toFixed(2)],
-      ...model.variances.map((l) => ["Variances", l.code, l.name, l.amount.toFixed(2)]),
-      ...model.opex.map((l) => ["Operating Expenses", l.code, l.name, l.amount.toFixed(2)]),
-      ["Subtotal", "", "Total Operating Expenses", model.totalOpex.toFixed(2)],
-      ...model.fx.map((l) => ["FX Gain / Loss", l.code, l.name, l.amount.toFixed(2)]),
-      ["Total", "", `Net Income (${basis === "cash" ? "Cash Basis" : "Accrual Basis"})`, model.netIncome.toFixed(2)],
+      ...model.revenue.map((l) => ["Revenue", l.code, l.name, normalizeZero(l.amount).toFixed(2)]),
+      ["Subtotal", "", "Total Revenue", normalizeZero(model.totalRevenue).toFixed(2)],
+      ...model.cogs.map((l) => ["COGS", l.code, l.name, normalizeZero(l.amount).toFixed(2)]),
+      ["Subtotal", "", "Total COGS", normalizeZero(model.totalCogs).toFixed(2)],
+      ["Subtotal", "", "Gross Profit / Margin", normalizeZero(model.grossMargin).toFixed(2)],
+      ...model.variances.map((l) => ["Variances", l.code, l.name, normalizeZero(l.amount).toFixed(2)]),
+      ...(model.variances.length > 0 || Math.abs(model.totalVariances) > 0.001
+        ? [["Subtotal", "", "Total Variances", normalizeZero(model.totalVariances).toFixed(2)]]
+        : []),
+      ...model.opex.map((l) => ["Operating Expenses", l.code, l.name, normalizeZero(l.amount).toFixed(2)]),
+      ["Subtotal", "", "Total Operating Expenses", normalizeZero(model.totalOpex).toFixed(2)],
+      ...model.fx.map((l) => ["FX Gain / Loss", l.code, l.name, normalizeZero(l.amount).toFixed(2)]),
+      ...(model.fx.length > 0 || Math.abs(model.totalFxGainLoss) > 0.001
+        ? [["Subtotal", "", "Total FX Gain / (Loss)", normalizeZero(model.totalFxGainLoss).toFixed(2)]]
+        : []),
+      [
+        "Total",
+        "",
+        `Net Income (${basis === "cash" ? "Cash Basis" : "Accrual Basis"})`,
+        normalizeZero(model.netIncome).toFixed(2),
+      ],
     ];
     exportRowsToCsv(
       `profit-and-loss-${basis}-${fromDate}-to-${toDate}.csv`,
@@ -1674,9 +2088,22 @@ export function ReportsCpaView() {
       ...model.revenue.map((l) => [l.code, l.name, formatMoney(l.amount)]),
       ["", "Total Revenue", formatMoney(model.totalRevenue)],
       ...model.cogs.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+      ["", "Total COGS", formatMoney(model.totalCogs)],
       ["", "Gross Profit / Margin", formatMoney(model.grossMargin)],
+      ...(model.variances.length > 0 || Math.abs(model.totalVariances) > 0.001
+        ? [
+            ...model.variances.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+            ["", "Total Variances", formatMoney(model.totalVariances)],
+          ]
+        : []),
       ...model.opex.map((l) => [l.code, l.name, formatMoney(l.amount)]),
       ["", "Total Operating Expenses", formatMoney(model.totalOpex)],
+      ...(model.fx.length > 0 || Math.abs(model.totalFxGainLoss) > 0.001
+        ? [
+            ...model.fx.map((l) => [l.code, l.name, formatMoney(l.amount)]),
+            ["", "Total FX Gain / (Loss)", formatMoney(model.totalFxGainLoss)],
+          ]
+        : []),
       ["", `Net Income (${basis === "cash" ? "Cash Basis" : "Accrual Basis"})`, formatMoney(model.netIncome)],
     ];
     printLedgerTable({
@@ -2147,14 +2574,37 @@ export function ReportsCpaView() {
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Financial Reports &amp; CPA</h1>
-          <p className="view-subtitle">
-            Profit &amp; Loss, Balance Sheet, Chart of Accounts, General Ledger, local backups, and CPA tax packages.
-          </p>
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">Financial Reports &amp; CPA</h1>
         </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+        <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          {/* Tax-Year Switcher (2025 | 2026 | YTD | All) */}
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Tax year"
+            data-testid="reports-tax-year-switcher"
+          >
+            {(
+              [
+                ["2025", "2025"],
+                ["2026", "2026"],
+                ["ytd", "YTD"],
+                ["all", "All"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={taxYearChoice === key ? "active" : ""}
+                onClick={() => handleSelectTaxYear(key)}
+                data-testid={`tax-year-${key}-btn`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {/* Cash / Accrual Segmented Toggle */}
           <div className="segmented" role="group" aria-label="Accounting basis">
             <button
@@ -2177,7 +2627,7 @@ export function ReportsCpaView() {
           <input
             type="date"
             className="input mono"
-            style={{ width: 136 }}
+            style={{ width: 132 }}
             value={fromDate}
             onChange={(e) => setFromDate(e.target.value)}
             aria-label="Report start date"
@@ -2185,32 +2635,37 @@ export function ReportsCpaView() {
           <input
             type="date"
             className="input mono"
-            style={{ width: 136 }}
+            style={{ width: 132 }}
             value={toDate}
             onChange={(e) => setToDate(e.target.value)}
             aria-label="Report end date"
           />
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void handleDownloadBackup()}
-            disabled={downloadingBackup}
-            data-testid="books-download-backup-btn"
-            title="Download a complete local .tar.gz backup of your company workspace"
-          >
-            <Archive size={13} />
-            <span>{downloadingBackup ? "Saving Backup…" : "Backup (.tar.gz)"}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void handleDownloadCpaZip()}
-            disabled={downloadingZip}
-            title={`Export CPA package for ${profileConfig.copy.taxScheduleLabel}`}
-          >
-            <Download size={13} />
-            <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
-          </button>
+          {caps.can_download_backup && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleDownloadBackup()}
+              disabled={downloadingBackup}
+              data-testid="books-download-backup-btn"
+              title="Download a complete local .tar.gz backup of your company workspace"
+            >
+              <Archive size={13} />
+              <span>{downloadingBackup ? "Saving Backup…" : "Backup (.tar.gz)"}</span>
+            </button>
+          )}
+          {caps.can_export_financials && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleDownloadCpaZip()}
+              disabled={downloadingZip}
+              data-testid="books-download-cpa-zip-btn"
+              title={`Export CPA package for ${profileConfig.copy.taxScheduleLabel}`}
+            >
+              <Download size={13} />
+              <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -2224,6 +2679,17 @@ export function ReportsCpaView() {
         >
           <FileBarChart2 size={13} />
           <span>Profit &amp; Loss</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "schedule-f"}
+          className={`subtab${reportTab === "schedule-f" ? " active" : ""}`}
+          onClick={() => setReportTab("schedule-f")}
+          data-testid="tab-schedule-f"
+        >
+          <Scale size={13} />
+          <span>IRS Schedule F</span>
         </button>
         <button
           type="button"
@@ -2363,68 +2829,80 @@ export function ReportsCpaView() {
                 style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
                 data-testid="books-close-actions-bar"
               >
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setManualJeOpen(true)}
-                  data-testid="open-manual-je-btn"
-                >
-                  <FilePlus2 size={13} />
-                  <span>Post Manual JE</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setReverseJeOpen(true)}
-                  data-testid="open-reverse-je-btn"
-                >
-                  <RotateCcw size={13} />
-                  <span>Reverse JE</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setPeriodResult(null);
-                    setPeriodCloseOpen(true);
-                  }}
-                  data-testid="open-period-close-btn"
-                >
-                  <Lock size={13} />
-                  <span>Close / Reopen Period</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={lockingTaxYear}
-                  onClick={() => void handleLockPriorTaxYear()}
-                  data-testid="lock-prior-tax-year-btn"
-                >
-                  <ShieldCheck size={13} />
-                  <span>
-                    {lockingTaxYear
-                      ? `Locking ${priorTaxYear}…`
-                      : `Lock Prior Tax Year (${priorTaxYear})`}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setConsolidationOpen(true)}
-                  data-testid="open-consolidation-btn"
-                >
-                  <Building2 size={13} />
-                  <span>Group Consolidation</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setTaxInfoOpen(true)}
-                  data-testid="reports-company-tax-info-btn"
-                >
-                  <Building2 size={13} />
-                  <span>{isAgFarm ? "Farm Tax Info (EIN)" : "Company Tax Info (EIN)"}</span>
-                </button>
+                {caps.can_post_journal && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setManualJeOpen(true)}
+                      data-testid="open-manual-je-btn"
+                    >
+                      <FilePlus2 size={13} />
+                      <span>Post Manual JE</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setReverseJeOpen(true)}
+                      data-testid="open-reverse-je-btn"
+                    >
+                      <RotateCcw size={13} />
+                      <span>Reverse JE</span>
+                    </button>
+                  </>
+                )}
+                {caps.can_close_period && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setPeriodResult(null);
+                        setPeriodCloseOpen(true);
+                      }}
+                      data-testid="open-period-close-btn"
+                    >
+                      <Lock size={13} />
+                      <span>Close / Reopen Period</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={lockingTaxYear}
+                      onClick={() => void handleLockPriorTaxYear()}
+                      data-testid="lock-prior-tax-year-btn"
+                    >
+                      <ShieldCheck size={13} />
+                      <span>
+                        {lockingTaxYear
+                          ? `Locking ${priorTaxYear}…`
+                          : `Lock Prior Tax Year (${priorTaxYear})`}
+                      </span>
+                    </button>
+                  </>
+                )}
+                {caps.can_export_financials && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setConsolidationOpen(true)}
+                    data-testid="open-consolidation-btn"
+                  >
+                    <Building2 size={13} />
+                    <span>Group Consolidation</span>
+                  </button>
+                )}
+                {(caps.can_manage_finance_master || caps.can_post_journal) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setTaxInfoOpen(true)}
+                    data-testid="reports-company-tax-info-btn"
+                  >
+                    <Building2 size={13} />
+                    <span>{isAgFarm ? "Farm Tax Info (EIN)" : "Company Tax Info (EIN)"}</span>
+                  </button>
+                )}
               </div>
 
               {/* Live Closed Periods List */}
@@ -2490,25 +2968,29 @@ export function ReportsCpaView() {
                   <span>Include Extended Schedules (Cash-Accrual Bridge, Fuel, Payroll &amp; Interest)</span>
                 </label>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void handleDownloadCpaZip()}
-                    disabled={downloadingZip}
-                  >
-                    <Download size={13} />
-                    <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
-                  </button>
-                  <label className="btn" style={{ cursor: "pointer" }}>
-                    <Upload size={13} />
-                    <span>Import CPA CSV</span>
-                    <input
-                      type="file"
-                      accept=".csv,text/csv"
-                      hidden
-                      onChange={(e) => void handleImportCpaCsv(e.target.files?.[0] ?? null)}
-                    />
-                  </label>
+                  {caps.can_export_financials && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void handleDownloadCpaZip()}
+                      disabled={downloadingZip}
+                    >
+                      <Download size={13} />
+                      <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
+                    </button>
+                  )}
+                  {caps.can_post_journal && (
+                    <label className="btn" style={{ cursor: "pointer" }}>
+                      <Upload size={13} />
+                      <span>Import CPA CSV</span>
+                      <input
+                        type="file"
+                        accept=".csv,text/csv"
+                        hidden
+                        onChange={(e) => void handleImportCpaCsv(e.target.files?.[0] ?? null)}
+                      />
+                    </label>
+                  )}
                 </div>
               </div>
             </div>
@@ -2525,39 +3007,222 @@ export function ReportsCpaView() {
                   Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive of your company ledger and attached receipts, or restore a saved backup archive (a safety snapshot is saved automatically before restoring).
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleDownloadBackup()}
-                    disabled={downloadingBackup}
-                    data-testid="cpa-download-backup-btn"
-                  >
-                    <Archive size={13} />
-                    <span>{downloadingBackup ? "Saving Backup…" : "Download Backup (.tar.gz)"}</span>
-                  </button>
-                  <label
-                    className="btn"
-                    style={{ cursor: "pointer" }}
-                    data-testid="restore-backup-btn"
-                  >
-                    <Upload size={13} />
-                    <span>Restore Backup (.tar.gz)</span>
-                    <input
-                      type="file"
-                      accept=".tar.gz,.tgz,application/gzip,application/x-gzip"
-                      hidden
-                      data-testid="restore-backup-file-input"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0] ?? null;
-                        e.currentTarget.value = "";
-                        if (file) setPendingRestoreFile(file);
-                      }}
-                    />
-                  </label>
+                  {caps.can_download_backup && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleDownloadBackup()}
+                      disabled={downloadingBackup}
+                      data-testid="cpa-download-backup-btn"
+                    >
+                      <Archive size={13} />
+                      <span>{downloadingBackup ? "Saving Backup…" : "Download Backup (.tar.gz)"}</span>
+                    </button>
+                  )}
+                  {caps.can_restore_backup && (
+                    <label
+                      className="btn"
+                      style={{ cursor: "pointer" }}
+                      data-testid="restore-backup-btn"
+                    >
+                      <Upload size={13} />
+                      <span>Restore Backup (.tar.gz)</span>
+                      <input
+                        type="file"
+                        accept=".tar.gz,.tgz,application/gzip,application/x-gzip"
+                        hidden
+                        data-testid="restore-backup-file-input"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] ?? null;
+                          e.currentTarget.value = "";
+                          if (file) setPendingRestoreFile(file);
+                        }}
+                      />
+                    </label>
+                  )}
                 </div>
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* 1b. IRS Schedule F (Form 1040) + Below-the-Line Form 4797 */}
+      {reportTab === "schedule-f" && (
+        <div className="card" data-testid="schedule-f-statement">
+          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+            <h2 className="card-title">
+              IRS Schedule F (Form 1040) — {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
+            </h2>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="badge badge-teal mono">
+                {effectiveTaxYear ? `Tax Year ${effectiveTaxYear}` : `${fromDate} → ${toDate}`}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={!scheduleFModel}
+                onClick={handleExportScheduleFCsv}
+                data-testid="schedule-f-export-csv-btn"
+              >
+                <Download size={12} />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!scheduleFModel}
+                onClick={handlePrintScheduleF}
+                data-testid="schedule-f-print-btn"
+              >
+                <Printer size={12} />
+                <span>Print</span>
+              </button>
+            </div>
+          </div>
+          {!scheduleFModel ? (
+            renderLiveStateCardBody("IRS Schedule F", scheduleFQuery)
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 96 }}>IRS Line</th>
+                    <th>Schedule F Description</th>
+                    <th style={{ width: 160 }}>GL Accounts</th>
+                    <th className="align-right" style={{ width: 140 }}>
+                      Amount
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="stmt-section-row">
+                    <td colSpan={4}>Part I — Farm Income ({scheduleFModel.partIIncome.length} lines)</td>
+                  </tr>
+                  {scheduleFModel.partIIncome.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} style={{ color: "var(--ink-muted)" }}>
+                        No farm income posted in this tax period.
+                      </td>
+                    </tr>
+                  ) : (
+                    scheduleFModel.partIIncome.map((line) => (
+                      <tr key={`sf-inc-${line.line}-${line.label}`}>
+                        <td className="mono">Line {line.line}</td>
+                        <td>{line.label}</td>
+                        <td className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          {line.accounts.map((a) => a.accountCode).join(", ") || "—"}
+                        </td>
+                        <td className="align-right money">{formatMoney(line.amount)}</td>
+                      </tr>
+                    ))
+                  )}
+                  <tr className="stmt-subtotal-row" data-testid="schedule-f-gross-income">
+                    <td className="mono">Line 9</td>
+                    <td colSpan={2}>Gross Farm Income</td>
+                    <td className="align-right money">{formatMoney(scheduleFModel.grossFarmIncomeLine9)}</td>
+                  </tr>
+
+                  <tr className="stmt-section-row">
+                    <td colSpan={4}>Part II — Farm Expenses ({scheduleFModel.partIIExpenses.length} lines)</td>
+                  </tr>
+                  {scheduleFModel.partIIExpenses.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} style={{ color: "var(--ink-muted)" }}>
+                        No farm expenses posted in this tax period.
+                      </td>
+                    </tr>
+                  ) : (
+                    scheduleFModel.partIIExpenses.map((line) => (
+                      <tr key={`sf-exp-${line.line}-${line.label}`}>
+                        <td className="mono">Line {line.line}</td>
+                        <td>{line.label}</td>
+                        <td className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          {line.accounts.map((a) => a.accountCode).join(", ") || "—"}
+                        </td>
+                        <td className="align-right money">{formatMoney(line.amount)}</td>
+                      </tr>
+                    ))
+                  )}
+                  <tr className="stmt-subtotal-row" data-testid="schedule-f-total-expenses">
+                    <td className="mono">Line 33</td>
+                    <td colSpan={2}>Total Farm Expenses</td>
+                    <td className="align-right money">{formatMoney(scheduleFModel.totalFarmExpensesLine33)}</td>
+                  </tr>
+
+                  <tr className="stmt-grand-row" data-testid="schedule-f-net-profit">
+                    <td className="mono">Line 34</td>
+                    <td colSpan={2}>Net Farm Profit or (Loss) — Subject to Schedule SE</td>
+                    <td
+                      className={`align-right money ${
+                        normalizeZero(scheduleFModel.netFarmProfitLine34) < 0 ? "money-neg" : "money-pos"
+                      }`}
+                    >
+                      {formatMoney(scheduleFModel.netFarmProfitLine34)}
+                    </td>
+                  </tr>
+
+                  {/* Form 4797 Separately Reported BELOW Net Farm Profit */}
+                  <tr className="stmt-section-row" data-testid="schedule-f-form-4797-section">
+                    <td colSpan={4}>
+                      Form 4797 (Part I / Part III) — Sales of Breeding Livestock &amp; Farm Machinery (4900 / 4910 / 4920 · Not Subject to SE Tax)
+                    </td>
+                  </tr>
+                  {scheduleFModel.form4797Dispositions.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} style={{ color: "var(--ink-muted)" }}>
+                        No Form 4797 capital asset or breeding livestock dispositions in this period.
+                      </td>
+                    </tr>
+                  ) : (
+                    scheduleFModel.form4797Dispositions.map((disp) => (
+                      <tr key={`f4797-${disp.accountCode}-${disp.formPart}`}>
+                        <td className="mono">{disp.accountCode}</td>
+                        <td>
+                          <div style={{ fontWeight: 500 }}>{disp.accountName}</div>
+                          <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{disp.taxLineHint}</div>
+                        </td>
+                        <td className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          {disp.formPart}
+                        </td>
+                        <td
+                          className={`align-right money ${
+                            normalizeZero(disp.netAmount) < 0 ? "money-neg" : ""
+                          }`}
+                        >
+                          {formatMoney(disp.netAmount)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                  <tr className="stmt-subtotal-row" data-testid="schedule-f-form-4797-total">
+                    <td className="mono">4797</td>
+                    <td colSpan={2}>Form 4797 Net Capital / Sec. 1231 / Sec. 1245 Dispositions</td>
+                    <td
+                      className={`align-right money ${
+                        normalizeZero(scheduleFModel.form4797NetTotal) < 0 ? "money-neg" : ""
+                      }`}
+                    >
+                      {formatMoney(scheduleFModel.form4797NetTotal)}
+                    </td>
+                  </tr>
+                  <tr className="stmt-grand-row" data-testid="schedule-f-comprehensive-net">
+                    <td />
+                    <td colSpan={2}>Total Comprehensive Net Income (Schedule F Line 34 + Form 4797)</td>
+                    <td
+                      className={`align-right money ${
+                        normalizeZero(scheduleFModel.totalComprehensiveNetIncome) < 0
+                          ? "money-neg"
+                          : "money-pos"
+                      }`}
+                    >
+                      {formatMoney(scheduleFModel.totalComprehensiveNetIncome)}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
@@ -2705,7 +3370,11 @@ export function ReportsCpaView() {
                   <tr className="stmt-grand-row" data-testid="pnl-net-income">
                     <td />
                     <td>Net Income ({basis === "cash" ? "Cash Basis" : "Accrual Basis"})</td>
-                    <td className={`align-right money ${model.netIncome >= 0 ? "money-pos" : "money-neg"}`}>
+                    <td
+                      className={`align-right money ${
+                        normalizeZero(model.netIncome) < 0 ? "money-neg" : "money-pos"
+                      }`}
+                    >
                       {formatMoney(model.netIncome)}
                     </td>
                   </tr>
@@ -2793,21 +3462,25 @@ export function ReportsCpaView() {
                     <td className="align-right money">{formatMoney(model.totalAssets)}</td>
                   </tr>
 
-                  <tr className="stmt-section-row">
-                    <td colSpan={3}>Liabilities — Current (AP 2100/2000, CC 2050, Tax 2200/2230, Tips 2250, LOC 2310, Def Rev 2400)</td>
+                  <tr className="stmt-section-row" data-testid="bs-current-liabilities-section">
+                    <td colSpan={3}>
+                      {isAgFarm
+                        ? "Liabilities — Current (AP 2100, CC 2050, Operating LOC 2510/2310, Payroll & Tax 2200/2230)"
+                        : "Liabilities — Current (AP 2100/2000, CC 2050, Tax 2200/2230, Tips 2250, LOC 2310/2510, Def Rev 2400)"}
+                    </td>
                   </tr>
                   {model.currentLiabilities.map((l) => (
-                    <tr key={l.code} onClick={() => inspectGlLine(l, "Current Liability")}>
+                    <tr key={l.code} data-testid={`bs-current-liab-${l.code}`} onClick={() => inspectGlLine(l, "Current Liability")}>
                       <td className="mono">{l.code}</td>
                       <td>{l.name}</td>
                       <td className="align-right money">{formatMoney(l.amount)}</td>
                     </tr>
                   ))}
-                  <tr className="stmt-section-row">
-                    <td colSpan={3}>Liabilities — Long-Term Debt (Loans 2500)</td>
+                  <tr className="stmt-section-row" data-testid="bs-long-term-liabilities-section">
+                    <td colSpan={3}>Liabilities — Long-Term Debt (Equipment &amp; Term Loans 2500 / 2600)</td>
                   </tr>
                   {model.longTermLiabilities.map((l) => (
-                    <tr key={l.code} onClick={() => inspectGlLine(l, "Long-Term Liability")}>
+                    <tr key={l.code} data-testid={`bs-long-term-liab-${l.code}`} onClick={() => inspectGlLine(l, "Long-Term Liability")}>
                       <td className="mono">{l.code}</td>
                       <td>{l.name}</td>
                       <td className="align-right money">{formatMoney(l.amount)}</td>
@@ -2826,13 +3499,22 @@ export function ReportsCpaView() {
                     <tr key={e.code} onClick={() => inspectGlLine(e, "Equity")}>
                       <td className="mono">{e.code}</td>
                       <td>{e.name}</td>
-                      <td className={`align-right money ${e.amount < 0 ? "money-neg" : ""}`}>{formatMoney(e.amount)}</td>
+                      <td className={`align-right money ${normalizeZero(e.amount) < 0 ? "money-neg" : ""}`}>
+                        {formatMoney(e.amount)}
+                      </td>
                     </tr>
                   ))}
                   <tr onClick={() => inspectGlLine({ code: "NI", name: "Current Period Net Income", amount: model.currentPeriodNetIncome }, "Equity")}>
                     <td className="mono">NET</td>
                     <td>Current Period Net Income ({basis})</td>
-                    <td className="align-right money money-pos">{formatMoney(model.currentPeriodNetIncome)}</td>
+                    <td
+                      className={`align-right money ${
+                        normalizeZero(model.currentPeriodNetIncome) < 0 ? "money-neg" : "money-pos"
+                      }`}
+                      data-testid="bs-current-period-net-income"
+                    >
+                      {formatMoney(model.currentPeriodNetIncome)}
+                    </td>
                   </tr>
                   <tr className="stmt-subtotal-row">
                     <td />

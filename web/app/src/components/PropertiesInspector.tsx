@@ -1,13 +1,11 @@
 /**
- * Always-On, Screenshot-Legible Right-Side Properties Inspector
+ * Contextual Mercury-style Slide-Over Detail Drawer (`PropertiesInspector`).
  *
- * Non-negotiable product invariant:
- * - ZERO "Ask your agent…", ZERO "Copy Pick" prompt builders, ZERO chat drawers,
- *   ZERO LLM API key inputs, ZERO in-app "Revision requests" prompt forms.
- * - Renders crisp, high-contrast structured metadata (Record ID, Kind/Area, Status Badge,
- *   Financial/Physical/3D/CNC/Lot/Verification properties, live SAP HANA column lineage,
- *   and Canonical Deep-Link Route) so one full-window screenshot provides complete context
- *   to external harnesses.
+ * - Closed by default on all viewports; opens ONLY when the user selects a record (or toggles ⌥⌘I).
+ * - Non-blocking right slide-over overlay (`Esc` or scrim click closes; zero shadow leak when closed).
+ * - Zero in-app AI chat boxes, zero LLM API key inputs, zero idle "Canonical Deep-Link" boxes.
+ * - Renders structured financial/engineering/operations properties, live SAP HANA lineage when active,
+ *   and tucks technical deep-links behind a collapsed `<details>` toggle on non-Books workspaces.
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -19,7 +17,6 @@ import {
   Copy,
   Database,
   Link as LinkIcon,
-  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { bomcadApi, type HanaLineageResponse } from "../api/client";
@@ -27,22 +24,20 @@ import { getDestinationDisplayLabel } from "../lib/profiles";
 import { useAppState } from "../state/AppStateContext";
 import { DESTINATIONS, type InspectedRecord, type StatusTone } from "../types/domain";
 
-function badgeClass(tone: StatusTone): string {
+function statusSignalClass(tone: StatusTone): string {
   switch (tone) {
     case "green":
-      return "badge badge-green";
+      return "status-signal ok";
     case "red":
-      return "badge badge-red";
+      return "status-signal err";
     case "orange":
-      return "badge badge-orange";
     case "amber":
-      return "badge badge-amber";
+      return "status-signal warn";
     case "blue":
-      return "badge badge-blue";
     case "teal":
-      return "badge badge-teal";
+      return "status-signal run";
     default:
-      return "badge badge-neutral";
+      return "status-signal neutral";
   }
 }
 
@@ -278,8 +273,6 @@ export function PropertiesInspector() {
       const liveParsed = normalizeLiveLineageResponse(liveLineageQuery.data);
       if (liveParsed) return liveParsed;
 
-      // Only fall back to view-provided live lineage if HANA is genuinely active on this tenant
-      // and the live `/hana/lineage` query finished without data (e.g. partial mock or unmatched ID).
       if (hanaMeta.active && !liveLineageQuery.isLoading && inspected?.sapLineage) {
         const s = inspected.sapLineage;
         return {
@@ -296,7 +289,6 @@ export function PropertiesInspector() {
       return null;
     }
 
-    // Offline Studio Preview fallback
     if (inspected?.sapLineage) {
       const s = inspected.sapLineage;
       return {
@@ -346,72 +338,66 @@ export function PropertiesInspector() {
 
   return (
     <aside
-      className="inspector"
+      className="inspector detail-drawer open"
       aria-label="Properties Inspector"
       data-testid="properties-inspector"
     >
-      <div className="inspector-header">
-        <div className="inspector-eyebrow">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-            <SlidersHorizontal size={12} style={{ flexShrink: 0 }} />
-            <span>Properties Inspector</span>
-          </span>
-          <button
-            type="button"
-            className="btn btn-icon btn-ghost"
-            onClick={() => setInspectorOpen(false)}
-            aria-label="Close Properties Inspector"
-            title="Hide Inspector (⌥⌘I)"
-            style={{ width: 22, height: 22 }}
-          >
-            <X size={13} style={{ flexShrink: 0 }} />
-          </button>
+      <div className="drawer-head">
+        <div style={{ minWidth: 0, flex: 1 }}>
+          {inspected ? (
+            <>
+              <div className="drawer-kicker">
+                <span className="mono" data-testid="inspector-record-id">
+                  {inspected.id}
+                </span>
+                <span className={statusSignalClass(inspected.status.tone)}>
+                  <span className="dot" />
+                  <span>{inspected.status.label}</span>
+                </span>
+              </div>
+              <h2 className="drawer-title">{inspected.title}</h2>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  marginTop: 5,
+                  fontSize: "var(--fs-xs)",
+                  color: "var(--ink-muted)",
+                }}
+              >
+                <span>{inspected.kind}</span>
+                {inspected.subtitle && <span>· {inspected.subtitle}</span>}
+                {inspected.version !== undefined && (
+                  <span className="mono">· v{inspected.version}</span>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="drawer-kicker">{companyDisplayName}</div>
+              <h2 className="drawer-title">{viewLabel}</h2>
+              <div style={{ marginTop: 4, fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>
+                {isCalmBooksOnly
+                  ? "Select a check, deposit, invoice, bill, or account row to view its full details."
+                  : "Select any row or record to inspect its full details and history."}
+              </div>
+            </>
+          )}
         </div>
 
-        {inspected ? (
-          <>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span className="inspector-record-id" data-testid="inspector-record-id">
-                {inspected.id}
-              </span>
-              <span className={badgeClass(inspected.status.tone)}>{inspected.status.label}</span>
-            </div>
-            <div className="inspector-title">{inspected.title}</div>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                flexWrap: "wrap",
-                fontSize: "var(--text-xs)",
-                color: "var(--text-secondary)",
-              }}
-            >
-              <span className="badge badge-teal" style={{ textTransform: "capitalize" }}>
-                {inspected.area}
-              </span>
-              <span className="badge badge-neutral">{inspected.kind}</span>
-              {inspected.version !== undefined && (
-                <span className="mono" style={{ color: "var(--text-muted)" }}>
-                  v{inspected.version}
-                </span>
-              )}
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="inspector-record-id">{companyDisplayName}</div>
-            <div className="inspector-title">Select any record to inspect</div>
-            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              {isCalmBooksOnly
-                ? "Click any check, deposit, invoice, bill, or account row to inspect its journal lines, Schedule F category, and balance."
-                : "Click any table row, 3D solid, planned order, bank feed line, check, remnant, or proposal to display exact IDs, GL accounts, dimensions, and verification status."}
-            </div>
-          </>
-        )}
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => setInspectorOpen(false)}
+          aria-label="Close Properties Inspector"
+          title="Close (Esc)"
+        >
+          <X size={15} />
+        </button>
       </div>
 
-      <div className="inspector-body">
+      <div className="drawer-body">
         {inspected ? (
           <>
             {shouldFetchLiveLineage && liveLineageQuery.isLoading && !resolvedLineage && (
@@ -422,7 +408,7 @@ export function PropertiesInspector() {
               >
                 <div className="inspector-sap-lineage-title">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <Database size={12} style={{ flexShrink: 0 }} />
+                    <Database size={12} />
                     <span>Loading SAP HANA Lineage…</span>
                   </span>
                 </div>
@@ -437,8 +423,8 @@ export function PropertiesInspector() {
               >
                 <div className="inspector-sap-lineage-title">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <Database size={12} style={{ flexShrink: 0 }} />
-                    <span>SAP Source Lineage & Custom ZZ_* Extensions</span>
+                    <Database size={12} />
+                    <span>SAP Source Lineage &amp; Custom ZZ_* Extensions</span>
                   </span>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     {resolvedLineage.mandt && (
@@ -453,68 +439,60 @@ export function PropertiesInspector() {
                     )}
                   </span>
                 </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">
-                    {resolvedLineage.sourceTables.length > 1 ? "Source Tables" : "Source Table"}
+                <div className="kv-list">
+                  <span className="kv-k">
+                    {resolvedLineage.sourceTables.length > 1 ? "Source tables" : "Source table"}
                   </span>
-                  <span className="inspector-v mono num" style={{ fontWeight: 700 }}>
-                    {resolvedLineage.sourceTables.join(" / ")}
-                  </span>
-                </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">SAP Key</span>
-                  <span className="inspector-v mono num">{resolvedLineage.sapKey}</span>
-                </div>
-                {resolvedLineage.mandt && (
-                  <div className="inspector-kv">
-                    <span className="inspector-k">Client (MANDT)</span>
-                    <span className="inspector-v mono num">{resolvedLineage.mandt}</span>
-                  </div>
-                )}
-                {resolvedLineage.scalingNote && (
-                  <div className="inspector-kv">
-                    <span className="inspector-k">Scaling / FX Note</span>
-                    <span
-                      className="inspector-v mono num"
-                      style={{ color: "var(--accent)", fontWeight: 650 }}
-                    >
-                      {resolvedLineage.scalingNote}
-                    </span>
-                  </div>
-                )}
-                {resolvedLineage.rawColumnCount > 0 && (
-                  <div className="inspector-kv">
-                    <span className="inspector-k">Raw Columns</span>
-                    {resolvedLineage.rawColumns.length > 0 ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        data-testid="inspector-raw-columns-toggle"
-                        aria-expanded={rawColumnsExpanded}
-                        onClick={() => setRawColumnsExpanded((v) => !v)}
-                        style={{
-                          justifyContent: "flex-end",
-                          padding: "1px 4px",
-                          fontSize: "var(--text-xs)",
-                          color: "var(--accent)",
-                        }}
-                      >
-                        {rawColumnsExpanded ? (
-                          <ChevronDown size={12} style={{ flexShrink: 0 }} />
-                        ) : (
-                          <ChevronRight size={12} style={{ flexShrink: 0 }} />
-                        )}
-                        <span className="mono num">
+                  <span className="kv-v mono num">{resolvedLineage.sourceTables.join(" / ")}</span>
+
+                  <span className="kv-k">SAP key</span>
+                  <span className="kv-v mono num">{resolvedLineage.sapKey}</span>
+
+                  {resolvedLineage.mandt && (
+                    <>
+                      <span className="kv-k">Client (MANDT)</span>
+                      <span className="kv-v mono num">{resolvedLineage.mandt}</span>
+                    </>
+                  )}
+
+                  {resolvedLineage.scalingNote && (
+                    <>
+                      <span className="kv-k">Scaling / FX</span>
+                      <span className="kv-v mono num" style={{ color: "var(--accent-ink)" }}>
+                        {resolvedLineage.scalingNote}
+                      </span>
+                    </>
+                  )}
+
+                  {resolvedLineage.rawColumnCount > 0 && (
+                    <>
+                      <span className="kv-k">Raw columns</span>
+                      {resolvedLineage.rawColumns.length > 0 ? (
+                        <button
+                          type="button"
+                          className="btn-link"
+                          data-testid="inspector-raw-columns-toggle"
+                          aria-expanded={rawColumnsExpanded}
+                          onClick={() => setRawColumnsExpanded((v) => !v)}
+                          style={{ justifySelf: "end" }}
+                        >
+                          {rawColumnsExpanded ? (
+                            <ChevronDown size={12} />
+                          ) : (
+                            <ChevronRight size={12} />
+                          )}
+                          <span className="mono num">
+                            {resolvedLineage.rawColumnCount} preserved
+                          </span>
+                        </button>
+                      ) : (
+                        <span className="kv-v mono num">
                           {resolvedLineage.rawColumnCount} preserved
                         </span>
-                      </button>
-                    ) : (
-                      <span className="inspector-v mono num">
-                        {resolvedLineage.rawColumnCount} preserved
-                      </span>
-                    )}
-                  </div>
-                )}
+                      )}
+                    </>
+                  )}
+                </div>
 
                 {rawColumnsExpanded && resolvedLineage.rawColumns.length > 0 && (
                   <div
@@ -522,15 +500,7 @@ export function PropertiesInspector() {
                     data-testid="inspector-raw-columns"
                     style={{ maxHeight: 190, overflowY: "auto" }}
                   >
-                    <div
-                      style={{
-                        fontSize: "var(--text-xs)",
-                        fontWeight: 650,
-                        color: "var(--text-muted)",
-                        textTransform: "uppercase",
-                        letterSpacing: "0.04em",
-                      }}
-                    >
+                    <div className="drawer-section-title" style={{ marginBottom: 4 }}>
                       Preserved SAP Raw Columns ({resolvedLineage.rawColumns.length})
                     </div>
                     {resolvedLineage.rawColumns.map((col, idx) => (
@@ -549,15 +519,7 @@ export function PropertiesInspector() {
 
                 {Object.keys(resolvedLineage.zzExtensions).length > 0 && (
                   <div className="inspector-zz-block" data-testid="inspector-zz-extensions">
-                    <div
-                      style={{
-                        fontSize: "var(--text-xs)",
-                        fontWeight: 650,
-                        color: "var(--text-muted)",
-                        textTransform: "uppercase",
-                        letterSpacing: "0.04em",
-                      }}
-                    >
+                    <div className="drawer-section-title" style={{ marginBottom: 4 }}>
                       Custom ZZ_* Appends
                     </div>
                     {Object.entries(resolvedLineage.zzExtensions).map(([key, val]) => (
@@ -570,86 +532,74 @@ export function PropertiesInspector() {
                 )}
               </section>
             )}
-            {inspected.sections.map((section) => (
-              <section className="inspector-section" key={section.title}>
-                <div className="inspector-section-title">{section.title}</div>
-                {section.items.map((prop) => (
-                  <div className="inspector-kv" key={`${section.title}-${prop.label}`}>
-                    <span className="inspector-k">{prop.label}</span>
-                    <span
-                      className={[
-                        "inspector-v",
-                        prop.mono ? "mono num" : "num",
-                      ].join(" ")}
-                      style={
-                        prop.tone === "red"
-                          ? { color: "var(--status-red)", fontWeight: 650 }
-                          : prop.tone === "green"
-                            ? { color: "var(--status-green)", fontWeight: 650 }
-                            : prop.tone === "orange"
-                              ? { color: "var(--status-orange)", fontWeight: 650 }
-                              : undefined
-                      }
-                    >
-                      {prop.value}
-                    </span>
+
+            {inspected.sections.map((section, idx) => (
+              <div key={section.title}>
+                {idx > 0 && <hr className="drawer-divider" style={{ marginBottom: 14 }} />}
+                <section className="inspector-section">
+                  <div className="drawer-section-title">{section.title}</div>
+                  <div className="kv-list">
+                    {section.items.map((prop) => (
+                      <div
+                        key={`${section.title}-${prop.label}`}
+                        style={{ display: "contents" }}
+                      >
+                        <span className="kv-k">{prop.label}</span>
+                        <span
+                          className={["kv-v", prop.mono ? "mono num" : "num"].join(" ")}
+                          style={
+                            prop.tone === "red"
+                              ? { color: "var(--err-ink)", fontWeight: 550 }
+                              : prop.tone === "green"
+                                ? { color: "var(--ok-ink)", fontWeight: 550 }
+                                : prop.tone === "orange" || prop.tone === "amber"
+                                  ? { color: "var(--warn-ink)", fontWeight: 550 }
+                                  : undefined
+                          }
+                        >
+                          {prop.value}
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </section>
+                </section>
+              </div>
             ))}
+
+            {/* Technical deep-link tucked behind collapsed disclosure (never on Books-calm views) */}
+            {!isCalmBooksOnly && (
+              <details className="inspector-tech-details">
+                <summary>
+                  <LinkIcon size={12} />
+                  <span>Technical details</span>
+                </summary>
+                <div className="deeplink-box" style={{ marginTop: 8 }}>
+                  <code title={deepLink}>{deepLink}</code>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={handleCopyDeepLink}
+                    title="Copy canonical deep-link route"
+                    aria-label="Copy canonical deep-link route"
+                    style={{ width: 22, height: 22 }}
+                  >
+                    {copied ? <Check size={12} /> : <Copy size={12} />}
+                  </button>
+                </div>
+              </details>
+            )}
           </>
         ) : (
           <section className="inspector-section">
-            <div className="inspector-section-title">Active Workspace Context</div>
-            <div className="inspector-kv">
-              <span className="inspector-k">Company</span>
-              <span className="inspector-v">{companyDisplayName}</span>
-            </div>
-            <div className="inspector-kv">
-              <span className="inspector-k">Area</span>
-              <span className="inspector-v" style={{ textTransform: "capitalize" }}>
-                {area}
-              </span>
-            </div>
-            <div className="inspector-kv">
-              <span className="inspector-k">View</span>
-              <span className="inspector-v">{viewLabel}</span>
+            <div className="drawer-section-title">Workspace</div>
+            <div className="kv-list">
+              <span className="kv-k">Company</span>
+              <span className="kv-v">{companyDisplayName}</span>
+              <span className="kv-k">View</span>
+              <span className="kv-v">{viewLabel}</span>
             </div>
           </section>
         )}
-      </div>
-
-      {/* Canonical Deep-Link Route */}
-      <div className="inspector-deeplink">
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            fontSize: "var(--text-xs)",
-            color: "var(--text-muted)",
-            fontWeight: 600,
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            <LinkIcon size={11} style={{ flexShrink: 0 }} />
-            <span>Canonical Deep-Link</span>
-          </span>
-          {inspected?.updatedAt && <span className="mono">{inspected.updatedAt}</span>}
-        </div>
-        <div className="deeplink-box">
-          <code title={deepLink}>{deepLink}</code>
-          <button
-            type="button"
-            className="btn btn-icon btn-ghost"
-            onClick={handleCopyDeepLink}
-            title="Copy canonical deep-link route"
-            aria-label="Copy canonical deep-link route"
-            style={{ width: 22, height: 22, flexShrink: 0 }}
-          >
-            {copied ? <Check size={12} /> : <Copy size={12} />}
-          </button>
-        </div>
       </div>
     </aside>
   );

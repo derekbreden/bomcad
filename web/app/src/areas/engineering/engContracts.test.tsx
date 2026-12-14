@@ -11,7 +11,10 @@ import { ToastStack } from "../../components/ToastStack";
 import { PropertiesInspector } from "../../components/PropertiesInspector";
 import { CncGcodeView } from "./CncGcodeView";
 import { ChangesEcoView } from "./ChangesEcoView";
+import { FitChecksView } from "./FitChecksView";
+import { MaterialsBomView } from "./MaterialsBomView";
 import { PartsStageView } from "./PartsStageView";
+import { PdmVaultPanel } from "./PdmVaultPanel";
 import type { BusinessProfile, InspectedRecord, TenantSummary } from "../../types/domain";
 
 interface CapturedRequest {
@@ -549,5 +552,499 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
           r.path === "/api/v2/tenants/nordhavn-hana/hana/lineage/material/NH-PUMP-900",
       ),
     ).toBe(true);
+  });
+
+  it("PartsStageView excludes CPQ meshes, isolates 3D model per part on switch, and renders right-handed axis triad", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "PRT-WITH-CAD",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "PRT-WITH-CAD",
+                  sku: "PRT-WITH-CAD",
+                  name: "Housing Block",
+                  kind: "manufactured",
+                  base_unit: "ea",
+                  standard_unit_cost_6dp: "120.00",
+                  default_sell_price: "240.00",
+                },
+              },
+              {
+                id: "PRT-NO-CAD",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "PRT-NO-CAD",
+                  sku: "PRT-NO-CAD",
+                  name: "Blank Gasket",
+                  kind: "purchased",
+                  base_unit: "ea",
+                  standard_unit_cost_6dp: "4.50",
+                  default_sell_price: "9.00",
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/files")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            files: [
+              {
+                file_id: "FILE-CPQ-999",
+                filename: "cpq-quote-mesh.glb",
+                mime_type: "model/gltf-binary",
+                size_bytes: 2048,
+                sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                linked_entity_kind: "configurator_quote",
+                linked_entity_id: "PRT-NO-CAD",
+                pdm_state: "in_work",
+                created_at: "2026-04-01T12:00:00Z",
+              },
+              {
+                file_id: "FILE-HOUSING-1",
+                filename: "PRT-WITH-CAD.glb",
+                mime_type: "model/gltf-binary",
+                size_bytes: 4096,
+                sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                linked_entity_kind: "item",
+                linked_entity_id: "PRT-WITH-CAD",
+                pdm_state: "released",
+                revision: "B",
+                created_at: "2026-04-02T12:00:00Z",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/ledger/stock")) {
+        return jsonResp({ ok: true, data: { positions: [] } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveEng("ridgeway-cnc", "cnc_job_shop", <PartsStageView />);
+
+    // First part loads its own 3D stage and renders right-handed triad + "Parts & 3D"
+    await screen.findByTestId("webgl-3d-stage-card");
+    expect(screen.getByTestId("studio-axis-triad")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("Studio Stage");
+    expect(document.querySelector(".view-subtitle")).toBeNull();
+
+    // Switch to PRT-NO-CAD: CPQ quote mesh is excluded and previous part's 3D mesh does not bleed over.
+    fireEvent.click(screen.getByTestId("rail-part-PRT-NO-CAD"));
+    await screen.findByTestId("cad-stage-empty-dropzone");
+    expect(screen.queryByTestId("webgl-3d-stage-card")).toBeNull();
+  });
+
+  it("PdmVaultPanel blocks direct upload into Released, wires Undo Check-Out, Force Unlock, and Contains/Where-Used references", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/files")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            files: [
+              {
+                file_id: "FILE-LOCKED-1",
+                filename: "spindle-shaft.step",
+                mime_type: "model/step",
+                size_bytes: 8192,
+                sha256: "1234567890abcdef1234567890abcdef",
+                linked_entity_kind: "item",
+                linked_entity_id: "PRT-SHF-1",
+                pdm_state: "in_work",
+                revision: "",
+                checked_out_by: "other-engineer@bomcad.test",
+                created_at: "2026-04-05T10:00:00Z",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/files/FILE-LOCKED-1/undo-checkout")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            file: {
+              file_id: "FILE-LOCKED-1",
+              filename: "spindle-shaft.step",
+              pdm_state: "in_work",
+              checked_out_by: null,
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/files/FILE-LOCKED-1/force-unlock")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            file: {
+              file_id: "FILE-LOCKED-1",
+              filename: "spindle-shaft.step",
+              pdm_state: "in_work",
+              checked_out_by: null,
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/files/FILE-LOCKED-1/references")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            contains: [
+              {
+                file_id: "FILE-CHILD-1",
+                filename: "bearing-6004.step",
+                revision: "A",
+                pdm_state: "released",
+              },
+            ],
+            where_used: [
+              {
+                file_id: "FILE-ASM-1",
+                filename: "pump-assembly.step",
+                revision: "C",
+                pdm_state: "in_work",
+              },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const mockVaultFiles = [
+      {
+        file_id: "FILE-LOCKED-1",
+        filename: "spindle-shaft.step",
+        mime_type: "model/step",
+        size_bytes: 8192,
+        sha256: "1234567890abcdef1234567890abcdef",
+        url: "/api/v2/tenants/ridgeway-cnc/files/FILE-LOCKED-1",
+        linked_entity_kind: "item",
+        linked_entity_id: "PRT-SHF-1",
+        pdm_state: "in_work",
+        revision: "",
+        checked_out_by: "other-engineer@bomcad.test",
+        created_at: "2026-04-05T10:00:00Z",
+      },
+    ];
+
+    renderLiveEng(
+      "ridgeway-cnc",
+      "cnc_job_shop",
+      <PdmVaultPanel
+        files={mockVaultFiles}
+        selectedPartId=""
+        active3dFileId={null}
+        downloadingFileId={null}
+        onLoad3dFile={vi.fn()}
+        onDownloadFile={vi.fn()}
+      />,
+    );
+
+    await screen.findByTestId("pdm-file-row-FILE-LOCKED-1");
+    // Must format pdm_state cleanly and never display "Rev —"
+    expect(document.body.textContent).toContain("In work");
+    expect(document.body.textContent).not.toContain("Rev —");
+
+    // Upload modal must block direct upload into Released
+    fireEvent.click(screen.getByTestId("pdm-upload-open-btn"));
+    const uploadModal = await screen.findByTestId("pdm-upload-modal");
+    const stateOptions = Array.from(uploadModal.querySelectorAll("select option")).map((o) =>
+      (o as HTMLOptionElement).value,
+    );
+    expect(stateOptions).not.toContain("released");
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+
+    // Open RowActionMenu overflow -> test Undo Check-Out, Force Unlock, and References
+    const moreBtn = screen.getByRole("button", { name: /Actions for spindle-shaft\.step/i });
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByTestId("pdm-undo-checkout-btn-FILE-LOCKED-1"));
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) => r.method === "POST" && r.path.endsWith("/files/FILE-LOCKED-1/undo-checkout"),
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByTestId("pdm-force-unlock-btn-FILE-LOCKED-1"));
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) => r.method === "POST" && r.path.endsWith("/files/FILE-LOCKED-1/force-unlock"),
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByTestId("pdm-references-btn-FILE-LOCKED-1"));
+    const refsModal = await screen.findByTestId("pdm-references-modal");
+    await waitFor(() => {
+      expect(refsModal.textContent).toContain("bearing-6004.step");
+      expect(refsModal.textContent).toContain("pump-assembly.step");
+    });
+  });
+
+  it("ChangesEcoView & EcoDetailDrawer wire ECO Packet PDF download, SLA workflow metadata, and wip_cutover_warnings on implement", async () => {
+    const requests: CapturedRequest[] = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-eco-packet");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        const parsedBody =
+          typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+        requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+        if (url.pathname.endsWith("/master/items")) {
+          return jsonResp({
+            ok: true,
+            data: {
+              items: [
+                {
+                  id: "PRT-HOUSING-1",
+                  version: 1,
+                  archived: false,
+                  data: { id: "PRT-HOUSING-1", name: "Pump Housing" },
+                },
+              ],
+            },
+          });
+        }
+        if (url.pathname.endsWith("/master/boms") || url.pathname.endsWith("/master/work-orders")) {
+          return jsonResp({ ok: true, data: { items: [] } });
+        }
+        if (url.pathname.endsWith("/files")) {
+          return jsonResp({ ok: true, data: { files: [] } });
+        }
+        if (url.pathname.endsWith("/ecm/workflows")) {
+          return jsonResp({ ok: true, data: { workflows: [] } });
+        }
+        if (url.pathname.endsWith("/members")) {
+          return jsonResp({ ok: true, data: { members: [] } });
+        }
+        if (url.pathname.endsWith("/ecm/ecos")) {
+          return jsonResp({
+            ok: true,
+            data: {
+              ecos: [
+                {
+                  eco_id: "ECO-2026-42",
+                  part_id: "PRT-HOUSING-1",
+                  from_rev: "A",
+                  to_rev: "B",
+                  title: "Add o-ring groove depth",
+                  status: "approved",
+                  lane: "standard_ccb",
+                  workflow_version: 3,
+                  active_stage_name: "Manufacturing Sign-Off",
+                  sla_due_at: "2026-04-01T15:00:00Z",
+                  is_overdue: true,
+                  escalation_role: "admin",
+                },
+              ],
+            },
+          });
+        }
+        if (url.pathname.endsWith("/ecm/ecos/ECO-2026-42/detail")) {
+          return jsonResp({
+            ok: true,
+            data: {
+              eco: {
+                eco_id: "ECO-2026-42",
+                part_id: "PRT-HOUSING-1",
+                from_rev: "A",
+                to_rev: "B",
+                title: "Add o-ring groove depth",
+                status: "approved",
+                lane: "standard_ccb",
+                workflow_version: 3,
+                active_stage_name: "Manufacturing Sign-Off",
+                sla_due_at: "2026-04-01T15:00:00Z",
+                is_overdue: true,
+                escalation_role: "admin",
+              },
+              workflow: null,
+              signoffs: [],
+              checklist: [],
+              comments: [],
+              audit_events: [],
+              current_bom_lines: [],
+              open_work_orders: [],
+              approval_progress: {
+                ready_to_approve: true,
+                remaining_stages: [],
+                incomplete_required_checklist_count: 0,
+              },
+            },
+          });
+        }
+        if (url.pathname.endsWith("/ecm/ecos/ECO-2026-42/comments")) {
+          return jsonResp({ ok: true, data: { comments: [] } });
+        }
+        if (url.pathname.endsWith("/ecm/ecos/ECO-2026-42/packet.pdf")) {
+          return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/pdf",
+              "Content-Disposition": 'attachment; filename="ECO-2026-42-packet.pdf"',
+            },
+          });
+        }
+        if (url.pathname.endsWith("/ecm/ecos/ECO-2026-42/implement")) {
+          return jsonResp({
+            ok: true,
+            data: {
+              eco: {
+                eco_id: "ECO-2026-42",
+                part_id: "PRT-HOUSING-1",
+                from_rev: "A",
+                to_rev: "B",
+                title: "Add o-ring groove depth",
+                status: "implemented",
+              },
+              held_work_orders: ["WO-901"],
+              stale_nc_programs: ["O04010.nc"],
+              updated_item_rev: "B",
+              wip_cutover_warnings: [
+                {
+                  work_order_id: "WO-901",
+                  message: "WO-901 already past Op 20; 4 units require rework disposition.",
+                },
+              ],
+            },
+          });
+        }
+        return jsonResp({ ok: true, data: {} });
+      });
+
+      renderLiveEng("ridgeway-cnc", "cnc_job_shop", <ChangesEcoView />);
+
+      // Verify SLA & workflow metadata in Review Queue
+      const row = await screen.findByTestId("eco-row-ECO-2026-42");
+      expect(row.textContent).toContain("v3");
+      expect(row.textContent).toContain("Manufacturing Sign-Off");
+      expect(screen.getByTestId("eco-overdue-badge-ECO-2026-42")).toBeInTheDocument();
+      expect(screen.getByTestId("eco-escalation-badge-ECO-2026-42")).toBeInTheDocument();
+
+      // Open Detail Drawer -> verify SLA strip and download ECO Packet PDF
+      fireEvent.click(screen.getByTestId("eco-open-detail-btn-ECO-2026-42"));
+      const slaStrip = await screen.findByTestId("eco-detail-sla-strip");
+      expect(slaStrip.textContent).toContain("Workflow v3");
+      expect(slaStrip.textContent).toContain("Manufacturing Sign-Off");
+      expect(slaStrip.textContent).toContain("Overdue SLA");
+
+      fireEvent.click(screen.getByTestId("eco-detail-download-pdf-btn"));
+      await waitFor(() => {
+        expect(
+          requests.some(
+            (r) => r.method === "GET" && r.path.endsWith("/ecm/ecos/ECO-2026-42/packet.pdf"),
+          ),
+        ).toBe(true);
+      });
+
+      // Implement ECO -> verify wip_cutover_warnings surfaced clearly
+      fireEvent.click(screen.getByTestId("eco-detail-implement-btn"));
+      const confirmBtn = await screen.findByTestId("confirm-implement-eco-btn");
+      fireEvent.click(confirmBtn);
+
+      const warningsBox = await screen.findByTestId("eco-wip-cutover-warnings");
+      expect(warningsBox.textContent).toContain("WO-901 already past Op 20");
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("FitChecksView and MaterialsBomView omit view-subtitle/prompt-echo and render clean inline Edit BOM drawer", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/boms")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "BOM-PUMP-A",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "BOM-PUMP-A",
+                  company: "US01",
+                  plant_id: "US01-01",
+                  parent_item_id: "ASM-PUMP",
+                  revision: "A",
+                  base_qty: "1",
+                  lines: [{ component_item_id: "PRT-SEAL-1", qty_per: "2", unit: "ea" }],
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "PRT-SEAL-1",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "PRT-SEAL-1",
+                  sku: "PRT-SEAL-1",
+                  name: "Viton O-Ring",
+                  kind: "purchased",
+                  base_unit: "ea",
+                  standard_unit_cost_6dp: "1.25",
+                  default_sell_price: "2.50",
+                },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const fit = renderLiveEng("ridgeway-cnc", "cnc_job_shop", <FitChecksView />);
+    await screen.findByTestId("live-cad-fit-runner");
+    expect(document.body.textContent).not.toContain("Failures listed first");
+    expect(document.querySelector(".view-subtitle")).toBeNull();
+    fit.unmount();
+
+    renderLiveEng("ridgeway-cnc", "cnc_job_shop", <MaterialsBomView />);
+    await screen.findByTestId("bom-explosion-table");
+    expect(document.querySelector(".view-subtitle")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("bom-edit-btn"));
+    const drawer = await screen.findByTestId("bom-edit-drawer");
+    expect(drawer.textContent).toContain("Line #");
+    expect(drawer.textContent).toContain("Add component");
+    expect(drawer.textContent).not.toContain("+ + Add Component");
   });
 });

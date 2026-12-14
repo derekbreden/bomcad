@@ -3,7 +3,9 @@ import { AlertTriangle, ArrowUpRight, Plus, ShoppingCart, Sparkles, Trash2 } fro
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatEnumLabel } from "../../lib/enumLabels";
 import { emitNavHints } from "../../lib/navHints";
+import { useCapabilities } from "../../state/AppStateContext";
 import type { DestinationId } from "../../types/domain";
 
 interface ExpediteQuoteDraft {
@@ -77,6 +79,10 @@ export function MrpShortageAnalyzerModal({
   pushToast,
   reportApiError,
 }: MrpShortageAnalyzerModalProps) {
+  const caps = useCapabilities();
+  const canPlan = !isLiveServerConnected || caps.can_edit_planning_params;
+  const canCreatePo =
+    !isLiveServerConnected || caps.can_create_draft_po || caps.can_manage_procurement;
   const [plant, setPlant] = useState(defaultPlant);
   const [planningDate, setPlanningDate] = useState(defaultPlanningDate || todayIsoDate());
   const [rushPartId, setRushPartId] = useState("");
@@ -214,11 +220,9 @@ export function MrpShortageAnalyzerModal({
         const currency = String(payloadObj?.currency ?? rec.currency ?? "USD");
 
         const partId = String(rec.part_id ?? rec.shortage_part_id ?? rec.component_id ?? "—");
-        const strategy = String(
-          rec.strategy ?? rec.action_kind ?? rec.kind ?? rec.option_kind ?? "Purchase / Expedite",
-        )
-          .replace(/[_-]+/g, " ")
-          .replace(/\b\w/g, (c) => c.toUpperCase());
+        const strategy = formatEnumLabel(
+          String(rec.strategy ?? rec.action_kind ?? rec.kind ?? rec.option_kind ?? "Purchase / Expedite"),
+        );
         const summary = String(rec.rationale ?? rec.summary ?? rec.explanation ?? rec.title ?? strategy);
         const vendorOrSource = String(
           payloadObj?.vendor_id ??
@@ -422,7 +426,8 @@ export function MrpShortageAnalyzerModal({
               form="planning-shortage-form"
               className="btn btn-primary"
               data-testid="planning-shortage-submit-btn"
-              disabled={running}
+              disabled={running || !canPlan}
+              title={!canPlan ? "Requires planning capability" : undefined}
             >
               <Sparkles size={13} />
               <span>{running ? "Analyzing…" : "Run Shortage Analyzer"}</span>
@@ -789,6 +794,7 @@ export function MrpShortageAnalyzerModal({
                             {u.reason}
                           </td>
                           <td className="align-right" style={{ whiteSpace: "nowrap" }}>
+                            {canCreatePo && (
                             <button
                               type="button"
                               className="btn btn-primary"
@@ -807,12 +813,13 @@ export function MrpShortageAnalyzerModal({
                                   ]),
                                 });
                                 onClose();
-                                navigate("ops.inventory");
-                              }}
-                            >
-                              <ShoppingCart size={12} />
-                              <span>Create Expedite PO</span>
-                            </button>
+                                  navigate("ops.inventory");
+                                }}
+                              >
+                                <ShoppingCart size={12} />
+                                <span>Create Expedite PO</span>
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))}

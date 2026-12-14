@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, GitBranch, Layers, Pencil, ShoppingCart, Sparkles } from "lucide-react";
+import { ArrowUpRight, GitBranch, Layers, Pencil, Plus, ShoppingCart, Sparkles, Trash2 } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
+import { formatEnumLabel } from "../../lib/enumLabels";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
+  BomLineRecord,
   BomRecord,
   ItemRecord,
   ItemWhereUsedParentEntry,
@@ -88,17 +91,30 @@ function addDaysIso(days: number): string {
 
 export function MaterialsBomView() {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const {
     activeTenant,
     activeTenantObj,
     isLiveServerConnected,
     liveAuthenticated,
     selectedPartId: ctxSelectedPartId,
+    setSelectedPartId,
     inspect,
     navigate,
     pushToast,
     reportApiError,
   } = useAppState();
+
+  const canEditBom = !isLiveServerConnected || caps.can_edit_engineering_master;
+  const canCreatePo =
+    !isLiveServerConnected || caps.can_create_draft_po || caps.can_manage_procurement;
+  const canIssuePoDirectly =
+    !isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement;
+  const canRunAnalyzer =
+    !isLiveServerConnected ||
+    caps.can_write_draft ||
+    caps.can_edit_planning_params ||
+    caps.can_edit_engineering_master;
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const [buildQty, setBuildQty] = useState(15);
@@ -108,13 +124,29 @@ export function MaterialsBomView() {
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [poVendorId, setPoVendorId] = useState("");
   const [poExpectedDate, setPoExpectedDate] = useState(() => addDaysIso(14));
-  const [poSaveAsDraft, setPoSaveAsDraft] = useState(false);
+  const [poSaveAsDraft, setPoSaveAsDraft] = useState(!canIssuePoDirectly);
   const [creatingPo, setCreatingPo] = useState(false);
   const [runningAnalyzer, setRunningAnalyzer] = useState(false);
   const [analyzerResult, setAnalyzerResult] = useState<{
     shortagesAnalyzed: number;
     stagedCount: number;
   } | null>(null);
+
+  // Inline Edit BOM Drawer state
+  const [editBomOpen, setEditBomOpen] = useState(false);
+  const [editBomParentId, setEditBomParentId] = useState("");
+  const [editBomRevision, setEditBomRevision] = useState("A");
+  const [editBomBaseQty, setEditBomBaseQty] = useState("1");
+  const [editBomLines, setEditBomLines] = useState<
+    Array<{
+      component_item_id: string;
+      qty_per: string;
+      unit: string;
+      component_scrap_pct: string;
+      operation_seq: string;
+    }>
+  >([]);
+  const [savingBom, setSavingBom] = useState(false);
 
   // Where Used (CS15) reverse-BOM impact drawer
   const [whereUsedOpen, setWhereUsedOpen] = useState(false);
@@ -176,9 +208,13 @@ export function MaterialsBomView() {
     retry: false,
   });
 
-  const liveBoms = useMemo<BomRecord[]>(
-    () => (bomsQuery.data?.items ?? []).filter((b) => !b.archived).map((b) => b.data),
+  const liveBomEntries = useMemo(
+    () => (bomsQuery.data?.items ?? []).filter((b) => !b.archived),
     [bomsQuery.data],
+  );
+  const liveBoms = useMemo<BomRecord[]>(
+    () => liveBomEntries.map((b) => b.data),
+    [liveBomEntries],
   );
   const liveItems = useMemo<ItemRecord[]>(
     () => (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
@@ -299,10 +335,11 @@ export function MaterialsBomView() {
     return map;
   }, [posQuery.data]);
 
-  const activeBom = useMemo<BomRecord | null>(
-    () => liveBoms.find((b) => b.id === selectedBomId) ?? liveBoms[0] ?? null,
-    [liveBoms, selectedBomId],
+  const activeBomEntry = useMemo(
+    () => liveBomEntries.find((b) => b.data.id === selectedBomId) ?? liveBomEntries[0] ?? null,
+    [liveBomEntries, selectedBomId],
   );
+  const activeBom = activeBomEntry?.data ?? null;
 
   const { lines, inactiveDatuvCount } = useMemo<{
     lines: BomExplosionLine[];
@@ -425,7 +462,7 @@ export function MaterialsBomView() {
             moqRoundedOrderQty: Math.round(orderQty * 1000) / 1000,
             unitCost,
             extendedCost: unitCost * totalReq,
-            material: item?.description || item?.kind || "Component",
+            material: item?.description || (item?.kind ? formatEnumLabel(item.kind) : "Component"),
             parentBomId: bom.id,
           });
         }
@@ -471,7 +508,7 @@ export function MaterialsBomView() {
             moqRoundedOrderQty: shortage,
             unitCost,
             extendedCost: unitCost * req,
-            material: String(p.material ?? item?.description ?? item?.kind ?? "CAD Part"),
+            material: String(p.material ?? item?.description ?? (item?.kind ? formatEnumLabel(item.kind) : "CAD Part")),
           };
         }),
       };
@@ -503,7 +540,7 @@ export function MaterialsBomView() {
           moqRoundedOrderQty: shortage,
           unitCost,
           extendedCost: unitCost * req,
-          material: it.description || it.kind,
+          material: it.description || formatEnumLabel(it.kind),
         };
       }),
     };
@@ -653,32 +690,38 @@ export function MaterialsBomView() {
     const vendorId = poVendorId.trim() || liveVendors[0]?.id || "VEND-SHORTAGE";
     const selectedVendor = liveVendors.find((v) => v.id === vendorId);
     const poCurrency = selectedVendor?.currency?.trim().toUpperCase() || "USD";
-    const poStatus = poSaveAsDraft ? "draft" : "issued";
+    const effectiveDraft = !canIssuePoDirectly || poSaveAsDraft;
+    const poStatus = effectiveDraft ? "draft" : "issued";
     const poId = `PO-BOM-${Date.now().toString().slice(-6)}`;
     const plantId = activeBom?.plant_id || `${activeCompany}-01`;
     const expectedDate = poExpectedDate || addDaysIso(14);
+    const poPayload = {
+      id: poId,
+      company: activeCompany,
+      plant_id: plantId,
+      vendor_id: vendorId,
+      order_date: todayIsoDate(),
+      expected_date: expectedDate,
+      required_date: expectedDate,
+      currency: poCurrency,
+      status: poStatus,
+      lines: buyShortageLines.map((l, idx) => ({
+        line_no: idx + 1,
+        item_id: l.id,
+        description: l.name,
+        unit_cost: l.unitCost.toFixed(6),
+        unit: normalizeRustUnit(l.unit),
+        qty_ordered: String(l.moqRoundedOrderQty || l.shortageQty),
+        required_date: expectedDate,
+      })),
+    };
     setCreatingPo(true);
     try {
-      await bomcadApi.createMaster(activeTenant, "purchase-orders", {
-        id: poId,
-        company: activeCompany,
-        plant_id: plantId,
-        vendor_id: vendorId,
-        order_date: todayIsoDate(),
-        expected_date: expectedDate,
-        required_date: expectedDate,
-        currency: poCurrency,
-        status: poStatus,
-        lines: buyShortageLines.map((l, idx) => ({
-          line_no: idx + 1,
-          item_id: l.id,
-          description: l.name,
-          unit_cost: l.unitCost.toFixed(6),
-          unit: normalizeRustUnit(l.unit),
-          qty_ordered: String(l.moqRoundedOrderQty || l.shortageQty),
-          required_date: expectedDate,
-        })),
-      });
+      if (caps.can_manage_procurement) {
+        await bomcadApi.createMaster(activeTenant, "purchase-orders", poPayload);
+      } else {
+        await bomcadApi.createProcurePurchaseOrder(activeTenant, poPayload);
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
         queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
@@ -687,9 +730,9 @@ export function MaterialsBomView() {
       ]);
       pushToast({
         tone: "ok",
-        title: poSaveAsDraft ? `Saved Draft Shortage PO ${poId}` : `Issued Shortage PO ${poId}`,
+        title: effectiveDraft ? `Saved Draft Shortage PO ${poId}` : `Issued Shortage PO ${poId}`,
         detail: `${buyShortageLines.length} purchased component line(s) for vendor ${vendorId}${
-          poSaveAsDraft ? " (saved as Draft)." : " — immediately included in MD04 planning."
+          effectiveDraft ? " (saved as Draft)." : " — immediately included in MD04 planning."
         }${
           makeShortageLines.length > 0
             ? ` (${makeShortageLines.length} Make part(s) skipped — schedule a Work Order.)`
@@ -704,13 +747,121 @@ export function MaterialsBomView() {
     }
   };
 
-  const handleOpenEditBom = () => {
+  const handleOpenMasterBom = () => {
     const hints: Record<string, string> = { "bomcad.master.kind": "boms" };
     if (activeBom?.id) {
       hints["bomcad.master.focusId"] = activeBom.id;
     }
     emitNavHints(hints);
     navigate("ops.master");
+  };
+
+  const handleOpenEditBom = () => {
+    if (!canEditBom) return;
+    if (activeBom) {
+      setEditBomParentId(activeBom.parent_item_id);
+      setEditBomRevision(activeBom.revision || "A");
+      setEditBomBaseQty(activeBom.base_qty || "1");
+      setEditBomLines(
+        (activeBom.lines ?? []).map((l) => ({
+          component_item_id: l.component_item_id,
+          qty_per: l.qty_per || "1",
+          unit: normalizeRustUnit(l.unit),
+          component_scrap_pct: l.component_scrap_pct ?? "0",
+          operation_seq: l.operation_seq !== undefined ? String(l.operation_seq) : "10",
+        })),
+      );
+    } else {
+      setEditBomParentId(ctxSelectedPartId || liveItems[0]?.id || "");
+      setEditBomRevision("A");
+      setEditBomBaseQty("1");
+      setEditBomLines(
+        lines.slice(0, 8).map((l) => ({
+          component_item_id: l.id,
+          qty_per: String(l.qtyPerAssembly || 1),
+          unit: normalizeRustUnit(l.unit),
+          component_scrap_pct: String(l.scrapPct || 0),
+          operation_seq: "10",
+        })),
+      );
+    }
+    setEditBomOpen(true);
+  };
+
+  const handleSaveBom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEditBom) return;
+    const parentId = editBomParentId.trim();
+    const cleanedLines: BomLineRecord[] = editBomLines
+      .filter((row) => row.component_item_id.trim().length > 0)
+      .map((row) => {
+        const opNum = Number(row.operation_seq);
+        const scrapNum = parseDecimal(row.component_scrap_pct);
+        return {
+          component_item_id: row.component_item_id.trim(),
+          qty_per: row.qty_per.trim() || "1",
+          unit: normalizeRustUnit(row.unit),
+          ...(scrapNum > 0 ? { component_scrap_pct: String(scrapNum) } : {}),
+          ...(Number.isFinite(opNum) && opNum > 0 ? { operation_seq: Math.round(opNum) } : {}),
+        };
+      });
+    if (!parentId || cleanedLines.length === 0) {
+      pushToast({ tone: "warn", title: "Parent part and at least one BOM component are required" });
+      return;
+    }
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Preview BOM saved (${cleanedLines.length} lines)`,
+        detail: "Connect to your Bomcad workspace to persist BOM edits.",
+      });
+      setEditBomOpen(false);
+      return;
+    }
+    setSavingBom(true);
+    try {
+      if (activeBomEntry && activeBom) {
+        const updatedRecord: BomRecord = {
+          ...activeBom,
+          parent_item_id: parentId,
+          revision: editBomRevision.trim() || activeBom.revision || "A",
+          base_qty: editBomBaseQty.trim() || "1",
+          lines: cleanedLines,
+        };
+        await bomcadApi.updateMaster(
+          activeTenant,
+          "boms",
+          activeBomEntry.id,
+          activeBomEntry.version,
+          updatedRecord as unknown as Record<string, unknown>,
+        );
+        pushToast({ tone: "ok", title: `Updated BOM ${activeBom.id} (${cleanedLines.length} lines)` });
+      } else {
+        const bomId = `BOM-${parentId}-${(editBomRevision.trim() || "A").toUpperCase()}`;
+        const newRecord: BomRecord = {
+          id: bomId,
+          company: activeCompany,
+          plant_id: `${activeCompany}-01`,
+          parent_item_id: parentId,
+          revision: editBomRevision.trim() || "A",
+          base_qty: editBomBaseQty.trim() || "1",
+          lines: cleanedLines,
+        };
+        await bomcadApi.createMaster(
+          activeTenant,
+          "boms",
+          newRecord as unknown as Record<string, unknown>,
+        );
+        setSelectedBomId(bomId);
+        pushToast({ tone: "ok", title: `Created BOM ${bomId}` });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] });
+      setEditBomOpen(false);
+    } catch (err) {
+      reportApiError("Save BOM", err);
+    } finally {
+      setSavingBom(false);
+    }
   };
 
   const openWhereUsedForPart = (partId?: string) => {
@@ -845,11 +996,9 @@ export function MaterialsBomView() {
   return (
     <>
       <div className="view-header">
-        <div>
-          <h1 className="view-title">Materials & Bill of Materials</h1>
-          <p className="view-subtitle">
-            Assembly BOM explosion for <span className="mono">{activeAssemblySubtitle}</span> with make/buy rollup, MOQ rounding, and live stock coverage.
-          </p>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <h1 className="view-title">Materials &amp; Bill of Materials</h1>
+          <span className="badge badge-neutral mono">{activeAssemblySubtitle}</span>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           {isLiveServerConnected && liveBoms.length > 0 && (
@@ -862,7 +1011,7 @@ export function MaterialsBomView() {
             >
               {liveBoms.map((b) => (
                 <option key={b.id} value={b.id}>
-                  {b.parent_item_id} · Rev {b.revision} ({b.lines.length} lines)
+                  {b.parent_item_id} · Rev {b.revision || "A"} ({b.lines.length} lines)
                 </option>
               ))}
             </select>
@@ -911,25 +1060,30 @@ export function MaterialsBomView() {
             />
           </label>
 
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-testid="create-shortage-po-btn"
-            disabled={buyShortageLines.length === 0}
-            title={
-              buyShortageLines.length === 0 && makeShortageLines.length > 0
-                ? "Shortages are in-house Make parts — schedule a Work Order in Planning"
-                : "Create a draft purchase order for purchased component shortages"
-            }
-            onClick={() => setPoModalOpen(true)}
-          >
-            <ShoppingCart size={13} />
-            <span>
-              Create Shortage PO{buyShortageLines.length > 0 ? ` (${buyShortageLines.length} Buy)` : ""}
-            </span>
-          </button>
+          {canCreatePo && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="create-shortage-po-btn"
+              disabled={buyShortageLines.length === 0}
+              title={
+                buyShortageLines.length === 0 && makeShortageLines.length > 0
+                  ? "Shortages are in-house Make parts — schedule a Work Order in Planning"
+                  : "Create a draft purchase order for purchased component shortages"
+              }
+              onClick={() => {
+                if (!canIssuePoDirectly) setPoSaveAsDraft(true);
+                setPoModalOpen(true);
+              }}
+            >
+              <ShoppingCart size={13} />
+              <span>
+                Create Shortage PO{buyShortageLines.length > 0 ? ` (${buyShortageLines.length} Buy)` : ""}
+              </span>
+            </button>
+          )}
 
-          {isLiveServerConnected && (
+          {isLiveServerConnected && canRunAnalyzer && (
             <button
               type="button"
               className="btn"
@@ -951,20 +1105,17 @@ export function MaterialsBomView() {
             <span>Where Used (CS15)</span>
           </button>
 
-          <button
-            type="button"
-            className="btn"
-            data-testid="bom-edit-btn"
-            onClick={handleOpenEditBom}
-          >
-            <Pencil size={13} />
-            <span>Edit BOM</span>
-          </button>
-
-          <button type="button" className="btn" onClick={() => navigate("ops.master")}>
-            <ArrowUpRight size={13} />
-            <span>Master Data</span>
-          </button>
+          {canEditBom && (
+            <button
+              type="button"
+              className="btn"
+              data-testid="bom-edit-btn"
+              onClick={handleOpenEditBom}
+            >
+              <Pencil size={13} />
+              <span>Edit BOM</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1093,35 +1244,19 @@ export function MaterialsBomView() {
           </div>
         ) : (
           <div className="table-wrap">
-            <table
-              className="data-table"
-              data-testid="bom-explosion-table"
-              style={{ tableLayout: "fixed", width: "100%" }}
-            >
-              <colgroup>
-                <col style={{ width: "14.5%" }} />
-                <col style={{ width: "18.5%" }} />
-                <col style={{ width: "6.5%" }} />
-                <col style={{ width: "6%" }} />
-                <col style={{ width: "6.5%" }} />
-                <col style={{ width: "8%" }} />
-                <col style={{ width: "8.5%" }} />
-                <col style={{ width: "10%" }} />
-                <col style={{ width: "11%" }} />
-                <col style={{ width: "10.5%" }} />
-              </colgroup>
+            <table className="data-table" data-testid="bom-explosion-table">
               <thead>
                 <tr>
-                  <th style={{ padding: "6px 5px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Component</th>
-                  <th style={{ padding: "6px 5px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Description</th>
-                  <th style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Src</th>
-                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Qty</th>
-                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Need</th>
-                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Stock</th>
-                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Short</th>
-                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Unit $</th>
-                  <th className="align-right" style={{ padding: "6px 4px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Ext $</th>
-                  <th className="align-right" style={{ padding: "6px 5px", fontSize: "10.5px", overflow: "hidden", textOverflow: "ellipsis" }}>Actions</th>
+                  <th>Component</th>
+                  <th>Description</th>
+                  <th>Source</th>
+                  <th className="align-right">Qty / Asm</th>
+                  <th className="align-right">Required</th>
+                  <th className="align-right">Free Stock</th>
+                  <th className="align-right">Status</th>
+                  <th className="align-right">Unit Cost</th>
+                  <th className="align-right">Extended</th>
+                  <th className="align-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -1135,13 +1270,9 @@ export function MaterialsBomView() {
                       className="mono"
                       title={line.id}
                       style={{
-                        padding: "5px 5px",
-                        fontSize: "11.5px",
                         fontWeight: 650,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
-                        paddingLeft: 5 + (line.level - 1) * 10,
+                        paddingLeft: 10 + (line.level - 1) * 14,
                       }}
                     >
                       {line.level > 1 ? `↳ ${line.id}` : line.id}
@@ -1149,8 +1280,7 @@ export function MaterialsBomView() {
                     <td
                       title={line.name}
                       style={{
-                        padding: "5px 5px",
-                        fontSize: "11.5px",
+                        maxWidth: 220,
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -1158,100 +1288,80 @@ export function MaterialsBomView() {
                     >
                       {line.name}
                     </td>
-                    <td style={{ padding: "5px 4px", overflow: "hidden" }}>
-                      <span
-                        className={`badge ${line.makeOrBuy === "Make" ? "badge-teal" : "badge-blue"}`}
-                        style={{ padding: "1px 5px", fontSize: "10px" }}
-                      >
+                    <td>
+                      <span className={`badge ${line.makeOrBuy === "Make" ? "badge-teal" : "badge-blue"}`}>
                         {line.makeOrBuy}
                       </span>
                     </td>
                     <td
-                      className="align-right mono num"
+                      className="align-right mono num nowrap"
                       title={
                         line.scrapPct > 0
                           ? `${line.qtyPerAssembly} (+${line.scrapPct}% scrap)`
                           : `${line.qtyPerAssembly} ${line.unit}`
                       }
-                      style={{ padding: "5px 4px", fontSize: "11.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
                     >
-                      {line.qtyPerAssembly}
+                      {line.qtyPerAssembly} {line.unit}
                     </td>
+                    <td className="align-right mono num nowrap">{line.requiredQty}</td>
                     <td
-                      className="align-right mono num"
-                      style={{ padding: "5px 4px", fontSize: "11.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
-                    >
-                      {line.requiredQty}
-                    </td>
-                    <td
-                      className="align-right mono num"
+                      className="align-right mono num nowrap"
                       title={`Free Stock: ${line.availableStock} · On Order: ${line.onOrderQty}`}
-                      style={{ padding: "5px 4px", fontSize: "11.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
                     >
                       <div>{line.availableStock}</div>
                       {line.onOrderQty > 0 && (
-                        <div style={{ fontSize: "9.5px", color: "var(--accent)", lineHeight: 1.1 }}>
-                          +{line.onOrderQty} ord
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--accent)", lineHeight: 1.1 }}>
+                          +{line.onOrderQty} on order
                         </div>
                       )}
                     </td>
-                    <td className="align-right" style={{ padding: "5px 4px", whiteSpace: "nowrap", overflow: "hidden" }}>
+                    <td className="align-right nowrap">
                       {line.shortageQty > 0 ? (
-                        <span
-                          className="badge badge-red num"
-                          style={{ padding: "1px 5px", fontSize: "10px" }}
-                        >
-                          -{line.shortageQty}
+                        <span className="status-signal status-signal--err mono num">
+                          <span className="dot" />
+                          <span>-{line.shortageQty}</span>
                         </span>
                       ) : (
-                        <span
-                          className="badge badge-green"
-                          style={{ padding: "1px 5px", fontSize: "10px" }}
-                        >
-                          OK
+                        <span className="status-signal status-signal--ok">
+                          <span className="dot" />
+                          <span>Covered</span>
                         </span>
                       )}
                     </td>
-                    <td
-                      className="align-right money"
-                      title={formatMoney(line.unitCost)}
-                      style={{
-                        padding: "5px 4px",
-                        fontSize: "11.5px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {formatMoney(line.unitCost)}
-                    </td>
-                    <td
-                      className="align-right money"
-                      title={formatMoney(line.extendedCost)}
-                      style={{
-                        padding: "5px 4px",
-                        fontSize: "11.5px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {formatMoney(line.extendedCost)}
-                    </td>
-                    <td
-                      className="align-right"
-                      style={{ padding: "5px 4px", whiteSpace: "nowrap", overflow: "hidden" }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        data-testid={`bom-row-where-used-${line.id}`}
-                        style={{ padding: "2px 5px", fontSize: "10.5px", height: 22, gap: 3 }}
-                        title={`Show multi-level Where Used (CS15) for ${line.id}`}
-                        onClick={() => openWhereUsedForPart(line.id)}
-                      >
-                        <GitBranch size={10} />
-                        <span>Impact</span>
-                      </button>
+                    <td className="align-right money nowrap">{formatMoney(line.unitCost)}</td>
+                    <td className="align-right money nowrap">{formatMoney(line.extendedCost)}</td>
+                    <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                      <RowActionMenu
+                        menuLabel={`Actions for ${line.id}`}
+                        primary={{
+                          label: "Where-Used",
+                          testId: `bom-row-where-used-${line.id}`,
+                          title: `Show multi-level Where Used (CS15) for ${line.id}`,
+                          onClick: () => openWhereUsedForPart(line.id),
+                        }}
+                        overflow={[
+                          {
+                            label: "Open in Parts & 3D",
+                            onClick: () => {
+                              setSelectedPartId(line.id);
+                              navigate("eng.parts");
+                            },
+                          },
+                          {
+                            label: "Start ECO",
+                            disabled: !canEditBom,
+                            onClick: () => {
+                              setSelectedPartId(line.id);
+                              navigate("eng.eco");
+                            },
+                          },
+                          {
+                            label: "Inspect details",
+                            dividerBefore: true,
+                            onClick: () => handleInspectBomLine(line),
+                          },
+                        ]}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -1348,13 +1458,14 @@ export function MaterialsBomView() {
               alignItems: "center",
               gap: 8,
               fontSize: "var(--text-sm)",
-              cursor: "pointer",
+              cursor: canIssuePoDirectly ? "pointer" : "not-allowed",
             }}
           >
             <input
               type="checkbox"
               data-testid="shortage-po-save-draft-checkbox"
-              checked={poSaveAsDraft}
+              checked={!canIssuePoDirectly || poSaveAsDraft}
+              disabled={!canIssuePoDirectly}
               onChange={(e) => setPoSaveAsDraft(e.target.checked)}
             />
             <span>
@@ -1394,6 +1505,213 @@ export function MaterialsBomView() {
           </div>
         </div>
       </DrawerModal>
+      {/* Inline Edit BOM Drawer */}
+      <DrawerModal
+        open={editBomOpen}
+        onClose={() => setEditBomOpen(false)}
+        title={activeBom ? `Edit BOM · ${activeBom.id}` : "Create Assembly BOM"}
+        subtitle="Manage component quantities, units, scrap percentages, and operation sequence numbers."
+        variant="drawer"
+        width="lg"
+        testId="bom-edit-drawer"
+        footer={
+          <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center", gap: 8 }}>
+            <button type="button" className="btn" onClick={handleOpenMasterBom}>
+              <ArrowUpRight size={13} />
+              <span>Open in Master Data</span>
+            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setEditBomOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="bom-edit-form"
+                className="btn btn-primary"
+                disabled={savingBom || !canEditBom}
+                data-testid="bom-edit-save-btn"
+              >
+                <Pencil size={13} />
+                <span>{savingBom ? "Saving…" : "Save BOM"}</span>
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <form
+          id="bom-edit-form"
+          onSubmit={(e) => void handleSaveBom(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 14 }}
+        >
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 110px", gap: 10 }}>
+            <label className="form-field">
+              <span>Parent Assembly ID</span>
+              <input
+                className="input mono"
+                required
+                list="bom-where-used-part-options"
+                value={editBomParentId}
+                onChange={(e) => setEditBomParentId(e.target.value)}
+                data-testid="bom-edit-parent-input"
+              />
+            </label>
+            <label className="form-field">
+              <span>Revision</span>
+              <input
+                className="input mono"
+                required
+                value={editBomRevision}
+                onChange={(e) => setEditBomRevision(e.target.value)}
+              />
+            </label>
+            <label className="form-field">
+              <span>Base Qty</span>
+              <input
+                type="number"
+                min={1}
+                step="any"
+                className="input mono num"
+                value={editBomBaseQty}
+                onChange={(e) => setEditBomBaseQty(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <strong style={{ fontSize: "var(--text-sm)" }}>BOM Lines ({editBomLines.length})</strong>
+            <button
+              type="button"
+              className="btn"
+              data-testid="bom-edit-add-component-btn"
+              onClick={() =>
+                setEditBomLines((prev) => [
+                  ...prev,
+                  {
+                    component_item_id: "",
+                    qty_per: "1",
+                    unit: "ea",
+                    component_scrap_pct: "0",
+                    operation_seq: String((prev.length + 1) * 10),
+                  },
+                ])
+              }
+            >
+              <Plus size={12} />
+              <span>Add component</span>
+            </button>
+          </div>
+
+          <div className="table-wrap">
+            <table className="data-table" data-testid="bom-edit-lines-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 68, minWidth: 68 }}>Line #</th>
+                  <th>Component Part</th>
+                  <th style={{ width: 88 }}>Qty Per</th>
+                  <th style={{ width: 82 }}>Unit</th>
+                  <th style={{ width: 80 }}>Scrap %</th>
+                  <th style={{ width: 76 }}>Op Seq</th>
+                  <th style={{ width: 44 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {editBomLines.map((row, idx) => (
+                  <tr key={idx}>
+                    <td className="mono num nowrap" style={{ width: 68, minWidth: 68, fontWeight: 600 }}>
+                      {String((idx + 1) * 10).padStart(3, "0")}
+                    </td>
+                    <td>
+                      <input
+                        className="input mono"
+                        list="bom-where-used-part-options"
+                        placeholder="Part SKU / ID"
+                        value={row.component_item_id}
+                        onChange={(e) =>
+                          setEditBomLines((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, component_item_id: e.target.value } : r)),
+                          )
+                        }
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0}
+                        className="input mono num"
+                        value={row.qty_per}
+                        onChange={(e) =>
+                          setEditBomLines((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, qty_per: e.target.value } : r)),
+                          )
+                        }
+                      />
+                    </td>
+                    <td>
+                      <select
+                        className="select mono"
+                        value={row.unit}
+                        onChange={(e) =>
+                          setEditBomLines((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, unit: e.target.value } : r)),
+                          )
+                        }
+                      >
+                        {["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"].map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min={0}
+                        className="input mono num"
+                        value={row.component_scrap_pct}
+                        onChange={(e) =>
+                          setEditBomLines((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, component_scrap_pct: e.target.value } : r)),
+                          )
+                        }
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="number"
+                        step="10"
+                        min={0}
+                        className="input mono num"
+                        value={row.operation_seq}
+                        onChange={(e) =>
+                          setEditBomLines((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, operation_seq: e.target.value } : r)),
+                          )
+                        }
+                      />
+                    </td>
+                    <td className="align-right">
+                      <button
+                        type="button"
+                        className="btn-icon btn-ghost"
+                        style={{ color: "var(--status-red)" }}
+                        title="Remove line"
+                        aria-label={`Remove line ${(idx + 1) * 10}`}
+                        onClick={() => setEditBomLines((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </form>
+      </DrawerModal>
+
       {/* Where Used (CS15) Reverse-BOM Impact Drawer */}
       <DrawerModal
         open={whereUsedOpen}
@@ -1405,10 +1723,14 @@ export function MaterialsBomView() {
         testId="bom-where-used-drawer"
         footer={
           <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center", gap: 8 }}>
-            <button type="button" className="btn" onClick={handleOpenEditBom}>
-              <Pencil size={13} />
-              <span>Edit BOMs</span>
-            </button>
+            {canEditBom ? (
+              <button type="button" className="btn" onClick={handleOpenEditBom}>
+                <Pencil size={13} />
+                <span>Edit BOM</span>
+              </button>
+            ) : (
+              <span />
+            )}
             <button type="button" className="btn btn-primary" onClick={() => setWhereUsedOpen(false)}>
               Done
             </button>

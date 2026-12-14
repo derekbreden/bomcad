@@ -12,19 +12,20 @@ import {
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
   Scale,
   Users,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import {
   DEMO_FIXED_ASSETS,
   DEMO_LOANS,
   type DemoFixedAsset,
   type DemoLoan,
 } from "../../data/demoWorkspace";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatFuelKind, formatMacrsClass } from "../../lib/enumLabels";
+import { formatMoney, normalizeZero, parseDecimal, todayIsoDate } from "../../lib/format";
 import { getProfileConfig, normalizeBusinessProfile } from "../../lib/profiles";
 import {
   LOCAL_JURISDICTION_PRESETS,
@@ -32,7 +33,7 @@ import {
   getUsStateInfo,
   type UsStateTaxInfo,
 } from "../../lib/states";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { PayrollRegisterImportV2Request } from "../../types/domain";
 import {
   DisposeAssetModal,
@@ -57,7 +58,39 @@ interface RichFixedAsset extends DemoFixedAsset {
   headCount?: number | null;
   remainingHeadCount?: number | null;
   livestockClass?: string;
+  decliningBalancePct?: number;
   cullHistory: AssetDisposalSummary[];
+}
+
+function formatAssetMacrsLabel(
+  rawClass: string | null | undefined,
+  decliningBalancePct?: number,
+): string {
+  if (!rawClass) return "—";
+  const key = rawClass.trim().toLowerCase();
+  const aliasMap: Record<string, string> = {
+    macrs_3yr: "macrs3",
+    macrs_5yr: "macrs5",
+    macrs_7yr: "macrs7",
+    macrs_10yr: "macrs10",
+    macrs_15yr: "macrs15",
+    macrs_20yr: "macrs20",
+    macrs_27_5yr: "macrs27_5",
+    macrs_39yr: "macrs39",
+    section179: "section_179",
+  };
+  if (key === "macrs_7yr_150db") return "7-yr MACRS (150% DB)";
+  if (key === "macrs_10yr_150db") return "10-yr MACRS (150% DB)";
+  if (key === "macrs_5yr_150db") return "5-yr MACRS (150% DB)";
+  if (key === "macrs_3yr_150db") return "3-yr MACRS (150% DB)";
+  if (key === "straight_line") return "Straight-line";
+
+  const canonical = aliasMap[key] ?? key;
+  const baseLabel = formatMacrsClass(canonical);
+  if (decliningBalancePct === 150 && !baseLabel.includes("150% DB")) {
+    return `${baseLabel} (150% DB)`;
+  }
+  return baseLabel;
 }
 
 interface LoanHistoryDraw {
@@ -222,6 +255,8 @@ function extractLiveAssets(raw: unknown): RichFixedAsset[] | null {
             ? a.head_count
             : null,
       livestockClass: typeof a.livestock_class === "string" ? a.livestock_class : undefined,
+      decliningBalancePct:
+        typeof a.declining_balance_pct === "number" ? a.declining_balance_pct : undefined,
       cullHistory,
     };
   });
@@ -274,6 +309,7 @@ export function AssetsLoansTaxView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
 
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
@@ -662,18 +698,13 @@ export function AssetsLoansTaxView() {
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">
             {showSalesTaxNexus
               ? "Fixed Assets, Loans, Payroll & 50-State Tax"
               : "Fixed Assets, Breeding Herd, Loans, Fuel Credit & Form 943"}
           </h1>
-          <p className="view-subtitle">
-            {showSalesTaxNexus
-              ? "MACRS / Sec 179 / Form 4797 assets, Term Loans & LOC (2310 / 2500), Employer Payroll Tax (2230), and 50-state tax nexus."
-              : "Machinery & breeding livestock (MACRS / Sec 179 / Form 4797), Farm Loans & Operating LOC, IRS Form 4136 off-road fuel tax credits, and Form 943 agricultural payroll."}
-          </p>
         </div>
       </div>
 
@@ -732,24 +763,28 @@ export function AssetsLoansTaxView() {
           </h2>
           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             <span className="badge badge-teal mono">GL 1510 / 1520 / 1590</span>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setRunDeprOpen(true)}
-              data-testid="run-depreciation-btn"
-            >
-              <Play size={12} />
-              <span>Run Depreciation</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setRegisterAssetOpen(true)}
-              data-testid="register-asset-btn"
-            >
-              <Plus size={12} />
-              <span>Register Asset</span>
-            </button>
+            {caps.can_post_journal && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setRunDeprOpen(true)}
+                  data-testid="run-depreciation-btn"
+                >
+                  <Play size={12} />
+                  <span>Run Depreciation</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setRegisterAssetOpen(true)}
+                  data-testid="register-asset-btn"
+                >
+                  <Plus size={12} />
+                  <span>Register Asset</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
         <div className="table-wrap">
@@ -780,6 +815,8 @@ export function AssetsLoansTaxView() {
                   const hasHerd = fa.headCount != null && fa.headCount > 0;
                   const hasCulls = fa.cullHistory.length > 0;
                   const isExpanded = expandedAssetIds.has(fa.id);
+                  const macrsLabel = formatAssetMacrsLabel(fa.macrsClass, fa.decliningBalancePct);
+                  const accumVal = normalizeZero(parseDecimal(fa.accumDepr));
                   return (
                   <Fragment key={fa.id}>
                   <tr
@@ -796,7 +833,7 @@ export function AssetsLoansTaxView() {
                             title: "Depreciation Basis",
                             items: [
                               { label: "In Service", value: fa.inServiceDate, mono: true },
-                              { label: "MACRS Class", value: fa.macrsClass },
+                              { label: "MACRS Class", value: macrsLabel },
                               ...(hasHerd
                                 ? [
                                     {
@@ -808,7 +845,7 @@ export function AssetsLoansTaxView() {
                                 : []),
                               { label: "Cost Basis", value: formatMoney(fa.costBasis), mono: true },
                               { label: "Sec. 179 Taken", value: formatMoney(fa.sec179Taken), mono: true },
-                              { label: "Accum Depr (1590)", value: formatMoney(fa.accumDepr), mono: true },
+                              { label: "Accum Depr (1590)", value: formatMoney(accumVal), mono: true },
                               { label: "Net Book Value", value: formatMoney(fa.netBookValue), mono: true },
                             ],
                           },
@@ -848,21 +885,31 @@ export function AssetsLoansTaxView() {
                       </div>
                     </td>
                     <td className="mono" style={{ whiteSpace: "nowrap" }}>{fa.inServiceDate}</td>
-                    <td><span className="badge badge-neutral">{fa.macrsClass}</span></td>
+                    <td>
+                      <span className="badge badge-neutral" data-testid={`asset-macrs-label-${fa.id}`}>
+                        {macrsLabel}
+                      </span>
+                    </td>
                     <td className="align-right money">{formatMoney(fa.costBasis)}</td>
-                    <td className="align-right money money-neg">-{formatMoney(fa.accumDepr)}</td>
+                    <td
+                      className={`align-right money ${accumVal > 0 ? "money-neg" : ""}`}
+                      data-testid={`asset-accum-depr-${fa.id}`}
+                    >
+                      {accumVal > 0 ? formatMoney(-accumVal) : formatMoney(0)}
+                    </td>
                     <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(fa.netBookValue)}</td>
                     <td className="align-right" onClick={(e) => e.stopPropagation()}>
                       {fa.status.toLowerCase() === "disposed" ? (
                         <span className="badge badge-neutral">Disposed (4797)</span>
                       ) : (
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          onClick={() => setDisposeTarget(fa)}
-                        >
-                          Dispose / Cull
-                        </button>
+                        <RowActionMenu
+                          menuLabel={`Actions for asset ${fa.id}`}
+                          primary={{
+                            label: "Dispose / Cull",
+                            disabled: !caps.can_post_journal,
+                            onClick: () => setDisposeTarget(fa),
+                          }}
+                        />
                       )}
                     </td>
                   </tr>
@@ -921,15 +968,17 @@ export function AssetsLoansTaxView() {
             <Landmark size={14} />
             <span>Equipment Loans & Revolving Line of Credit (2310 / 2500 / 2510)</span>
           </h2>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setRegisterLoanOpen(true)}
-            data-testid="register-loan-btn"
-          >
-            <Plus size={12} />
-            <span>Register Loan / LOC</span>
-          </button>
+          {caps.can_post_journal && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setRegisterLoanOpen(true)}
+              data-testid="register-loan-btn"
+            >
+              <Plus size={12} />
+              <span>Register Loan / LOC</span>
+            </button>
+          )}
         </div>
         <div className="table-wrap">
           <table
@@ -1054,27 +1103,19 @@ export function AssetsLoansTaxView() {
                       style={{ padding: "5px 4px", overflow: "hidden" }}
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div style={{ display: "inline-flex", gap: 3, flexWrap: "nowrap" }}>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          style={{ padding: "2px 5px", fontSize: "11px", gap: 2, whiteSpace: "nowrap" }}
-                          onClick={() => setExpandedLoanId(isHistoryOpen ? null : l.id)}
-                          data-testid={`loan-history-btn-${l.id}`}
-                        >
-                          {isHistoryOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                          <span>History</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          style={{ padding: "2px 5px", fontSize: "11px", whiteSpace: "nowrap" }}
-                          onClick={() => setLoanActivityTarget(l)}
-                          title="Record payment, LOC draw, or view amortization schedule"
-                        >
-                          Pay / Draw
-                        </button>
-                      </div>
+                      <RowActionMenu
+                        menuLabel={`Actions for loan ${l.id}`}
+                        primary={{
+                          label: "Pay / Draw",
+                          disabled: !caps.can_post_journal,
+                          onClick: () => setLoanActivityTarget(l),
+                        }}
+                        secondary={{
+                          label: isHistoryOpen ? "Hide" : "History",
+                          onClick: () => setExpandedLoanId(isHistoryOpen ? null : l.id),
+                          testId: `loan-history-btn-${l.id}`,
+                        }}
+                      />
                     </td>
                   </tr>
                   {isHistoryOpen && (
@@ -1181,15 +1222,17 @@ export function AssetsLoansTaxView() {
                 ariaLabel="Form 4136 Fuel Tax Credit Year"
                 testId="tax-year-4136-select"
               />
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setRecordFuelOpen(true)}
-                data-testid="record-fuel-btn"
-              >
-                <Plus size={12} />
-                <span>Log Fuel Purchase</span>
-              </button>
+              {caps.can_post_journal && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setRecordFuelOpen(true)}
+                  data-testid="record-fuel-btn"
+                >
+                  <Plus size={12} />
+                  <span>Log Fuel Purchase</span>
+                </button>
+              )}
             </div>
           </div>
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1233,7 +1276,9 @@ export function AssetsLoansTaxView() {
                         <td className="mono">{String(fp.purchase_id ?? "")}</td>
                         <td className="mono">{String(fp.date ?? "")}</td>
                         <td>{String(fp.vendor_name ?? "")}</td>
-                        <td className="mono">{String(fp.fuel_kind ?? "")}</td>
+                        <td data-testid={`fuel-kind-label-${String(fp.purchase_id ?? idx)}`}>
+                          {formatFuelKind(String(fp.fuel_kind ?? ""))}
+                        </td>
                         <td className="align-right mono num">{String(fp.gallons ?? "0")}</td>
                         <td className="align-right money">{formatMoney(String(fp.total_cost ?? "0"))}</td>
                       </tr>
@@ -1385,7 +1430,11 @@ export function AssetsLoansTaxView() {
             </div>
 
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <button type="submit" className="btn btn-primary" disabled={submittingPayroll || netPayCents < 0}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={submittingPayroll || netPayCents < 0 || !caps.can_post_journal}
+              >
                 {submittingPayroll ? "Posting Payroll…" : "Post Payroll Journal (Cr 2230)"}
               </button>
               <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
@@ -1640,17 +1689,16 @@ export function AssetsLoansTaxView() {
                             {isReversed ? (
                               <span className="badge badge-orange">Reversed</span>
                             ) : (
-                              <button
-                                type="button"
-                                className="btn btn-ghost"
-                                style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
-                                disabled={busy}
-                                onClick={() => void handleReversePayrollBatch(b)}
-                                data-testid={`payroll-reverse-btn-${bId}`}
-                              >
-                                <RotateCcw size={11} />
-                                <span>{busy ? "Reversing…" : "Reverse / Void"}</span>
-                              </button>
+                              <RowActionMenu
+                                menuLabel={`Actions for payroll batch ${bId}`}
+                                primary={{
+                                  label: busy ? "Reversing…" : "Reverse / Void",
+                                  tone: "danger",
+                                  disabled: busy || !caps.can_post_journal,
+                                  onClick: () => void handleReversePayrollBatch(b),
+                                  testId: `payroll-reverse-btn-${bId}`,
+                                }}
+                              />
                             )}
                           </td>
                         </tr>

@@ -1,16 +1,11 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Box,
-  CheckCircle2,
-  Download,
-  Eye,
   FileText,
   GitBranch,
-  History,
+  Link2,
   Lock,
   LockOpen,
-  Send,
   Upload,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
@@ -19,8 +14,10 @@ import {
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
-import { arrayBufferToBase64 } from "../../lib/format";
-import { useAppState } from "../../state/AppStateContext";
+import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
+import { formatPdmState } from "../../lib/enumLabels";
+import { arrayBufferToBase64, formatShortDate } from "../../lib/format";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { PdmLifecycleState, TenantFileMeta } from "../../types/domain";
 import { DrawingViewerModal } from "./DrawingViewerModal";
 
@@ -35,14 +32,46 @@ function isPdfFile(f: TenantFileMeta): boolean {
   );
 }
 
-function formatPdmState(state?: string | null): { label: string; badgeClass: string; norm: string } {
+function isConfiguratorQuoteMesh(f: TenantFileMeta): boolean {
+  return (f.linked_entity_kind ?? "").trim().toLowerCase() === "configurator_quote";
+}
+
+function formatRevDisplay(rev?: string | null): string {
+  const cleaned = (rev ?? "").trim();
+  return cleaned ? `Rev ${cleaned}` : "—";
+}
+
+function resolvePdmStateMeta(state?: string | null): {
+  label: string;
+  signalClass: "ok" | "run" | "warn" | "neutral";
+  badgeClass: string;
+  norm: "in_work" | "pending_approval" | "released" | "obsolete";
+  tone: "green" | "blue" | "amber" | "neutral";
+} {
   const k = (state ?? "in_work").trim().toLowerCase();
-  if (k === "released") return { label: "Released", badgeClass: "badge-green", norm: "released" };
-  if (k === "pending_approval" || k === "in_review" || k === "under_review") {
-    return { label: "In Review", badgeClass: "badge-blue", norm: "pending_approval" };
+  const label = formatPdmState(state);
+  if (k === "released") {
+    return { label, signalClass: "ok", badgeClass: "badge-green", norm: "released", tone: "green" };
   }
-  if (k === "obsolete") return { label: "Obsolete", badgeClass: "badge-neutral", norm: "obsolete" };
-  return { label: "In Work", badgeClass: "badge-amber", norm: "in_work" };
+  if (k === "pending_approval" || k === "in_review" || k === "under_review" || k === "pending") {
+    return { label, signalClass: "run", badgeClass: "badge-blue", norm: "pending_approval", tone: "blue" };
+  }
+  if (k === "obsolete" || k === "superseded") {
+    return { label, signalClass: "neutral", badgeClass: "badge-neutral", norm: "obsolete", tone: "neutral" };
+  }
+  return { label, signalClass: "warn", badgeClass: "badge-amber", norm: "in_work", tone: "amber" };
+}
+
+interface FileReferenceEntry {
+  file_id?: string | null;
+  part_id?: string | null;
+  filename?: string | null;
+  revision?: string | null;
+  pdm_state?: string | null;
+  qty_per?: string | null;
+  unit?: string | null;
+  bom_revision?: string | null;
+  source?: string | null;
 }
 
 export interface PdmVaultPanelProps {
@@ -65,18 +94,27 @@ export function PdmVaultPanel({
   const queryClient = useQueryClient();
   const { activeTenant, activeTenantObj, liveAuthenticated, inspect, pushToast, reportApiError } =
     useAppState();
+  const caps = useCapabilities();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
+
+  const canEditEng = caps.can_edit_engineering_master;
+  const canReleaseOrObsolete = caps.can_approve_eco;
+
+  const engineeringFiles = useMemo(
+    () => files.filter((f) => !isConfiguratorQuoteMesh(f)),
+    [files],
+  );
 
   const [stateFilter, setStateFilter] = useState<string>("all");
   const [partFilterOnly, setPartFilterOnly] = useState(false);
   const [busyFileId, setBusyFileId] = useState<string | null>(null);
 
-  // Upload to PDM modal
+  // Upload to PDM modal (direct upload into "released" is strictly blocked!)
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadFileObj, setUploadFileObj] = useState<File | null>(null);
   const [uploadDocNumber, setUploadDocNumber] = useState("");
   const [uploadRevision, setUploadRevision] = useState("A");
-  const [uploadPdmState, setUploadPdmState] = useState<PdmLifecycleState>("in_work");
+  const [uploadPdmState, setUploadPdmState] = useState<"in_work" | "pending_approval">("in_work");
   const [uploadEntityKind, setUploadEntityKind] = useState("drawing");
   const [uploadLinkedId, setUploadLinkedId] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -93,6 +131,9 @@ export function PdmVaultPanel({
   // History modal
   const [historyFile, setHistoryFile] = useState<TenantFileMeta | null>(null);
 
+  // Contains / Where-Used References modal
+  const [referencesFile, setReferencesFile] = useState<TenantFileMeta | null>(null);
+
   // 2D PDF Drawing & Balloon Viewer modal
   const [viewerPdfFile, setViewerPdfFile] = useState<TenantFileMeta | null>(null);
 
@@ -103,24 +144,32 @@ export function PdmVaultPanel({
     retry: false,
   });
 
+  const referencesQuery = useQuery({
+    queryKey: ["file-references", activeTenant, referencesFile?.file_id],
+    queryFn: () => bomcadApi.getFileReferences(activeTenant, referencesFile!.file_id),
+    enabled: Boolean(referencesFile) && liveAuthenticated,
+    retry: false,
+  });
+
   const filteredFiles = useMemo(() => {
-    return files.filter((f) => {
+    return engineeringFiles.filter((f) => {
       if (partFilterOnly && selectedPartId && f.linked_entity_id !== selectedPartId) {
         return false;
       }
       if (stateFilter !== "all") {
-        const st = formatPdmState(f.pdm_state).norm;
+        const st = resolvePdmStateMeta(f.pdm_state).norm;
         if (st !== stateFilter) return false;
       }
       return true;
     });
-  }, [files, partFilterOnly, selectedPartId, stateFilter]);
+  }, [engineeringFiles, partFilterOnly, selectedPartId, stateFilter]);
 
   const refreshFiles = async () => {
     await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
   };
 
   const handleCheckout = async (file: TenantFileMeta) => {
+    if (!canEditEng) return;
     setBusyFileId(file.file_id);
     try {
       const res = await bomcadApi.checkoutFile(activeTenant, file.file_id, { company: activeCompany });
@@ -139,7 +188,44 @@ export function PdmVaultPanel({
     }
   };
 
+  const handleUndoCheckout = async (file: TenantFileMeta) => {
+    if (!canEditEng) return;
+    setBusyFileId(file.file_id);
+    try {
+      await bomcadApi.undoFileCheckout(activeTenant, file.file_id);
+      await refreshFiles();
+      pushToast({
+        tone: "ok",
+        title: `Undid check-out for ${file.filename}`,
+        detail: "Edit lock released without bumping revision.",
+      });
+    } catch (err) {
+      reportApiError(`Undo check-out ${file.filename}`, err);
+    } finally {
+      setBusyFileId(null);
+    }
+  };
+
+  const handleForceUnlock = async (file: TenantFileMeta) => {
+    if (!caps.is_admin) return;
+    setBusyFileId(file.file_id);
+    try {
+      await bomcadApi.forceUnlockFile(activeTenant, file.file_id);
+      await refreshFiles();
+      pushToast({
+        tone: "ok",
+        title: `Force unlocked ${file.filename}`,
+        detail: "Admin override cleared the active check-out lock.",
+      });
+    } catch (err) {
+      reportApiError(`Force unlock ${file.filename}`, err);
+    } finally {
+      setBusyFileId(null);
+    }
+  };
+
   const openCheckinModal = (file: TenantFileMeta) => {
+    if (!canEditEng) return;
     setCheckinTarget(file);
     setCheckinIncrementRev(true);
     setCheckinExplicitRev("");
@@ -150,7 +236,7 @@ export function PdmVaultPanel({
   };
 
   const handleConfirmCheckin = async () => {
-    if (!checkinTarget) return;
+    if (!checkinTarget || !canEditEng) return;
     setBusyFileId(checkinTarget.file_id);
     try {
       let replacement: { filename?: string; mime_type?: string; content_base64?: string } = {};
@@ -180,7 +266,7 @@ export function PdmVaultPanel({
       pushToast({
         tone: "ok",
         title: `Checked in ${res.file.filename}`,
-        detail: `Now at Rev ${res.file.revision || "—"} (${formatPdmState(res.file.pdm_state).label}).`,
+        detail: `${formatRevDisplay(res.file.revision)} · ${formatPdmState(res.file.pdm_state)}.`,
       });
     } catch (err) {
       reportApiError(`Check in ${checkinTarget.filename}`, err);
@@ -199,8 +285,8 @@ export function PdmVaultPanel({
       await refreshFiles();
       pushToast({
         tone: "ok",
-        title: `${file.filename} → ${formatPdmState(res.pdm_state).label}`,
-        detail: `PDM state updated from ${formatPdmState(res.previous_state).label}.`,
+        title: `${file.filename} → ${formatPdmState(res.pdm_state)}`,
+        detail: `State updated from ${formatPdmState(res.previous_state)}.`,
       });
     } catch (err) {
       reportApiError(`Transition ${file.filename}`, err);
@@ -210,6 +296,7 @@ export function PdmVaultPanel({
   };
 
   const handleReviseFile = async (file: TenantFileMeta) => {
+    if (!canEditEng) return;
     setBusyFileId(file.file_id);
     try {
       const res = await bomcadApi.reviseTenantFile(activeTenant, file.file_id, {
@@ -218,8 +305,8 @@ export function PdmVaultPanel({
       await refreshFiles();
       pushToast({
         tone: "ok",
-        title: `Created Rev ${res.file.revision || "Next"} for ${res.file.filename}`,
-        detail: `New editable In Work revision (${res.file.file_id}) — released Rev ${file.revision || "—"} remains immutable.`,
+        title: `Created ${formatRevDisplay(res.file.revision)} for ${res.file.filename}`,
+        detail: `New editable In work revision — released ${formatRevDisplay(file.revision)} remains immutable.`,
       });
     } catch (err) {
       reportApiError(`Revise ${file.filename}`, err);
@@ -230,6 +317,7 @@ export function PdmVaultPanel({
 
   const handlePdmUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditEng) return;
     if (!uploadFileObj) {
       pushToast({ tone: "warn", title: "Choose a file to upload into the PDM vault" });
       return;
@@ -238,6 +326,9 @@ export function PdmVaultPanel({
     try {
       const buf = await uploadFileObj.arrayBuffer();
       const lower = uploadFileObj.name.toLowerCase();
+      // Never allow direct upload into "released" — enforce draft/review lifecycle.
+      const safeInitialState: "in_work" | "pending_approval" =
+        uploadPdmState === "pending_approval" ? "pending_approval" : "in_work";
       const uploaded = await bomcadApi.uploadFile(activeTenant, {
         company: activeCompany,
         filename: uploadFileObj.name,
@@ -247,8 +338,8 @@ export function PdmVaultPanel({
         linked_entity_kind: uploadEntityKind || undefined,
         linked_entity_id: (uploadLinkedId.trim() || selectedPartId || undefined) as string | undefined,
         doc_number: uploadDocNumber.trim() || undefined,
-        revision: uploadRevision.trim() || undefined,
-        pdm_state: uploadPdmState,
+        revision: uploadRevision.trim() || "A",
+        pdm_state: safeInitialState,
       });
       await refreshFiles();
       setUploadOpen(false);
@@ -257,7 +348,7 @@ export function PdmVaultPanel({
       pushToast({
         tone: "ok",
         title: `Added ${uploaded.filename} to PDM Vault`,
-        detail: `${uploaded.doc_number ? `Doc ${uploaded.doc_number} · ` : ""}Rev ${uploaded.revision || "A"} · ${formatPdmState(uploaded.pdm_state).label}`,
+        detail: `${uploaded.doc_number ? `Doc ${uploaded.doc_number} · ` : ""}${formatRevDisplay(uploaded.revision || "A")} · ${formatPdmState(uploaded.pdm_state)}`,
       });
     } catch (err) {
       reportApiError("PDM Vault upload", err);
@@ -265,6 +356,13 @@ export function PdmVaultPanel({
       setUploading(false);
     }
   };
+
+  const containsRefs: FileReferenceEntry[] = Array.isArray(referencesQuery.data?.contains)
+    ? (referencesQuery.data.contains as FileReferenceEntry[])
+    : [];
+  const whereUsedRefs: FileReferenceEntry[] = Array.isArray(referencesQuery.data?.where_used)
+    ? (referencesQuery.data.where_used as FileReferenceEntry[])
+    : [];
 
   return (
     <>
@@ -274,13 +372,13 @@ export function PdmVaultPanel({
             <FileText size={14} />
             <span>PDM Vault &amp; Controlled Drawings</span>
           </h2>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            <div className="segmented" role="group" aria-label="Filter PDM files by state">
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div className="chip-group" role="group" aria-label="Filter PDM files by state">
               {(
                 [
-                  { id: "all", label: `All (${files.length})` },
-                  { id: "in_work", label: "In Work" },
-                  { id: "pending_approval", label: "Pending" },
+                  { id: "all", label: `All (${engineeringFiles.length})` },
+                  { id: "in_work", label: "In work" },
+                  { id: "pending_approval", label: "Pending review" },
                   { id: "released", label: "Released" },
                   { id: "obsolete", label: "Obsolete" },
                 ] as const
@@ -288,7 +386,7 @@ export function PdmVaultPanel({
                 <button
                   key={tab.id}
                   type="button"
-                  className={stateFilter === tab.id ? "active" : ""}
+                  className={`filter-chip${stateFilter === tab.id ? " active" : ""}`}
                   onClick={() => setStateFilter(tab.id)}
                   data-testid={`pdm-filter-${tab.id}`}
                 >
@@ -297,7 +395,7 @@ export function PdmVaultPanel({
               ))}
             </div>
             {selectedPartId && (
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)", cursor: "pointer" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--fs-xs)", cursor: "pointer", color: "var(--ink-secondary)" }}>
                 <input
                   type="checkbox"
                   checked={partFilterOnly}
@@ -306,26 +404,29 @@ export function PdmVaultPanel({
                 <span>Only {selectedPartId}</span>
               </label>
             )}
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="pdm-upload-open-btn"
-              onClick={() => {
-                setUploadLinkedId(selectedPartId);
-                setUploadDocNumber(selectedPartId ? `DRW-${selectedPartId}` : "");
-                setUploadOpen(true);
-              }}
-            >
-              <Upload size={12} />
-              <span>Upload Controlled File</span>
-            </button>
+            {canEditEng && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="pdm-upload-open-btn"
+                onClick={() => {
+                  setUploadLinkedId(selectedPartId);
+                  setUploadDocNumber(selectedPartId ? `DRW-${selectedPartId}` : "");
+                  setUploadPdmState("in_work");
+                  setUploadOpen(true);
+                }}
+              >
+                <Upload size={13} />
+                <span>Upload File</span>
+              </button>
+            )}
           </div>
         </div>
 
         {filteredFiles.length === 0 ? (
-          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            {files.length === 0
-              ? "No CAD models or controlled 2D drawings in the PDM vault yet. Click Upload Controlled File to check in a STEP model or 2D PDF drawing."
+          <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
+            {engineeringFiles.length === 0
+              ? "No CAD models or controlled 2D drawings in the PDM vault yet. Upload a STEP model or 2D PDF drawing to track revisions and release state."
               : "No files match the active PDM state filter."}
           </div>
         ) : (
@@ -333,21 +434,158 @@ export function PdmVaultPanel({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Doc # &amp; File</th>
-                  <th>Rev</th>
-                  <th>PDM State</th>
-                  <th>Check-Out Lock</th>
-                  <th className="align-right">Vault &amp; Drawing Actions</th>
+                  <th>Document &amp; File</th>
+                  <th>Revision</th>
+                  <th>Lifecycle</th>
+                  <th>Lock</th>
+                  <th className="align-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredFiles.map((f) => {
-                  const st = formatPdmState(f.pdm_state);
+                  const st = resolvePdmStateMeta(f.pdm_state);
                   const is3d = isCadModelFilename(f.filename);
                   const isPdf = isPdfFile(f);
                   const isBusy = busyFileId === f.file_id;
                   const isCheckedOut = Boolean(f.checked_out_by);
                   const isActive3d = active3dFileId === f.file_id;
+                  const revText = formatRevDisplay(f.revision);
+
+                  // Build restrained RowActionMenu: max 1–2 inline + overflow
+                  let primary: RowActionItem | undefined;
+                  let secondary: RowActionItem | undefined;
+                  const overflow: RowActionItem[] = [];
+
+                  if (isPdf) {
+                    primary = {
+                      label: "View PDF",
+                      onClick: () => setViewerPdfFile(f),
+                      testId: `pdm-balloon-pdf-btn-${f.file_id}`,
+                    };
+                  } else if (is3d) {
+                    primary = {
+                      label: isActive3d ? "Viewing 3D" : "View 3D",
+                      onClick: () => onLoad3dFile(f),
+                      testId: `pdm-view-3d-btn-${f.file_id}`,
+                    };
+                  }
+
+                  const checkinItem: RowActionItem | null =
+                    isCheckedOut && st.norm !== "released" && canEditEng
+                      ? {
+                          label: "Check in",
+                          disabled: isBusy,
+                          onClick: () => openCheckinModal(f),
+                          testId: `pdm-checkin-btn-${f.file_id}`,
+                        }
+                      : null;
+
+                  const checkoutItem: RowActionItem | null =
+                    !isCheckedOut && st.norm !== "released" && st.norm !== "obsolete" && canEditEng
+                      ? {
+                          label: "Check out",
+                          disabled: isBusy,
+                          onClick: () => void handleCheckout(f),
+                          testId: `pdm-checkout-btn-${f.file_id}`,
+                        }
+                      : null;
+
+                  const reviseItem: RowActionItem | null =
+                    (st.norm === "released" || st.norm === "obsolete") && canEditEng
+                      ? {
+                          label: "Revise",
+                          disabled: isBusy,
+                          onClick: () => void handleReviseFile(f),
+                          testId: `pdm-revise-btn-${f.file_id}`,
+                        }
+                      : null;
+
+                  const lifecyclePrimary = checkinItem ?? checkoutItem ?? reviseItem;
+                  if (!primary && lifecyclePrimary) {
+                    primary = lifecyclePrimary;
+                  } else if (lifecyclePrimary) {
+                    secondary = lifecyclePrimary;
+                  }
+
+                  if (!primary) {
+                    primary = {
+                      label: "References",
+                      onClick: () => setReferencesFile(f),
+                      testId: `pdm-references-btn-${f.file_id}`,
+                    };
+                  }
+
+                  if (isCheckedOut && st.norm !== "released" && canEditEng) {
+                    overflow.push({
+                      label: "Undo check-out",
+                      disabled: isBusy,
+                      onClick: () => void handleUndoCheckout(f),
+                      testId: `pdm-undo-checkout-btn-${f.file_id}`,
+                    });
+                  }
+
+                  if (isCheckedOut && caps.is_admin) {
+                    overflow.push({
+                      label: "Force unlock (Admin)",
+                      tone: "danger",
+                      disabled: isBusy,
+                      onClick: () => void handleForceUnlock(f),
+                      testId: `pdm-force-unlock-btn-${f.file_id}`,
+                    });
+                  }
+
+                  if (st.norm === "in_work" && canEditEng) {
+                    overflow.push({
+                      label: "Submit for review",
+                      disabled: isBusy,
+                      onClick: () => void handleTransition(f, "pending_approval"),
+                      testId: `pdm-transition-pending_approval-${f.file_id}`,
+                    });
+                  }
+
+                  if (st.norm === "pending_approval" && canReleaseOrObsolete) {
+                    overflow.push({
+                      label: "Release revision",
+                      disabled: isBusy || isCheckedOut,
+                      title: isCheckedOut ? "Check in file before releasing" : "Release controlled revision",
+                      onClick: () => void handleTransition(f, "released"),
+                      testId: `pdm-transition-released-${f.file_id}`,
+                    });
+                  }
+
+                  if (st.norm === "released" && canReleaseOrObsolete) {
+                    overflow.push({
+                      label: "Mark obsolete",
+                      tone: "danger",
+                      disabled: isBusy,
+                      onClick: () => void handleTransition(f, "obsolete"),
+                      testId: `pdm-transition-obsolete-${f.file_id}`,
+                    });
+                  }
+
+                  const needsDivider = overflow.length > 0;
+                  if (primary.label !== "References") {
+                    overflow.push({
+                      label: "Contains / Where-Used",
+                      dividerBefore: needsDivider,
+                      onClick: () => setReferencesFile(f),
+                      testId: `pdm-references-btn-${f.file_id}`,
+                    });
+                  }
+
+                  overflow.push({
+                    label: "Revision history",
+                    dividerBefore: primary.label === "References" && needsDivider,
+                    onClick: () => setHistoryFile(f),
+                    testId: `pdm-history-btn-${f.file_id}`,
+                  });
+
+                  overflow.push({
+                    label: downloadingFileId === f.file_id ? "Downloading…" : "Download",
+                    disabled: downloadingFileId === f.file_id,
+                    onClick: () => onDownloadFile(f),
+                    testId: `pdm-download-btn-${f.file_id}`,
+                  });
 
                   return (
                     <tr
@@ -359,31 +597,22 @@ export function PdmVaultPanel({
                           kind: "PDM Vault File",
                           area: "engineering",
                           title: f.doc_number ? `${f.doc_number} · ${f.filename}` : f.filename,
-                          status: {
-                            label: st.label,
-                            tone:
-                              st.norm === "released"
-                                ? "green"
-                                : st.norm === "pending_approval"
-                                  ? "blue"
-                                  : st.norm === "obsolete"
-                                    ? "neutral"
-                                    : "amber",
-                          },
+                          status: { label: st.label, tone: st.tone },
                           deepLink: `bomcad://${activeTenant}/engineering/parts/pdm/${f.file_id}`,
                           sections: [
                             {
                               title: "Controlled Document Metadata",
                               items: [
                                 { label: "Document #", value: f.doc_number || "—", mono: true },
-                                { label: "Revision", value: f.revision || "—", mono: true },
-                                { label: "PDM State", value: st.label },
+                                { label: "Revision", value: revText, mono: true },
+                                { label: "Lifecycle", value: st.label },
                                 {
-                                  label: "Checked Out By",
-                                  value: f.checked_out_by || "Available (Unlocked)",
+                                  label: "Check-Out Lock",
+                                  value: f.checked_out_by || "Available",
                                   tone: isCheckedOut ? "orange" : "green",
                                 },
-                                { label: "Linked Entity", value: f.linked_entity_id || "—", mono: true },
+                                { label: "Linked Part", value: f.linked_entity_id || "—", mono: true },
+                                { label: "Size", value: `${(f.size_bytes / 1024).toFixed(1)} KB`, mono: true },
                                 { label: "SHA-256", value: `${f.sha256.slice(0, 16)}…`, mono: true },
                                 ...(f.eco_id ? [{ label: "Linked ECO", value: f.eco_id, mono: true }] : []),
                               ],
@@ -395,184 +624,50 @@ export function PdmVaultPanel({
                       <td>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           {f.doc_number && (
-                            <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                            <span className="mono cell-focal" style={{ color: "var(--accent-ink)" }}>
                               {f.doc_number}
                             </span>
                           )}
-                          <span className="mono" style={{ fontWeight: 600 }}>
-                            {f.filename}
-                          </span>
+                          <span className="cell-focal">{f.filename}</span>
                           {f.linked_entity_id && (
                             <span className="badge badge-neutral mono">{f.linked_entity_id}</span>
                           )}
                         </div>
-                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          sha256:{f.sha256.slice(0, 12)} · {(f.size_bytes / 1024).toFixed(1)} KB
+                        <div className="cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
+                          {(f.size_bytes / 1024).toFixed(1)} KB
+                          {f.uploaded_at ? ` · ${formatShortDate(f.uploaded_at)}` : ""}
                           {f.eco_id ? ` · ${f.eco_id}` : ""}
                         </div>
                       </td>
-                      <td>
-                        <span className="badge badge-neutral mono">Rev {f.revision || "—"}</span>
+                      <td className="mono nowrap" data-testid={`pdm-rev-${f.file_id}`}>
+                        {revText}
                       </td>
                       <td>
-                        <span className={`badge ${st.badgeClass}`} data-testid={`pdm-state-badge-${f.file_id}`}>
-                          {st.label}
+                        <span
+                          className={`status-signal ${st.signalClass}`}
+                          data-testid={`pdm-state-badge-${f.file_id}`}
+                        >
+                          <span className="dot" />
+                          <span>{st.label}</span>
                         </span>
                       </td>
                       <td>
                         {isCheckedOut ? (
-                          <span className="badge badge-orange" data-testid={`pdm-checked-out-${f.file_id}`}>
-                            <Lock size={11} />
+                          <span className="status-signal warn" data-testid={`pdm-checked-out-${f.file_id}`}>
+                            <Lock size={12} />
                             <span>{f.checked_out_by}</span>
                           </span>
                         ) : (
-                          <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                            Available
-                          </span>
+                          <span className="cell-muted">Available</span>
                         )}
                       </td>
                       <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                        <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                          {is3d && (
-                            <button
-                              type="button"
-                              className={`btn ${isActive3d ? "btn-primary" : ""}`}
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              onClick={() => onLoad3dFile(f)}
-                            >
-                              <Box size={11} />
-                              <span>{isActive3d ? "Viewing 3D" : "3D"}</span>
-                            </button>
-                          )}
-                          {isPdf && (
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              data-testid={`pdm-balloon-pdf-btn-${f.file_id}`}
-                              onClick={() => setViewerPdfFile(f)}
-                            >
-                              <Eye size={11} />
-                              <span>View &amp; Balloon PDF</span>
-                            </button>
-                          )}
-                          {!isCheckedOut && st.norm !== "released" && st.norm !== "obsolete" && (
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              disabled={isBusy}
-                              data-testid={`pdm-checkout-btn-${f.file_id}`}
-                              onClick={() => void handleCheckout(f)}
-                            >
-                              <Lock size={11} />
-                              <span>Check Out</span>
-                            </button>
-                          )}
-                          {isCheckedOut && st.norm !== "released" && (
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              disabled={isBusy}
-                              data-testid={`pdm-checkin-btn-${f.file_id}`}
-                              onClick={() => openCheckinModal(f)}
-                            >
-                              <LockOpen size={11} />
-                              <span>Check In</span>
-                            </button>
-                          )}
-                          {st.norm === "in_work" && (
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              disabled={isBusy}
-                              data-testid={`pdm-transition-pending_approval-${f.file_id}`}
-                              onClick={() => void handleTransition(f, "pending_approval")}
-                            >
-                              <Send size={11} />
-                              <span>Submit for Review</span>
-                            </button>
-                          )}
-                          {st.norm === "pending_approval" && (
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              disabled={isBusy || isCheckedOut}
-                              title={
-                                isCheckedOut
-                                  ? "Check in file before releasing"
-                                  : "Release controlled revision"
-                              }
-                              data-testid={`pdm-transition-released-${f.file_id}`}
-                              onClick={() => void handleTransition(f, "released")}
-                            >
-                              <CheckCircle2 size={11} />
-                              <span>Release</span>
-                            </button>
-                          )}
-                          {st.norm === "released" && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={isBusy}
-                                data-testid={`pdm-revise-btn-${f.file_id}`}
-                                onClick={() => void handleReviseFile(f)}
-                              >
-                                <GitBranch size={11} />
-                                <span>Revise to Next Rev</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={isBusy}
-                                data-testid={`pdm-transition-obsolete-${f.file_id}`}
-                                onClick={() => void handleTransition(f, "obsolete")}
-                              >
-                                <span>Obsolete</span>
-                              </button>
-                            </>
-                          )}
-                          {st.norm === "obsolete" && (
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              disabled={isBusy}
-                              data-testid={`pdm-revise-btn-${f.file_id}`}
-                              onClick={() => void handleReviseFile(f)}
-                            >
-                              <GitBranch size={11} />
-                              <span>Revise to Next Rev</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                            data-testid={`pdm-history-btn-${f.file_id}`}
-                            onClick={() => setHistoryFile(f)}
-                            title="Revision history"
-                          >
-                            <History size={11} />
-                            <span>History</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                            disabled={downloadingFileId === f.file_id}
-                            onClick={() => onDownloadFile(f)}
-                            title="Download file"
-                          >
-                            <Download size={11} />
-                          </button>
-                        </div>
+                        <RowActionMenu
+                          primary={primary}
+                          secondary={secondary}
+                          overflow={overflow}
+                          menuLabel={`Actions for ${f.filename}`}
+                        />
                       </td>
                     </tr>
                   );
@@ -583,12 +678,12 @@ export function PdmVaultPanel({
         )}
       </div>
 
-      {/* Upload Controlled PDM File Modal */}
+      {/* Upload Controlled PDM File Modal — strictly blocks direct upload into Released */}
       <DrawerModal
         open={uploadOpen}
         onClose={() => setUploadOpen(false)}
         title="Upload Controlled Drawing or CAD File"
-        subtitle="Store a versioned PDF drawing or 3D CAD file in the PDM vault with document number, revision, and lifecycle state."
+        subtitle="New files enter as In work or Pending review and are released through ECO approval."
         variant="modal"
         width="md"
         testId="pdm-upload-modal"
@@ -601,7 +696,7 @@ export function PdmVaultPanel({
               type="submit"
               form="pdm-upload-form"
               className="btn btn-primary"
-              disabled={uploading || !uploadFileObj}
+              disabled={uploading || !uploadFileObj || !canEditEng}
               data-testid="pdm-upload-submit-btn"
             >
               <Upload size={13} />
@@ -615,7 +710,7 @@ export function PdmVaultPanel({
           onSubmit={(e) => void handlePdmUploadSubmit(e)}
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
-          <label className="form-field">
+          <label className="field">
             <span>Select File (.pdf, .step, .stl, .glb, .3mf, .mesh)</span>
             <input
               type="file"
@@ -626,7 +721,7 @@ export function PdmVaultPanel({
             />
           </label>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 90px 1fr", gap: 8 }}>
-            <label className="form-field">
+            <label className="field">
               <span>Document Number</span>
               <input
                 className="input mono"
@@ -636,30 +731,35 @@ export function PdmVaultPanel({
                 data-testid="pdm-upload-doc-input"
               />
             </label>
-            <label className="form-field">
+            <label className="field">
               <span>Revision</span>
               <input
                 className="input mono"
+                placeholder="A"
                 value={uploadRevision}
                 onChange={(e) => setUploadRevision(e.target.value)}
                 data-testid="pdm-upload-rev-input"
               />
             </label>
-            <label className="form-field">
-              <span>Initial PDM State</span>
+            <label className="field">
+              <span>Initial Lifecycle</span>
               <select
                 className="select"
                 value={uploadPdmState}
-                onChange={(e) => setUploadPdmState(e.target.value as PdmLifecycleState)}
+                onChange={(e) =>
+                  setUploadPdmState(
+                    e.target.value === "pending_approval" ? "pending_approval" : "in_work",
+                  )
+                }
+                data-testid="pdm-upload-state-select"
               >
-                <option value="in_work">In Work</option>
-                <option value="pending_approval">Pending Approval</option>
-                <option value="released">Released</option>
+                <option value="in_work">In work</option>
+                <option value="pending_approval">Pending review</option>
               </select>
             </label>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <label className="form-field">
+            <label className="field">
               <span>Document Category</span>
               <select
                 className="select"
@@ -671,7 +771,7 @@ export function PdmVaultPanel({
                 <option value="item">Linked Part Specification</option>
               </select>
             </label>
-            <label className="form-field">
+            <label className="field">
               <span>Linked Part ID</span>
               <input
                 className="input mono"
@@ -701,7 +801,7 @@ export function PdmVaultPanel({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!checkinTarget || busyFileId === checkinTarget.file_id}
+              disabled={!checkinTarget || busyFileId === checkinTarget.file_id || !canEditEng}
               onClick={() => void handleConfirmCheckin()}
               data-testid="pdm-checkin-confirm-btn"
             >
@@ -712,7 +812,7 @@ export function PdmVaultPanel({
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)", cursor: "pointer" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--fs-sm)", cursor: "pointer" }}>
             <input
               type="checkbox"
               checked={checkinIncrementRev}
@@ -722,7 +822,7 @@ export function PdmVaultPanel({
             <span>Automatically bump revision (e.g. A → B)</span>
           </label>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <label className="form-field">
+            <label className="field">
               <span>Explicit Rev (optional)</span>
               <input
                 className="input mono"
@@ -731,7 +831,7 @@ export function PdmVaultPanel({
                 onChange={(e) => setCheckinExplicitRev(e.target.value)}
               />
             </label>
-            <label className="form-field">
+            <label className="field">
               <span>Linked ECO (optional)</span>
               <input
                 className="input mono"
@@ -741,7 +841,7 @@ export function PdmVaultPanel({
               />
             </label>
           </div>
-          <label className="form-field">
+          <label className="field">
             <span>Document Number</span>
             <input
               className="input mono"
@@ -749,7 +849,7 @@ export function PdmVaultPanel({
               onChange={(e) => setCheckinDocNumber(e.target.value)}
             />
           </label>
-          <label className="form-field">
+          <label className="field">
             <span>Replace File Bytes (optional)</span>
             <input
               type="file"
@@ -757,7 +857,7 @@ export function PdmVaultPanel({
               onChange={(e) => setCheckinNewFile(e.target.files?.[0] ?? null)}
             />
           </label>
-          <label className="form-field">
+          <label className="field">
             <span>Check-In Note</span>
             <input
               className="input"
@@ -769,47 +869,177 @@ export function PdmVaultPanel({
         </div>
       </DrawerModal>
 
+      {/* Contains / Where-Used CAD File References Modal */}
+      <DrawerModal
+        open={Boolean(referencesFile)}
+        onClose={() => setReferencesFile(null)}
+        title={
+          referencesFile
+            ? `Contains & Where-Used · ${referencesFile.doc_number || referencesFile.filename}`
+            : "File References"
+        }
+        subtitle="Parent assemblies and child CAD/drawing files linked via BOM structure and explicit vault references."
+        variant="modal"
+        width="md"
+        testId="pdm-references-modal"
+      >
+        {referencesQuery.isLoading ? (
+          <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
+            Loading file references…
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+                <Link2 size={13} style={{ color: "var(--accent-ink)" }} />
+                <strong style={{ fontSize: "var(--fs-sm)" }}>
+                  Contains — Child References ({containsRefs.length})
+                </strong>
+              </div>
+              {containsRefs.length === 0 ? (
+                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                  No child files or sub-components referenced by this file.
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>File / Part</th>
+                        <th>Revision</th>
+                        <th>Lifecycle</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {containsRefs.map((ref, idx) => {
+                        const refSt = resolvePdmStateMeta(ref.pdm_state);
+                        return (
+                          <tr key={`${ref.file_id ?? ref.part_id ?? "c"}-${idx}`}>
+                            <td>
+                              <div className="cell-focal">{ref.filename || ref.part_id || "—"}</div>
+                              {ref.part_id && ref.filename && (
+                                <div className="mono cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
+                                  {ref.part_id}
+                                  {ref.qty_per ? ` · ${ref.qty_per} ${ref.unit || "ea"}` : ""}
+                                </div>
+                              )}
+                            </td>
+                            <td className="mono nowrap">{formatRevDisplay(ref.revision)}</td>
+                            <td>
+                              <span className={`status-signal ${refSt.signalClass}`}>
+                                <span className="dot" />
+                                <span>{refSt.label}</span>
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+                <GitBranch size={13} style={{ color: "var(--accent-ink)" }} />
+                <strong style={{ fontSize: "var(--fs-sm)" }}>
+                  Where-Used — Parent References ({whereUsedRefs.length})
+                </strong>
+              </div>
+              {whereUsedRefs.length === 0 ? (
+                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                  Not referenced by any parent assembly file in the vault.
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Parent File / Part</th>
+                        <th>Revision</th>
+                        <th>Lifecycle</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {whereUsedRefs.map((ref, idx) => {
+                        const refSt = resolvePdmStateMeta(ref.pdm_state);
+                        return (
+                          <tr key={`${ref.file_id ?? ref.part_id ?? "w"}-${idx}`}>
+                            <td>
+                              <div className="cell-focal">{ref.filename || ref.part_id || "—"}</div>
+                              {ref.part_id && ref.filename && (
+                                <div className="mono cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
+                                  {ref.part_id}
+                                  {ref.qty_per ? ` · ${ref.qty_per} ${ref.unit || "ea"}` : ""}
+                                </div>
+                              )}
+                            </td>
+                            <td className="mono nowrap">{formatRevDisplay(ref.revision)}</td>
+                            <td>
+                              <span className={`status-signal ${refSt.signalClass}`}>
+                                <span className="dot" />
+                                <span>{refSt.label}</span>
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </DrawerModal>
+
       {/* File Revision History Modal */}
       <DrawerModal
         open={Boolean(historyFile)}
         onClose={() => setHistoryFile(null)}
         title={historyFile ? `Revision History · ${historyFile.doc_number || historyFile.filename}` : "Revision History"}
-        subtitle="Complete supersession chain and SHA-256 fingerprints recorded in the PDM vault."
+        subtitle="Supersession chain and verified SHA-256 fingerprints recorded in the PDM vault."
         variant="modal"
         width="md"
         testId="pdm-history-modal"
       >
         {historyQuery.isLoading ? (
-          <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>Loading revision history…</div>
+          <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>Loading revision history…</div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Rev</th>
+                  <th>Revision</th>
                   <th>File</th>
-                  <th>State</th>
+                  <th>Lifecycle</th>
                   <th>Uploaded</th>
                   <th>ECO</th>
                 </tr>
               </thead>
               <tbody>
                 {(historyQuery.data?.history ?? []).map((h) => {
-                  const st = formatPdmState(h.pdm_state);
+                  const st = resolvePdmStateMeta(h.pdm_state);
                   return (
                     <tr key={h.file_id}>
-                      <td className="mono" style={{ fontWeight: 700 }}>Rev {h.revision || "—"}</td>
+                      <td className="mono nowrap" style={{ fontWeight: 600 }}>
+                        {formatRevDisplay(h.revision)}
+                      </td>
                       <td>
-                        <div className="mono">{h.filename}</div>
-                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          sha256:{h.sha256.slice(0, 12)}
+                        <div className="cell-focal">{h.filename}</div>
+                        <div className="mono cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
+                          {h.sha256.slice(0, 12)}…
                         </div>
                       </td>
                       <td>
-                        <span className={`badge ${st.badgeClass}`}>{st.label}</span>
+                        <span className={`status-signal ${st.signalClass}`}>
+                          <span className="dot" />
+                          <span>{st.label}</span>
+                        </span>
                       </td>
-                      <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                        {h.uploaded_at ? h.uploaded_at.slice(0, 10) : "—"}
+                      <td className="mono nowrap" style={{ fontSize: "var(--fs-xs)" }}>
+                        {h.uploaded_at ? formatShortDate(h.uploaded_at, true) : "—"}
                       </td>
                       <td className="mono">{h.eco_id || "—"}</td>
                     </tr>

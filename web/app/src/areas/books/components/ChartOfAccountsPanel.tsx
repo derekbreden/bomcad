@@ -1,23 +1,21 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowRight,
   Check,
-  Edit3,
   ListTree,
   Plus,
-  Power,
   RefreshCw,
   Scale,
   Search,
-  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
+import { RowActionMenu } from "../../../components/RowActionMenu";
 import { DEMO_ACCOUNT_LINES } from "../../../data/demoWorkspace";
+import { formatAccountRole } from "../../../lib/enumLabels";
 import { formatMoney, parseDecimal } from "../../../lib/format";
-import { useAppState } from "../../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import { ACCOUNT_ROLE_OPTIONS, SCHEDULE_F_TAX_LINES } from "./booksExportUtils";
 import { OpeningBalancesModal } from "./CompanyTaxInfoModal";
 
@@ -139,6 +137,8 @@ export function ChartOfAccountsPanel({
 }: ChartOfAccountsPanelProps) {
   const { activeTenant, isLiveServerConnected, liveAuthenticated, inspect, pushToast, reportApiError } =
     useAppState();
+  const caps = useCapabilities();
+  const canManageCoa = caps.can_manage_finance_master || caps.can_post_journal;
   const queryClient = useQueryClient();
 
   const [previewRows, setPreviewRows] = useState<CoaRow[]>(() => buildDemoCoaRows());
@@ -445,24 +445,28 @@ export function ChartOfAccountsPanel({
           <span>Chart of Accounts ({filteredRows.length})</span>
         </h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setOpeningBalOpen(true)}
-            data-testid="coa-opening-balances-btn"
-          >
-            <Scale size={13} />
-            <span>Enter Opening Balances</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setAddOpen((v) => !v)}
-            data-testid="coa-add-account-btn"
-          >
-            <Plus size={13} />
-            <span>{addOpen ? "Cancel" : "Add Account"}</span>
-          </button>
+          {caps.can_post_journal && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setOpeningBalOpen(true)}
+              data-testid="coa-opening-balances-btn"
+            >
+              <Scale size={13} />
+              <span>Enter Opening Balances</span>
+            </button>
+          )}
+          {canManageCoa && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setAddOpen((v) => !v)}
+              data-testid="coa-add-account-btn"
+            >
+              <Plus size={13} />
+              <span>{addOpen ? "Cancel" : "Add Account"}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -745,7 +749,7 @@ export function ChartOfAccountsPanel({
                           minWidth: 175,
                           maxWidth: 240,
                         }}
-                        disabled={isBusy}
+                        disabled={isBusy || !canManageCoa}
                         value={acct.taxLineHint}
                         onChange={(e) => void handleUpdateTaxLine(acct, e.target.value)}
                       >
@@ -773,59 +777,56 @@ export function ChartOfAccountsPanel({
                       {formatMoney(acct.balance)}
                     </td>
                     <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: "inline-flex", gap: 4, flexWrap: "nowrap" }}>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => onViewRegister(acct.code)}
-                          data-testid={`coa-view-register-${acct.code}`}
-                        >
-                          <span>View Register</span>
-                          <ArrowRight size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          disabled={isBusy}
-                          onClick={() => {
-                            if (isMetaEditing) {
-                              setMetaEditCode(null);
-                            } else {
-                              setMetaEditCode(acct.code);
-                              setMetaRole(acct.role || "other");
-                              setMetaParentCode(acct.parentCode || "");
-                              setMetaTaxLine(acct.taxLineHint || "");
-                            }
-                          }}
-                          data-testid={`coa-edit-meta-btn-${acct.code}`}
-                          title="Edit role, parent account, and tax line"
-                        >
-                          <SlidersHorizontal size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          disabled={isBusy}
-                          onClick={() => {
-                            setEditingCode(acct.code);
-                            setEditingName(acct.name);
-                          }}
-                          data-testid={`coa-rename-btn-${acct.code}`}
-                          title="Rename account"
-                        >
-                          <Edit3 size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          disabled={isBusy}
-                          onClick={() => void handleToggleActive(acct)}
-                          data-testid={`coa-toggle-active-${acct.code}`}
-                          title={acct.active ? "Deactivate account" : "Reactivate account"}
-                        >
-                          <Power size={12} />
-                        </button>
-                      </div>
+                      <RowActionMenu
+                        menuLabel={`Actions for account ${acct.code}`}
+                        primary={{
+                          label: "Register",
+                          onClick: () => onViewRegister(acct.code),
+                          testId: `coa-view-register-${acct.code}`,
+                        }}
+                        secondary={
+                          canManageCoa
+                            ? {
+                                label: "Details",
+                                disabled: isBusy,
+                                onClick: () => {
+                                  if (isMetaEditing) {
+                                    setMetaEditCode(null);
+                                  } else {
+                                    setMetaEditCode(acct.code);
+                                    setMetaRole(acct.role || "other");
+                                    setMetaParentCode(acct.parentCode || "");
+                                    setMetaTaxLine(acct.taxLineHint || "");
+                                  }
+                                },
+                                testId: `coa-edit-meta-btn-${acct.code}`,
+                              }
+                            : undefined
+                        }
+                        overflow={
+                          canManageCoa
+                            ? [
+                                {
+                                  label: "Rename Account",
+                                  disabled: isBusy,
+                                  onClick: () => {
+                                    setEditingCode(acct.code);
+                                    setEditingName(acct.name);
+                                  },
+                                  testId: `coa-rename-btn-${acct.code}`,
+                                },
+                                {
+                                  label: acct.active ? "Deactivate" : "Reactivate",
+                                  tone: acct.active ? "danger" : "default",
+                                  dividerBefore: true,
+                                  disabled: isBusy,
+                                  onClick: () => void handleToggleActive(acct),
+                                  testId: `coa-toggle-active-${acct.code}`,
+                                },
+                              ]
+                            : undefined
+                        }
+                      />
                     </td>
                   </tr>
                   {isMetaEditing && (
@@ -852,7 +853,7 @@ export function ChartOfAccountsPanel({
                               onChange={(e) => setMetaRole(e.target.value)}
                             >
                               {metaRole && !ACCOUNT_ROLE_OPTIONS.some((opt) => opt.value === metaRole) && (
-                                <option value={metaRole}>{metaRole}</option>
+                                <option value={metaRole}>{formatAccountRole(metaRole)}</option>
                               )}
                               {ACCOUNT_ROLE_OPTIONS.map((opt) => (
                                 <option key={opt.value} value={opt.value}>

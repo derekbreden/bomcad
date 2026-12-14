@@ -39,13 +39,18 @@ export function currencyMinorUnits(currency = "USD"): number {
   return 2;
 }
 
+export function normalizeZero(value: number, digits = 2): number {
+  const eps = 0.5 * Math.pow(10, -digits);
+  return Math.abs(value) < eps ? 0 : value;
+}
+
 export function formatMoney(
   value: string | number | null | undefined,
   currency = "USD",
   showSign = false,
 ): string {
-  const num = parseDecimal(value);
   const digits = currencyMinorUnits(currency);
+  const num = normalizeZero(parseDecimal(value), digits);
   const absFormatted = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
@@ -55,6 +60,40 @@ export function formatMoney(
   if (num < 0) return `-${absFormatted}`;
   if (showSign && num > 0) return `+${absFormatted}`;
   return absFormatted;
+}
+
+/**
+ * Formats a signed money figure using a true typographic minus (`\u2212`) for ledger registers.
+ */
+export function formatSignedMoney(
+  value: string | number | null | undefined,
+  currency = "USD",
+): string {
+  const digits = currencyMinorUnits(currency);
+  const num = normalizeZero(parseDecimal(value), digits);
+  const absFormatted = new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency,
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(Math.abs(num));
+  if (num < 0) return `\u2212${absFormatted}`;
+  if (num > 0) return `+${absFormatted}`;
+  return absFormatted;
+}
+
+/**
+ * Formats an ISO date (`2026-12-09`) into calm Stripe short form (`Dec 9`, no leading zero).
+ */
+export function formatShortDate(iso: string | null | undefined, includeYear = false): string {
+  if (!iso) return "—";
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+  if (!m) return iso;
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const monthIdx = Number(m[2]) - 1;
+  const day = Number(m[3]);
+  if (monthIdx < 0 || monthIdx > 11 || !Number.isFinite(day)) return iso;
+  return includeYear ? `${months[monthIdx]} ${day}, ${m[1]}` : `${months[monthIdx]} ${day}`;
 }
 
 export function formatQty(value: string | number | null | undefined, decimals = 2): string {

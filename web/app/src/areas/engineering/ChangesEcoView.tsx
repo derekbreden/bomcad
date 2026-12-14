@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Box,
-  CheckCircle2,
   Clock,
   Database,
   FolderKanban,
@@ -13,7 +12,6 @@ import {
   Plus,
   Settings2,
   ShieldAlert,
-  ShieldCheck,
   Trash2,
   Users,
   Wrench,
@@ -26,10 +24,12 @@ import {
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxData";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
+import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   BomRecord,
   EcoBomChangeDto,
@@ -354,24 +354,39 @@ function formatDisposition(raw?: string): string {
 
 function formatEcoStatus(raw?: string): string {
   const key = (raw ?? "draft").trim().toLowerCase();
-  if (key === "draft") return "Draft";
   if (key === "in_review") return "In Review";
   if (key === "changes_requested") return "Changes Requested";
-  if (key === "approved") return "Approved";
-  if (key === "implemented") return "Implemented";
-  if (key === "rejected") return "Rejected";
-  return humanizeEnumFallback(key);
+  return formatStatusLabel(key);
 }
 
-function ecoStatusBadgeClass(raw?: string): string {
+function ecoStatusSignalClass(raw?: string): string {
   const key = (raw ?? "draft").trim().toLowerCase();
-  if (key === "implemented") return "badge-green";
-  if (key === "approved") return "badge-teal";
-  if (key === "in_review") return "badge-blue";
-  if (key === "changes_requested") return "badge-orange";
-  if (key === "rejected") return "badge-red";
-  return "badge-amber";
+  if (key === "implemented" || key === "approved") return "status-signal--ok";
+  if (key === "rejected") return "status-signal--err";
+  if (key === "in_review" || key === "changes_requested") return "status-signal--warn";
+  return "status-signal--neutral";
 }
+
+function formatWipCutoverWarning(w: Record<string, unknown>): string {
+  if (typeof w.message === "string" && w.message.trim()) return w.message.trim();
+  if (typeof w.reason === "string" && w.reason.trim()) {
+    const wo = w.work_order_id ? `${String(w.work_order_id)}: ` : "";
+    return `${wo}${w.reason.trim()}`;
+  }
+  const bits: string[] = [];
+  if (w.work_order_id) bits.push(`WO ${String(w.work_order_id)}`);
+  if (w.status) bits.push(formatStatusLabel(String(w.status)));
+  if (w.warning || w.code) bits.push(String(w.warning ?? w.code));
+  return bits.join(" · ") || "Active WIP cutover review required";
+}
+
+type ExtendedImplementEcoResponse = ImplementEcoResponse & {
+  wip_cutover_warnings?: Array<Record<string, unknown>>;
+  obsolete_po_alerts?: Array<Record<string, unknown>>;
+  staged_prs?: Array<Record<string, unknown>>;
+  released_file_ids?: string[];
+  obsoleted_file_ids?: string[];
+};
 
 function defaultLiveEcoId(): string {
   return `ECO-${new Date().getFullYear()}-01`;
@@ -600,6 +615,7 @@ function parseCompareEcoResponse(
 
 export function ChangesEcoView() {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const {
     activeTenant,
     activeTenantObj,
@@ -615,6 +631,9 @@ export function ChangesEcoView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const canEditEng = !isLiveServerConnected || caps.can_edit_engineering_master;
+  const canApproveEco = !isLiveServerConnected || caps.can_approve_eco;
+  const canPushWo = !isLiveServerConnected || caps.can_approve_eco || caps.can_release_production;
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
@@ -671,9 +690,10 @@ export function ChangesEcoView() {
   const [implRoutingChanges, setImplRoutingChanges] = useState<RoutingRedlineDraft[]>([]);
   const [implPlaceMesHold, setImplPlaceMesHold] = useState(true);
   const [implBumpItemRev, setImplBumpItemRev] = useState(true);
-  const [implementResult, setImplementResult] = useState<ImplementEcoResponse | null>(null);
+  const [implementResult, setImplementResult] = useState<ExtendedImplementEcoResponse | null>(null);
   const [pushWoIdsSelected, setPushWoIdsSelected] = useState<string[]>([]);
   const [pushingPostImplWos, setPushingPostImplWos] = useState(false);
+  const [postImplPushWarnings, setPostImplPushWarnings] = useState<Array<Record<string, unknown>>>([]);
 
   // Multi-ECO HANA selector
   const [selectedHanaIdx, setSelectedHanaIdx] = useState(0);
@@ -797,13 +817,25 @@ export function ChangesEcoView() {
   );
   const liveWorkflows: EcoWorkflowDto[] = workflowsQuery.data?.workflows ?? [];
   const liveMembers: TenantMemberDto[] = membersQuery.data?.members ?? [];
-  const liveCadFiles = useMemo<TenantFileMeta[]>(
-    () =>
-      (filesQuery.data?.files ?? []).filter(
-        (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
-      ),
-    [filesQuery.data],
-  );
+  const liveCadFiles = useMemo<TenantFileMeta[]>(() => {
+    const base = (filesQuery.data?.files ?? []).filter(
+      (f) =>
+        f.linked_entity_kind !== "configurator_quote" &&
+        (isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename)),
+    );
+    const pLower = partId.trim().toLowerCase();
+    if (!pLower) return base;
+    return [...base].sort((a, b) => {
+      const aMatch =
+        (a.linked_entity_id ?? "").trim().toLowerCase() === pLower ||
+        a.filename.toLowerCase().includes(pLower);
+      const bMatch =
+        (b.linked_entity_id ?? "").trim().toLowerCase() === pLower ||
+        b.filename.toLowerCase().includes(pLower);
+      if (aMatch !== bMatch) return aMatch ? -1 : 1;
+      return 0;
+    });
+  }, [filesQuery.data, partId]);
   const persistedEcos = useMemo<EcoRecordDto[]>(
     () => (isLiveServerConnected ? (ecosQuery.data?.ecos ?? []) : []),
     [ecosQuery.data, isLiveServerConnected],
@@ -813,11 +845,23 @@ export function ChangesEcoView() {
 
   const getEcoSlaStatus = (
     eco: EcoRecordDto,
-  ): { overdue: boolean; slaHours: number | null; hasSla: boolean } => {
+  ): {
+    overdue: boolean;
+    slaHours: number | null;
+    hasSla: boolean;
+    slaDueAt: string | null;
+    workflowVersion: number | null;
+    activeStageName: string | null;
+    escalationRole: string | null;
+  } => {
+    const ext = eco as EcoRecordDto & {
+      workflow_version?: number | null;
+      active_stage_name?: string | null;
+      sla_due_at?: string | null;
+      is_overdue?: boolean;
+      escalation_role?: string | null;
+    };
     const st = String(eco.status ?? "draft").toLowerCase();
-    if (st === "implemented" || st === "rejected") {
-      return { overdue: false, slaHours: null, hasSla: false };
-    }
     const wf =
       (eco.workflow_id
         ? liveWorkflows.find((w) => w.workflow_id === eco.workflow_id)
@@ -827,6 +871,34 @@ export function ChangesEcoView() {
       ) ??
       liveWorkflows.find((w) => normalizeLaneKey(w.lane) === normalizeLaneKey(eco.lane)) ??
       liveWorkflows.find((w) => w.is_default);
+    const workflowVersion =
+      typeof ext.workflow_version === "number" && ext.workflow_version > 0
+        ? ext.workflow_version
+        : typeof (wf as (EcoWorkflowDto & { version?: number }) | undefined)?.version === "number"
+          ? ((wf as EcoWorkflowDto & { version?: number }).version ?? null)
+          : null;
+    const activeStageName =
+      typeof ext.active_stage_name === "string" && ext.active_stage_name.trim()
+        ? ext.active_stage_name.trim()
+        : null;
+    const slaDueAt =
+      typeof ext.sla_due_at === "string" && ext.sla_due_at.trim() ? ext.sla_due_at.trim() : null;
+    const escalationRole =
+      typeof ext.escalation_role === "string" && ext.escalation_role.trim()
+        ? ext.escalation_role.trim()
+        : null;
+
+    if (st === "implemented" || st === "rejected") {
+      return {
+        overdue: false,
+        slaHours: null,
+        hasSla: false,
+        slaDueAt,
+        workflowVersion,
+        activeStageName,
+        escalationRole,
+      };
+    }
     const stageSlaSum = (wf?.stages ?? []).reduce(
       (acc, s) => acc + (typeof s.sla_hours === "number" && s.sla_hours > 0 ? s.sla_hours : 0),
       0,
@@ -838,6 +910,9 @@ export function ChangesEcoView() {
           ? stageSlaSum
           : null;
     const dueOverdue = Boolean(eco.due_date && eco.due_date < todayStr);
+    const slaDueOverdue = Boolean(
+      slaDueAt && Number.isFinite(Date.parse(slaDueAt)) && Date.now() > Date.parse(slaDueAt),
+    );
     let hoursOverdue = false;
     if (wfSlaHours && eco.created_at) {
       const createdMs = Date.parse(eco.created_at);
@@ -846,10 +921,18 @@ export function ChangesEcoView() {
         if (elapsedHours > wfSlaHours) hoursOverdue = true;
       }
     }
+    const overdue =
+      typeof ext.is_overdue === "boolean"
+        ? ext.is_overdue
+        : dueOverdue || slaDueOverdue || hoursOverdue;
     return {
-      overdue: dueOverdue || hoursOverdue,
+      overdue,
       slaHours: wfSlaHours,
-      hasSla: Boolean(wfSlaHours || eco.due_date),
+      hasSla: Boolean(wfSlaHours || eco.due_date || slaDueAt || ext.is_overdue !== undefined),
+      slaDueAt,
+      workflowVersion,
+      activeStageName,
+      escalationRole,
     };
   };
 
@@ -919,25 +1002,47 @@ export function ChangesEcoView() {
     }
   }, [ctxSelectedPartId, liveAuthenticated, liveItems, partId]);
 
-  // Auto-select two distinct real CAD files when >= 2 CAD models exist (never fabricate fake box!)
+  // Sync CAD compare dropdowns to files matching the selected part when switching parts
+  const prevSyncedPartRef = useRef<string>(partId);
   useEffect(() => {
     if (!liveAuthenticated || liveCadFiles.length === 0) return;
-    if (!beforeFileId) {
+    const partChanged = prevSyncedPartRef.current !== partId;
+    prevSyncedPartRef.current = partId;
+    const pLower = partId.trim().toLowerCase();
+    const partMatched = pLower
+      ? liveCadFiles.filter(
+          (f) =>
+            (f.linked_entity_id ?? "").trim().toLowerCase() === pLower ||
+            f.filename.toLowerCase().includes(pLower),
+        )
+      : [];
+    const pool = partMatched.length > 0 ? partMatched : liveCadFiles;
+
+    if (partChanged && partMatched.length > 0) {
+      setBeforeFileId(partMatched[0].file_id);
+      setAfterFileId(partMatched[1]?.file_id ?? liveCadFiles.find((f) => f.file_id !== partMatched[0].file_id)?.file_id ?? "");
+      setCompareViewMode("3d");
+      return;
+    }
+
+    if (!beforeFileId || !liveCadFiles.some((f) => f.file_id === beforeFileId)) {
       const preferred =
-        (ctxSelectedCadFileId ? liveCadFiles.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
-        liveCadFiles[0];
+        (ctxSelectedCadFileId ? pool.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
+        pool[0];
       if (preferred) {
         setBeforeFileId(preferred.file_id);
         setCompareViewMode("3d");
       }
     }
-    if (!afterFileId && liveCadFiles.length >= 2) {
-      const second = liveCadFiles.find((f) => f.file_id !== (beforeFileId || liveCadFiles[0].file_id));
+    if ((!afterFileId || !liveCadFiles.some((f) => f.file_id === afterFileId)) && liveCadFiles.length >= 2) {
+      const firstId = beforeFileId || pool[0]?.file_id;
+      const second =
+        pool.find((f) => f.file_id !== firstId) ?? liveCadFiles.find((f) => f.file_id !== firstId);
       if (second) {
         setAfterFileId(second.file_id);
       }
     }
-  }, [afterFileId, beforeFileId, ctxSelectedCadFileId, liveAuthenticated, liveCadFiles]);
+  }, [afterFileId, beforeFileId, ctxSelectedCadFileId, liveAuthenticated, liveCadFiles, partId]);
 
   const offlineBlastRadius = {
     ecoId: "ECO-2026-09",
@@ -1330,6 +1435,19 @@ export function ChangesEcoView() {
     setImplBumpItemRev(true);
   };
 
+  const handleDownloadEcoPacketPdf = async (id: string) => {
+    setBusyEcoId(id);
+    try {
+      const res = await bomcadApi.downloadEcoPacketPdf(activeTenant, id);
+      triggerBlobDownload(res.blob, res.filename || `${id}-packet.pdf`);
+      pushToast({ tone: "ok", title: `Downloaded ${id} ECO Packet PDF` });
+    } catch (err) {
+      reportApiError(`Download ${id} packet PDF`, err);
+    } finally {
+      setBusyEcoId(null);
+    }
+  };
+
   const handleConfirmImplementEco = async () => {
     if (!implementingEco) return;
     const { changes: bomChanges, error: bomErr } = draftsToEcoBomChanges(implBomChanges);
@@ -1341,14 +1459,15 @@ export function ChangesEcoView() {
     const id = implementingEco.eco_id;
     setBusyEcoId(id);
     try {
-      const res = await bomcadApi.implementEco(activeTenant, id, {
+      const res = (await bomcadApi.implementEco(activeTenant, id, {
         company: activeCompany,
         place_mes_hold: implPlaceMesHold,
         bump_item_rev: implBumpItemRev,
         ...(bomChanges.length > 0 ? { bom_changes: bomChanges } : {}),
         ...(routingChanges.length > 0 ? { routing_changes: routingChanges } : {}),
-      });
+      })) as ExtendedImplementEcoResponse;
       setImplementResult(res);
+      setPostImplPushWarnings([]);
       setPushWoIdsSelected(
         liveWorkOrders
           .filter((wo) => {
@@ -1371,14 +1490,17 @@ export function ChangesEcoView() {
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
       ]);
+      const cutoverCount = Array.isArray(res.wip_cutover_warnings)
+        ? res.wip_cutover_warnings.length
+        : 0;
       pushToast({
-        tone: "ok",
+        tone: cutoverCount > 0 ? "warn" : "ok",
         title: `Implemented ECO ${id}`,
         detail: `${res.held_work_orders.length} WO held · ${res.stale_nc_programs.length} stale NC flagged${
-          bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s) applied` : ""
-        }${routingChanges.length > 0 ? ` · ${routingChanges.length} routing change(s)` : ""}${
-          res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""
-        }.`,
+          cutoverCount > 0 ? ` · ${cutoverCount} WIP cutover warning(s)` : ""
+        }${bomChanges.length > 0 ? ` · ${bomChanges.length} BOM redline(s) applied` : ""}${
+          routingChanges.length > 0 ? ` · ${routingChanges.length} routing change(s)` : ""
+        }${res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""}.`,
       });
     } catch (err) {
       reportApiError(`Implement ECO ${id}`, err);
@@ -1391,17 +1513,23 @@ export function ChangesEcoView() {
     if (!implementResult || pushWoIdsSelected.length === 0) return;
     setPushingPostImplWos(true);
     try {
-      const res = await bomcadApi.pushEcoToWorkOrders(activeTenant, implementResult.eco.eco_id, {
+      const res = (await bomcadApi.pushEcoToWorkOrders(activeTenant, implementResult.eco.eco_id, {
         company: activeCompany,
         work_order_ids: pushWoIdsSelected,
-      });
+      })) as Awaited<ReturnType<typeof bomcadApi.pushEcoToWorkOrders>> & {
+        wip_cutover_warnings?: Array<Record<string, unknown>>;
+      };
+      const warnings = Array.isArray(res.wip_cutover_warnings) ? res.wip_cutover_warnings : [];
+      setPostImplPushWarnings(warnings);
       await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] });
       pushToast({
-        tone: "ok",
+        tone: warnings.length > 0 ? "warn" : "ok",
         title: `Pushed BOM redlines to ${res.updated_count} open work order(s)`,
         detail:
           res.updated_work_order_ids.length > 0
-            ? `Updated: ${res.updated_work_order_ids.join(", ")}`
+            ? `Updated: ${res.updated_work_order_ids.join(", ")}${
+                warnings.length > 0 ? ` · ${warnings.length} WIP warning(s)` : ""
+              }`
             : undefined,
       });
     } catch (err) {
@@ -1882,9 +2010,6 @@ export function ChangesEcoView() {
       <div className="view-header">
         <div>
           <h1 className="view-title">Engineering Changes, CCB &amp; ECO Governance</h1>
-          <p className="view-subtitle">
-            Triage engineering change orders across CCB, Fast-Track, and Quality CAPA lanes, compare 3D revisions, and push BOM/routing redlines to shop work orders.
-          </p>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "cnc-eco" ? (
@@ -1909,15 +2034,17 @@ export function ChangesEcoView() {
                     <Users size={13} />
                     <span>Team &amp; CCB Roles</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    data-testid="new-eco-btn"
-                    onClick={() => setCreateOpen(true)}
-                  >
-                    <Plus size={13} />
-                    <span>New ECO</span>
-                  </button>
+                  {canEditEng && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="new-eco-btn"
+                      onClick={() => setCreateOpen(true)}
+                    >
+                      <Plus size={13} />
+                      <span>New ECO</span>
+                    </button>
+                  )}
                 </>
               )}
               <button
@@ -2183,6 +2310,10 @@ export function ChangesEcoView() {
                                         ...(eco.sales_order_id ? [{ label: "Sales Order", value: eco.sales_order_id, mono: true }] : []),
                                         ...(eco.customer_id ? [{ label: "Customer", value: eco.customer_id, mono: true }] : []),
                                         ...(eco.assignee ? [{ label: "Assignee", value: eco.assignee }] : []),
+                                        ...(sla.workflowVersion ? [{ label: "Workflow Version", value: `v${sla.workflowVersion}`, mono: true }] : []),
+                                        ...(sla.activeStageName ? [{ label: "Active Stage", value: sla.activeStageName }] : []),
+                                        ...(sla.slaDueAt ? [{ label: "SLA Due", value: sla.slaDueAt.slice(0, 16).replace("T", " "), mono: true }] : []),
+                                        ...(sla.escalationRole ? [{ label: "Escalation Role", value: formatEnumLabel(sla.escalationRole) }] : []),
                                         ...(eco.due_date ? [{ label: "Due Date (SLA)", value: eco.due_date, mono: true }] : []),
                                         ...(sla.slaHours ? [{ label: "Workflow SLA", value: `${sla.slaHours}h (${overdue ? "Overdue" : "Within SLA"})`, mono: true }] : []),
                                         ...(eco.effective_date ? [{ label: "Effective Date (DATUV)", value: eco.effective_date, mono: true }] : []),
@@ -2229,7 +2360,17 @@ export function ChangesEcoView() {
                                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3 }}>
                                   <span className="badge badge-neutral" style={{ fontSize: 10 }}>
                                     {formatLaneLabel(eco.lane)}
+                                    {sla.workflowVersion ? ` v${sla.workflowVersion}` : ""}
                                   </span>
+                                  {sla.activeStageName && (
+                                    <span
+                                      className="badge badge-blue"
+                                      style={{ fontSize: 10 }}
+                                      data-testid={`eco-active-stage-${eco.eco_id}`}
+                                    >
+                                      {sla.activeStageName}
+                                    </span>
+                                  )}
                                   {eco.sales_order_id && (
                                     <button
                                       type="button"
@@ -2341,88 +2482,106 @@ export function ChangesEcoView() {
                                         : `Within SLA${sla.slaHours ? ` (${sla.slaHours}h)` : ""}`}
                                     </span>
                                   )}
-                                  {eco.due_date && (
+                                  {sla.slaDueAt ? (
+                                    <span className="mono nowrap" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                      SLA {sla.slaDueAt.slice(0, 16).replace("T", " ")}
+                                    </span>
+                                  ) : eco.due_date ? (
                                     <span className="mono nowrap" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                                       Due {eco.due_date}
+                                    </span>
+                                  ) : null}
+                                  {sla.escalationRole && (
+                                    <span
+                                      className="badge badge-orange"
+                                      style={{ fontSize: 10 }}
+                                      data-testid={`eco-escalation-badge-${eco.eco_id}`}
+                                    >
+                                      Esc: {formatEnumLabel(sla.escalationRole)}
                                     </span>
                                   )}
                                 </div>
                               </td>
-                              <td>
-                                <span className={`badge ${ecoStatusBadgeClass(eco.status)}`}>
-                                  {formatEcoStatus(eco.status)}
+                              <td className="nowrap">
+                                <span className={`status-signal ${ecoStatusSignalClass(eco.status)}`}>
+                                  <span className="dot" />
+                                  <span>{formatEcoStatus(eco.status)}</span>
                                 </span>
                               </td>
-                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                                <div style={{ display: "inline-flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                                  {isWorkflowGoverned &&
-                                  (statusLower === "draft" ||
-                                    statusLower === "in_review" ||
-                                    statusLower === "changes_requested") ? (
-                                    <button
-                                      type="button"
-                                      className="btn btn-primary"
-                                      style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                      data-testid={`eco-open-detail-btn-${eco.eco_id}`}
-                                      onClick={() => setDetailEcoId(eco.eco_id)}
-                                    >
-                                      <ShieldCheck size={12} />
-                                      <span>Review &amp; Sign Off</span>
-                                    </button>
-                                  ) : (
-                                    <>
-                                      <button
-                                        type="button"
-                                        className="btn"
-                                        style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                        data-testid={`eco-open-detail-btn-${eco.eco_id}`}
-                                        onClick={() => setDetailEcoId(eco.eco_id)}
-                                      >
-                                        Review
-                                      </button>
-                                      {statusLower === "draft" && (
-                                        <button
-                                          type="button"
-                                          className="btn"
-                                          style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                          data-testid={`eco-approve-btn-${eco.eco_id}`}
-                                          disabled={isBusy}
-                                          onClick={() => void handleApproveEco(eco.eco_id)}
-                                        >
-                                          <CheckCircle2 size={12} />
-                                          <span>Approve</span>
-                                        </button>
-                                      )}
-                                    </>
-                                  )}
-                                  {statusLower !== "implemented" && statusLower !== "rejected" && (() => {
-                                    const canImplement = statusLower === "approved";
-                                    return (
-                                      <button
-                                        type="button"
-                                        className={`btn ${canImplement ? "btn-primary" : ""}`}
-                                        style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                        data-testid={`eco-implement-btn-${eco.eco_id}`}
-                                        disabled={isBusy || !canImplement}
-                                        title={
-                                          canImplement
-                                            ? "Implement approved ECO and apply BOM/routing redlines"
-                                            : "Approve ECO first"
-                                        }
-                                        onClick={() => openImplementModal(eco)}
-                                      >
-                                        <Play size={12} />
-                                        <span>
-                                          {isBusy
-                                            ? "Running…"
-                                            : canImplement
-                                              ? "Implement ECO"
-                                              : "Approve first"}
-                                        </span>
-                                      </button>
-                                    );
-                                  })()}
-                                </div>
+                              <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                                {(() => {
+                                  const canImplement = canApproveEco && statusLower === "approved";
+                                  const canDirectApprove =
+                                    canApproveEco && !isWorkflowGoverned && statusLower === "draft";
+                                  return (
+                                    <RowActionMenu
+                                      menuLabel={`Actions for ${eco.eco_id}`}
+                                      primary={{
+                                        label:
+                                          isWorkflowGoverned &&
+                                          (statusLower === "draft" ||
+                                            statusLower === "in_review" ||
+                                            statusLower === "changes_requested")
+                                            ? "Review & Sign Off"
+                                            : "Review",
+                                        testId: `eco-open-detail-btn-${eco.eco_id}`,
+                                        onClick: () => setDetailEcoId(eco.eco_id),
+                                      }}
+                                      secondary={
+                                        canImplement
+                                          ? {
+                                              label: isBusy ? "Running…" : "Implement ECO",
+                                              disabled: isBusy,
+                                              testId: `eco-implement-btn-${eco.eco_id}`,
+                                              onClick: () => openImplementModal(eco),
+                                            }
+                                          : canDirectApprove
+                                            ? {
+                                                label: "Approve",
+                                                disabled: isBusy,
+                                                testId: `eco-approve-btn-${eco.eco_id}`,
+                                                onClick: () => void handleApproveEco(eco.eco_id),
+                                              }
+                                            : undefined
+                                      }
+                                      overflow={[
+                                        {
+                                          label: "Download ECO Packet PDF",
+                                          disabled: isBusy,
+                                          testId: `eco-download-pdf-btn-${eco.eco_id}`,
+                                          onClick: () => void handleDownloadEcoPacketPdf(eco.eco_id),
+                                        },
+                                        ...(canApproveEco &&
+                                        !canDirectApprove &&
+                                        (statusLower === "draft" ||
+                                          statusLower === "in_review" ||
+                                          statusLower === "changes_requested")
+                                          ? [
+                                              {
+                                                label: "Approve ECO",
+                                                disabled: isBusy,
+                                                testId: `eco-approve-btn-${eco.eco_id}`,
+                                                onClick: () => void handleApproveEco(eco.eco_id),
+                                              },
+                                            ]
+                                          : []),
+                                        ...(canApproveEco &&
+                                        !canImplement &&
+                                        statusLower !== "implemented" &&
+                                        statusLower !== "rejected"
+                                          ? [
+                                              {
+                                                label: "Implement ECO (approve first)",
+                                                disabled: true,
+                                                testId: `eco-implement-btn-${eco.eco_id}`,
+                                                onClick: () => openImplementModal(eco),
+                                              },
+                                            ]
+                                          : []),
+                                      ]}
+                                    />
+                                  );
+                                })()}
                               </td>
                             </tr>
                           );
@@ -2473,7 +2632,65 @@ export function ChangesEcoView() {
                   </div>
                 </div>
 
-                {postImplOpenWos.length > 0 && (
+                {Array.isArray(implementResult.wip_cutover_warnings) &&
+                  implementResult.wip_cutover_warnings.length > 0 && (
+                    <div
+                      className="banner banner-warn"
+                      data-testid="eco-wip-cutover-warnings"
+                      style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
+                        <AlertTriangle size={14} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+                        <span>
+                          WIP Cutover Warnings ({implementResult.wip_cutover_warnings.length})
+                        </span>
+                      </div>
+                      {implementResult.wip_cutover_warnings.map((w, idx) => (
+                        <div key={idx} style={{ fontSize: "var(--text-xs)" }}>
+                          {formatWipCutoverWarning(w)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                {((implementResult.released_file_ids && implementResult.released_file_ids.length > 0) ||
+                  (implementResult.obsoleted_file_ids && implementResult.obsoleted_file_ids.length > 0) ||
+                  (implementResult.obsolete_po_alerts && implementResult.obsolete_po_alerts.length > 0)) && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {implementResult.released_file_ids && implementResult.released_file_ids.length > 0 && (
+                      <span className="badge badge-green mono">
+                        Released files: {implementResult.released_file_ids.length}
+                      </span>
+                    )}
+                    {implementResult.obsoleted_file_ids && implementResult.obsoleted_file_ids.length > 0 && (
+                      <span className="badge badge-neutral mono">
+                        Obsoleted files: {implementResult.obsoleted_file_ids.length}
+                      </span>
+                    )}
+                    {implementResult.obsolete_po_alerts && implementResult.obsolete_po_alerts.length > 0 && (
+                      <span className="badge badge-orange mono">
+                        Obsolete PO alerts: {implementResult.obsolete_po_alerts.length}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {postImplPushWarnings.length > 0 && (
+                  <div
+                    className="banner banner-warn"
+                    data-testid="eco-post-impl-push-warnings"
+                    style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
+                  >
+                    <strong>Work Order Push Warnings ({postImplPushWarnings.length})</strong>
+                    {postImplPushWarnings.map((w, idx) => (
+                      <div key={idx} style={{ fontSize: "var(--text-xs)" }}>
+                        {formatWipCutoverWarning(w)}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {postImplOpenWos.length > 0 && canPushWo && (
                   <div
                     style={{
                       borderTop: "1px solid var(--border-hairline)",
@@ -2530,7 +2747,7 @@ export function ChangesEcoView() {
                             }
                           />
                           <span className="mono" style={{ fontWeight: 650 }}>{wo.id}</span>
-                          <span>({wo.status || "open"})</span>
+                          <span>({formatStatusLabel(wo.status || "open")})</span>
                         </label>
                       ))}
                     </div>
@@ -2661,10 +2878,11 @@ export function ChangesEcoView() {
                 </label>
                 {!bomOnlyEco && (
                   <>
-                    <label className="form-field">
+                    <label className="form-field" style={{ minWidth: 0 }}>
                       <span>Baseline 3D CAD File</span>
                       <select
                         className="select mono"
+                        style={{ width: "100%", maxWidth: "100%", textOverflow: "ellipsis" }}
                         value={beforeFileId}
                         onChange={(e) => {
                           setBeforeFileId(e.target.value);
@@ -2685,10 +2903,11 @@ export function ChangesEcoView() {
                         ))}
                       </select>
                     </label>
-                    <label className="form-field">
+                    <label className="form-field" style={{ minWidth: 0 }}>
                       <span>Proposed 3D CAD File</span>
                       <select
                         className="select mono"
+                        style={{ width: "100%", maxWidth: "100%", textOverflow: "ellipsis" }}
                         value={afterFileId}
                         onChange={(e) => {
                           setAfterFileId(e.target.value);

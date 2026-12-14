@@ -86,6 +86,9 @@ export function RegisterFixedAssetModal({
   const [costBasis, setCostBasis] = useState("45000.00");
   const [salvageValue, setSalvageValue] = useState("0.00");
   const [method, setMethod] = useState("macrs7");
+  const [decliningBalancePct, setDecliningBalancePct] = useState<150 | 200>(() =>
+    isAgFarm ? 150 : 200,
+  );
   const [sec179Election, setSec179Election] = useState("0.00");
   const [bonusElected, setBonusElected] = useState(false);
   const [livestockClass, setLivestockClass] = useState("none");
@@ -102,7 +105,8 @@ export function RegisterFixedAssetModal({
     setAssetId(`FA-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setAssetAccountTouched(false);
     setAssetAccount(resolveDefaultAssetAccount(category));
-  }, [open]);
+    setDecliningBalancePct(isAgFarm ? 150 : 200);
+  }, [open, isAgFarm]);
 
   useEffect(() => {
     if (!open || assetAccountTouched) return;
@@ -135,6 +139,9 @@ export function RegisterFixedAssetModal({
     };
   }, [inServiceDate, costBasis, method, existingAssets]);
 
+  const supportsDecliningBalanceRate =
+    method === "macrs3" || method === "macrs5" || method === "macrs7" || method === "macrs10";
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const basisNum = livestockClass === "raised_breeding" ? 0 : parseDecimal(costBasis);
@@ -147,6 +154,7 @@ export function RegisterFixedAssetModal({
       cost_basis: basisNum.toFixed(2),
       salvage_value: parseDecimal(salvageValue).toFixed(2),
       method,
+      ...(supportsDecliningBalanceRate ? { declining_balance_pct: decliningBalancePct } : {}),
       ...(sec179Num > 0 ? { section_179_election: sec179Num.toFixed(2) } : {}),
       bonus_depreciation_elected: bonusElected,
       livestock_class: livestockClass,
@@ -286,20 +294,39 @@ export function RegisterFixedAssetModal({
           </div>
         </div>
 
-        <div className="field">
-          <label htmlFor="fa-method">MACRS / Depreciation Method</label>
-          <select
-            id="fa-method"
-            className="select"
-            value={method}
-            onChange={(e) => setMethod(e.target.value)}
-          >
-            {MACRS_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+        <div className={supportsDecliningBalanceRate ? "form-grid" : undefined}>
+          <div className="field">
+            <label htmlFor="fa-method">MACRS / Depreciation Method</label>
+            <select
+              id="fa-method"
+              className="select"
+              value={method}
+              onChange={(e) => setMethod(e.target.value)}
+            >
+              {MACRS_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          {supportsDecliningBalanceRate && (
+            <div className="field">
+              <label htmlFor="fa-db-pct">Declining Balance Convention (IRS Pub. 225 / 946)</label>
+              <select
+                id="fa-db-pct"
+                className="select"
+                value={decliningBalancePct}
+                onChange={(e) =>
+                  setDecliningBalancePct(Number(e.target.value) === 150 ? 150 : 200)
+                }
+                data-testid="asset-declining-balance-select"
+              >
+                <option value={150}>150% DB — Farm Property / Machinery (Pub. 225)</option>
+                <option value={200}>200% DB — General Business MACRS (Pub. 946)</option>
+              </select>
+            </div>
+          )}
         </div>
 
         <div className="form-grid">

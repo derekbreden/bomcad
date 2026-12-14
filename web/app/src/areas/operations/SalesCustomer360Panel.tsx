@@ -12,7 +12,7 @@ import {
   Plus,
   Save,
   Search,
-  ShieldAlert,
+  Send,
   ShoppingCart,
   Tag,
   Trash2,
@@ -21,7 +21,10 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney, parseDecimal } from "../../lib/format";
+import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type {
   CustomerContactRecord,
@@ -43,6 +46,7 @@ export interface SalesCustomer360PanelProps {
   onCreateOrderForCustomer: (customerId: string) => void;
   onOpenPriceLists: () => void;
   onOpenBooksReceivables: () => void;
+  onRequestFinanceRelease?: (customerId: string, customerName: string) => void;
   onInspect: (rec: InspectedRecord) => void;
   onToast: (toast: { tone: "ok" | "warn" | "error" | "info"; title: string; detail?: string }) => void;
   onError: (context: string, err: unknown) => void;
@@ -137,10 +141,14 @@ export function SalesCustomer360Panel({
   onCreateOrderForCustomer,
   onOpenPriceLists,
   onOpenBooksReceivables,
+  onRequestFinanceRelease,
   onInspect,
   onToast,
   onError,
 }: SalesCustomer360PanelProps) {
+  const caps = useCapabilities();
+  const canEditCustomers =
+    caps.can_write_sales || caps.can_manage_credit_and_blocks || caps.is_admin;
   const queryClient = useQueryClient();
 
   const [search, setSearch] = useState("");
@@ -232,8 +240,8 @@ export function SalesCustomer360Panel({
 
   const c360 = customer360Query.data ?? null;
 
-  // Sync Properties Inspector when Customer 360 loads
-  useEffect(() => {
+  // Explicit Properties Inspector trigger (never auto-pops open when browsing tabs!)
+  const inspectCustomer360 = () => {
     if (!c360) return;
     const cust = c360.customer;
     const cr = c360.credit;
@@ -285,7 +293,7 @@ export function SalesCustomer360Panel({
         },
       ],
     });
-  }, [c360, tenant, onInspect]);
+  };
 
   const openAddCustomer = () => {
     setEditingEntry(null);
@@ -381,10 +389,24 @@ export function SalesCustomer360Panel({
       email: cEmail.trim() || undefined,
       phone: cPhone.trim() || undefined,
       payment_terms_days: Math.max(0, Math.min(365, Math.round(parseDecimal(cTerms) || 30))),
-      credit_limit: cCreditLimit.trim() ? parseDecimal(cCreditLimit).toFixed(2) : undefined,
-      credit_hold: cCreditHold,
-      delivery_block: cDeliveryBlock.trim() ? cDeliveryBlock.trim() : null,
-      billing_block: cBillingBlock.trim() ? cBillingBlock.trim() : null,
+      credit_limit: caps.can_manage_credit_and_blocks
+        ? cCreditLimit.trim()
+          ? parseDecimal(cCreditLimit).toFixed(2)
+          : undefined
+        : editingEntry?.data.credit_limit,
+      credit_hold: caps.can_manage_credit_and_blocks
+        ? cCreditHold
+        : Boolean(editingEntry?.data.credit_hold),
+      delivery_block: caps.can_manage_credit_and_blocks
+        ? cDeliveryBlock.trim()
+          ? cDeliveryBlock.trim()
+          : null
+        : editingEntry?.data.delivery_block ?? null,
+      billing_block: caps.can_manage_credit_and_blocks
+        ? cBillingBlock.trim()
+          ? cBillingBlock.trim()
+          : null
+        : editingEntry?.data.billing_block ?? null,
       tax_exempt: cTaxExempt,
       exemption_cert_no: cExemptionCert.trim() || undefined,
       customer_tier: cTier.trim() ? cTier.trim() : null,
@@ -485,7 +507,8 @@ export function SalesCustomer360Panel({
               type="button"
               className="btn btn-primary"
               data-testid="customers-add-btn"
-              disabled={!isLiveServerConnected}
+              disabled={!isLiveServerConnected || !canEditCustomers}
+              title={!canEditCustomers ? "Read-only role cannot add customers" : undefined}
               onClick={openAddCustomer}
             >
               <UserPlus size={13} />
@@ -527,8 +550,8 @@ export function SalesCustomer360Panel({
                       onClick={() => setSelectedCustomerId(entry.id)}
                     >
                       <td>
-                        <div style={{ fontWeight: 650 }}>{c.name}</div>
-                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                        <div className="cell-focal">{c.name}</div>
+                        <div className="mono cell-muted" style={{ fontSize: "11.5px" }}>
                           {c.code || entry.id}
                           {c.email ? ` · ${c.email}` : ""}
                         </div>
@@ -542,53 +565,92 @@ export function SalesCustomer360Panel({
                             <span className="badge badge-neutral mono">{c.price_list_id}</span>
                           )}
                           {!c.customer_tier && !c.price_list_id && (
-                            <span style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>Standard</span>
+                            <span className="cell-muted">Standard</span>
                           )}
                         </div>
                       </td>
-                      <td className="align-right money">
+                      <td className="r num money">
                         {c.credit_limit ? formatMoney(c.credit_limit) : "—"}
                       </td>
-                      <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                      <td className="mono cell-muted" style={{ fontSize: "12px" }}>
                         Net {c.payment_terms_days ?? 30}d
                       </td>
                       <td>
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                          {c.credit_hold && (
-                            <span className="badge badge-red">
-                              <ShieldAlert size={11} />
-                              <span>Credit Hold</span>
+                        {c.credit_hold ? (
+                          <span className="status-signal err">
+                            <span className="dot" />
+                            <span>Credit hold</span>
+                          </span>
+                        ) : c.delivery_block || c.billing_block ? (
+                          <span className="status-signal warn">
+                            <span className="dot" />
+                            <span>
+                              {c.delivery_block ? "Delivery block" : "Billing block"}
                             </span>
-                          )}
-                          {c.delivery_block && (
-                            <span className="badge badge-orange">Delivery Block</span>
-                          )}
-                          {c.billing_block && (
-                            <span className="badge badge-amber">Billing Block</span>
-                          )}
-                          {c.tax_exempt && !c.exemption_cert_no && (
-                            <span className="badge badge-red">Missing Tax Cert</span>
-                          )}
-                          {!c.credit_hold && !c.delivery_block && !c.billing_block && (
-                            <span className="badge badge-green">Active</span>
-                          )}
-                        </div>
+                          </span>
+                        ) : c.tax_exempt && !c.exemption_cert_no ? (
+                          <span className="status-signal err">
+                            <span className="dot" />
+                            <span>Missing tax cert</span>
+                          </span>
+                        ) : (
+                          <span className="status-signal ok">
+                            <span className="dot" />
+                            <span>Active</span>
+                          </span>
+                        )}
                       </td>
-                      <td className="align-right">
-                        <div
-                          style={{ display: "inline-flex", gap: 4 }}
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className="btn"
-                            data-testid={`customer-edit-btn-${entry.id}`}
-                            onClick={() => openEditCustomer(entry)}
-                          >
-                            <Edit3 size={12} />
-                            <span>Edit</span>
-                          </button>
-                        </div>
+                      <td className="r">
+                        <RowActionMenu
+                          primary={
+                            canEditCustomers
+                              ? {
+                                  label: "Edit",
+                                  onClick: () => openEditCustomer(entry),
+                                  testId: `customer-edit-btn-${entry.id}`,
+                                }
+                              : {
+                                  label: "View",
+                                  onClick: () => setSelectedCustomerId(entry.id),
+                                }
+                          }
+                          overflow={[
+                            ...(caps.can_write_sales
+                              ? [
+                                  {
+                                    label: "New Sales Order",
+                                    onClick: () => onCreateOrderForCustomer(entry.id),
+                                  },
+                                ]
+                              : []),
+                            {
+                              label: "Open AR (FBL5N)",
+                              onClick: onOpenBooksReceivables,
+                            },
+                            ...(!caps.can_manage_credit_and_blocks &&
+                            (c.credit_hold || c.delivery_block || c.billing_block)
+                              ? [
+                                  {
+                                    label: "Request Finance Release",
+                                    dividerBefore: true,
+                                    onClick: () => {
+                                      if (onRequestFinanceRelease) {
+                                        onRequestFinanceRelease(entry.id, c.name);
+                                      } else {
+                                        onToast({
+                                          tone: "info",
+                                          title: `Finance release requested for ${c.name}`,
+                                          detail:
+                                            "Open any blocked order for this customer and submit Request Finance Release.",
+                                        });
+                                      }
+                                    },
+                                  },
+                                ]
+                              : []),
+                          ]}
+                          menuLabel={`Actions for ${c.name}`}
+                        />
                       </td>
                     </tr>
                   );
@@ -623,7 +685,16 @@ export function SalesCustomer360Panel({
               </div>
             </div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {selectedEntry && (
+              {c360 && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={inspectCustomer360}
+                >
+                  <span>Inspect</span>
+                </button>
+              )}
+              {selectedEntry && canEditCustomers && (
                 <button
                   type="button"
                   className="btn"
@@ -634,6 +705,32 @@ export function SalesCustomer360Panel({
                   <span>Edit Account</span>
                 </button>
               )}
+              {!caps.can_manage_credit_and_blocks &&
+                (c360?.credit.credit_hold ||
+                  c360?.customer.delivery_block ||
+                  c360?.customer.billing_block) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="customer-360-request-release-btn"
+                    onClick={() => {
+                      const custName =
+                        c360?.customer.name ?? selectedEntry?.data.name ?? selectedCustomerId;
+                      if (onRequestFinanceRelease) {
+                        onRequestFinanceRelease(selectedCustomerId, custName);
+                      } else {
+                        onToast({
+                          tone: "info",
+                          title: `Finance release requested for ${custName}`,
+                          detail: "Routed to Finance queue for credit and account hold review.",
+                        });
+                      }
+                    }}
+                  >
+                    <Send size={13} />
+                    <span>Request Finance Release</span>
+                  </button>
+                )}
               <button
                 type="button"
                 className="btn"
@@ -642,14 +739,16 @@ export function SalesCustomer360Panel({
                 <CreditCard size={13} />
                 <span>Open AR (FBL5N)</span>
               </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => onCreateOrderForCustomer(selectedCustomerId)}
-              >
-                <ShoppingCart size={13} />
-                <span>New Order</span>
-              </button>
+              {caps.can_write_sales && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onCreateOrderForCustomer(selectedCustomerId)}
+                >
+                  <ShoppingCart size={13} />
+                  <span>New Order</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -879,7 +978,10 @@ export function SalesCustomer360Panel({
                                 <td className="mono date-cell">{o.order_date}</td>
                                 <td className="align-right money">{formatMoney(tot, o.currency)}</td>
                                 <td>
-                                  <span className="badge badge-teal">{o.status ?? "confirmed"}</span>
+                                  <span className="status-signal neutral">
+                                    <span className="dot" />
+                                    <span>{formatStatusLabel(o.status ?? "confirmed")}</span>
+                                  </span>
                                 </td>
                                 <td className="align-right">
                                   <ArrowRight size={12} />
@@ -925,7 +1027,10 @@ export function SalesCustomer360Panel({
                               <td>{q.title}</td>
                               <td className="mono date-cell">{q.quote_date}</td>
                               <td>
-                                <span className="badge badge-neutral">{q.status ?? "draft"}</span>
+                                <span className="status-signal neutral">
+                                  <span className="dot" />
+                                  <span>{formatStatusLabel(q.status ?? "draft")}</span>
+                                </span>
                               </td>
                             </tr>
                           ))}
@@ -1023,7 +1128,7 @@ export function SalesCustomer360Panel({
                           </div>
                           <div style={{ marginTop: 2 }}>{asStr(ev.summary)}</div>
                           <div style={{ color: "var(--text-muted)", marginTop: 2 }}>
-                            {asStr(ev.actor_id)} · {asStr(ev.event_type)}
+                            {asStr(ev.actor_id)} · {formatEnumLabel(asStr(ev.event_type, ""))}
                           </div>
                         </div>
                       ))}
@@ -1174,83 +1279,135 @@ export function SalesCustomer360Panel({
             </div>
           </div>
 
-          {/* Credit, Holds & Tax Exemption */}
+          {/* Credit, Holds & Tax Exemption — Credit/Hold inputs strictly gated by can_manage_credit_and_blocks */}
           <div className="card">
             <div className="card-header">
               <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                 <CreditCard size={13} />
                 <span>Credit, Account Holds &amp; Tax Exemption</span>
               </h3>
+              {!caps.can_manage_credit_and_blocks && (
+                <span className="cell-muted" style={{ fontSize: "11.5px" }}>
+                  Credit &amp; holds managed by Finance
+                </span>
+              )}
             </div>
-            <div className="card-body form-grid">
-              <div className="field">
-                <label htmlFor="cust-ed-limit">Credit Limit</label>
-                <input
-                  id="cust-ed-limit"
-                  data-testid="customer-editor-credit-limit"
-                  type="number"
-                  step="0.01"
-                  min={0}
-                  className="input mono num"
-                  value={cCreditLimit}
-                  onChange={(e) => setCCreditLimit(e.target.value)}
-                  placeholder="Leave blank for no credit limit"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cust-ed-del-block">Account Delivery Block</label>
-                <input
-                  id="cust-ed-del-block"
-                  data-testid="customer-editor-delivery-block"
-                  className="input"
-                  value={cDeliveryBlock}
-                  onChange={(e) => setCDeliveryBlock(e.target.value)}
-                  placeholder="None"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cust-ed-bill-block">Account Billing Block</label>
-                <input
-                  id="cust-ed-bill-block"
-                  data-testid="customer-editor-billing-block"
-                  className="input"
-                  value={cBillingBlock}
-                  onChange={(e) => setCBillingBlock(e.target.value)}
-                  placeholder="None"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cust-ed-cert">Tax Exemption Certificate #</label>
-                <input
-                  id="cust-ed-cert"
-                  data-testid="customer-editor-exemption-cert"
-                  className="input mono"
-                  value={cExemptionCert}
-                  onChange={(e) => setCExemptionCert(e.target.value)}
-                  placeholder="Required if tax-exempt"
-                />
-              </div>
-              <div className="field">
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 8, paddingTop: 6 }}>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {caps.can_manage_credit_and_blocks ? (
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="cust-ed-limit">Credit Limit</label>
+                    <input
+                      id="cust-ed-limit"
+                      data-testid="customer-editor-credit-limit"
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      className="input mono num"
+                      value={cCreditLimit}
+                      onChange={(e) => setCCreditLimit(e.target.value)}
+                      placeholder="Leave blank for no credit limit"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cust-ed-del-block">Account Delivery Block</label>
+                    <input
+                      id="cust-ed-del-block"
+                      data-testid="customer-editor-delivery-block"
+                      className="input"
+                      value={cDeliveryBlock}
+                      onChange={(e) => setCDeliveryBlock(e.target.value)}
+                      placeholder="None"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="cust-ed-bill-block">Account Billing Block</label>
+                    <input
+                      id="cust-ed-bill-block"
+                      data-testid="customer-editor-billing-block"
+                      className="input"
+                      value={cBillingBlock}
+                      onChange={(e) => setCBillingBlock(e.target.value)}
+                      placeholder="None"
+                    />
+                  </div>
+                  <div className="field">
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 8, paddingTop: 22 }}>
+                      <input
+                        type="checkbox"
+                        data-testid="customer-editor-credit-hold"
+                        checked={cCreditHold}
+                        onChange={(e) => setCCreditHold(e.target.checked)}
+                      />
+                      <span>Account on Credit Hold</span>
+                    </label>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className={`issue-row${cCreditHold || cDeliveryBlock || cBillingBlock ? "" : " warn"}`}
+                  data-testid="customer-editor-credit-readonly"
+                >
+                  <div className="issue-head">
+                    <span>
+                      Credit Limit: {cCreditLimit ? formatMoney(cCreditLimit) : "No limit"} ·{" "}
+                      {cCreditHold ? "On Credit Hold" : "Active"}
+                    </span>
+                    <span className="issue-tag">Read-Only</span>
+                  </div>
+                  <div className="issue-desc">
+                    Delivery Block: {cDeliveryBlock || "None"} · Billing Block: {cBillingBlock || "None"}
+                  </div>
+                  {(cCreditHold || cDeliveryBlock || cBillingBlock) && (
+                    <div className="issue-acts">
+                      <button
+                        type="button"
+                        className="btn-link"
+                        data-testid="customer-request-finance-release-btn"
+                        onClick={() => {
+                          setEditorOpen(false);
+                          if (onRequestFinanceRelease && editingEntry) {
+                            onRequestFinanceRelease(editingEntry.id, cName || editingEntry.id);
+                          } else {
+                            onToast({
+                              tone: "info",
+                              title: `Finance release requested for ${cName || cId}`,
+                              detail:
+                                "Credit limits and account holds are released by Finance in Approvals.",
+                            });
+                          }
+                        }}
+                      >
+                        Request Finance Release →
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="cust-ed-cert">Tax Exemption Certificate #</label>
                   <input
-                    type="checkbox"
-                    data-testid="customer-editor-credit-hold"
-                    checked={cCreditHold}
-                    onChange={(e) => setCCreditHold(e.target.checked)}
+                    id="cust-ed-cert"
+                    data-testid="customer-editor-exemption-cert"
+                    className="input mono"
+                    value={cExemptionCert}
+                    onChange={(e) => setCExemptionCert(e.target.value)}
+                    placeholder="Required if tax-exempt"
                   />
-                  <span>Account on Credit Hold</span>
-                </label>
-              </div>
-              <div className="field">
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 8, paddingTop: 6 }}>
-                  <input
-                    type="checkbox"
-                    data-testid="customer-editor-tax-exempt"
-                    checked={cTaxExempt}
-                    onChange={(e) => setCTaxExempt(e.target.checked)}
-                  />
-                  <span>Tax Exempt Customer</span>
-                </label>
+                </div>
+                <div className="field">
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, paddingTop: 22 }}>
+                    <input
+                      type="checkbox"
+                      data-testid="customer-editor-tax-exempt"
+                      checked={cTaxExempt}
+                      onChange={(e) => setCTaxExempt(e.target.checked)}
+                    />
+                    <span>Tax Exempt Customer</span>
+                  </label>
+                </div>
               </div>
             </div>
           </div>

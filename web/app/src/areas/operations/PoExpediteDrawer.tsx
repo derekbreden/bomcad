@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import { CalendarClock, Clock, Send, Truck } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
+import { formatStatusLabel } from "../../lib/enumLabels";
+import { useCapabilities } from "../../state/AppStateContext";
 import type {
   PoExpediteNoteRecord,
   PurchaseOrderRecord,
@@ -10,17 +12,19 @@ import type {
 
 export type VendorAckStatus =
   | "unconfirmed"
+  | "expedite_requested"
   | "confirmed"
   | "expedited"
   | "in_transit"
   | "at_risk";
 
 export const VENDOR_ACK_OPTIONS: Array<{ value: VendorAckStatus; label: string }> = [
-  { value: "unconfirmed", label: "Unconfirmed" },
-  { value: "confirmed", label: "Confirmed" },
-  { value: "expedited", label: "Expedited" },
-  { value: "in_transit", label: "In Transit" },
-  { value: "at_risk", label: "At Risk" },
+  { value: "unconfirmed", label: formatStatusLabel("unconfirmed") },
+  { value: "expedite_requested", label: formatStatusLabel("expedite_requested") },
+  { value: "confirmed", label: formatStatusLabel("confirmed") },
+  { value: "expedited", label: formatStatusLabel("expedited") },
+  { value: "in_transit", label: formatStatusLabel("in_transit") },
+  { value: "at_risk", label: formatStatusLabel("at_risk") },
 ];
 
 export function formatVendorAckMeta(status?: string): {
@@ -28,17 +32,21 @@ export function formatVendorAckMeta(status?: string): {
   badgeClass: string;
   tone: StatusTone;
 } {
-  switch ((status ?? "unconfirmed").toLowerCase()) {
+  const key = (status ?? "unconfirmed").toLowerCase();
+  const label = formatStatusLabel(key);
+  switch (key) {
     case "confirmed":
-      return { label: "Confirmed", badgeClass: "badge-green", tone: "green" };
+      return { label, badgeClass: "badge-green", tone: "green" };
     case "expedited":
-      return { label: "Expedited", badgeClass: "badge-blue", tone: "blue" };
+      return { label, badgeClass: "badge-blue", tone: "blue" };
+    case "expedite_requested":
+      return { label, badgeClass: "badge-amber", tone: "amber" };
     case "in_transit":
-      return { label: "In Transit", badgeClass: "badge-teal", tone: "teal" };
+      return { label, badgeClass: "badge-teal", tone: "teal" };
     case "at_risk":
-      return { label: "At Risk", badgeClass: "badge-red", tone: "red" };
+      return { label, badgeClass: "badge-red", tone: "red" };
     default:
-      return { label: "Unconfirmed", badgeClass: "badge-amber", tone: "amber" };
+      return { label: formatStatusLabel("unconfirmed"), badgeClass: "badge-amber", tone: "amber" };
   }
 }
 
@@ -54,19 +62,27 @@ export function computePoDeliveryDelta(
 } {
   const ack = (ackStatus ?? "").toLowerCase();
   if (ack === "at_risk") {
-    return { label: "At Risk", badgeClass: "badge-red", tone: "red", daysDiff: null };
+    return { label: formatStatusLabel("at_risk"), badgeClass: "badge-red", tone: "red", daysDiff: null };
+  }
+  if (ack === "expedite_requested" && !confirmedDate) {
+    return {
+      label: formatStatusLabel("expedite_requested"),
+      badgeClass: "badge-amber",
+      tone: "amber",
+      daysDiff: null,
+    };
   }
   if (!requiredDate || !confirmedDate) {
     if (ack === "in_transit") {
-      return { label: "In Transit", badgeClass: "badge-teal", tone: "teal", daysDiff: null };
+      return { label: formatStatusLabel("in_transit"), badgeClass: "badge-teal", tone: "teal", daysDiff: null };
     }
     if (ack === "expedited") {
-      return { label: "Expedited", badgeClass: "badge-blue", tone: "blue", daysDiff: null };
+      return { label: formatStatusLabel("expedited"), badgeClass: "badge-blue", tone: "blue", daysDiff: null };
     }
     if (ack === "confirmed") {
-      return { label: "Confirmed", badgeClass: "badge-green", tone: "green", daysDiff: 0 };
+      return { label: formatStatusLabel("confirmed"), badgeClass: "badge-green", tone: "green", daysDiff: 0 };
     }
-    return { label: "Awaiting Confirmation", badgeClass: "badge-amber", tone: "amber", daysDiff: null };
+    return { label: "Awaiting confirmation", badgeClass: "badge-amber", tone: "amber", daysDiff: null };
   }
 
   const reqMs = Date.parse(`${requiredDate}T00:00:00Z`);
@@ -127,6 +143,12 @@ export function PoExpediteDrawer({
   pushToast,
   reportApiError,
 }: PoExpediteDrawerProps) {
+  const caps = useCapabilities();
+  const canEditExpedite =
+    !isLiveServerConnected ||
+    caps.can_manage_procurement ||
+    caps.can_approve_po ||
+    caps.can_edit_planning_params;
   const [requiredDate, setRequiredDate] = useState("");
   const [confirmedDate, setConfirmedDate] = useState("");
   const [ackStatus, setAckStatus] = useState<VendorAckStatus>("unconfirmed");
@@ -145,6 +167,7 @@ export function PoExpediteDrawer({
     const validAck: VendorAckStatus =
       rawAck === "confirmed" ||
       rawAck === "expedited" ||
+      rawAck === "expedite_requested" ||
       rawAck === "in_transit" ||
       rawAck === "at_risk"
         ? rawAck
@@ -185,9 +208,12 @@ export function PoExpediteDrawer({
         pushToast({
           tone: "ok",
           title: `Updated delivery tracking for ${po.id}`,
-          detail: confirmedDate
-            ? `Vendor confirmed ${confirmedDate} (${ackMeta.label}).`
-            : `Status marked ${ackMeta.label}.`,
+          detail:
+            ackStatus === "expedite_requested"
+              ? `Expedite request logged (${ackMeta.label}) — awaiting vendor confirmation.`
+              : confirmedDate
+                ? `Vendor confirmed ${confirmedDate} (${ackMeta.label}).`
+                : `Status marked ${ackMeta.label}.`,
         });
       } else {
         const createdNote: PoExpediteNoteRecord = {
@@ -250,7 +276,8 @@ export function PoExpediteDrawer({
             form="po-expedite-form"
             className="btn btn-primary"
             data-testid="po-expedite-submit-btn"
-            disabled={submitting}
+            disabled={submitting || !canEditExpedite}
+            title={!canEditExpedite ? "Requires procurement or planning access" : undefined}
           >
             <Send size={13} />
             <span>{submitting ? "Saving…" : "Save Tracking & Log Note"}</span>

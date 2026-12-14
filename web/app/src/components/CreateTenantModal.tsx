@@ -52,7 +52,7 @@ export function CreateTenantModal() {
   const [currency, setCurrency] = useState("USD");
   const [fiscalStartMonth, setFiscalStartMonth] = useState(1);
   const [countryIso2, setCountryIso2] = useState("US");
-  const [profile, setProfile] = useState<BusinessProfile>("cnc_job_shop");
+  const [profile, setProfile] = useState<BusinessProfile>("smb_general");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

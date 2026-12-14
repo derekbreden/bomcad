@@ -1,24 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
-  ChevronRight,
-  CloudOff,
-  Columns2,
   Moon,
   PanelLeft,
   PanelRight,
-  RefreshCw,
-  Rows3,
   Search,
   Sun,
   Terminal,
   UserCheck,
-  Wifi,
 } from "lucide-react";
-import { useAppState } from "../state/AppStateContext";
+import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
-import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
-import { DESTINATIONS } from "../types/domain";
+import { getProfileConfig } from "../lib/profiles";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
 
@@ -28,10 +21,17 @@ interface TopbarProps {
   isColdStartGate?: boolean;
 }
 
-export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: TopbarProps) {
+function getUserInitials(name?: string | null, email?: string | null): string {
+  const src = (name || email || "U").trim();
+  const parts = src.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+  }
+  return src.slice(0, 2).toUpperCase();
+}
+
+export function Topbar({ isColdStartGate = false }: TopbarProps) {
   const {
-    area,
-    destination,
     theme,
     setTheme,
     density,
@@ -40,6 +40,7 @@ export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: T
     setSidebarOpen,
     inspectorOpen,
     setInspectorOpen,
+    inspected,
     setCommandPaletteOpen,
     setAuthModalOpen,
     setAgentConnectOpen,
@@ -49,8 +50,8 @@ export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: T
     isLiveServerConnected,
     hanaMeta,
     showAllWorkspaces,
-    pushToast,
   } = useAppState();
+  const caps = useCapabilities();
 
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
@@ -81,227 +82,100 @@ export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: T
     showAllWorkspaces,
   });
 
-  const destMeta = DESTINATIONS.find((d) => d.id === destination);
-  const destLabel = destMeta
-    ? getDestinationDisplayLabel(destMeta.id, destMeta.shortLabel, activeTenantProfile, isLiveServerConnected)
-    : destination;
-  const queuedCount = offlineSync.queued.length;
-
-  const handleManualSync = async () => {
-    const res = await offlineSync.flushNow();
-    pushToast({
-      tone: res.failed === 0 ? "ok" : "warn",
-      title: `Offline sync: ${res.flushed} synced, ${res.remaining} queued`,
-      detail: res.errors[0]?.message,
-    });
-  };
+  const isBooksCalm = profileConfig.isCalmBooksFirst && !showAllWorkspaces;
+  const canConnectAgents = caps.can_manage_agents && !isBooksCalm;
 
   return (
     <header className="topbar">
       <div className="topbar-left">
-        {!isColdStartGate && (
-          <button
-            type="button"
-            className="btn btn-icon btn-ghost"
-            aria-label="Toggle navigation sidebar"
-            title="Toggle Sidebar (⌃⌘S)"
-            onClick={() => setSidebarOpen((v) => !v)}
-            style={{ color: sidebarOpen ? "var(--accent)" : "var(--text-secondary)" }}
-          >
-            <PanelLeft size={16} />
-          </button>
-        )}
+        {!isColdStartGate ? (
+          <>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Toggle navigation sidebar"
+              title="Toggle sidebar (⌃⌘S)"
+              aria-pressed={sidebarOpen}
+              onClick={() => setSidebarOpen((v) => !v)}
+            >
+              <PanelLeft size={15} />
+            </button>
 
-        <div className="brand-mark">
-          <span className="brand-dot" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M12 2.5L21 7.75V18.25L12 23.5L3 18.25V7.75L12 2.5Z"
-                stroke="#FCFDFD"
-                strokeWidth="2.2"
-                strokeLinejoin="round"
-              />
-              <path d="M12 2.5V13M12 13L21 7.75M12 13L3 7.75" stroke="#FFB224" strokeWidth="2" />
-            </svg>
-          </span>
-          <span>Bomcad</span>
-        </div>
-
-        {!isColdStartGate && (
-          <span className="breadcrumb-pill" aria-label="Current location">
-            <ChevronRight size={13} style={{ flexShrink: 0 }} />
-            <span style={{ textTransform: "capitalize" }}>{area}</span>
-            <ChevronRight size={13} style={{ flexShrink: 0 }} />
-            <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>{destLabel}</strong>
-          </span>
+            <button
+              type="button"
+              className="global-search"
+              onClick={() => setCommandPaletteOpen(true)}
+              aria-label="Open Command Palette"
+            >
+              <Search size={14} />
+              <span className="global-search-placeholder">Search</span>
+              <span className="kbd-hint">⌘K</span>
+            </button>
+          </>
+        ) : (
+          <div className="brand-mark">
+            <span className="brand-dot" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M12 2.5L21 7.75V18.25L12 23.5L3 18.25V7.75L12 2.5Z"
+                  stroke="#FCFDFD"
+                  strokeWidth="2.2"
+                  strokeLinejoin="round"
+                />
+                <path d="M12 2.5V13M12 13L21 7.75M12 13L3 7.75" stroke="#FFB224" strokeWidth="2" />
+              </svg>
+            </span>
+            <span>Bomcad</span>
+          </div>
         )}
       </div>
 
-      {!isColdStartGate && (
-        <div className="topbar-center">
-          <button
-            type="button"
-            className="cmd-trigger"
-            onClick={() => setCommandPaletteOpen(true)}
-            aria-label="Open Command Palette"
-          >
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 7,
-                minWidth: 0,
-                overflow: "hidden",
-              }}
-            >
-              <Search size={13} style={{ flexShrink: 0 }} />
-              <span
-                style={{
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                Jump to view, part, invoice, or action…
-              </span>
-            </span>
-            <span className="kbd">⌘K</span>
-          </button>
-        </div>
-      )}
-
       <div className="topbar-right">
-        {/* Honest Offline / Queued PWA Pill */}
-        {!offlineSync.isOnline || queuedCount > 0 ? (
+        {/* Subtle Density Trigger (toggles Comfortable / Dense without segmented pill clutter) */}
+        {!isColdStartGate && (
           <button
             type="button"
-            className="badge badge-orange"
-            data-testid="offline-status-badge"
-            onClick={offlineSync.isOnline ? handleManualSync : undefined}
-            title={
-              offlineSync.isOnline
-                ? "Click to sync queued field updates now"
-                : "Offline mode active — new field visits are saved locally until you reconnect"
-            }
-            style={{ cursor: offlineSync.isOnline ? "pointer" : "default" }}
+            className="density-trigger"
+            data-testid="density-toggle-btn"
+            aria-label={`Display density: ${density}`}
+            title="Switch between Comfortable and Dense row spacing"
+            onClick={() => setDensity(density === "comfortable" ? "dense" : "comfortable")}
           >
-            {offlineSync.isFlushing ? (
-              <RefreshCw size={12} />
-            ) : !offlineSync.isOnline ? (
-              <CloudOff size={12} />
-            ) : (
-              <Wifi size={12} />
-            )}
-            <span className="num">
-              {!offlineSync.isOnline
-                ? `Offline · ${queuedCount} queued`
-                : offlineSync.isFlushing
-                  ? `Syncing · ${queuedCount} queued`
-                  : `Sync Pending · ${queuedCount} queued`}
-            </span>
-          </button>
-        ) : (
-          <span
-            className={`badge ${
-              streamStatus === "live" || isLiveServerConnected ? "badge-green" : "badge-neutral"
-            }`}
-            title={
-              streamStatus === "live"
-                ? "Live updates connected to your local Bomcad workspace"
-                : isLiveServerConnected
-                  ? "Connected to your local Bomcad workspace"
-                  : "Local preview mode"
-            }
-          >
-            <Wifi size={11} />
-            <span>
-              {streamStatus === "live"
-                ? "Live"
-                : isLiveServerConnected
-                  ? "Connected"
-                  : "Online"}
-            </span>
-          </span>
-        )}
-
-        {/* Connect External AI Agent (MCP) — shown directly on technical/all-module profiles */}
-        {!isColdStartGate && profileConfig.showTopbarAgentsButton && (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            data-testid="topbar-agents-btn"
-            aria-label="Connect Agent"
-            title="Connect Claude Code, Codex, Antigravity, or OpenCode via MCP"
-            onClick={() => setAgentConnectOpen(true)}
-            style={{ border: "1px solid var(--border-hairline)" }}
-          >
-            <Terminal size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span>Agents</span>
+            <span>{density === "comfortable" ? "Comfortable" : "Dense"}</span>
+            <ChevronDown size={12} />
           </button>
         )}
 
-        {/* Density Segmented Switch: Comfortable | Dense */}
-        <div className="segmented" role="group" aria-label="Display density">
-          <button
-            type="button"
-            className={density === "comfortable" ? "active" : ""}
-            onClick={() => setDensity("comfortable")}
-            title="Comfortable density"
-          >
-            <Columns2 size={12} />
-            <span>Comfortable</span>
-          </button>
-          <button
-            type="button"
-            className={density === "dense" ? "active" : ""}
-            onClick={() => setDensity("dense")}
-            title="Dense studio density"
-          >
-            <Rows3 size={12} />
-            <span>Dense</span>
-          </button>
-        </div>
+        {/* Quiet Ghost Theme Toggle */}
+        <button
+          type="button"
+          className="icon-btn"
+          data-testid="theme-toggle-btn"
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+        >
+          {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+        </button>
 
-        {/* Theme Segmented Switch: Light | Dark */}
-        <div className="segmented" role="group" aria-label="Color theme">
-          <button
-            type="button"
-            className={theme === "light" ? "active" : ""}
-            onClick={() => setTheme("light")}
-            aria-label="Light theme"
-            title="Light studio appearance"
-          >
-            <Sun size={12} />
-            <span>Light</span>
-          </button>
-          <button
-            type="button"
-            className={theme === "dark" ? "active" : ""}
-            onClick={() => setTheme("dark")}
-            aria-label="Dark theme"
-            title="Dark studio appearance"
-          >
-            <Moon size={12} />
-            <span>Dark</span>
-          </button>
-        </div>
-
-        {/* Auth Session / Calm User Menu */}
-        {!isColdStartGate && !profileConfig.showTopbarAgentsButton ? (
+        {/* Quiet User Menu */}
+        {!isColdStartGate && (
           <div className="topbar-menu-wrap" ref={userMenuRef}>
             <button
               type="button"
-              className="btn"
+              className="user-btn"
               data-testid="topbar-user-menu-btn"
               aria-haspopup="menu"
               aria-expanded={userMenuOpen}
               onClick={() => setUserMenuOpen((v) => !v)}
               title={authUser ? `Signed in as ${authUser.email}` : "Account & workspace tools"}
             >
-              <UserCheck size={13} style={{ flexShrink: 0 }} />
-              <span>{authUser ? authUser.display_name : "Sign In"}</span>
-              <ChevronDown size={12} style={{ opacity: 0.7, flexShrink: 0 }} />
+              <span className="user-avatar" aria-hidden="true">
+                {getUserInitials(authUser?.display_name, authUser?.email)}
+              </span>
+              <span className="user-btn-name">{authUser ? authUser.display_name : "Account"}</span>
             </button>
+
             {userMenuOpen && (
               <div className="topbar-menu-popover" role="menu" data-testid="topbar-user-menu">
                 {authUser && (
@@ -319,51 +193,66 @@ export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: T
                     setAuthModalOpen(true);
                   }}
                 >
-                  <UserCheck size={13} style={{ flexShrink: 0 }} />
-                  <span>{authUser ? "Account & Access" : "Sign In"}</span>
+                  <UserCheck size={14} />
+                  <span>{authUser ? "Account & access" : "Sign in"}</span>
                 </button>
                 <div className="topbar-menu-divider" />
                 <button
                   type="button"
                   role="menuitem"
                   className="topbar-menu-item"
-                  data-testid="topbar-user-menu-agents"
                   onClick={() => {
+                    setTheme(theme === "dark" ? "light" : "dark");
                     setUserMenuOpen(false);
-                    setAgentConnectOpen(true);
                   }}
                 >
-                  <Terminal size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                  <span>Connect AI Agent (MCP)</span>
+                  {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+                  <span>{theme === "dark" ? "Light appearance" : "Dark appearance"}</span>
                 </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="topbar-menu-item"
+                  onClick={() => {
+                    setDensity(density === "comfortable" ? "dense" : "comfortable");
+                    setUserMenuOpen(false);
+                  }}
+                >
+                  <span>{density === "comfortable" ? "Dense layout" : "Comfortable layout"}</span>
+                </button>
+                {canConnectAgents && (
+                  <>
+                    <div className="topbar-menu-divider" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="topbar-menu-item"
+                      data-testid="topbar-user-menu-agents"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setAgentConnectOpen(true);
+                      }}
+                    >
+                      <Terminal size={14} style={{ color: "var(--accent-ink)" }} />
+                      <span>Connect AI agent (MCP)</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
-        ) : (
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setAuthModalOpen(true)}
-            title={authUser ? `Signed in as ${authUser.email}` : "Sign in or connect access token"}
-          >
-            <UserCheck size={13} style={{ flexShrink: 0 }} />
-            <span>{authUser ? authUser.display_name : "Sign In"}</span>
-          </button>
         )}
 
-        {/* Right-Side Properties Inspector Toggle */}
-        {!isColdStartGate && (
+        {/* Contextual Inspector Trigger — only visible when a record is active or inspector is open */}
+        {!isColdStartGate && (inspected || inspectorOpen) && (
           <button
             type="button"
-            className="btn btn-icon"
+            className="icon-btn"
             aria-label="Toggle Properties Inspector"
             aria-pressed={inspectorOpen}
-            title="Properties Inspector (⌥⌘I)"
+            title="Details drawer (⌥⌘I)"
             onClick={() => setInspectorOpen((v) => !v)}
-            style={{
-              color: inspectorOpen ? "var(--accent)" : "var(--text-secondary)",
-              borderColor: inspectorOpen ? "var(--accent-border)" : undefined,
-            }}
+            style={{ color: inspectorOpen ? "var(--accent-ink)" : undefined }}
           >
             <PanelRight size={15} />
           </button>

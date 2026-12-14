@@ -1,14 +1,50 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Check, CheckSquare, Clock, Plus, Settings2, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  CheckSquare,
+  Clock,
+  Lock,
+  Plus,
+  Settings2,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { useAppState } from "../../state/AppStateContext";
+import { formatEnumLabel } from "../../lib/enumLabels";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
+  CadFitRuleDto,
   EcoWorkflowChecklistTemplateDto,
   EcoWorkflowDto,
   EcoWorkflowStageDto,
 } from "../../types/domain";
+
+type ExtendedWorkflowStage = EcoWorkflowStageDto & {
+  escalation_role?: string | null;
+};
+
+type ExtendedEcoWorkflow = EcoWorkflowDto & {
+  version?: number;
+};
+
+const REQUIRED_ARTIFACT_OPTIONS = [
+  { value: "cad_model", label: "3D CAD Model" },
+  { value: "drawing_pdf", label: "2D Drawing PDF" },
+  { value: "fit_check", label: "3D Clearance Fit Check" },
+  { value: "capa_record", label: "Linked CAPA Record" },
+  { value: "ncr_record", label: "Linked NCR Record" },
+  { value: "inspection_plan", label: "Inspection Plan" },
+] as const;
+
+function formatArtifactOptionLabel(code: string): string {
+  const hit = REQUIRED_ARTIFACT_OPTIONS.find((a) => a.value === code.trim().toLowerCase());
+  return hit ? hit.label : formatEnumLabel(code);
+}
 
 const LANE_OPTIONS = [
   { value: "standard_ccb", label: "Standard CCB" },
@@ -105,7 +141,7 @@ function formatRoleLabel(role: string): string {
     case "auditor":
       return "Auditor / Read-Only";
     default:
-      return role.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      return formatEnumLabel(role);
   }
 }
 
@@ -127,9 +163,11 @@ export interface EcoWorkflowBuilderModalProps {
 
 export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderModalProps) {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const { activeTenant, activeTenantObj, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
+  const canManageWorkflows = caps.can_approve_eco;
 
   const workflowsQuery = useQuery({
     queryKey: ["ecm-workflows", activeTenant],
@@ -145,7 +183,15 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     retry: false,
   });
 
-  const workflows: EcoWorkflowDto[] = workflowsQuery.data?.workflows ?? [];
+  const fitRulesQuery = useQuery({
+    queryKey: ["cad-fit-rules", activeTenant],
+    queryFn: () => bomcadApi.listCadFitRules(activeTenant, { company: activeCompany }),
+    enabled: open && liveAuthenticated,
+    retry: false,
+  });
+
+  const workflows: ExtendedEcoWorkflow[] = (workflowsQuery.data?.workflows ?? []) as ExtendedEcoWorkflow[];
+  const fitRules: CadFitRuleDto[] = fitRulesQuery.data?.rules ?? [];
   const availableRoles = useMemo(() => {
     const raw =
       membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
@@ -163,13 +209,14 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
   const [workflowSlaHours, setWorkflowSlaHours] = useState<string>("");
   const [blockSelfApproval, setBlockSelfApproval] = useState(true);
   const [isDefault, setIsDefault] = useState(false);
-  const [stages, setStages] = useState<EcoWorkflowStageDto[]>([]);
+  const [stages, setStages] = useState<ExtendedWorkflowStage[]>([]);
   const [checklist, setChecklist] = useState<EcoWorkflowChecklistTemplateDto[]>([]);
-  const [artifactsText, setArtifactsText] = useState("");
+  const [requiredArtifacts, setRequiredArtifacts] = useState<string[]>([]);
+  const [artifactToAdd, setArtifactToAdd] = useState<string>("");
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const loadWorkflowIntoForm = (wf: EcoWorkflowDto) => {
+  const loadWorkflowIntoForm = (wf: ExtendedEcoWorkflow) => {
     setSelectedWorkflowId(wf.workflow_id);
     setIsCreatingNew(false);
     setName(wf.name);
@@ -182,18 +229,22 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     setBlockSelfApproval(Boolean(wf.block_self_approval));
     setIsDefault(Boolean(wf.is_default));
     setStages(
-      (wf.stages ?? []).map((s, idx) => ({
-        stage_id: s.stage_id || `stage-${idx + 1}`,
-        name: s.name,
-        order: s.order ?? idx + 1,
-        mode: s.mode || "parallel",
-        roles:
-          Array.isArray(s.roles) && s.roles.length > 0
-            ? normalizeRoleList(s.roles)
-            : ["engineer"],
-        min_approvals: s.min_approvals ?? 1,
-        sla_hours: s.sla_hours ?? null,
-      })),
+      (wf.stages ?? []).map((s, idx) => {
+        const ext = s as ExtendedWorkflowStage;
+        return {
+          stage_id: s.stage_id || `stage-${idx + 1}`,
+          name: s.name,
+          order: s.order ?? idx + 1,
+          mode: s.mode || "parallel",
+          roles:
+            Array.isArray(s.roles) && s.roles.length > 0
+              ? normalizeRoleList(s.roles)
+              : ["engineer"],
+          min_approvals: s.min_approvals ?? 1,
+          sla_hours: s.sla_hours ?? null,
+          escalation_role: ext.escalation_role ?? null,
+        };
+      }),
     );
     setChecklist(
       (wf.required_checklist ?? []).map((c) => ({
@@ -202,10 +253,14 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         linked_rule_id: c.linked_rule_id ?? null,
       })),
     );
-    setArtifactsText((wf.required_artifacts ?? []).join(", "));
+    setRequiredArtifacts(
+      Array.from(new Set((wf.required_artifacts ?? []).map((a) => a.trim()).filter(Boolean))),
+    );
+    setArtifactToAdd("");
   };
 
   const startNewWorkflow = (preset?: "standard" | "fast_track" | "quality_capa") => {
+    if (!canManageWorkflows) return;
     setSelectedWorkflowId(null);
     setIsCreatingNew(true);
     if (preset === "fast_track") {
@@ -223,13 +278,14 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           roles: ["engineer", "admin"],
           min_approvals: 1,
           sla_hours: 12,
+          escalation_role: "admin",
         },
       ]);
       setChecklist([
         { label: "Customer approval / PO verified", required: true },
         { label: "BOM & routing redlines confirmed", required: true },
       ]);
-      setArtifactsText("");
+      setRequiredArtifacts([]);
     } else if (preset === "quality_capa") {
       setName("Quality & CAPA Corrective Review");
       setLane("quality_capa_fix");
@@ -245,6 +301,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           roles: ["quality_inspector", "admin"],
           min_approvals: 1,
           sla_hours: 24,
+          escalation_role: "admin",
         },
         {
           stage_id: makeStageId(1),
@@ -254,13 +311,14 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           roles: ["engineer", "admin"],
           min_approvals: 1,
           sla_hours: 24,
+          escalation_role: "admin",
         },
       ]);
       setChecklist([
         { label: "Root cause linked to NCR / CAPA", required: true },
         { label: "Inspection plan updated for new revision", required: true },
       ]);
-      setArtifactsText("capa_record");
+      setRequiredArtifacts(["capa_record"]);
     } else {
       setName("Custom Multi-Department CCB");
       setLane("standard_ccb");
@@ -276,6 +334,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           roles: ["engineer", "admin"],
           min_approvals: 1,
           sla_hours: 24,
+          escalation_role: "admin",
         },
         {
           stage_id: makeStageId(1),
@@ -285,6 +344,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           roles: ["quality_inspector", "admin"],
           min_approvals: 1,
           sla_hours: 24,
+          escalation_role: "admin",
         },
         {
           stage_id: makeStageId(2),
@@ -294,14 +354,16 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           roles: ["planner", "admin"],
           min_approvals: 1,
           sla_hours: 24,
+          escalation_role: "admin",
         },
       ]);
       setChecklist([
         { label: "3D CAD model and drawing updated", required: true },
         { label: "Open work order impact reviewed", required: true },
       ]);
-      setArtifactsText("cad_model, drawing_pdf");
+      setRequiredArtifacts(["cad_model", "drawing_pdf"]);
     }
+    setArtifactToAdd("");
   };
 
   useEffect(() => {
@@ -318,6 +380,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageWorkflows) return;
     if (!name.trim()) {
       pushToast({ tone: "warn", title: "Enter a name for this ECO workflow" });
       return;
@@ -350,6 +413,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             roles: normalizedRoles.length > 0 ? normalizedRoles : ["engineer"],
             min_approvals: Math.max(1, Number(s.min_approvals ?? 1) || 1),
             sla_hours: stSla,
+            ...(s.escalation_role ? { escalation_role: canonicalRoleKey(s.escalation_role) } : {}),
           };
         }),
         required_checklist: checklist
@@ -357,24 +421,21 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           .map((c) => ({
             label: c.label.trim(),
             required: Boolean(c.required),
-            linked_rule_id: c.linked_rule_id ?? undefined,
+            linked_rule_id: c.linked_rule_id || undefined,
           })),
-        required_artifacts: artifactsText
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
+        required_artifacts: requiredArtifacts,
         block_self_approval: blockSelfApproval,
         is_default: isDefault,
       };
 
-      let saved: EcoWorkflowDto;
+      let saved: ExtendedEcoWorkflow;
       if (isCreatingNew || !selectedWorkflowId) {
         const res = await bomcadApi.createEcoWorkflow(activeTenant, payload);
-        saved = res.workflow;
+        saved = res.workflow as ExtendedEcoWorkflow;
         pushToast({ tone: "ok", title: `Created workflow "${saved.name}"` });
       } else {
         const res = await bomcadApi.updateEcoWorkflow(activeTenant, selectedWorkflowId, payload);
-        saved = res.workflow;
+        saved = res.workflow as ExtendedEcoWorkflow;
         pushToast({ tone: "ok", title: `Saved workflow "${saved.name}"` });
       }
       await queryClient.invalidateQueries({ queryKey: ["ecm-workflows", activeTenant] });
@@ -387,6 +448,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
   };
 
   const handleDelete = async (wf: EcoWorkflowDto) => {
+    if (!canManageWorkflows) return;
     setDeletingId(wf.workflow_id);
     try {
       await bomcadApi.deleteEcoWorkflow(activeTenant, wf.workflow_id, activeCompany);
@@ -442,43 +504,57 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
       footer={
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", gap: 8 }}>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => startNewWorkflow("standard")}
-              data-testid="wf-new-standard-btn"
-            >
-              <Plus size={12} />
-              <span>New Standard CCB</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => startNewWorkflow("fast_track")}
-              data-testid="wf-new-fast-track-btn"
-            >
-              <Plus size={12} />
-              <span>New Fast-Track Lane</span>
-            </button>
+            {canManageWorkflows && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => startNewWorkflow("standard")}
+                  data-testid="wf-new-standard-btn"
+                >
+                  <Plus size={12} />
+                  <span>New Standard CCB</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => startNewWorkflow("fast_track")}
+                  data-testid="wf-new-fast-track-btn"
+                >
+                  <Plus size={12} />
+                  <span>New Fast-Track Lane</span>
+                </button>
+              </>
+            )}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" className="btn" onClick={onClose}>
               Close
             </button>
-            <button
-              type="submit"
-              form="eco-workflow-form"
-              className="btn btn-primary"
-              disabled={saving}
-              data-testid="wf-save-btn"
-            >
-              <Settings2 size={13} />
-              <span>{saving ? "Saving…" : isCreatingNew ? "Create Workflow" : "Save Changes"}</span>
-            </button>
+            {canManageWorkflows && (
+              <button
+                type="submit"
+                form="eco-workflow-form"
+                className="btn btn-primary"
+                disabled={saving}
+                data-testid="wf-save-btn"
+              >
+                <Settings2 size={13} />
+                <span>{saving ? "Saving…" : isCreatingNew ? "Create Workflow" : "Save Changes"}</span>
+              </button>
+            )}
           </div>
         </div>
       }
     >
+      {!canManageWorkflows && (
+        <div className="banner banner-info" style={{ marginBottom: 12 }} data-testid="wf-readonly-banner">
+          <Lock size={14} style={{ flexShrink: 0 }} />
+          <span>
+            <strong>View-only CCB configuration</strong> — ECO Approver or Admin permission is required to modify workflow rules.
+          </span>
+        </div>
+      )}
       <div
         style={{
           display: "grid",
@@ -514,8 +590,15 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
-                    <strong style={{ fontSize: "var(--text-sm)" }}>{wf.name}</strong>
-                    {!wf.is_default && (
+                    <strong style={{ fontSize: "var(--text-sm)" }}>
+                      {wf.name}
+                      {wf.version ? (
+                        <span className="mono" style={{ marginLeft: 5, fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 500 }}>
+                          v{wf.version}
+                        </span>
+                      ) : null}
+                    </strong>
+                    {canManageWorkflows && !wf.is_default && (
                       <button
                         type="button"
                         className="btn-icon btn-ghost"
@@ -556,8 +639,11 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         <form
           id="eco-workflow-form"
           onSubmit={(e) => void handleSave(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 14 }}
         >
+          <fieldset
+            disabled={!canManageWorkflows}
+            style={{ border: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 14 }}
+          >
           <div style={{ display: "grid", gridTemplateColumns: "1fr 190px 120px", gap: 10 }}>
             <label className="form-field">
               <span>Workflow Name</span>
@@ -673,11 +759,12 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                   gap: 8,
                 }}
               >
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 112px 66px 66px 76px auto", gap: 6, alignItems: "end" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 108px 60px 58px 72px 136px auto", gap: 6, alignItems: "end" }}>
                   <label className="form-field">
                     <span>Stage Name</span>
                     <input
                       className="input"
+                      disabled={!canManageWorkflows}
                       value={st.name}
                       onChange={(e) =>
                         setStages((prev) =>
@@ -690,6 +777,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     <span>Mode</span>
                     <select
                       className="select"
+                      disabled={!canManageWorkflows}
                       value={st.mode || "parallel"}
                       onChange={(e) =>
                         setStages((prev) =>
@@ -706,6 +794,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     <input
                       type="number"
                       min={1}
+                      disabled={!canManageWorkflows}
                       className="input mono num"
                       value={st.order ?? idx + 1}
                       onChange={(e) =>
@@ -722,6 +811,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     <input
                       type="number"
                       min={1}
+                      disabled={!canManageWorkflows}
                       className="input mono num"
                       value={st.min_approvals ?? 1}
                       onChange={(e) =>
@@ -740,6 +830,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     <input
                       type="number"
                       min={1}
+                      disabled={!canManageWorkflows}
                       className="input mono num"
                       placeholder="24"
                       value={st.sla_hours ?? ""}
@@ -755,11 +846,34 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                       data-testid={`wf-stage-sla-${idx}`}
                     />
                   </label>
+                  <label className="form-field">
+                    <span>Escalate To</span>
+                    <select
+                      className="select"
+                      disabled={!canManageWorkflows}
+                      value={st.escalation_role ? canonicalRoleKey(st.escalation_role) : ""}
+                      onChange={(e) =>
+                        setStages((prev) =>
+                          prev.map((s, i) =>
+                            i === idx ? { ...s, escalation_role: e.target.value || null } : s,
+                          ),
+                        )
+                      }
+                      data-testid={`wf-stage-escalation-${idx}`}
+                    >
+                      <option value="">None</option>
+                      {availableRoles.map((role) => (
+                        <option key={role} value={role}>
+                          {formatRoleLabel(role)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
                     <button
                       type="button"
                       className="btn-icon btn-ghost"
-                      disabled={idx === 0}
+                      disabled={!canManageWorkflows || idx === 0}
                       title="Move stage up"
                       aria-label={`Move stage ${idx + 1} up`}
                       onClick={() => moveStage(idx, -1)}
@@ -770,7 +884,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     <button
                       type="button"
                       className="btn-icon btn-ghost"
-                      disabled={idx === stages.length - 1}
+                      disabled={!canManageWorkflows || idx === stages.length - 1}
                       title="Move stage down"
                       aria-label={`Move stage ${idx + 1} down`}
                       onClick={() => moveStage(idx, 1)}
@@ -782,7 +896,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                       type="button"
                       className="btn-icon btn-ghost"
                       style={{ color: "var(--status-red)" }}
-                      disabled={stages.length <= 1}
+                      disabled={!canManageWorkflows || stages.length <= 1}
                       title="Remove stage"
                       onClick={() => setStages((prev) => prev.filter((_, i) => i !== idx))}
                     >
@@ -846,9 +960,18 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             </div>
 
             {checklist.map((item, idx) => (
-              <div key={idx} style={{ display: "grid", gridTemplateColumns: "1fr auto auto", gap: 8, alignItems: "center" }}>
+              <div
+                key={idx}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr minmax(175px, 230px) auto auto",
+                  gap: 8,
+                  alignItems: "center",
+                }}
+              >
                 <input
                   className="input"
+                  disabled={!canManageWorkflows}
                   placeholder="e.g. Updated 2D drawing PDF attached and verified"
                   value={item.label}
                   onChange={(e) =>
@@ -857,9 +980,34 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     )
                   }
                 />
+                <select
+                  className="select"
+                  disabled={!canManageWorkflows}
+                  aria-label={`Linked Fit Rule for checklist item ${idx + 1}`}
+                  data-testid={`wf-checklist-rule-${idx}`}
+                  value={item.linked_rule_id ?? ""}
+                  onChange={(e) =>
+                    setChecklist((prev) =>
+                      prev.map((c, i) =>
+                        i === idx ? { ...c, linked_rule_id: e.target.value || null } : c,
+                      ),
+                    )
+                  }
+                >
+                  <option value="">No linked Fit Rule</option>
+                  {fitRules.map((rule) => (
+                    <option key={rule.rule_id} value={rule.rule_id}>
+                      {rule.name} ({rule.part_id})
+                    </option>
+                  ))}
+                  {item.linked_rule_id && !fitRules.some((r) => r.rule_id === item.linked_rule_id) && (
+                    <option value={item.linked_rule_id}>{item.linked_rule_id}</option>
+                  )}
+                </select>
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--text-xs)", whiteSpace: "nowrap" }}>
                   <input
                     type="checkbox"
+                    disabled={!canManageWorkflows}
                     checked={item.required ?? true}
                     onChange={(e) =>
                       setChecklist((prev) =>
@@ -873,6 +1021,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                   type="button"
                   className="btn-icon btn-ghost"
                   style={{ color: "var(--status-red)" }}
+                  disabled={!canManageWorkflows}
                   onClick={() => setChecklist((prev) => prev.filter((_, i) => i !== idx))}
                 >
                   <Trash2 size={13} />
@@ -881,15 +1030,87 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             ))}
           </div>
 
-          <label className="form-field">
-            <span>Required Artifacts (comma-separated, optional)</span>
-            <input
-              className="input mono"
-              placeholder="cad_model, drawing_pdf, fit_check"
-              value={artifactsText}
-              onChange={(e) => setArtifactsText(e.target.value)}
-            />
-          </label>
+          <div
+            style={{
+              border: "1px solid var(--border-hairline)",
+              borderRadius: "var(--radius-sm)",
+              padding: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
+                Required Artifacts ({requiredArtifacts.length})
+              </span>
+              {canManageWorkflows && (
+                <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                  <select
+                    className="select"
+                    aria-label="Add required artifact"
+                    data-testid="wf-add-artifact-select"
+                    value={artifactToAdd}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val && !requiredArtifacts.includes(val)) {
+                        setRequiredArtifacts((prev) => [...prev, val]);
+                      }
+                      setArtifactToAdd("");
+                    }}
+                    style={{ minWidth: 190 }}
+                  >
+                    <option value="">+ Add required artifact…</option>
+                    {REQUIRED_ARTIFACT_OPTIONS.filter((opt) => !requiredArtifacts.includes(opt.value)).map(
+                      (opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </div>
+              )}
+            </div>
+            {requiredArtifacts.length === 0 ? (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                No mandatory attachment gates configured for this workflow.
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {requiredArtifacts.map((code) => (
+                  <span
+                    key={code}
+                    className="badge badge-teal"
+                    data-testid={`wf-artifact-chip-${code}`}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                  >
+                    <span>{formatArtifactOptionLabel(code)}</span>
+                    {canManageWorkflows && (
+                      <button
+                        type="button"
+                        aria-label={`Remove ${formatArtifactOptionLabel(code)}`}
+                        onClick={() =>
+                          setRequiredArtifacts((prev) => prev.filter((item) => item !== code))
+                        }
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          color: "inherit",
+                          cursor: "pointer",
+                          display: "inline-flex",
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          </fieldset>
         </form>
       </div>
     </DrawerModal>

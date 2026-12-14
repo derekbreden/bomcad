@@ -13,8 +13,14 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { useAppState } from "../../state/AppStateContext";
+import { formatPdmState } from "../../lib/enumLabels";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { DrawingBalloonDto, QualityPlanDto, TenantFileMeta } from "../../types/domain";
+
+function formatRevDisplay(rev?: string | null): string {
+  const cleaned = (rev ?? "").trim();
+  return cleaned ? `Rev ${cleaned}` : "—";
+}
 
 export interface DrawingViewerModalProps {
   file: TenantFileMeta | null;
@@ -25,6 +31,8 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
   const queryClient = useQueryClient();
   const { activeTenant, activeTenantObj, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
+  const caps = useCapabilities();
+  const canEditBalloons = caps.can_edit_engineering_master || caps.can_manage_quality;
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
@@ -117,7 +125,7 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
   }, [balloons]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!placeMode || !canvasRef.current) return;
+    if (!placeMode || !canEditBalloons || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const xPct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
@@ -133,7 +141,7 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
 
   const handleSaveBalloon = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!file) return;
+    if (!file || !canEditBalloons) return;
     const x = draftX ?? 50;
     const y = draftY ?? 50;
     const label = draftLabel.trim();
@@ -177,7 +185,7 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
   };
 
   const handleDeleteBalloon = async (balloon: DrawingBalloonDto) => {
-    if (!file) return;
+    if (!file || !canEditBalloons) return;
     setDeletingId(balloon.id);
     try {
       await bomcadApi.deleteDrawingBalloon(activeTenant, file.file_id, balloon.id, activeCompany);
@@ -215,7 +223,7 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
       title={file ? `2D Drawing & Inspection Balloons · ${file.filename}` : "2D Drawing Viewer"}
       subtitle={
         file
-          ? `${file.doc_number ? `Doc ${file.doc_number} · ` : ""}Rev ${file.revision || "—"} · Click anywhere on the drawing to drop numbered inspection balloons.`
+          ? `${file.doc_number ? `Doc ${file.doc_number} · ` : ""}${formatRevDisplay(file.revision)} · ${formatPdmState(file.pdm_state)}`
           : undefined
       }
       variant="modal"
@@ -601,7 +609,7 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
                   type="submit"
                   className="btn btn-primary"
                   style={{ padding: "4px 10px", fontSize: "var(--text-xs)" }}
-                  disabled={savingBalloon || !draftLabel.trim()}
+                  disabled={!canEditBalloons || savingBalloon || !draftLabel.trim()}
                   data-testid="balloon-save-btn"
                 >
                   <Plus size={12} />
@@ -658,17 +666,19 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
                           </td>
                           <td className="mono">{b.page}</td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                            <button
-                              type="button"
-                              className="btn-icon btn-ghost"
-                              style={{ color: "var(--status-red)", padding: 2 }}
-                              disabled={deletingId === b.id}
-                              aria-label={`Delete balloon ${b.balloon_no}`}
-                              onClick={() => void handleDeleteBalloon(b)}
-                              data-testid={`balloon-delete-btn-${b.balloon_no}`}
-                            >
-                              <Trash2 size={12} />
-                            </button>
+                            {canEditBalloons && (
+                              <button
+                                type="button"
+                                className="btn-icon btn-ghost"
+                                style={{ color: "var(--status-red)", padding: 2 }}
+                                disabled={deletingId === b.id}
+                                aria-label={`Delete balloon ${b.balloon_no}`}
+                                onClick={() => void handleDeleteBalloon(b)}
+                                data-testid={`balloon-delete-btn-${b.balloon_no}`}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))}

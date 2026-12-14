@@ -36,24 +36,23 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     await clearOfflineQueue();
   });
 
-  it("renders unified 3-level hierarchy, zero in-app AI crutches, and 2x2 theme/density matrix", () => {
+  it("renders Stripe progressive module accordions, closed-by-default contextual inspector, zero AI crutches, and 2x2 theme/density matrix", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    // Level 1 Area Switcher
-    expect(screen.getByRole("tab", { name: /Engineering/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Operations/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Books/i })).toBeInTheDocument();
+    // Progressive module accordions replace chunky 3-tab domain wall
+    expect(screen.getByTestId("sidebar-module-engineering")).toBeInTheDocument();
+    expect(screen.getByTestId("sidebar-module-operations")).toBeInTheDocument();
 
-    // Always-on Right-Side Properties Inspector (ZERO AI crutches!)
-    expect(screen.getByTestId("properties-inspector")).toBeInTheDocument();
+    // Contextual Mercury slide-over inspector is closed by default (zero wasted idle column!)
+    expect(screen.queryByTestId("properties-inspector")).not.toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
     expect(document.body.textContent).not.toMatch(/Copy Pick/i);
     expect(document.body.textContent).not.toMatch(/Revision requests/i);
 
-    // Toggle 2x2 Dense + Dark
-    fireEvent.click(screen.getByRole("button", { name: /^Dense$/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Dark theme/i }));
+    // Toggle 2x2 Dense + Dark via quiet topbar triggers
+    fireEvent.click(screen.getByTestId("density-toggle-btn"));
+    fireEvent.click(screen.getByTestId("theme-toggle-btn"));
     expect(document.documentElement.dataset.density).toBe("dense");
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(localStorage.getItem("bomcad.density")).toBe("dense");
@@ -102,7 +101,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       expect(screen.getByTestId("friday-batch-invoice-btn")).toBeDisabled();
     });
 
-    fireEvent.click(screen.getByRole("tab", { name: /Operations/i }));
+    fireEvent.click(screen.getByTestId("sidebar-module-operations"));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent(
       "Inspection Required",
@@ -355,9 +354,9 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     window.history.replaceState({}, "", "/#books/reports");
     renderApp();
 
-    // Confirm live backend detected and Saved locally indicator shown
+    // Confirm live backend detected and sync indicator shown in collapsed bottom dock
     await waitFor(() => {
-      expect(screen.getByText("Saved locally")).toBeInTheDocument();
+      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Synced|Saved locally/i);
     });
 
     // Live Dimension P&L (kills hardcoded demo rows)
@@ -385,9 +384,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     });
 
     // Switch to Operations -> Pending Review -> trigger real 403 FORBIDDEN on Batch Approve
-    fireEvent.click(screen.getByRole("tab", { name: /Operations/i }));
-    const opsNav = screen.getByRole("navigation", { name: /Operations destinations/i });
-    fireEvent.click(within(opsNav).getByRole("button", { name: /Pending Review/i }));
+    fireEvent.click(screen.getByTestId("sidebar-module-operations"));
+    fireEvent.click(screen.getByRole("button", { name: /Pending Review/i }));
     await waitFor(() => {
       expect(screen.getByText("PROP-LIVE-42")).toBeInTheDocument();
     });
@@ -403,6 +401,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByText("PROP-LIVE-42").closest("tr")).toHaveTextContent("Verified");
 
     // Integrations & Import fetches live /integrations/status
+    const opsNav = screen.getByRole("navigation", { name: /Operations destinations/i });
     fireEvent.click(within(opsNav).getByRole("button", { name: /Integrations & Import/i }));
     await waitFor(() => {
       expect(screen.getByText("Stripe Live Adapter")).toBeInTheDocument();
@@ -506,7 +505,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByTestId("inspector-zz-extensions")).toHaveTextContent("ACTUATORS");
 
     // Switch to Engineering -> Parts & 3D -> test fail-closed Plant 2010 MARC.MMSTA=04 block
-    fireEvent.click(screen.getByRole("tab", { name: /Engineering/i }));
+    fireEvent.click(screen.getByTestId("sidebar-module-engineering"));
+    fireEvent.click(screen.getByRole("button", { name: /Parts & 3D/i }));
     fireEvent.click(screen.getByTestId("validate-plant-2010-order-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("mmsta-fail-closed-banner")).toHaveTextContent("MARC.MMSTA = 04");
@@ -595,7 +595,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByText("Saved locally")).toBeInTheDocument();
+      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Saved locally/i);
       expect(screen.getByTestId("pnl-net-income")).toHaveTextContent("$25,000.00");
     });
 
@@ -603,14 +603,14 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.queryByTestId("sidebar-hana-mandt")).not.toBeInTheDocument();
     expect(screen.queryByTestId("hana-finance-tab")).not.toBeInTheDocument();
 
-    // Calm Books-first sidebar hides both Engineering and Operations tabs on live ag_farm until expanded
-    expect(screen.queryByRole("tab", { name: /Engineering/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: /Operations/i })).not.toBeInTheDocument();
+    // Calm Books-first sidebar hides both Engineering and Operations accordions & Developers dock on live ag_farm until expanded
+    expect(screen.queryByTestId("sidebar-module-engineering")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-module-operations")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("sidebar-show-eng-ops-link"));
-    expect(screen.getByRole("tab", { name: /Engineering/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Operations/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Books/i })).toBeInTheDocument();
+    expect(screen.getByTestId("sidebar-module-engineering")).toBeInTheDocument();
+    expect(screen.getByTestId("sidebar-module-operations")).toBeInTheDocument();
 
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     expect(within(booksNav).getByText("Equipment, Loans & Tax")).toBeInTheDocument();
@@ -707,13 +707,78 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
   });
 
-  it("opens AgentConnectModal from Topbar Agents button with Screenshot + MCP options and zero in-app chat box", () => {
+  it("opens AgentConnectModal from collapsed BottomDock Agents (MCP) trigger with Screenshot + MCP options and zero in-app chat box", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    fireEvent.click(screen.getByTestId("topbar-agents-btn"));
+    fireEvent.click(screen.getByTestId("dock-agents-btn"));
     expect(screen.getByText(/Screenshot \+ Inspector/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Claude Code/i).length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
+  });
+
+  it("enforces server-truth RBAC capabilities from /api/v2/auth/me (hides Developers/Agents dock for non-admin roles)", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/v2/health") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
+      }
+      if (url.pathname === "/api/v2/auth/me") {
+        return jsonResp({
+          ok: true,
+          data: {
+            user_id: "usr-shari",
+            email: "shari@midwest.test",
+            display_name: "Shari",
+            is_agent: false,
+            default_capabilities: { is_admin: false, can_read_all: true, can_manage_agents: false },
+            memberships: [
+              {
+                tenant_slug: "midwest-hydraulic",
+                roles: ["SalesRep"],
+                effective_permissions: ["read", "sales:write"],
+                capabilities: {
+                  is_admin: false,
+                  can_read_all: true,
+                  can_write_sales: true,
+                  can_manage_agents: false,
+                  can_download_backup: false,
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname === "/api/v2/tenants") {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenants: [
+              {
+                slug: "midwest-hydraulic",
+                legal_name: "Midwest Hydraulic Controls",
+                business_profile: "enterprise_mfg",
+                schema_version: 2,
+                last_seq: 10,
+                event_count: 10,
+                companies: ["US01"],
+                wal_mode: true,
+                reader_pool_size: 4,
+              },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    window.history.replaceState({}, "", "/#ops/sales");
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Synced/i);
+    });
+    expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("dock-agents-btn")).not.toBeInTheDocument();
   });
 });

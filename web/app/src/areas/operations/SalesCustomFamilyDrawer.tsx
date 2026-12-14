@@ -4,6 +4,7 @@ import { Box, Plus, Save, Sliders, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { parseDecimal } from "../../lib/format";
+import { useCapabilities } from "../../state/AppStateContext";
 import type { PlantRecord } from "../../types/domain";
 
 export interface SalesCustomFamilyDrawerProps {
@@ -50,6 +51,7 @@ export function SalesCustomFamilyDrawer({
   onToast,
   onError,
 }: SalesCustomFamilyDrawerProps) {
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
   const defaultPlant = plants[0]?.data?.plant_id ?? plants[0]?.id ?? "MAIN";
 
@@ -282,7 +284,8 @@ export function SalesCustomFamilyDrawer({
             form="custom-family-form"
             className="btn btn-primary"
             data-testid="custom-family-save-btn"
-            disabled={saving || !isLiveServerConnected}
+            disabled={saving || !isLiveServerConnected || !caps.can_configure_quote}
+            title={!caps.can_configure_quote ? "Your role does not have configurator authoring permission" : undefined}
           >
             <Save size={13} />
             <span>{saving ? "Saving…" : "Save Custom Family"}</span>

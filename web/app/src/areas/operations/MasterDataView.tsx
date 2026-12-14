@@ -1,17 +1,19 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Archive, BookOpen, Copy, Database, Pencil, Plus, RotateCcw, SlidersHorizontal, Trash2, UserPlus } from "lucide-react";
+import { BookOpen, Copy, Database, Plus, Trash2, UserPlus } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { apiRequest, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_MASTER_ROWS } from "../../data/demoWorkspace";
 import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { todayIsoDate } from "../../lib/format";
+import { formatAccountRole, formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import {
   CUSTOMER_TIER_OPTIONS,
   MASTER_ENTITY_KINDS,
@@ -27,11 +29,20 @@ import { MrpItemMasterModal } from "./MrpItemMasterModal";
 type MasterViewTab = MasterEntitySlug | "accounts";
 
 const AG_FARM_TABS: Array<{ slug: MasterViewTab; label: string }> = [
+  { slug: "items", label: "Items / Parts" },
   { slug: "customers", label: "Customers" },
   { slug: "vendors", label: "Vendors" },
-  { slug: "accounts", label: "Accounts" },
-  { slug: "fixed-assets", label: "Equipment / Fixed Assets" },
 ];
+
+const OPS_MASTER_TABS: Array<{ slug: MasterViewTab; label: string }> = (() => {
+  const nonFinance = MASTER_ENTITY_KINDS.filter((k) => k.group !== "Finance");
+  const itemsEntry = nonFinance.find((k) => k.slug === "items");
+  const rest = nonFinance.filter((k) => k.slug !== "items");
+  return [...(itemsEntry ? [itemsEntry] : []), ...rest].map((k) => ({
+    slug: k.slug as MasterViewTab,
+    label: k.label,
+  }));
+})();
 
 const ACCOUNT_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "asset", label: "Asset" },
@@ -1783,7 +1794,43 @@ export function MasterDataView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
+
+  const canMutateTab = (tab: MasterViewTab): boolean => {
+    if (!isLiveServerConnected || caps.is_admin) return true;
+    switch (tab) {
+      case "items":
+      case "service-items":
+      case "boms":
+      case "routings":
+      case "work-centers":
+      case "plants":
+      case "bins":
+        return caps.can_edit_engineering_master || caps.can_edit_planning_params;
+      case "vendors":
+      case "purchase-orders":
+      case "requisitions":
+        return caps.can_manage_procurement || caps.can_approve_po;
+      case "customers":
+      case "sales-orders":
+      case "quotes":
+        return caps.can_write_draft || caps.can_manage_credit_and_blocks;
+      case "work-orders":
+      case "planned-orders":
+        return caps.can_release_production || caps.can_edit_planning_params;
+      case "accounts":
+      case "companies":
+      case "fixed-assets":
+      case "loans":
+      case "tax-profiles":
+      case "recurring-schedules":
+      case "bank-connections":
+        return caps.can_manage_finance_master;
+      default:
+        return caps.can_edit_engineering_master;
+    }
+  };
 
   const activeTenantObj = useMemo(
     () => tenants.find((t) => t.slug === activeTenant),
@@ -1804,10 +1851,7 @@ export function MasterDataView() {
   const isAgFarmFocused = profileConfig.profile === "ag_farm" && !showAllWorkspaces;
 
   const visibleTabs = useMemo<Array<{ slug: MasterViewTab; label: string }>>(
-    () =>
-      isAgFarmFocused
-        ? AG_FARM_TABS
-        : MASTER_ENTITY_KINDS.map((k) => ({ slug: k.slug as MasterViewTab, label: k.label })),
+    () => (isAgFarmFocused ? AG_FARM_TABS : OPS_MASTER_TABS),
     [isAgFarmFocused],
   );
 
@@ -1871,12 +1915,14 @@ export function MasterDataView() {
     [priceListsQuery.data],
   );
 
-  const [activeTab, setActiveTab] = useState<MasterViewTab>("customers");
+  const [activeTab, setActiveTab] = useState<MasterViewTab>("items");
+  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
   const [pendingOpenMm02, setPendingOpenMm02] = useState(false);
 
   const isAccountsTab = activeTab === "accounts";
   const kind: MasterEntitySlug = isAccountsTab ? "customers" : activeTab;
+  const canEditCurrentTab = canMutateTab(activeTab);
   const isOrderKind = !isAccountsTab && (kind === "sales-orders" || kind === "purchase-orders");
   const isBomKind = !isAccountsTab && kind === "boms";
   const isRoutingKind = !isAccountsTab && kind === "routings";
@@ -1890,7 +1936,7 @@ export function MasterDataView() {
   const [newCode, setNewCode] = useState("");
   const [newName, setNewName] = useState("");
   const [extraValues, setExtraValues] = useState<Record<string, string | boolean>>(() =>
-    defaultFieldValuesForKind("customers", defaultPlant),
+    defaultFieldValuesForKind("items", defaultPlant),
   );
   const [createOrderLines, setCreateOrderLines] = useState<OrderLineDraft[]>(() => [createEmptyOrderLine(10)]);
   const [createBomLines, setCreateBomLines] = useState<BomLineDraft[]>(() => [createEmptyBomLine(10)]);
@@ -2147,6 +2193,7 @@ export function MasterDataView() {
         setCreateBomLines([createEmptyBomLine(10)]);
         setCreateRoutingOps([createEmptyRoutingOp(10)]);
         setCreateCustomerExtra(createEmptyCustomerExtra());
+        setCreateDrawerOpen(false);
         pushToast({ tone: "ok", title: `Created ${currentTabMeta.label} record ${code}` });
       } catch (err) {
         reportApiError(`Create ${currentTabMeta.label}`, err);
@@ -2170,6 +2217,7 @@ export function MasterDataView() {
     setCreateBomLines([createEmptyBomLine(10)]);
     setCreateRoutingOps([createEmptyRoutingOp(10)]);
     setCreateCustomerExtra(createEmptyCustomerExtra());
+    setCreateDrawerOpen(false);
     pushToast({ tone: "ok", title: `Created ${currentTabMeta.label} record ${code}` });
   };
 
@@ -2509,54 +2557,59 @@ export function MasterDataView() {
           <span
             className={`badge ${row.original.status === "archived" ? "badge-neutral" : "badge-green"}`}
           >
-            {row.original.status}
+            {formatStatusLabel(row.original.status)}
           </span>
         ),
       },
       {
         id: "actions",
-        header: "",
+        header: "Actions",
         meta: { align: "right" },
         cell: ({ row }) =>
           row.original.status !== "archived" ? (
-            <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                data-testid={`md-edit-btn-${row.original.id}`}
-                onClick={() => openEditDrawer(row.original)}
-                title={kind === "items" ? "Edit Material Master (MM02)" : "Edit record"}
-                aria-label={`Edit ${row.original.id}`}
-              >
-                <Pencil size={12} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => void handleArchive(row.original)}
-                title="Soft-archive record"
-                aria-label={`Archive ${row.original.id}`}
-              >
-                <Archive size={12} />
-              </button>
+            <div onClick={(e) => e.stopPropagation()}>
+              <RowActionMenu
+                primary={
+                  canEditCurrentTab
+                    ? {
+                        label: kind === "items" ? "Edit MM02" : "Edit",
+                        testId: `md-edit-btn-${row.original.id}`,
+                        onClick: () => openEditDrawer(row.original),
+                      }
+                    : undefined
+                }
+                overflow={
+                  canEditCurrentTab
+                    ? [
+                        {
+                          label: "Archive record",
+                          tone: "danger",
+                          onClick: () => void handleArchive(row.original),
+                        },
+                      ]
+                    : []
+                }
+                menuLabel={`Actions for ${row.original.id}`}
+              />
             </div>
           ) : (
-            <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => void handleRestore(row.original)}
-                title="Restore archived record"
-                aria-label={`Restore ${row.original.id}`}
-              >
-                <RotateCcw size={12} />
-                <span>Restore</span>
-              </button>
+            <div onClick={(e) => e.stopPropagation()}>
+              <RowActionMenu
+                primary={
+                  canEditCurrentTab
+                    ? {
+                        label: "Restore",
+                        onClick: () => void handleRestore(row.original),
+                      }
+                    : undefined
+                }
+                menuLabel={`Actions for ${row.original.id}`}
+              />
             </div>
           ),
       },
     ],
-    [kind, isLiveServerConnected, activeTenant, activeCompany],
+    [kind, isLiveServerConnected, activeTenant, activeCompany, canEditCurrentTab],
   );
 
   const accountColumns = useMemo<ColumnDef<AccountMasterRow, unknown>[]>(
@@ -2574,14 +2627,14 @@ export function MasterDataView() {
       {
         accessorKey: "account_type",
         header: "Type",
-        cell: ({ row }) => <span className="badge badge-neutral">{row.original.account_type}</span>,
+        cell: ({ row }) => <span className="badge badge-neutral">{formatEnumLabel(row.original.account_type)}</span>,
       },
       {
         accessorKey: "role",
         header: "Role",
         cell: ({ row }) => (
-          <span className="mono" style={{ color: "var(--text-secondary)" }}>
-            {row.original.role || "—"}
+          <span style={{ color: "var(--text-secondary)" }}>
+            {row.original.role ? formatAccountRole(row.original.role) : "—"}
           </span>
         ),
       },
@@ -2597,36 +2650,39 @@ export function MasterDataView() {
         header: "Status",
         cell: ({ row }) => (
           <span className={`badge ${row.original.is_active ? "badge-green" : "badge-neutral"}`}>
-            {row.original.is_active ? "active" : "inactive"}
+            {row.original.is_active ? "Active" : "Inactive"}
           </span>
         ),
       },
       {
         id: "actions",
-        header: "",
+        header: "Actions",
         meta: { align: "right" },
         cell: ({ row }) => (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            data-testid={`md-edit-account-${row.original.code}`}
-            title="Edit account"
-            aria-label={`Edit account ${row.original.code}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setEditingAccount(row.original);
-              setEditAcctName(row.original.name);
-              setEditAcctRole(row.original.role);
-              setEditAcctTaxHint(row.original.tax_line_hint);
-              setEditAcctActive(row.original.is_active);
-            }}
-          >
-            <Pencil size={12} />
-          </button>
+          <div onClick={(e) => e.stopPropagation()}>
+            <RowActionMenu
+              primary={
+                canEditCurrentTab
+                  ? {
+                      label: "Edit",
+                      testId: `md-edit-account-${row.original.code}`,
+                      onClick: () => {
+                        setEditingAccount(row.original);
+                        setEditAcctName(row.original.name);
+                        setEditAcctRole(row.original.role);
+                        setEditAcctTaxHint(row.original.tax_line_hint);
+                        setEditAcctActive(row.original.is_active);
+                      },
+                    }
+                  : undefined
+              }
+              menuLabel={`Actions for account ${row.original.code}`}
+            />
+          </div>
         ),
       },
     ],
-    [],
+    [canEditCurrentTab],
   );
 
   const renderSchemaField = (
@@ -2738,7 +2794,7 @@ export function MasterDataView() {
           }
         >
           <Plus size={12} />
-          <span>+ Add Line</span>
+          <span>Add Line</span>
         </button>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -2913,7 +2969,7 @@ export function MasterDataView() {
           }
         >
           <Plus size={12} />
-          <span>+ Add Component</span>
+          <span>Add Component</span>
         </button>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -2922,7 +2978,7 @@ export function MasterDataView() {
             key={`${prefix}-bom-line-${idx}`}
             style={{
               display: "grid",
-              gridTemplateColumns: "0.45fr 1.55fr 0.65fr 0.72fr 0.65fr 1.05fr 1.05fr auto",
+              gridTemplateColumns: "minmax(68px, 0.55fr) 1.55fr 0.65fr 0.72fr 0.65fr 1.05fr 1.05fr auto",
               gap: 6,
               alignItems: "end",
             }}
@@ -3085,7 +3141,7 @@ export function MasterDataView() {
           }
         >
           <Plus size={12} />
-          <span>+ Add Operation</span>
+          <span>Add Operation</span>
         </button>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -3463,12 +3519,12 @@ export function MasterDataView() {
             }
           >
             <UserPlus size={12} />
-            <span>+ Add Contact</span>
+            <span>Add Contact</span>
           </button>
         </div>
         {draft.contacts.length === 0 ? (
           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-            No additional contacts added yet. Click &ldquo;+ Add Contact&rdquo; for buyers, AP, or receiving contacts.
+            No additional contacts added yet. Click &ldquo;Add Contact&rdquo; for buyers, AP, or receiving contacts.
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -3638,16 +3694,9 @@ export function MasterDataView() {
         <option value="03">03 — Missing PO / Tax Cert</option>
       </datalist>
 
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Master Data &amp; Contacts</h1>
-          <p className="view-subtitle">
-            {isAgFarmFocused
-              ? `Manage farm customers, vendors, accounts, and equipment records for Company ${activeCompany}.`
-              : `Manage customers, vendors, materials (MM02), BOMs (CS02), routings (CA02), and plant records for Company ${activeCompany}.`}
-          </p>
-        </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+      <div className="page-header">
+        <h1 className="page-title">Master Data</h1>
+        <div className="page-actions" style={{ flexWrap: "wrap" }}>
           {isAgFarmFocused && (
             <button
               type="button"
@@ -3658,7 +3707,7 @@ export function MasterDataView() {
               Show All Workspaces
             </button>
           )}
-          {isItemsKind && (
+          {canEditCurrentTab && isItemsKind && (
             <button
               type="button"
               className="btn btn-primary"
@@ -3666,14 +3715,25 @@ export function MasterDataView() {
               onClick={() => setMm02Modal({ open: true, mode: "create", row: null })}
             >
               <Plus size={14} />
-              <span>New Material (MM01 / MM02)</span>
+              <span>New Material (MM01)</span>
+            </button>
+          )}
+          {canEditCurrentTab && !isItemsKind && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="md-new-record-btn"
+              onClick={() => setCreateDrawerOpen(true)}
+            >
+              <Plus size={14} />
+              <span>New {currentTabMeta.label}</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Profile-Aware Entity Pill Bar */}
-      <div data-testid="md-tab-bar" style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+      {/* Hairline Entity Subtabs (Ops & Engineering Master Data — Finance lives in Books) */}
+      <div className="subtabs" role="tablist" aria-label="Master data entities" data-testid="md-tab-bar" style={{ flexWrap: "wrap" }}>
         {visibleTabs.map((item) => {
           const isActive = activeTab === item.slug;
           const count =
@@ -3692,35 +3752,62 @@ export function MasterDataView() {
             <button
               key={item.slug}
               type="button"
+              role="tab"
+              aria-selected={isActive}
               data-testid={`md-tab-${item.slug}`}
-              className={`btn ${isActive ? "btn-primary" : ""}`}
+              className={`subtab${isActive ? " active" : ""}`}
               onClick={() => {
                 setActiveTab(item.slug);
                 setSelectedId(null);
                 setEditingRow(null);
                 setEditingAccount(null);
+                setCreateDrawerOpen(false);
               }}
-              style={{ fontSize: "var(--text-xs)" }}
             >
               <span>{item.label}</span>
-              {count !== null && (
-                <span className="mono" style={{ opacity: 0.78 }}>
-                  ({count})
-                </span>
-              )}
+              {count !== null && <span className="subtab-count">{count}</span>}
             </button>
           );
         })}
       </div>
 
-      {/* Tab-Specific Create Bar */}
-      {isAccountsTab ? (
-        <form className="card" onSubmit={handleCreateAccount} data-testid="md-accounts-create-form">
-          <div
-            className="card-body"
-            style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}
+      {/* Modal: Create Record (for non-Item entities, keeping the catalog table clean above the fold) */}
+      <DrawerModal
+        open={createDrawerOpen && !isItemsKind}
+        onClose={() => setCreateDrawerOpen(false)}
+        title={`New ${currentTabMeta.label}`}
+        subtitle={`Company ${activeCompany}`}
+        variant="drawer"
+        width={isOrderKind || isBomKind || isRoutingKind || isCustomerKind ? "xl" : "md"}
+        testId="md-create-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setCreateDrawerOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form={isAccountsTab ? "md-accounts-create-form" : "md-create-form"}
+              className="btn btn-primary"
+              data-testid={isAccountsTab ? "md-accounts-add-btn" : "md-create-submit-btn"}
+            >
+              <Plus size={14} />
+              <span>{isAccountsTab ? "Save Account" : `Create ${currentTabMeta.label}`}</span>
+            </button>
+          </div>
+        }
+      >
+        {isAccountsTab ? (
+          <form
+            id="md-accounts-create-form"
+            onSubmit={async (e) => {
+              await handleCreateAccount(e);
+              setCreateDrawerOpen(false);
+            }}
+            data-testid="md-accounts-create-form"
+            className="form-grid"
           >
-            <div className="field" style={{ width: 110 }}>
+            <div className="field">
               <label htmlFor="md-acct-code">Account Code</label>
               <input
                 id="md-acct-code"
@@ -3731,7 +3818,7 @@ export function MasterDataView() {
                 onChange={(e) => setNewAcctCode(e.target.value)}
               />
             </div>
-            <div className="field" style={{ flex: 1, minWidth: 200 }}>
+            <div className="field">
               <label htmlFor="md-acct-name">Account Name</label>
               <input
                 id="md-acct-name"
@@ -3742,7 +3829,7 @@ export function MasterDataView() {
                 onChange={(e) => setNewAcctName(e.target.value)}
               />
             </div>
-            <div className="field" style={{ width: 135 }}>
+            <div className="field">
               <label htmlFor="md-acct-type">Type</label>
               <select
                 id="md-acct-type"
@@ -3757,7 +3844,7 @@ export function MasterDataView() {
                 ))}
               </select>
             </div>
-            <div className="field" style={{ width: 135 }}>
+            <div className="field">
               <label htmlFor="md-acct-role">Role (Optional)</label>
               <input
                 id="md-acct-role"
@@ -3767,7 +3854,7 @@ export function MasterDataView() {
                 onChange={(e) => setNewAcctRole(e.target.value)}
               />
             </div>
-            <div className="field" style={{ width: 190 }}>
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="md-acct-tax">Tax Line Hint</label>
               <input
                 id="md-acct-tax"
@@ -3777,49 +3864,14 @@ export function MasterDataView() {
                 onChange={(e) => setNewAcctTaxHint(e.target.value)}
               />
             </div>
-            <button type="submit" className="btn btn-primary" data-testid="md-accounts-add-btn">
-              <Plus size={14} />
-              <span>Save Account</span>
-            </button>
-          </div>
-        </form>
-      ) : isItemsKind ? (
-        <div className="card" data-testid="md-mm02-banner">
-          <div
-            className="card-body"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              flexWrap: "wrap",
-            }}
+          </form>
+        ) : (
+          <form
+            id="md-create-form"
+            onSubmit={handleCreate}
+            style={{ display: "flex", flexWrap: "wrap", gap: 10 }}
           >
-            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              <strong style={{ fontSize: "var(--text-sm)" }}>
-                Material Master (MM01 / MM02) · Full Multi-Plant MRP 1–4 &amp; Purchasing Editor
-              </strong>
-              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                Configure Basic Data, lot sizing, procurement type, lead times, strategy group, consumption windows, discontinuation, and purchasing per plant without editing raw JSON. Click the pencil icon on any material row below to edit.
-              </span>
-            </div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setMm02Modal({ open: true, mode: "create", row: null })}
-            >
-              <SlidersHorizontal size={14} />
-              <span>Create Material (MM01)</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <form className="card" onSubmit={handleCreate}>
-          <div
-            className="card-body"
-            style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}
-          >
-            <div className="field" style={{ width: 155 }}>
+            <div className="field" style={{ width: 170 }}>
               <label htmlFor="md-code">{currentSchema.codeLabel}</label>
               <input
                 id="md-code"
@@ -3829,7 +3881,7 @@ export function MasterDataView() {
                 onChange={(e) => setNewCode(e.target.value)}
               />
             </div>
-            <div className="field" style={{ flex: 1, minWidth: 200 }}>
+            <div className="field" style={{ flex: 1, minWidth: 220 }}>
               <label htmlFor="md-name">{currentSchema.nameLabel}</label>
               <input
                 id="md-name"
@@ -3845,19 +3897,17 @@ export function MasterDataView() {
               renderSchemaField(field, extraValues, setExtraValues, "md-create"),
             )}
             {isCustomerKind && (
-              <button
-                type="button"
-                className="btn"
-                data-testid="md-create-toggle-customer-details"
-                onClick={() => setShowCreateCustomerDetails((v) => !v)}
-              >
-                {showCreateCustomerDetails ? "Hide Addresses & Contacts" : "+ Addresses & Contacts"}
-              </button>
+              <div style={{ width: "100%" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="md-create-toggle-customer-details"
+                  onClick={() => setShowCreateCustomerDetails((v) => !v)}
+                >
+                  {showCreateCustomerDetails ? "Hide Addresses & Contacts" : "Add Addresses & Contacts"}
+                </button>
+              </div>
             )}
-            <button type="submit" className="btn btn-primary" data-testid="md-create-submit-btn">
-              <Plus size={14} />
-              <span>Add Record</span>
-            </button>
             {isOrderKind &&
               renderOrderLinesEditor(
                 kind as "sales-orders" | "purchase-orders",
@@ -3870,9 +3920,9 @@ export function MasterDataView() {
             {isCustomerKind &&
               showCreateCustomerDetails &&
               renderCustomerExtraEditor(createCustomerExtra, setCreateCustomerExtra, "create")}
-          </div>
-        </form>
-      )}
+          </form>
+        )}
+      </DrawerModal>
 
       {/* Full Tabbed Material Master (MM01 / MM02) Modal */}
       <MrpItemMasterModal

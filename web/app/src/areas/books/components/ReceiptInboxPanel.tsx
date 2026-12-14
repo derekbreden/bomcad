@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Camera,
-  CheckCircle2,
   FileText,
   FileUp,
   Plus,
@@ -12,10 +11,12 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
+import { RowActionMenu } from "../../../components/RowActionMenu";
 import { bomcadApi } from "../../../api/client";
+import { formatStatusLabel } from "../../../lib/enumLabels";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { captureReceiptNative, hasNativeReceiptCamera } from "../../../lib/nativeBridge";
-import { useAppState } from "../../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 
 export interface LiveReceiptRecord {
   receipt_id: string;
@@ -81,6 +82,26 @@ function hasOcrExtraction(rec: LiveReceiptRecord): boolean {
   );
 }
 
+function formatExtractorMode(mode: string | undefined): string {
+  if (!mode) return "Offline OCR";
+  const key = mode.trim().toLowerCase();
+  if (key === "local_vision_ocr" || key === "apple_vision" || key === "vision_ocr") {
+    return "Offline Vision OCR";
+  }
+  if (key === "local_pdf_text" || key === "pdf_text") return "Local PDF Text";
+  if (key === "tesseract") return "Offline Tesseract OCR";
+  if (key === "manual") return "Manual Entry";
+  return formatStatusLabel(mode);
+}
+
+const CORE_PAID_FROM_OPTIONS: Array<{ code: string; label: string }> = [
+  { code: "2100", label: "2100 — AP Bill (Unpaid)" },
+  { code: "2510", label: "2510 — Operating Line of Credit" },
+  { code: "3000", label: "3000 — Owner Paid Personally" },
+  { code: "1100", label: "1100 — Operating Checking" },
+  { code: "2050", label: "2050 — Business Credit Card" },
+];
+
 function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
   const list = Array.isArray(raw)
     ? raw
@@ -144,8 +165,21 @@ export function ReceiptInboxPanel({
     pushToast,
     reportApiError,
   } = useAppState();
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
   const isAgFarm = activeTenantProfile === "ag_farm";
+
+  const paidFromOptions = useMemo(() => {
+    const seen = new Set(CORE_PAID_FROM_OPTIONS.map((o) => o.code));
+    const extras = coaAccounts
+      .filter(
+        (a) =>
+          !seen.has(a.code) &&
+          (a.code.startsWith("11") || a.code === "2310" || a.code === "2055"),
+      )
+      .map((a) => ({ code: a.code, label: `${a.code} — ${a.name}` }));
+    return [...CORE_PAID_FROM_OPTIONS, ...extras];
+  }, [coaAccounts]);
 
   const defaultExpenseAccount = useMemo(() => {
     const preferred = isAgFarm
@@ -415,29 +449,31 @@ export function ReceiptInboxPanel({
               </span>
             </h2>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <label
-                className="btn"
-                style={{ cursor: uploadingBatch ? "not-allowed" : "pointer" }}
-                data-testid="receipt-inbox-batch-upload"
-              >
-                <FileUp size={13} />
-                <span>{uploadingBatch ? "Uploading…" : "Add Receipts (Multi-File)"}</span>
-                <input
-                  type="file"
-                  accept="application/pdf,image/*"
-                  multiple
-                  hidden
-                  disabled={uploadingBatch}
-                  onChange={(e) => {
-                    const files = e.target.files;
-                    if (files && files.length > 0) {
-                      void handleBatchUpload(files);
-                    }
-                    e.currentTarget.value = "";
-                  }}
-                />
-              </label>
-              {nativeCameraAvailable && (
+              {caps.can_post_journal && (
+                <label
+                  className="btn"
+                  style={{ cursor: uploadingBatch ? "not-allowed" : "pointer" }}
+                  data-testid="receipt-inbox-batch-upload"
+                >
+                  <FileUp size={13} />
+                  <span>{uploadingBatch ? "Uploading…" : "Add Receipts (Multi-File)"}</span>
+                  <input
+                    type="file"
+                    accept="application/pdf,image/*"
+                    multiple
+                    hidden
+                    disabled={uploadingBatch}
+                    onChange={(e) => {
+                      const files = e.target.files;
+                      if (files && files.length > 0) {
+                        void handleBatchUpload(files);
+                      }
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                </label>
+              )}
+              {nativeCameraAvailable && caps.can_post_journal && (
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -563,15 +599,15 @@ export function ReceiptInboxPanel({
                             {rec.linked_journal_id || "Posted"}
                           </span>
                         ) : (
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            onClick={() => openApproveDrawer(rec)}
-                            data-testid={`approve-receipt-btn-${rec.receipt_id}`}
-                          >
-                            <CheckCircle2 size={12} />
-                            <span>Approve & Post</span>
-                          </button>
+                          <RowActionMenu
+                            menuLabel={`Actions for receipt ${rec.receipt_id}`}
+                            primary={{
+                              label: "Approve & Post",
+                              disabled: !caps.can_post_journal,
+                              onClick: () => openApproveDrawer(rec),
+                              testId: `approve-receipt-btn-${rec.receipt_id}`,
+                            }}
+                          />
                         )}
                       </td>
                     </tr>
@@ -728,7 +764,10 @@ export function ReceiptInboxPanel({
               {hasOcrExtraction(reviewReceipt) ? (
                 <div className="banner banner-info" data-testid="receipt-ocr-status">
                   <div>
-                    <strong>Text Extracted ({reviewReceipt.extracted.confidence ?? "local"})</strong>
+                    <strong>
+                      {formatExtractorMode(reviewReceipt.extracted.extractor_mode)} (
+                      {formatStatusLabel(reviewReceipt.extracted.confidence ?? "local")})
+                    </strong>
                     {reviewReceipt.extracted.suggested_category_reason && (
                       <span>
                         {" "}
@@ -770,16 +809,19 @@ export function ReceiptInboxPanel({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="rcp-paid-from">Paid From Account</label>
+                  <label htmlFor="rcp-paid-from">Payment Source</label>
                   <select
                     id="rcp-paid-from"
                     className="select mono"
                     value={paidFromAccount}
                     onChange={(e) => setPaidFromAccount(e.target.value)}
+                    data-testid="receipt-paid-from-select"
                   >
-                    <option value="2050">2050 — Business Credit Card</option>
-                    <option value="1100">1100 — Operating Checking</option>
-                    <option value="2100">2100 — Accounts Payable</option>
+                    {paidFromOptions.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div className="field">

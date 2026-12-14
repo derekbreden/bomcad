@@ -5,6 +5,16 @@ export type JournalEntryWithHumanDesc = JournalEntryView & {
   display_description?: string | null;
 };
 
+export function humanizeKnownTokens(text: string): string {
+  return text
+    .replace(/\bundyed_off_road_diesel\b/gi, "off-road diesel")
+    .replace(/\bdyed_off_road_diesel\b/gi, "dyed off-road diesel")
+    .replace(/\boff_road_diesel\b/gi, "off-road diesel")
+    .replace(/\boff_road_gasoline\b/gi, "off-road gasoline")
+    .replace(/\bundyed_kerosene\b/gi, "undyed kerosene")
+    .replace(/\blpg_off_road\b/gi, "off-road LPG");
+}
+
 /**
  * Returns the backend-humanized description when available, falling back cleanly
  * to `entry.description` or a readable fallback label.
@@ -14,9 +24,9 @@ export function getHumanEntryDescription(entry: JournalEntryWithHumanDesc): stri
     typeof entry.display_description === "string" && entry.display_description.trim().length > 0
       ? entry.display_description.trim()
       : "";
-  if (display) return display;
+  if (display) return humanizeKnownTokens(display);
   const raw = typeof entry.description === "string" ? entry.description.trim() : "";
-  return raw || "Journal Entry";
+  return raw ? humanizeKnownTokens(raw) : "Journal Entry";
 }
 
 function escapeCsvCell(value: string | number | null | undefined): string {
@@ -55,12 +65,7 @@ export function printLedgerTable(options: {
   rows: string[][];
   rightAlignCols?: number[];
 }): boolean {
-  if (typeof window === "undefined") return false;
-  const win = window.open("", "_blank", "noopener,noreferrer,width=1024,height=760");
-  if (!win) {
-    window.print();
-    return false;
-  }
+  if (typeof window === "undefined" || typeof document === "undefined") return false;
   const rightSet = new Set(options.rightAlignCols ?? []);
   const headerHtml = options.headers
     .map(
@@ -80,19 +85,18 @@ export function printLedgerTable(options: {
     )
     .join("");
 
-  win.document.open();
-  win.document.write(`<!doctype html>
+  const docHtml = `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
   <title>${escapeHtml(options.title)}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #111; margin: 24px; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #0a2540; margin: 24px; }
     h1 { font-size: 18px; margin: 0 0 4px; }
-    p { font-size: 12px; color: #555; margin: 0 0 16px; }
+    p { font-size: 12px; color: #596779; margin: 0 0 16px; }
     table { width: 100%; border-collapse: collapse; font-size: 11px; }
-    th, td { border-bottom: 1px solid #ddd; padding: 6px 8px; vertical-align: top; }
-    th { background: #f5f5f5; font-weight: 600; }
+    th, td { border-bottom: 1px solid #e2e8f0; padding: 6px 8px; vertical-align: top; }
+    th { background: #f6f8fa; font-weight: 600; }
     @media print { body { margin: 12px; } }
   </style>
 </head>
@@ -104,7 +108,38 @@ export function printLedgerTable(options: {
     <tbody>${rowsHtml}</tbody>
   </table>
 </body>
-</html>`);
+</html>`;
+
+  try {
+    const iframe = document.createElement("iframe");
+    iframe.style.position = "fixed";
+    iframe.style.width = "0";
+    iframe.style.height = "0";
+    iframe.style.border = "0";
+    iframe.style.visibility = "hidden";
+    document.body.appendChild(iframe);
+    const frameDoc = iframe.contentWindow?.document;
+    if (frameDoc) {
+      frameDoc.open();
+      frameDoc.write(docHtml);
+      frameDoc.close();
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+      window.setTimeout(() => iframe.remove(), 1500);
+      return true;
+    }
+    iframe.remove();
+  } catch {
+    // Fallback to popup without `noopener,noreferrer`.
+  }
+
+  const win = window.open("", "_blank", "width=1024,height=760");
+  if (!win) {
+    window.print();
+    return false;
+  }
+  win.document.open();
+  win.document.write(docHtml);
   win.document.close();
   win.focus();
   win.print();

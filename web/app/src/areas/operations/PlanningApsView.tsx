@@ -10,18 +10,17 @@ import {
   Database,
   Flame,
   GitBranch,
-  Lock,
   PackageCheck,
   Play,
   Plus,
   RefreshCw,
   Sparkles,
   Split,
-  Unlock,
   Wrench,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { MrpShortageAnalyzerModal } from "./MrpShortageAnalyzerModal";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -37,10 +36,11 @@ import {
   isHanaSandboxTenant,
   type HanaMrpExplosionRow,
 } from "../../data/hanaSandboxData";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 
 type PlannedOrderKindNorm = "make" | "buy" | "subcontract" | "transfer";
 
@@ -128,6 +128,8 @@ interface Cm25WorkCenterRow {
   name: string;
   plant: string;
   utilizationPct: number;
+  avgUtilizationPct?: number;
+  peakUnconstrainedPct?: number;
   isBottleneck?: boolean;
   dailyCapacityMinutes?: number;
   bars: Cm25Bar[];
@@ -722,13 +724,34 @@ function extractLiveCm25Board(
     for (const wc of cm25Raw.work_centers as Array<Record<string, unknown>>) {
       const wcId = String(wc.work_center_id ?? wc.id ?? wc.code ?? "");
       if (!wcId) continue;
-      ensureWc(
+      const peakFinite =
+        wc.peak_finite_load_pct !== undefined && wc.peak_finite_load_pct !== null
+          ? parseDecimal(String(wc.peak_finite_load_pct))
+          : undefined;
+      const avgFinite =
+        wc.avg_finite_utilization_pct !== undefined && wc.avg_finite_utilization_pct !== null
+          ? parseDecimal(String(wc.avg_finite_utilization_pct))
+          : undefined;
+      const peakUnconstrained =
+        wc.peak_unconstrained_load_pct !== undefined && wc.peak_unconstrained_load_pct !== null
+          ? parseDecimal(String(wc.peak_unconstrained_load_pct))
+          : undefined;
+      const fallbackUtil =
+        wc.utilization_pct !== undefined && wc.utilization_pct !== null
+          ? parseDecimal(String(wc.utilization_pct))
+          : wc.peak_utilization_pct !== undefined && wc.peak_utilization_pct !== null
+            ? parseDecimal(String(wc.peak_utilization_pct))
+            : 0;
+      const resolvedUtil = peakFinite ?? avgFinite ?? peakUnconstrained ?? fallbackUtil;
+      const row = ensureWc(
         wcId,
         String(wc.name ?? wcId),
         String(wc.plant_id ?? wc.plant ?? ""),
-        parseDecimal(String(wc.utilization_pct ?? wc.peak_utilization_pct ?? "0")),
+        resolvedUtil,
         wc.daily_capacity_minutes !== undefined ? Number(wc.daily_capacity_minutes) : undefined,
       );
+      if (avgFinite !== undefined) row.avgUtilizationPct = Math.round(avgFinite);
+      if (peakUnconstrained !== undefined) row.peakUnconstrainedPct = Math.round(peakUnconstrained);
     }
   }
 
@@ -799,9 +822,6 @@ function extractLiveCm25Board(
       delayDays,
       ctpDate,
     });
-    if (wc.utilizationPct === 0) {
-      wc.utilizationPct = Math.min(100, Math.round(35 + wc.bars.length * 18));
-    }
   });
 
   const combinedOutages: Array<Record<string, unknown>> = [];
@@ -901,26 +921,27 @@ function extractLiveCm25Board(
     wc.isBottleneck = true;
   });
 
-  // Normalize horizontal bar positions across real start/finish dates on each work center when valid dates exist
+  // Normalize horizontal bar positions across ONE shared calendar date axis across all work centers
+  const allDated: Array<{ bar: Cm25Bar; s: number; e: number }> = [];
   for (const wc of byWc.values()) {
-    const dated = wc.bars
-      .map((b) => ({
-        bar: b,
-        s: b.startDate && /^\d{4}-\d{2}-\d{2}$/.test(b.startDate) ? Date.parse(`${b.startDate}T00:00:00Z`) : NaN,
-        e: b.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(b.dueDate) ? Date.parse(`${b.dueDate}T00:00:00Z`) : NaN,
-      }))
-      .filter((x) => Number.isFinite(x.s) && Number.isFinite(x.e));
-    if (dated.length > 0) {
-      const minMs = Math.min(...dated.map((d) => d.s));
-      const maxMs = Math.max(...dated.map((d) => Math.max(d.e, d.s + 86_400_000)));
-      const spanMs = Math.max(86_400_000, maxMs - minMs);
-      for (const item of dated) {
-        const left = ((item.s - minMs) / spanMs) * 86;
-        const durMs = Math.max(86_400_000, item.e - item.s + 86_400_000);
-        const width = Math.max(10, Math.min(96 - left, (durMs / spanMs) * 86));
-        item.bar.startPct = Math.round(left * 10) / 10;
-        item.bar.widthPct = Math.round(width * 10) / 10;
+    for (const b of wc.bars) {
+      const s = b.startDate && /^\d{4}-\d{2}-\d{2}$/.test(b.startDate) ? Date.parse(`${b.startDate}T00:00:00Z`) : NaN;
+      const e = b.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(b.dueDate) ? Date.parse(`${b.dueDate}T00:00:00Z`) : NaN;
+      if (Number.isFinite(s) && Number.isFinite(e)) {
+        allDated.push({ bar: b, s, e: Math.max(e, s) });
       }
+    }
+  }
+  if (allDated.length > 0) {
+    const minMs = Math.min(...allDated.map((d) => d.s));
+    const maxMs = Math.max(...allDated.map((d) => d.e + 86_400_000));
+    const spanMs = Math.max(86_400_000, maxMs - minMs);
+    for (const item of allDated) {
+      const left = ((item.s - minMs) / spanMs) * 100;
+      const durMs = Math.max(86_400_000, item.e - item.s + 86_400_000);
+      const width = Math.max(6, Math.min(100 - left, (durMs / spanMs) * 100));
+      item.bar.startPct = Math.round(left * 10) / 10;
+      item.bar.widthPct = Math.round(width * 10) / 10;
     }
   }
 
@@ -985,10 +1006,19 @@ export function PlanningApsView() {
     [activeTenantProfile, isLiveServerConnected, hanaMeta.active, activeTenant],
   );
 
+  const caps = useCapabilities();
+  const canPlan = !isLiveServerConnected || caps.can_edit_planning_params;
+  const canReleaseProd = !isLiveServerConnected || caps.can_release_production;
+  const canCreateDraftPo =
+    !isLiveServerConnected || caps.can_create_draft_po || caps.can_manage_procurement;
+  const canCreateReq =
+    !isLiveServerConnected || caps.can_create_requisition || caps.can_edit_planning_params;
+  const [omduStatusByRef, setOmduStatusByRef] = useState<Record<string, string>>({});
+
   const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
 
   const [subtab, setSubtab] = useState<"cm25" | "md04" | "md07" | "whatif" | "hana-mrp">(
-    shouldDefaultHana ? "hana-mrp" : "cm25",
+    shouldDefaultHana ? "hana-mrp" : "md07",
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [convertedOrders, setConvertedOrders] = useState<Set<string>>(new Set());
@@ -1081,7 +1111,7 @@ export function PlanningApsView() {
 
     const consumed = applyPlanningNavHints();
     if (!consumed) {
-      setSubtab(wantHana ? "hana-mrp" : "cm25");
+      setSubtab(wantHana ? "hana-mrp" : "md07");
     }
     setPlantFilter("");
     setControllerFilter("");
@@ -1094,7 +1124,7 @@ export function PlanningApsView() {
 
   useEffect(() => {
     if (subtab === "hana-mrp" && !profileConfig.showHanaTabs) {
-      setSubtab("cm25");
+      setSubtab("md07");
     }
   }, [subtab, profileConfig.showHanaTabs]);
 
@@ -1819,18 +1849,34 @@ export function PlanningApsView() {
   ) => {
     if (!isLiveServerConnected) return;
     try {
-      await bomcadApi.executeMrpException(activeTenant, {
+      const res = (await bomcadApi.executeMrpException(activeTenant, {
         exception_code: exc.kind,
         reference_id: exc.referenceId,
         action,
         target_date: exc.recommendedDate || (action === "expedite" ? planningDate : undefined),
-      });
+      })) as Record<string, unknown>;
+      const docObj =
+        res.document && typeof res.document === "object"
+          ? (res.document as Record<string, unknown>)
+          : undefined;
+      const vendorAck = String(res.vendor_ack_status ?? docObj?.vendor_ack_status ?? "").toLowerCase();
       await invalidatePlanningQueries();
-      pushToast({
-        tone: "ok",
-        title: `OMDU ${action.toUpperCase()} executed on ${exc.referenceId}`,
-        detail: `${exc.partId} rescheduled cleanly.`,
-      });
+      if (action === "expedite" && (vendorAck === "expedite_requested" || exc.referenceId.toUpperCase().startsWith("PO-"))) {
+        const statusKey = vendorAck || "expedite_requested";
+        setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: statusKey }));
+        pushToast({
+          tone: "info",
+          title: `${formatStatusLabel(statusKey)} · ${exc.referenceId}`,
+          detail: `Expedite request logged for ${exc.partId} — awaiting vendor confirmation.`,
+        });
+      } else {
+        setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: action === "cancel" ? "cancelled" : "rescheduled" }));
+        pushToast({
+          tone: "ok",
+          title: `OMDU ${formatEnumLabel(action)} executed on ${exc.referenceId}`,
+          detail: `${exc.partId} updated cleanly.`,
+        });
+      }
     } catch (err) {
       reportApiError(`OMDU ${action} on ${exc.referenceId}`, err);
     }
@@ -2185,85 +2231,72 @@ export function PlanningApsView() {
       {
         accessorKey: "exception",
         header: "Exception / Action",
+        meta: { align: "right" },
         cell: ({ row }) => {
           const r = row.original;
           const converted = convertedOrders.has(r.docRef);
           if (r.mrpElement === "PlannedOrder" && !converted) {
             const kind = r.plannedOrderKind ?? "make";
+            let primary: RowActionItem | undefined;
+            const overflow: RowActionItem[] = [];
+            if (kind === "make" && (canReleaseProd || canPlan)) {
+              primary = {
+                label: "Convert → WO",
+                onClick: () => void handleConvertPlannedOrder(r, "wo"),
+              };
+            } else if (kind === "buy") {
+              if (canCreateReq) {
+                primary = {
+                  label: "Convert → PR",
+                  onClick: () => void handleConvertPlannedOrder(r, "pr"),
+                };
+              }
+              if (canCreateDraftPo) {
+                const poItem: RowActionItem = {
+                  label: "Convert → Draft PO",
+                  onClick: () => void handleConvertPlannedOrder(r, "po"),
+                };
+                if (!primary) primary = poItem;
+                else overflow.push(poItem);
+              }
+            } else if (kind === "subcontract" && (canCreateDraftPo || canPlan)) {
+              primary = {
+                label: "Convert → Subcon PO",
+                onClick: () => void handleConvertPlannedOrder(r, "po"),
+              };
+            } else if (kind === "transfer" && canPlan) {
+              primary = {
+                label: "Convert → STO",
+                onClick: () => void handleConvertPlannedOrder(r, "sto"),
+              };
+            }
+            if (isLiveServerConnected && canPlan) {
+              overflow.push({
+                label: r.firmed ? "Unfirm order" : "Firm order",
+                onClick: () => void handleToggleFirm(r),
+              });
+            }
+            if (Math.abs(r.deltaQty) > 1 && canPlan) {
+              overflow.push({
+                label: "Split lot",
+                testId: `split-plo-btn-${r.docRef}`,
+                onClick: () => openSplitPlannedOrderModal(r),
+              });
+            }
+            if (isLiveServerConnected && r.docRef && r.docRef !== "STOCK") {
+              overflow.push({
+                label: "Trace pegging",
+                dividerBefore: overflow.length > 0,
+                onClick: () => setPeggingDocId(r.docRef),
+              });
+            }
             return (
-              <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
-                {kind === "make" && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void handleConvertPlannedOrder(r, "wo")}
-                  >
-                    <ArrowRightLeft size={11} />
-                    <span>Convert → WO</span>
-                  </button>
-                )}
-                {kind === "buy" && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => void handleConvertPlannedOrder(r, "pr")}
-                    >
-                      <ArrowRightLeft size={11} />
-                      <span>Convert → PR</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleConvertPlannedOrder(r, "po")}
-                    >
-                      <span>→ PO</span>
-                    </button>
-                  </>
-                )}
-                {kind === "subcontract" && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void handleConvertPlannedOrder(r, "po")}
-                  >
-                    <ArrowRightLeft size={11} />
-                    <span>Convert → Subcon PO</span>
-                  </button>
-                )}
-                {kind === "transfer" && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void handleConvertPlannedOrder(r, "sto")}
-                  >
-                    <ArrowRightLeft size={11} />
-                    <span>Convert → STO</span>
-                  </button>
-                )}
-                {isLiveServerConnected && (
-                  <button
-                    type="button"
-                    className="btn"
-                    title={r.firmed ? "Unfirm planned order" : "Firm planned order"}
-                    onClick={() => void handleToggleFirm(r)}
-                  >
-                    {r.firmed ? <Unlock size={11} /> : <Lock size={11} />}
-                    <span>{r.firmed ? "Unfirm" : "Firm"}</span>
-                  </button>
-                )}
-                {Math.abs(r.deltaQty) > 1 && (
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid={`split-plo-btn-${r.docRef}`}
-                    title="Split planned order into two lots"
-                    onClick={() => openSplitPlannedOrderModal(r)}
-                  >
-                    <Split size={11} />
-                    <span>Split</span>
-                  </button>
-                )}
+              <div onClick={(e) => e.stopPropagation()}>
+                <RowActionMenu
+                  primary={primary}
+                  overflow={overflow}
+                  menuLabel={`Actions for ${r.docRef}`}
+                />
               </div>
             );
           }
@@ -2276,7 +2309,19 @@ export function PlanningApsView() {
         },
       },
     ],
-    [convertedOrders, selectedPloIds, isLiveServerConnected, activeTenant, activeCompany, plantFilter, planningDate],
+    [
+      convertedOrders,
+      selectedPloIds,
+      isLiveServerConnected,
+      activeTenant,
+      activeCompany,
+      plantFilter,
+      planningDate,
+      canPlan,
+      canReleaseProd,
+      canCreateDraftPo,
+      canCreateReq,
+    ],
   );
 
   const md07Columns = useMemo<ColumnDef<Md07CockpitRow, unknown>[]>(
@@ -2357,48 +2402,89 @@ export function PlanningApsView() {
       },
       {
         id: "actions",
-        header: "Drill / Convert",
+        header: "Actions",
         meta: { align: "right" },
         cell: ({ row }) => {
           const r = row.original;
+          const secondary: RowActionItem | undefined =
+            r.convertibleWoOrderIds.length > 0 && (canReleaseProd || canPlan)
+              ? {
+                  label: `CO41 (${r.convertibleWoOrderIds.length})`,
+                  onClick: () => void handleCollectiveMd07Convert(r.convertibleWoOrderIds, "wo"),
+                }
+              : r.convertiblePrOrderIds.length > 0 && canCreateReq
+                ? {
+                    label: `MD14 (${r.convertiblePrOrderIds.length})`,
+                    onClick: () => void handleCollectiveMd07Convert(r.convertiblePrOrderIds, "pr"),
+                  }
+                : undefined;
+          const overflow: RowActionItem[] = [];
+          if (
+            r.convertibleWoOrderIds.length > 0 &&
+            (canReleaseProd || canPlan) &&
+            r.convertiblePrOrderIds.length > 0 &&
+            canCreateReq
+          ) {
+            overflow.push({
+              label: `Convert to PRs · MD14 (${r.convertiblePrOrderIds.length})`,
+              onClick: () => void handleCollectiveMd07Convert(r.convertiblePrOrderIds, "pr"),
+            });
+          }
           return (
-            <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setPlantFilter(r.plantId);
-                  setPartFilter(r.partId);
-                  setSubtab("md04");
+            <div onClick={(e) => e.stopPropagation()}>
+              <RowActionMenu
+                primary={{
+                  label: "MD04",
+                  onClick: () => {
+                    setPlantFilter(r.plantId);
+                    setPartFilter(r.partId);
+                    setSubtab("md04");
+                  },
                 }}
-              >
-                <span>MD04</span>
-              </button>
-              {r.convertibleWoOrderIds.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleCollectiveMd07Convert(r.convertibleWoOrderIds, "wo")}
-                >
-                  <span>CO41 ({r.convertibleWoOrderIds.length})</span>
-                </button>
-              )}
-              {r.convertiblePrOrderIds.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleCollectiveMd07Convert(r.convertiblePrOrderIds, "pr")}
-                >
-                  <span>MD14 ({r.convertiblePrOrderIds.length})</span>
-                </button>
-              )}
+                secondary={secondary}
+                overflow={overflow}
+                menuLabel={`Actions for ${r.partId}`}
+              />
             </div>
           );
         },
       },
     ],
-    [activeTenant],
+    [activeTenant, canPlan, canReleaseProd, canCreateReq],
   );
+
+  const cm25CalendarAxis = useMemo(() => {
+    const datedMs: number[] = [];
+    for (const wc of ganttRows) {
+      for (const bar of wc.bars) {
+        if (bar.startDate && /^\d{4}-\d{2}-\d{2}$/.test(bar.startDate)) {
+          const s = Date.parse(`${bar.startDate}T00:00:00Z`);
+          if (Number.isFinite(s)) datedMs.push(s);
+        }
+        if (bar.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(bar.dueDate)) {
+          const e = Date.parse(`${bar.dueDate}T00:00:00Z`);
+          if (Number.isFinite(e)) datedMs.push(e);
+        }
+      }
+    }
+    const baseIso = planningDate || todayIsoDate();
+    const fallbackStart = Date.parse(`${baseIso}T00:00:00Z`);
+    const minMs = datedMs.length > 0 ? Math.min(...datedMs) : fallbackStart;
+    const rawMaxMs = datedMs.length > 0 ? Math.max(...datedMs) + 86_400_000 : fallbackStart + 13 * 86_400_000;
+    const maxMs = Math.max(rawMaxMs, minMs + 4 * 86_400_000);
+    const tickCount = 6;
+    const ticks: Array<{ iso: string; label: string }> = [];
+    for (let i = 0; i < tickCount; i += 1) {
+      const ms = minMs + ((maxMs - minMs) * i) / (tickCount - 1);
+      const iso = new Date(ms).toISOString().slice(0, 10);
+      ticks.push({ iso, label: formatShortDate(iso) });
+    }
+    return {
+      minIso: new Date(minMs).toISOString().slice(0, 10),
+      maxIso: new Date(maxMs).toISOString().slice(0, 10),
+      ticks,
+    };
+  }, [ganttRows, planningDate]);
 
   // Over-billed summary for live HANA procure header
   const overBilledPos = useMemo(
@@ -2412,16 +2498,11 @@ export function PlanningApsView() {
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Planning (MD04 / MD07 / CM25 APS)</h1>
-          <p className="view-subtitle">
-            Live multi-plant MRP II pegging, finite-capacity CM25 leveling, OMDU exception execution, What-If forks, and HANA MRP/EKBE/EORD.
-          </p>
-        </div>
+      <div className="page-header">
+        <h1 className="page-title">Planning (MD04 / MD07 / CM25 APS)</h1>
         {subtab !== "hana-mrp" && (
-          <div className="view-actions" style={{ flexWrap: "wrap" }}>
-            {isLiveServerConnected && (
+          <div className="page-actions" style={{ flexWrap: "wrap" }}>
+            {isLiveServerConnected && canPlan && (
               <>
                 <select
                   className="input mono"
@@ -2454,7 +2535,7 @@ export function PlanningApsView() {
               <Sparkles size={13} />
               <span>Run Shortage Analyzer</span>
             </button>
-            {subtab === "cm25" && (
+            {subtab === "cm25" && canPlan && (
               <button
                 type="button"
                 className="btn"
@@ -2470,25 +2551,56 @@ export function PlanningApsView() {
       </div>
 
       <div className="subtabs" role="tablist" style={{ flexWrap: "wrap" }}>
-        <button type="button" className={`subtab${subtab === "cm25" ? " active" : ""}`} onClick={() => setSubtab("cm25")}>
-          <Wrench size={13} />
-          <span>CM25 Capacity</span>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "md07"}
+          className={`subtab${subtab === "md07" ? " active" : ""}`}
+          data-testid="planning-tab-md07"
+          onClick={() => setSubtab("md07")}
+        >
+          <AlertTriangle size={13} />
+          <span>MD07 Exceptions</span>
+          <span className="subtab-count">{md07BadgeCount}</span>
         </button>
-        <button type="button" className={`subtab${subtab === "md04" ? " active" : ""}`} onClick={() => setSubtab("md04")}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "md04"}
+          className={`subtab${subtab === "md04" ? " active" : ""}`}
+          data-testid="planning-tab-md04"
+          onClick={() => setSubtab("md04")}
+        >
           <Activity size={13} />
           <span>MD04 Pegging</span>
         </button>
-        <button type="button" className={`subtab${subtab === "md07" ? " active" : ""}`} onClick={() => setSubtab("md07")}>
-          <AlertTriangle size={13} />
-          <span>MD07 Exceptions ({md07BadgeCount})</span>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "cm25"}
+          className={`subtab${subtab === "cm25" ? " active" : ""}`}
+          data-testid="planning-tab-cm25"
+          onClick={() => setSubtab("cm25")}
+        >
+          <Wrench size={13} />
+          <span>CM25 Capacity</span>
         </button>
-        <button type="button" className={`subtab${subtab === "whatif" ? " active" : ""}`} onClick={() => setSubtab("whatif")}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "whatif"}
+          className={`subtab${subtab === "whatif" ? " active" : ""}`}
+          data-testid="planning-tab-whatif"
+          onClick={() => setSubtab("whatif")}
+        >
           <Play size={13} />
           <span>What-If</span>
         </button>
         {profileConfig.showHanaTabs && (
           <button
             type="button"
+            role="tab"
+            aria-selected={subtab === "hana-mrp"}
             className={`subtab${subtab === "hana-mrp" ? " active" : ""}`}
             onClick={() => setSubtab("hana-mrp")}
             data-testid="hana-mrp-tab"
@@ -2584,7 +2696,41 @@ export function PlanningApsView() {
                 No active work-center outages or finite-capacity dispatches recorded in this tenant yet. Create work centers &amp; work orders or log a PM breakdown to level capacity.
               </div>
             ) : (
-              ganttRows.map((wc) => {
+              <>
+                <div
+                  className="gantt-row"
+                  data-testid="cm25-calendar-axis"
+                  style={{
+                    paddingTop: 6,
+                    paddingBottom: 6,
+                    background: "var(--bg-subtle, var(--bg-panel))",
+                    borderBottom: "1px solid var(--border-hairline)",
+                    alignItems: "center",
+                  }}
+                >
+                  <div className="kpi-label" style={{ margin: 0 }}>
+                    Work Center
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      fontSize: "var(--text-xs)",
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    {cm25CalendarAxis.ticks.map((t, i) => (
+                      <span key={`${t.iso}-${i}`} className="mono" title={t.iso}>
+                        {t.label}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="kpi-label" style={{ margin: 0, textAlign: "right" }}>
+                    Peak Load
+                  </div>
+                </div>
+                {ganttRows.map((wc) => {
                 const rankOf = (b: Cm25Bar) =>
                   b.priorityRank !== undefined
                     ? b.priorityRank
@@ -2752,7 +2898,7 @@ export function PlanningApsView() {
                           )}
                         </div>
                         <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
-                          {!isOutage && bar.workOrderId && (
+                          {canPlan && !isOutage && bar.workOrderId && (
                             <button
                               type="button"
                               className={`btn ${isRush ? "btn-danger" : ""}`}
@@ -2779,7 +2925,7 @@ export function PlanningApsView() {
                               </span>
                             </button>
                           )}
-                          {isLiveServerConnected && isOutage && bar.outageId && (
+                          {canPlan && isLiveServerConnected && isOutage && bar.outageId && (
                             <button
                               type="button"
                               className="btn"
@@ -2792,7 +2938,7 @@ export function PlanningApsView() {
                               Resolve
                             </button>
                           )}
-                          {isLiveServerConnected && !isOutage && (bar.workOrderId || bar.plannedOrderId) && (
+                          {canPlan && isLiveServerConnected && !isOutage && (bar.workOrderId || bar.plannedOrderId) && (
                             <button
                               type="button"
                               className="btn"
@@ -2884,6 +3030,7 @@ export function PlanningApsView() {
                     </div>
                     <div
                       className="mono num"
+                      data-testid={`cm25-util-${wc.workCenterId}`}
                       style={{
                         textAlign: "right",
                         fontWeight: 700,
@@ -2891,11 +3038,17 @@ export function PlanningApsView() {
                         color: wc.utilizationPct >= 95 ? "var(--status-red)" : undefined,
                       }}
                     >
-                      {wc.utilizationPct}%
+                      <div>{wc.utilizationPct}%</div>
+                      {wc.avgUtilizationPct !== undefined && wc.avgUtilizationPct !== wc.utilizationPct && (
+                        <div style={{ fontSize: 10, fontWeight: 500, color: "var(--text-muted)" }}>
+                          avg {wc.avgUtilizationPct}%
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
-              })
+              })}
+              </>
             )}
           </div>
         </div>
@@ -2906,7 +3059,7 @@ export function PlanningApsView() {
           <div className="card-header">
             <h2 className="card-title">MD04 Stock / Requirements Pegging</h2>
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              {selectedPloIds.size > 0 && (
+              {selectedPloIds.size > 0 && canPlan && (
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -3068,24 +3221,26 @@ export function PlanningApsView() {
                       <tbody>
                         {liveExceptions.map((exc) => {
                           const triageStatus = triageByKey.get(exc.key) ?? "open";
+                          const omduState = omduStatusByRef[exc.referenceId];
                           return (
                             <tr key={exc.key}>
                               <td className="mono" style={{ fontWeight: 650 }}>
                                 {exc.partId} {exc.plant ? `(${exc.plant})` : ""}
                               </td>
                               <td className="mono">
-                                {exc.referenceId}{" "}
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  style={{ padding: "1px 5px", fontSize: "11px" }}
-                                  onClick={() => setPeggingDocId(exc.referenceId)}
-                                >
-                                  Peg
-                                </button>
+                                <span>{exc.referenceId}</span>
+                                {omduState && (
+                                  <span
+                                    className={`badge ${omduState === "expedite_requested" ? "badge-amber" : "badge-green"}`}
+                                    data-testid={`omdu-status-${exc.referenceId}`}
+                                    style={{ marginLeft: 6 }}
+                                  >
+                                    {formatStatusLabel(omduState)}
+                                  </span>
+                                )}
                               </td>
                               <td>
-                                <span className="badge badge-red mono">{exc.kind.toUpperCase()}</span>
+                                <span className="badge badge-red">{formatEnumLabel(exc.kind)}</span>
                                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
                                   {exc.message}
                                 </div>
@@ -3099,6 +3254,7 @@ export function PlanningApsView() {
                                 <select
                                   className="input mono"
                                   aria-label={`Triage ${exc.referenceId}`}
+                                  disabled={!canPlan}
                                   value={triageStatus}
                                   onChange={(e) =>
                                     void handleTriageException(
@@ -3114,29 +3270,42 @@ export function PlanningApsView() {
                                 </select>
                               </td>
                               <td className="align-right">
-                                <div style={{ display: "inline-flex", gap: 4 }}>
-                                  <button
-                                    type="button"
-                                    className="btn btn-primary"
-                                    onClick={() => void handleExecuteOmdu(exc, "expedite")}
-                                  >
-                                    Expedite
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    onClick={() => void handleExecuteOmdu(exc, "defer")}
-                                  >
-                                    Defer
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-danger"
-                                    onClick={() => void handleExecuteOmdu(exc, "cancel")}
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
+                                <RowActionMenu
+                                  primary={
+                                    canPlan
+                                      ? {
+                                          label: "Expedite",
+                                          testId: `omdu-expedite-${exc.referenceId}`,
+                                          onClick: () => void handleExecuteOmdu(exc, "expedite"),
+                                        }
+                                      : undefined
+                                  }
+                                  overflow={[
+                                    ...(canPlan
+                                      ? [
+                                          {
+                                            label: "Defer",
+                                            onClick: () => void handleExecuteOmdu(exc, "defer"),
+                                          },
+                                        ]
+                                      : []),
+                                    {
+                                      label: "Trace pegging",
+                                      onClick: () => setPeggingDocId(exc.referenceId),
+                                    },
+                                    ...(canPlan
+                                      ? [
+                                          {
+                                            label: "Cancel order",
+                                            tone: "danger" as const,
+                                            dividerBefore: true,
+                                            onClick: () => void handleExecuteOmdu(exc, "cancel"),
+                                          },
+                                        ]
+                                      : []),
+                                  ]}
+                                  menuLabel={`OMDU actions for ${exc.referenceId}`}
+                                />
                               </td>
                             </tr>
                           );

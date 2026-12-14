@@ -222,6 +222,7 @@ export function CheckbookWriteCheckModal({
   const [payeeVendor1099, setPayeeVendor1099] = useState(false);
   const [payeeName, setPayeeName] = useState("");
   const [memo, setMemo] = useState("");
+  const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("blank");
   const [lines, setLines] = useState<CheckSplitDraft[]>([
     { id: "chk-l-1", accountCode: "6280", amount: "", enterprise: "", fieldTract: "", memo: "" },
   ]);
@@ -362,9 +363,11 @@ export function CheckbookWriteCheckModal({
       if (printPdf) {
         try {
           if (res.check_id) {
-            const pdf = await bomcadApi.downloadBookCheckPdf(activeTenant, res.check_id, {
-              company: activeTenantObj?.companies?.[0],
-            });
+            const pdf = await bomcadApi.downloadCheckPdfWithStock(
+              activeTenant,
+              res.check_id,
+              checkStock,
+            );
             triggerBlobDownload(pdf.blob, pdf.filename);
           } else {
             const pdf = await bomcadApi.downloadCheckPdf(activeTenant, {
@@ -374,6 +377,8 @@ export function CheckbookWriteCheckModal({
               payee_name: payeeName.trim(),
               amount: totalAmount.toFixed(2),
               memo: memo.trim(),
+              preprinted_stock: checkStock === "preprinted",
+              draw_form_guides: checkStock === "blank",
               stub_lines: cleanedLines.map((cl) => ({
                 reference: `CHK-${writtenCheckNum}`,
                 date,
@@ -496,6 +501,21 @@ export function CheckbookWriteCheckModal({
               onChange={(e) => setDate(e.target.value)}
               required
             />
+          </div>
+          <div className="field">
+            <label htmlFor="cb-chk-stock">Check Stock</label>
+            <select
+              id="cb-chk-stock"
+              className="select"
+              value={checkStock}
+              onChange={(e) =>
+                setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")
+              }
+              data-testid="checkbook-check-stock-select"
+            >
+              <option value="blank">Blank Check Stock</option>
+              <option value="preprinted">Pre-Printed Check Stock</option>
+            </select>
           </div>
         </div>
 

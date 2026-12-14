@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Building2, Plus, Save, Trash2 } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
+import { useCapabilities } from "../../state/AppStateContext";
 import type {
   ItemKind,
   ItemRecord,
@@ -573,6 +574,8 @@ export function MrpItemMasterModal({
     }
   };
 
+  const caps = useCapabilities();
+  const canSaveMaterial = caps.can_edit_engineering_master || caps.can_edit_planning_params;
   const unusedPlants = plantsList.filter((p) => !plantMrpById[p.plant_id]);
 
   return (
@@ -602,7 +605,8 @@ export function MrpItemMasterModal({
             form="mm02-item-form"
             className="btn btn-primary"
             data-testid="mm02-save-btn"
-            disabled={saving}
+            disabled={saving || !canSaveMaterial}
+            title={!canSaveMaterial ? "Requires engineering or planning master capability" : undefined}
           >
             <Save size={13} />
             <span>{saving ? "Saving…" : mode === "edit" ? "Save Material Master" : "Create Material"}</span>

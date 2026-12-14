@@ -11,6 +11,8 @@
 
 import type { components } from "./generated/schema";
 import type {
+  AuthTenantMembership,
+  CapabilityMap,
   AddSalesOrderNoteRequest,
   AddTenantMemberRequest,
   AddTenantMemberResponse,
@@ -678,12 +680,15 @@ export async function attemptLoopbackExchange(): Promise<{
 
 export interface AuthMeResponse {
   user?: { user_id: string; email: string; display_name: string };
+  user_id?: string;
   email?: string;
   display_name?: string;
   auth_method?: string;
   auth_mode?: string;
   is_agent?: boolean;
-  tenants: string[];
+  default_capabilities?: Partial<CapabilityMap>;
+  memberships?: AuthTenantMembership[];
+  tenants?: string[];
 }
 
 export interface IntegrationAdapterStatus {
@@ -2658,6 +2663,89 @@ export const bomcadApi = {
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/hana/reset-snapshot`,
       { method: "POST" },
+    ),
+
+  // Schedule F, production PDFs, PDM unlock/references, planner draft PO, and 8D CAPA
+  getScheduleF: (tenant: string, params?: { tax_year?: number | string; basis?: "cash" | "accrual" }) => {
+    const qs = new URLSearchParams();
+    if (params?.tax_year !== undefined) qs.set("tax_year", String(params.tax_year));
+    if (params?.basis) qs.set("basis", params.basis);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/finance/schedule-f${suffix}`,
+    );
+  },
+
+  downloadSalesOrderAckPdf: (tenant: string, orderId: string) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/acknowledgement.pdf`,
+      { accept: "application/pdf" },
+    ),
+
+  downloadEcoPacketPdf: (tenant: string, ecoId: string) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/packet.pdf`,
+      { accept: "application/pdf" },
+    ),
+
+  downloadNcrReportPdf: (tenant: string, ncrId: string) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/quality/ncrs/${encodeURIComponent(ncrId)}/report.pdf`,
+      { accept: "application/pdf" },
+    ),
+
+  downloadCapa8dPdf: (tenant: string, capaId: string) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/quality/capas/${encodeURIComponent(capaId)}/8d.pdf`,
+      { accept: "application/pdf" },
+    ),
+
+  downloadCheckPdfWithStock: (
+    tenant: string,
+    checkId: string,
+    stock: "preprinted" | "blank" = "blank",
+  ) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/books/checks/${encodeURIComponent(checkId)}/pdf`,
+      { query: { stock }, accept: "application/pdf" },
+    ),
+
+  batchPrintChecksPdf: (tenant: string, payload: Record<string, unknown>) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/docs/checks/batch`,
+      { method: "POST", body: payload, accept: "application/pdf" },
+    ),
+
+  undoFileCheckout: (tenant: string, fileId: string) =>
+    apiRequest<FilePdmMutationResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/undo-checkout`,
+      { method: "POST" },
+    ),
+
+  forceUnlockFile: (tenant: string, fileId: string) =>
+    apiRequest<FilePdmMutationResponse>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/force-unlock`,
+      { method: "POST" },
+    ),
+
+  getFileReferences: (tenant: string, fileId: string) =>
+    apiRequest<{
+      contains?: Array<{ file_id: string; filename?: string; revision?: string; pdm_state?: string }>;
+      where_used?: Array<{ file_id: string; filename?: string; revision?: string; pdm_state?: string }>;
+    }>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/references`,
+    ),
+
+  createProcurePurchaseOrder: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/purchase-orders`,
+      { method: "POST", body: payload },
+    ),
+
+  patchQualityCapa8d: (tenant: string, capaId: string, payload: Record<string, unknown>) =>
+    apiRequest<QualityCapaDto>(
+      `/tenants/${encodeURIComponent(tenant)}/quality/capas/${encodeURIComponent(capaId)}/8d`,
+      { method: "PATCH", body: payload },
     ),
 
   // Offline Queue Flush Sender (C7: preserves default `books.receipts.ingest` & routes `"visit_proof"` to `books.service.visits.attach_photo`)

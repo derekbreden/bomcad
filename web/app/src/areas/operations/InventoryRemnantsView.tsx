@@ -5,10 +5,8 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Boxes,
-  CalendarClock,
   CheckCircle2,
   ClipboardCheck,
-  FileText,
   History,
   Layers,
   PackageCheck,
@@ -20,17 +18,17 @@ import {
   ScanLine,
   Scissors,
   Search,
-  Send,
   ShieldCheck,
   ShoppingCart,
-  SlidersHorizontal,
   Trash2,
   Truck,
   Upload,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
@@ -46,10 +44,11 @@ import {
   type HanaSpecialStockRow,
 } from "../../data/hanaSandboxData";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { MrpItemMasterModal } from "./MrpItemMasterModal";
 import {
   PoExpediteDrawer,
@@ -149,6 +148,8 @@ interface ShelfPartRow {
   sku: string;
   name: string;
   category: string;
+  itemKind: string;
+  isManufactured: boolean;
   unit: string;
   onHand: number;
   available: number;
@@ -158,6 +159,8 @@ interface ShelfPartRow {
   totalValue: number;
   status: "in_stock" | "low_stock" | "out_of_stock";
   positions: StockPositionRow[];
+  plantBreakdown: Array<{ plant: string; onHand: number; available: number }>;
+  ecoWarnings: string[];
   openPos: Array<{ poId: string; vendorName: string; openQty: number; expectedDate?: string }>;
 }
 
@@ -292,7 +295,7 @@ function formatItemCategoryLabel(kind?: string): string {
     case "phantom":
       return "Subassembly";
     default:
-      return kind ? kind.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) : "Part";
+      return kind ? formatEnumLabel(kind) : "Part";
   }
 }
 
@@ -303,11 +306,12 @@ function formatQty(val: number): string {
 
 function formatPoStatus(status?: string): { label: string; badgeClass: string; tone: StatusTone } {
   const s = (status ?? "issued").toLowerCase();
-  if (s === "received" || s === "closed") return { label: "Received", badgeClass: "badge-green", tone: "green" };
-  if (s === "partially_received") return { label: "Partially Received", badgeClass: "badge-amber", tone: "amber" };
-  if (s === "cancelled") return { label: "Cancelled", badgeClass: "badge-red", tone: "red" };
-  if (s === "draft") return { label: "Draft", badgeClass: "badge-neutral", tone: "neutral" };
-  return { label: "Open", badgeClass: "badge-teal", tone: "teal" };
+  const label = formatStatusLabel(s);
+  if (s === "received" || s === "closed") return { label, badgeClass: "badge-green", tone: "green" };
+  if (s === "partially_received") return { label, badgeClass: "badge-amber", tone: "amber" };
+  if (s === "cancelled" || s === "canceled") return { label, badgeClass: "badge-red", tone: "red" };
+  if (s === "draft") return { label, badgeClass: "badge-neutral", tone: "neutral" };
+  return { label: s === "issued" ? "Open" : label, badgeClass: "badge-teal", tone: "teal" };
 }
 
 function isOpenPoStatus(status?: string): boolean {
@@ -544,14 +548,40 @@ export function InventoryRemnantsView() {
     [activeTenantProfile, isLiveServerConnected, hanaMeta.active, activeTenant],
   );
 
+  const caps = useCapabilities();
+  const canPostStock = !isLiveServerConnected || caps.can_post_stock;
+  const canApprovePo =
+    !isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement;
+  const canCreateDraftPo =
+    !isLiveServerConnected ||
+    caps.can_create_draft_po ||
+    caps.can_approve_po ||
+    caps.can_manage_procurement;
+  const canCreateReq =
+    !isLiveServerConnected ||
+    caps.can_create_requisition ||
+    caps.can_edit_planning_params ||
+    caps.can_manage_procurement;
+  const canReleaseProd = !isLiveServerConnected || caps.can_release_production;
+  const canEditMaterial =
+    !isLiveServerConnected || caps.can_edit_engineering_master || caps.can_edit_planning_params;
+
   const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
 
   const [subtab, setSubtab] = useState<InvSubtab>(shouldDefaultHana ? "hana-mmbe" : "shelf");
   const [shelfSearch, setShelfSearch] = useState("");
   const [shelfFilter, setShelfFilter] = useState<ShelfQuickFilter>("all");
+  const [shelfPlantFilter, setShelfPlantFilter] = useState("");
   const [mvtPartFilter, setMvtPartFilter] = useState("");
   const [mmbeFilter, setMmbeFilter] = useState<string>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // Modal: Quick Build / Create Work Order for Manufactured parts (`POST /ops/work-orders`)
+  const [buildWoPart, setBuildWoPart] = useState<ShelfPartRow | null>(null);
+  const [buildWoQty, setBuildWoQty] = useState("10");
+  const [buildWoPlantId, setBuildWoPlantId] = useState("");
+  const [buildWoDueDate, setBuildWoDueDate] = useState(() => addDaysIso(todayIsoDate(), 7));
+  const [submittingBuildWo, setSubmittingBuildWo] = useState(false);
 
   // Offline preview state
   const [previewRemnants, setPreviewRemnants] = useState<BarRemnantRow[]>(() =>
@@ -614,11 +644,12 @@ export function InventoryRemnantsView() {
   const [mvtReason, setMvtReason] = useState("");
   const [submittingMovement, setSubmittingMovement] = useState(false);
 
-  // Modal: New Purchase Order (`POST /master/purchase-orders`)
+  // Modal: New Purchase Order (`POST /procure/purchase-orders`)
   const [newPoOpen, setNewPoOpen] = useState(false);
   const [newPoId, setNewPoId] = useState("");
   const [newPoVendorId, setNewPoVendorId] = useState("");
   const [newPoPlantId, setNewPoPlantId] = useState("");
+  const [newPoStatus, setNewPoStatus] = useState<"draft" | "issued">(() => (canApprovePo ? "issued" : "draft"));
   const [newPoExpectedDate, setNewPoExpectedDate] = useState(() => addDaysIso(todayIsoDate(), 7));
   const [newPoLines, setNewPoLines] = useState<NewPoLineDraft[]>(() => [
     createEmptyPoLine(addDaysIso(todayIsoDate(), 7)),
@@ -820,7 +851,14 @@ export function InventoryRemnantsView() {
     queryKey: ["master", activeTenant, "work-orders"],
     queryFn: () =>
       bomcadApi.listMaster<WorkOrderRecord>(activeTenant, "work-orders", { include_archived: false }),
-    enabled: liveAuthenticated && (subtab === "purchasing" || newPoOpen || newReqOpen),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || newPoOpen || newReqOpen),
+    retry: false,
+  });
+
+  const ecosQuery = useQuery({
+    queryKey: ["ecm-ecos", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.listEcos(activeTenant, { company: activeCompany }),
+    enabled: liveAuthenticated && subtab === "shelf",
     retry: false,
   });
 
@@ -1062,20 +1100,89 @@ export function InventoryRemnantsView() {
     return isLiveServerConnected ? [] : previewRemnants;
   }, [remnantsQuery.data, isLiveServerConnected, previewRemnants]);
 
-  // Joined Screen 1 dataset: master/items + ledger/stock + open master/purchase-orders lines
+  const availableShelfPlants = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of plantsList) {
+      if (p.plant_id?.trim()) set.add(p.plant_id.trim());
+    }
+    for (const pos of stockPositions) {
+      if (pos.plant?.trim()) set.add(pos.plant.trim());
+    }
+    for (const it of itemsList) {
+      for (const pid of Object.keys(it.plant_mrp ?? {})) {
+        if (pid.trim()) set.add(pid.trim());
+      }
+    }
+    return Array.from(set).sort();
+  }, [plantsList, stockPositions, itemsList]);
+
+  const ecoWarningsByPart = useMemo(() => {
+    const map = new Map<string, string[]>();
+    const pushWarn = (partId: string, msg: string) => {
+      const list = map.get(partId) ?? [];
+      if (!list.includes(msg)) list.push(msg);
+      map.set(partId, list);
+    };
+    const activeEcos = ecosQuery.data?.ecos ?? [];
+    for (const eco of activeEcos) {
+      const st = String(eco.status ?? "").toLowerCase();
+      if (st === "rejected" || st === "cancelled") continue;
+      if (!eco.part_id) continue;
+      const revSuffix = eco.to_rev ? ` → Rev ${eco.to_rev}` : "";
+      if (st !== "implemented") {
+        pushWarn(
+          eco.part_id,
+          `ECO Cutover · ${eco.eco_id}${revSuffix}${eco.effective_date ? ` (${eco.effective_date})` : ""}`,
+        );
+      }
+      if (Array.isArray(eco.held_work_orders) && eco.held_work_orders.length > 0) {
+        pushWarn(eco.part_id, `WIP Held (${eco.held_work_orders.length} WO)`);
+      }
+    }
+    for (const it of itemsList) {
+      const mrpEntries = shelfPlantFilter && it.plant_mrp?.[shelfPlantFilter]
+        ? [it.plant_mrp[shelfPlantFilter]]
+        : Object.values(it.plant_mrp ?? {});
+      for (const mrp of mrpEntries) {
+        if (mrp.material_status && mrp.material_status.trim()) {
+          pushWarn(it.id, `Material block (${formatEnumLabel(mrp.material_status)})`);
+        }
+        if (mrp.discontinuation_date && mrp.discontinuation_date.trim()) {
+          pushWarn(
+            it.id,
+            `Cutover ${mrp.discontinuation_date}${mrp.followup_item_id ? ` → ${mrp.followup_item_id}` : ""}`,
+          );
+        }
+      }
+    }
+    for (const wo of openWorkOrders) {
+      if (wo.item_id && (map.get(wo.item_id)?.some((w) => w.startsWith("ECO Cutover")) ?? false)) {
+        pushWarn(wo.item_id, `Active WIP · ${wo.id}`);
+      }
+    }
+    return map;
+  }, [ecosQuery.data, itemsList, openWorkOrders, shelfPlantFilter]);
+
+  // Joined Screen 1 dataset: master/items + ledger/stock + open master/purchase-orders lines (per-plant honest)
   const shelfRows = useMemo<ShelfPartRow[]>(() => {
     const byPart = new Map<string, ShelfPartRow>();
+    const activePlant = shelfPlantFilter.trim();
 
     for (const item of itemsList) {
       const mrpMap = item.plant_mrp ?? {};
-      const firstMrp = Object.values(mrpMap)[0];
-      const reorderRaw = firstMrp?.reorder_point ?? firstMrp?.safety_stock ?? "0";
+      const scopedMrp = activePlant ? mrpMap[activePlant] : Object.values(mrpMap)[0];
+      const reorderRaw = scopedMrp?.reorder_point ?? scopedMrp?.safety_stock ?? "0";
       const reorderPoint = Math.max(0, parseDecimal(String(reorderRaw)));
+      const itemKind = String(item.kind ?? "purchased").toLowerCase();
+      const procType = String(scopedMrp?.procurement_type ?? "").toUpperCase();
+      const isManufactured = itemKind === "manufactured" || itemKind === "make" || procType === "E";
       byPart.set(item.id, {
         partId: item.id,
         sku: item.sku || item.id,
         name: item.name || item.id,
         category: formatItemCategoryLabel(item.kind),
+        itemKind,
+        isManufactured,
         unit: item.base_unit || "ea",
         onHand: 0,
         available: 0,
@@ -1085,11 +1192,15 @@ export function InventoryRemnantsView() {
         totalValue: 0,
         status: "out_of_stock",
         positions: [],
+        plantBreakdown: [],
+        ecoWarnings: ecoWarningsByPart.get(item.id) ?? [],
         openPos: [],
       });
     }
 
+    const perPlantByPart = new Map<string, Map<string, { onHand: number; available: number }>>();
     for (const pos of stockPositions) {
+      if (activePlant && pos.plant !== activePlant) continue;
       let row = byPart.get(pos.partId);
       if (!row) {
         row = {
@@ -1097,6 +1208,8 @@ export function InventoryRemnantsView() {
           sku: pos.partId,
           name: pos.partId,
           category: "Tracked Stock",
+          itemKind: "purchased",
+          isManufactured: false,
           unit: pos.unit || "ea",
           onHand: 0,
           available: 0,
@@ -1106,21 +1219,34 @@ export function InventoryRemnantsView() {
           totalValue: 0,
           status: "out_of_stock",
           positions: [],
+          plantBreakdown: [],
+          ecoWarnings: ecoWarningsByPart.get(pos.partId) ?? [],
           openPos: [],
         };
         byPart.set(pos.partId, row);
       }
-      row.onHand += parseDecimal(pos.onHand);
-      row.available += parseDecimal(pos.available);
+      const onHandVal = parseDecimal(pos.onHand);
+      const availVal = parseDecimal(pos.available);
+      row.onHand += onHandVal;
+      row.available += availVal;
       row.totalValue += parseDecimal(pos.totalValue);
       if (parseDecimal(row.unitCost) <= 0 && parseDecimal(pos.unitCost) > 0) {
         row.unitCost = pos.unitCost;
       }
       row.positions.push(pos);
+      const plantKey = pos.plant || "Default";
+      let pMap = perPlantByPart.get(pos.partId);
+      if (!pMap) {
+        pMap = new Map();
+        perPlantByPart.set(pos.partId, pMap);
+      }
+      const prev = pMap.get(plantKey) ?? { onHand: 0, available: 0 };
+      pMap.set(plantKey, { onHand: prev.onHand + onHandVal, available: prev.available + availVal });
     }
 
     for (const po of purchaseOrders) {
       if (!isOpenPoStatus(po.status)) continue;
+      if (activePlant && po.plant_id && po.plant_id !== activePlant) continue;
       const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
       for (const line of po.lines ?? []) {
         const cat = String(line.item_category ?? "stock").toLowerCase();
@@ -1134,6 +1260,8 @@ export function InventoryRemnantsView() {
             sku: line.item_id,
             name: line.description || line.item_id,
             category: "Purchased",
+            itemKind: "purchased",
+            isManufactured: false,
             unit: line.unit || "ea",
             onHand: 0,
             available: 0,
@@ -1143,6 +1271,8 @@ export function InventoryRemnantsView() {
             totalValue: 0,
             status: "out_of_stock",
             positions: [],
+            plantBreakdown: [],
+            ecoWarnings: ecoWarningsByPart.get(line.item_id) ?? [],
             openPos: [],
           };
           byPart.set(line.item_id, row);
@@ -1158,13 +1288,19 @@ export function InventoryRemnantsView() {
     }
 
     const out = Array.from(byPart.values()).map((row) => {
+      const pMap = perPlantByPart.get(row.partId);
+      const plantBreakdown = pMap
+        ? Array.from(pMap.entries())
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([plant, vals]) => ({ plant, onHand: vals.onHand, available: vals.available }))
+        : [];
       let status: ShelfPartRow["status"] = "in_stock";
       if (row.onHand <= 0) {
         status = "out_of_stock";
       } else if ((row.reorderPoint > 0 && row.onHand <= row.reorderPoint) || row.available <= 0) {
         status = "low_stock";
       }
-      return { ...row, status };
+      return { ...row, plantBreakdown, status };
     });
 
     out.sort((a, b) => {
@@ -1173,7 +1309,7 @@ export function InventoryRemnantsView() {
       return diff !== 0 ? diff : a.name.localeCompare(b.name);
     });
     return out;
-  }, [itemsList, stockPositions, purchaseOrders, vendorNameById]);
+  }, [itemsList, stockPositions, purchaseOrders, vendorNameById, shelfPlantFilter, ecoWarningsByPart]);
 
   const shelfStats = useMemo(() => {
     const totalParts = shelfRows.length;
@@ -1403,7 +1539,8 @@ export function InventoryRemnantsView() {
       ? Object.values(matchedItem.plant_mrp).find((m) => m.preferred_vendor_id?.trim())?.preferred_vendor_id?.trim()
       : undefined;
     setNewPoVendorId(prefVendor || vendorsList[0]?.id || "");
-    setNewPoPlantId(defaultPlantId);
+    setNewPoPlantId(shelfPlantFilter || defaultPlantId);
+    setNewPoStatus(canApprovePo ? "issued" : "draft");
     setNewPoExpectedDate(defaultExpected);
     setNeedsMissingPrefillHydration(false);
     setNewPoLines([
@@ -1637,38 +1774,93 @@ export function InventoryRemnantsView() {
     }
 
     const poId = newPoId.trim() || `PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
+    const resolvedStatus: "draft" | "issued" = canApprovePo ? newPoStatus : "draft";
     const payload: Record<string, unknown> = {
       id: poId,
       company: activeCompany,
-      plant_id: newPoPlantId.trim() || defaultPlantId,
+      plant_id: newPoPlantId.trim() || shelfPlantFilter || defaultPlantId,
       vendor_id: vendorId,
       order_date: todayIsoDate(),
       expected_date: newPoExpectedDate.trim() || undefined,
       required_date: newPoExpectedDate.trim() || undefined,
       currency: derivedNewPoCurrency,
       is_subcontract: false,
-      status: "issued",
+      status: resolvedStatus,
       lines: builtLines,
     };
 
     setSubmittingPo(true);
     try {
       if (isLiveServerConnected) {
-        await bomcadApi.createMaster(activeTenant, "purchase-orders", payload);
+        await bomcadApi.createProcurePurchaseOrder(activeTenant, payload);
         await invalidateInventoryQueries();
       } else {
         setPreviewPos((prev) => [payload as unknown as ExtendedPoRecord, ...prev]);
       }
       pushToast({
         tone: "ok",
-        title: `Created Purchase Order ${poId}`,
-        detail: `${builtLines.length} line(s) ordered from ${vendorNameById.get(vendorId) ?? vendorId}.`,
+        title:
+          resolvedStatus === "draft"
+            ? `Created Draft Purchase Order ${poId}`
+            : `Issued Purchase Order ${poId}`,
+        detail: `${builtLines.length} line(s) for ${vendorNameById.get(vendorId) ?? vendorId} (${formatStatusLabel(resolvedStatus)}).`,
       });
       setNewPoOpen(false);
     } catch (err) {
       reportApiError("Create Purchase Order", err);
     } finally {
       setSubmittingPo(false);
+    }
+  };
+
+  const openBuildWoModal = (row: ShelfPartRow) => {
+    const suggestedQty = Math.max(1, Math.ceil(Math.max(row.reorderPoint - row.onHand, 10)));
+    setBuildWoPart(row);
+    setBuildWoQty(String(suggestedQty));
+    setBuildWoPlantId(shelfPlantFilter || row.plantBreakdown[0]?.plant || defaultPlantId);
+    setBuildWoDueDate(addDaysIso(todayIsoDate(), 7));
+  };
+
+  const handleCreateWorkOrderFromShelf = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!buildWoPart) return;
+    const qtyNum = parseDecimal(buildWoQty);
+    if (qtyNum <= 0) {
+      pushToast({ tone: "error", title: "Work order quantity must be greater than zero" });
+      return;
+    }
+    setSubmittingBuildWo(true);
+    try {
+      if (isLiveServerConnected) {
+        const res = await bomcadApi.createWorkOrder(activeTenant, {
+          company: activeCompany,
+          plant_id: buildWoPlantId.trim() || defaultPlantId,
+          item_id: buildWoPart.partId,
+          revision: "A",
+          qty_ordered: String(qtyNum),
+          start_date: todayIsoDate(),
+          due_date: buildWoDueDate || addDaysIso(todayIsoDate(), 7),
+        });
+        await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] });
+        await invalidateInventoryQueries();
+        const createdId = String((res as Record<string, unknown>).id ?? (res as Record<string, unknown>).work_order_id ?? "");
+        pushToast({
+          tone: "ok",
+          title: `Created Work Order ${createdId || buildWoPart.partId}`,
+          detail: `Scheduled ${qtyNum} ${buildWoPart.unit} of ${buildWoPart.partId} at ${buildWoPlantId || defaultPlantId}.`,
+        });
+      } else {
+        pushToast({
+          tone: "ok",
+          title: `Staged preview Work Order for ${buildWoPart.partId}`,
+          detail: `${qtyNum} ${buildWoPart.unit} due ${buildWoDueDate}.`,
+        });
+      }
+      setBuildWoPart(null);
+    } catch (err) {
+      reportApiError(`Create Work Order for ${buildWoPart.partId}`, err);
+    } finally {
+      setSubmittingBuildWo(false);
     }
   };
 
@@ -2380,27 +2572,35 @@ export function InventoryRemnantsView() {
         meta: { align: "right" },
         cell: ({ row }) => {
           const disabled =
+            !canPostStock ||
             row.original.status === "Consumed" ||
             row.original.status === "ScrappedStub" ||
             parseDecimal(row.original.remainingIn) <= 0;
           return (
-            <button
-              type="button"
-              className="btn"
-              disabled={disabled}
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleCutRemnant(row.original);
-              }}
-            >
-              <Scissors size={12} />
-              <span>Cut {cutLengthIn.slice(0, 5)}"</span>
-            </button>
+            <div onClick={(e) => e.stopPropagation()}>
+              <RowActionMenu
+                primary={{
+                  label: `Cut ${cutLengthIn.slice(0, 5)}"`,
+                  disabled,
+                  onClick: () => void handleCutRemnant(row.original),
+                }}
+                menuLabel={`Actions for ${row.original.id}`}
+              />
+            </div>
           );
         },
       },
     ],
-    [cutLengthIn, cutOrderId, cutBlankCount, sawKerfOverrideIn, isLiveServerConnected, activeTenant, activeCompany],
+    [
+      cutLengthIn,
+      cutOrderId,
+      cutBlankCount,
+      sawKerfOverrideIn,
+      isLiveServerConnected,
+      activeTenant,
+      activeCompany,
+      canPostStock,
+    ],
   );
 
   const mmbeFilterOptions = isLiveServerConnected
@@ -2447,35 +2647,36 @@ export function InventoryRemnantsView() {
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">{headerCopy[subtab].title}</h1>
-          <p className="view-subtitle">{headerCopy[subtab].subtitle}</p>
-        </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+      <div className="page-header">
+        <h1 className="page-title">{headerCopy[subtab].title}</h1>
+        <div className="page-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "shelf" && (
             <>
-              <button
-                type="button"
-                className="btn"
-                data-testid="shelf-receive-stock-btn"
-                onClick={() => openQuickMovementModal("receive")}
-              >
-                <PackagePlus size={13} />
-                <span>Receive Stock</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="shelf-new-po-btn"
-                onClick={() => openNewPoModal()}
-              >
-                <ShoppingCart size={13} />
-                <span>New Purchase Order</span>
-              </button>
+              {canPostStock && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="shelf-receive-stock-btn"
+                  onClick={() => openQuickMovementModal("receive")}
+                >
+                  <PackagePlus size={13} />
+                  <span>Receive Stock</span>
+                </button>
+              )}
+              {canCreateDraftPo && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="shelf-new-po-btn"
+                  onClick={() => openNewPoModal()}
+                >
+                  <ShoppingCart size={13} />
+                  <span>{canApprovePo ? "New Purchase Order" : "New Draft PO"}</span>
+                </button>
+              )}
             </>
           )}
-          {subtab === "purchasing" && (
+          {subtab === "purchasing" && canCreateDraftPo && (
             <button
               type="button"
               className="btn btn-primary"
@@ -2483,29 +2684,33 @@ export function InventoryRemnantsView() {
               onClick={() => openNewPoModal()}
             >
               <Plus size={13} />
-              <span>New Purchase Order</span>
+              <span>{canApprovePo ? "New Purchase Order" : "New Draft PO"}</span>
             </button>
           )}
           {subtab === "remnants" && (
             <>
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="receive-bar-stock-btn"
-                onClick={() => setReceiveDrawerOpen(true)}
-              >
-                <PackagePlus size={13} />
-                <span>Receive Bar Stock + MTR</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                data-testid="return-drop-remnant-btn"
-                onClick={() => setReturnDrawerOpen(true)}
-              >
-                <RotateCcw size={13} />
-                <span>Return Drop</span>
-              </button>
+              {canPostStock && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="receive-bar-stock-btn"
+                    onClick={() => setReceiveDrawerOpen(true)}
+                  >
+                    <PackagePlus size={13} />
+                    <span>Receive Bar Stock + MTR</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="return-drop-remnant-btn"
+                    onClick={() => setReturnDrawerOpen(true)}
+                  >
+                    <RotateCcw size={13} />
+                    <span>Return Drop</span>
+                  </button>
+                </>
+              )}
               {hasNativeBarcodeScanner() && (
                 <button type="button" className="btn" onClick={() => void handleScanBarcode()}>
                   <ScanLine size={13} />
@@ -2514,7 +2719,7 @@ export function InventoryRemnantsView() {
               )}
             </>
           )}
-          {subtab === "movements" && (
+          {subtab === "movements" && canPostStock && (
             <button
               type="button"
               className="btn btn-primary"
@@ -2658,54 +2863,57 @@ export function InventoryRemnantsView() {
           </div>
 
           <div className="card">
-            <div className="frontline-table-toolbar">
-              <div style={{ position: "relative", minWidth: 220, flex: "0 1 320px" }}>
-                <Search
-                  size={13}
-                  style={{
-                    position: "absolute",
-                    left: 9,
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    color: "var(--text-muted)",
-                    pointerEvents: "none",
-                  }}
-                />
-                <input
-                  type="search"
-                  className="input"
-                  data-testid="shelf-search-input"
-                  value={shelfSearch}
-                  onChange={(e) => setShelfSearch(e.target.value)}
-                  placeholder="Search parts by name, SKU, or category…"
-                  style={{ paddingLeft: 28 }}
-                  aria-label="Search parts on shelf"
-                />
+            <div className="filter-bar" style={{ padding: "10px 14px", margin: 0, borderBottom: "1px solid var(--border-hairline)" }}>
+              <div className="chip-group" role="group" aria-label="Stock status filter">
+                <button
+                  type="button"
+                  className={`filter-chip${shelfFilter === "all" ? " active" : ""}`}
+                  onClick={() => setShelfFilter("all")}
+                >
+                  All ({shelfRows.length})
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip${shelfFilter === "low_or_out" ? " active" : ""}`}
+                  onClick={() => setShelfFilter("low_or_out")}
+                >
+                  Low / Out ({shelfStats.lowOrOut})
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip${shelfFilter === "on_order" ? " active" : ""}`}
+                  onClick={() => setShelfFilter("on_order")}
+                >
+                  On Order ({shelfRows.filter((r) => r.onOrder > 0).length})
+                </button>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <div className="segmented" role="group" aria-label="Stock status filter">
-                  <button
-                    type="button"
-                    className={shelfFilter === "all" ? "active" : ""}
-                    onClick={() => setShelfFilter("all")}
-                  >
-                    All ({shelfRows.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={shelfFilter === "low_or_out" ? "active" : ""}
-                    onClick={() => setShelfFilter("low_or_out")}
-                  >
-                    Low / Out of Stock ({shelfStats.lowOrOut})
-                  </button>
-                  <button
-                    type="button"
-                    className={shelfFilter === "on_order" ? "active" : ""}
-                    onClick={() => setShelfFilter("on_order")}
-                  >
-                    On Order ({shelfRows.filter((r) => r.onOrder > 0).length})
-                  </button>
-                </div>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginLeft: "auto" }}>
+                <select
+                  className="select mono"
+                  data-testid="shelf-plant-filter"
+                  aria-label="Filter stock by plant"
+                  value={shelfPlantFilter}
+                  onChange={(e) => setShelfPlantFilter(e.target.value)}
+                  style={{ minWidth: 145 }}
+                >
+                  <option value="">All Plants ({availableShelfPlants.length || 1})</option>
+                  {availableShelfPlants.map((pid) => (
+                    <option key={pid} value={pid}>
+                      Plant {pid}
+                    </option>
+                  ))}
+                </select>
+                <label className="table-search" style={{ minWidth: 210 }}>
+                  <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                  <input
+                    type="search"
+                    data-testid="shelf-search-input"
+                    value={shelfSearch}
+                    onChange={(e) => setShelfSearch(e.target.value)}
+                    placeholder="Search parts by name, SKU…"
+                    aria-label="Search parts on shelf"
+                  />
+                </label>
               </div>
             </div>
 
@@ -2721,112 +2929,150 @@ export function InventoryRemnantsView() {
                   <thead>
                     <tr>
                       <th>Part &amp; SKU</th>
-                      <th className="align-right">On Hand</th>
+                      <th className="align-right">
+                        {shelfPlantFilter ? `On Hand (${shelfPlantFilter})` : "On Hand (Per Plant)"}
+                      </th>
                       <th className="align-right">On Order</th>
                       <th className="align-right">Reorder</th>
-                      <th>Status</th>
+                      <th>Status &amp; Alerts</th>
                       <th className="align-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredShelfRows.map((row) => (
-                      <tr
-                        key={row.partId}
-                        className={selectedId === row.partId ? "selected" : undefined}
-                        data-testid={`shelf-row-${row.partId}`}
-                        onClick={() => inspectShelfRow(row)}
-                      >
-                        <td>
-                          <div style={{ fontWeight: 650 }}>{row.name}</div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
-                            {row.sku && row.sku !== row.name && (
-                              <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                {row.sku}
-                              </span>
-                            )}
-                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              · {row.category}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="align-right mono num" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
-                          {formatQty(row.onHand)} {row.unit}
-                        </td>
-                        <td
-                          className="align-right mono num"
-                          style={{ color: row.onOrder > 0 ? "var(--accent)" : "var(--text-muted)", whiteSpace: "nowrap" }}
+                    {filteredShelfRows.map((row) => {
+                      const primary: RowActionItem | undefined =
+                        row.isManufactured && canReleaseProd
+                          ? {
+                              label: "Build / Create WO",
+                              testId: `shelf-build-wo-${row.partId}`,
+                              onClick: () => openBuildWoModal(row),
+                            }
+                          : canCreateDraftPo
+                            ? {
+                                label: canApprovePo ? "Order" : "Draft PO",
+                                testId: `shelf-order-more-${row.partId}`,
+                                onClick: () => openNewPoModal(row),
+                              }
+                            : undefined;
+                      const secondary: RowActionItem | undefined = canPostStock
+                        ? {
+                            label: "Receive",
+                            testId: `shelf-receive-${row.partId}`,
+                            onClick: () => openQuickMovementModal("receive", row),
+                          }
+                        : undefined;
+                      const overflow: RowActionItem[] = [];
+                      if (row.isManufactured && canCreateDraftPo) {
+                        overflow.push({
+                          label: canApprovePo ? "Order / Create PO" : "Create Draft PO",
+                          testId: `shelf-order-more-${row.partId}`,
+                          onClick: () => openNewPoModal(row),
+                        });
+                      }
+                      if (canPostStock) {
+                        overflow.push({
+                          label: "Adjust stock",
+                          testId: `shelf-adjust-${row.partId}`,
+                          onClick: () => openQuickMovementModal("adjust", row),
+                        });
+                      }
+                      if (canEditMaterial) {
+                        overflow.push({
+                          label: "MRP / MM02",
+                          testId: `shelf-mm02-btn-${row.partId}`,
+                          onClick: () => openShelfMm02(row),
+                        });
+                      }
+                      overflow.push({
+                        label: "Inspect",
+                        dividerBefore: overflow.length > 0,
+                        onClick: () => inspectShelfRow(row),
+                      });
+
+                      return (
+                        <tr
+                          key={row.partId}
+                          className={selectedId === row.partId ? "selected" : undefined}
+                          data-testid={`shelf-row-${row.partId}`}
+                          onClick={() => inspectShelfRow(row)}
                         >
-                          {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "0"}
-                        </td>
-                        <td className="align-right mono num" style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
-                          {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
-                        </td>
-                        <td>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
-                            {row.status === "out_of_stock" ? (
-                              <span className="badge badge-red">Out of Stock</span>
-                            ) : row.status === "low_stock" ? (
-                              <span className="badge badge-amber">Low Stock</span>
-                            ) : (
-                              <span className="badge badge-green">In Stock</span>
+                          <td>
+                            <div style={{ fontWeight: 650 }}>{row.name}</div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
+                              {row.sku && row.sku !== row.name && (
+                                <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                  {row.sku}
+                                </span>
+                              )}
+                              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                · {row.category}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
+                            <div style={{ fontWeight: 700 }}>
+                              {formatQty(row.onHand)} {row.unit}
+                            </div>
+                            {!shelfPlantFilter && row.plantBreakdown.length > 0 && (
+                              <div
+                                data-testid={`shelf-plant-breakdown-${row.partId}`}
+                                style={{ fontSize: "10.5px", color: "var(--text-muted)", marginTop: 2 }}
+                              >
+                                {row.plantBreakdown
+                                  .map((pb) => `${pb.plant}: ${formatQty(pb.onHand)}`)
+                                  .join(" · ")}
+                              </div>
                             )}
-                            {row.positions
-                              .filter((p) => p.bucket !== "Unrestricted")
-                              .map((p) => (
-                                <span key={p.id} className={`badge ${BUCKET_META[p.bucket].badgeClass}`}>
-                                  {BUCKET_META[p.bucket].label}
-                                  {p.bucketQualifier ? ` · ${p.bucketQualifier}` : ""}
+                          </td>
+                          <td
+                            className="align-right mono num"
+                            style={{ color: row.onOrder > 0 ? "var(--accent)" : "var(--text-muted)", whiteSpace: "nowrap" }}
+                          >
+                            {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "0"}
+                          </td>
+                          <td className="align-right mono num" style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                            {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
+                          </td>
+                          <td>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                              {row.status === "out_of_stock" ? (
+                                <span className="badge badge-red">Out of Stock</span>
+                              ) : row.status === "low_stock" ? (
+                                <span className="badge badge-amber">Low Stock</span>
+                              ) : (
+                                <span className="badge badge-green">In Stock</span>
+                              )}
+                              {row.positions
+                                .filter((p) => p.bucket !== "Unrestricted")
+                                .map((p) => (
+                                  <span key={p.id} className={`badge ${BUCKET_META[p.bucket].badgeClass}`}>
+                                    {BUCKET_META[p.bucket].label}
+                                    {p.bucketQualifier ? ` · ${p.bucketQualifier}` : ""}
+                                  </span>
+                                ))}
+                              {row.ecoWarnings.map((warn) => (
+                                <span
+                                  key={warn}
+                                  className="badge badge-orange"
+                                  data-testid={`shelf-eco-warning-${row.partId}`}
+                                >
+                                  <AlertTriangle size={10} />
+                                  <span>{warn}</span>
                                 </span>
                               ))}
-                          </div>
-                        </td>
-                        <td className="align-right" onClick={(e) => e.stopPropagation()} style={{ whiteSpace: "nowrap" }}>
-                          <div style={{ display: "inline-flex", gap: 4, justifyContent: "flex-end", flexWrap: "wrap" }}>
-                            <button
-                              type="button"
-                              className="btn"
-                              data-testid={`shelf-receive-${row.partId}`}
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              onClick={() => openQuickMovementModal("receive", row)}
-                            >
-                              <PackagePlus size={11} />
-                              <span>Receive</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              data-testid={`shelf-adjust-${row.partId}`}
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              onClick={() => openQuickMovementModal("adjust", row)}
-                            >
-                              <SlidersHorizontal size={11} />
-                              <span>Adjust</span>
-                            </button>
-                            <button
-                              type="button"
-                              className={`btn ${row.status !== "in_stock" ? "btn-primary" : ""}`}
-                              data-testid={`shelf-order-more-${row.partId}`}
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              onClick={() => openNewPoModal(row)}
-                            >
-                              <ShoppingCart size={11} />
-                              <span>Order</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              data-testid={`shelf-mm02-btn-${row.partId}`}
-                              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
-                              title="Edit Material Master & MRP 1–4 settings (MM02)"
-                              onClick={() => openShelfMm02(row)}
-                            >
-                              <Pencil size={11} />
-                              <span>MRP / MM02</span>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                            </div>
+                          </td>
+                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              primary={primary}
+                              secondary={secondary}
+                              overflow={overflow}
+                              menuLabel={`Actions for ${row.partId}`}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -3069,81 +3315,66 @@ export function InventoryRemnantsView() {
                             <span className={`badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
                           </td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                            <div style={{ display: "inline-flex", gap: 5, justifyContent: "flex-end", flexWrap: "wrap" }}>
-                              {isDraft && (
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  data-testid={`po-issue-btn-${po.id}`}
-                                  disabled={issuingPoId === po.id}
-                                  onClick={() => void handleIssuePo(po)}
-                                >
-                                  <Send size={12} />
-                                  <span>{issuingPoId === po.id ? "Issuing…" : "Issue PO"}</span>
-                                </button>
-                              )}
-                              {isOpen && !isDraft && (
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  data-testid={`po-receive-btn-${po.id}`}
-                                  disabled={lines.length === 0}
-                                  onClick={() => openReceivePoModal(po)}
-                                >
-                                  <PackageCheck size={12} />
-                                  <span>Receive</span>
-                                </button>
-                              )}
-                              {isOpen && lines.length > 0 && (
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  data-testid={`po-edit-line-btn-${po.id}`}
-                                  title="Edit line unit cost, quantity, cost center, or work order"
-                                  onClick={() => openEditPoLineModal(po)}
-                                >
-                                  <Pencil size={12} />
-                                  <span>Edit Lines</span>
-                                </button>
-                              )}
-                              {isOpen && (
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  data-testid={`po-reschedule-btn-${po.id}`}
-                                  title="Expedite, confirm vendor delivery date, and log tracking"
-                                  onClick={() => setExpeditingPo(po)}
-                                >
-                                  <CalendarClock size={12} />
-                                  <span>Expedite</span>
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                className="btn"
-                                data-testid={`po-pdf-btn-${po.id}`}
-                                disabled={downloadingPdfPoId === po.id}
-                                title="Download supplier Purchase Order PDF"
-                                onClick={() => void handleDownloadPoPdf(po)}
-                              >
-                                <FileText size={12} />
-                                <span>{downloadingPdfPoId === po.id ? "…" : "PDF"}</span>
-                              </button>
-                              {isOpen && (
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  data-testid={`po-cancel-btn-${po.id}`}
-                                  onClick={() => {
+                            {(() => {
+                              const primary: RowActionItem | undefined =
+                                isDraft && canApprovePo
+                                  ? {
+                                      label: issuingPoId === po.id ? "Issuing…" : "Issue PO",
+                                      disabled: issuingPoId === po.id,
+                                      testId: `po-issue-btn-${po.id}`,
+                                      onClick: () => void handleIssuePo(po),
+                                    }
+                                  : isOpen && !isDraft && canPostStock
+                                    ? {
+                                        label: "Receive",
+                                        disabled: lines.length === 0,
+                                        testId: `po-receive-btn-${po.id}`,
+                                        onClick: () => openReceivePoModal(po),
+                                      }
+                                    : undefined;
+                              const secondary: RowActionItem | undefined =
+                                isOpen && (canApprovePo || canCreateDraftPo)
+                                  ? {
+                                      label: "Expedite",
+                                      testId: `po-reschedule-btn-${po.id}`,
+                                      onClick: () => setExpeditingPo(po),
+                                    }
+                                  : undefined;
+                              const overflow: RowActionItem[] = [];
+                              if (isOpen && lines.length > 0 && canApprovePo) {
+                                overflow.push({
+                                  label: "Edit Lines",
+                                  testId: `po-edit-line-btn-${po.id}`,
+                                  onClick: () => openEditPoLineModal(po),
+                                });
+                              }
+                              overflow.push({
+                                label: downloadingPdfPoId === po.id ? "Exporting PDF…" : "Download PDF",
+                                disabled: downloadingPdfPoId === po.id,
+                                testId: `po-pdf-btn-${po.id}`,
+                                onClick: () => void handleDownloadPoPdf(po),
+                              });
+                              if (isOpen && canApprovePo) {
+                                overflow.push({
+                                  label: "Cancel PO",
+                                  tone: "danger",
+                                  dividerBefore: true,
+                                  testId: `po-cancel-btn-${po.id}`,
+                                  onClick: () => {
                                     setCancellingPo(po);
                                     setCancelPoReason("Order no longer needed");
-                                  }}
-                                >
-                                  <XCircle size={12} />
-                                  <span>Cancel</span>
-                                </button>
-                              )}
-                            </div>
+                                  },
+                                });
+                              }
+                              return (
+                                <RowActionMenu
+                                  primary={primary}
+                                  secondary={secondary}
+                                  overflow={overflow}
+                                  menuLabel={`Actions for ${po.id}`}
+                                />
+                              );
+                            })()}
                           </td>
                         </tr>
                       );
@@ -3163,15 +3394,17 @@ export function InventoryRemnantsView() {
               </h2>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                 <span className="badge badge-teal mono">{openRequisitions.length} open</span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="new-requisition-btn"
-                  onClick={() => setNewReqOpen(true)}
-                >
-                  <Plus size={12} />
-                  <span>New Requisition</span>
-                </button>
+                {canCreateReq && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="new-requisition-btn"
+                    onClick={() => setNewReqOpen(true)}
+                  >
+                    <Plus size={12} />
+                    <span>New Requisition</span>
+                  </button>
+                )}
               </div>
             </div>
             {openRequisitions.length === 0 ? (
@@ -3268,16 +3501,19 @@ export function InventoryRemnantsView() {
                             )}
                           </td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              data-testid={`pr-convert-btn-${req.id}`}
-                              disabled={isBusy}
-                              onClick={() => void handleConvertReqToPo(req)}
-                            >
-                              <ArrowRightLeft size={12} />
-                              <span>{isBusy ? "Converting…" : "Convert to PO"}</span>
-                            </button>
+                            <RowActionMenu
+                              primary={
+                                canApprovePo
+                                  ? {
+                                      label: isBusy ? "Converting…" : "Convert to PO",
+                                      disabled: isBusy,
+                                      testId: `pr-convert-btn-${req.id}`,
+                                      onClick: () => void handleConvertReqToPo(req),
+                                    }
+                                  : undefined
+                              }
+                              menuLabel={`Actions for ${req.id}`}
+                            />
                           </td>
                         </tr>
                       );
@@ -3980,7 +4216,13 @@ export function InventoryRemnantsView() {
                 disabled={submittingPo}
               >
                 <ShoppingCart size={13} />
-                <span>{submittingPo ? "Creating…" : "Create Purchase Order"}</span>
+                <span>
+                  {submittingPo
+                    ? "Creating…"
+                    : canApprovePo && newPoStatus === "issued"
+                      ? "Issue Purchase Order"
+                      : "Create Draft PO"}
+                </span>
               </button>
             </div>
           </div>
@@ -4059,6 +4301,29 @@ export function InventoryRemnantsView() {
                 value={newPoExpectedDate}
                 onChange={(e) => setNewPoExpectedDate(e.target.value)}
               />
+            </div>
+            <div className="field">
+              <label htmlFor="po-initial-status">Order Status</label>
+              {canApprovePo ? (
+                <select
+                  id="po-initial-status"
+                  className="select"
+                  data-testid="new-po-status-select"
+                  value={newPoStatus}
+                  onChange={(e) => setNewPoStatus(e.target.value as "draft" | "issued")}
+                >
+                  <option value="draft">Draft (Requires Buyer Approval)</option>
+                  <option value="issued">Issued (Approved Immediately)</option>
+                </select>
+              ) : (
+                <input
+                  id="po-initial-status"
+                  className="input"
+                  data-testid="new-po-status-readonly"
+                  value="Draft (Planner Submission)"
+                  readOnly
+                />
+              )}
             </div>
           </div>
 
@@ -5197,6 +5462,92 @@ export function InventoryRemnantsView() {
             />
           </div>
         </form>
+      </DrawerModal>
+
+      {/* MODAL: Build / Create Work Order for Manufactured Parts */}
+      <DrawerModal
+        open={Boolean(buildWoPart)}
+        onClose={() => setBuildWoPart(null)}
+        title={buildWoPart ? `Build / Create Work Order · ${buildWoPart.partId}` : "Create Work Order"}
+        subtitle={buildWoPart ? `${buildWoPart.name} · Schedule shop floor build directly from stock` : undefined}
+        variant="modal"
+        width="md"
+        testId="shelf-create-wo-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setBuildWoPart(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="shelf-create-wo-form"
+              className="btn btn-primary"
+              data-testid="shelf-create-wo-submit-btn"
+              disabled={submittingBuildWo}
+            >
+              <Wrench size={13} />
+              <span>{submittingBuildWo ? "Creating…" : "Create Work Order"}</span>
+            </button>
+          </div>
+        }
+      >
+        {buildWoPart && (
+          <form
+            id="shelf-create-wo-form"
+            onSubmit={(e) => void handleCreateWorkOrderFromShelf(e)}
+            className="form-grid"
+          >
+            <div className="field">
+              <label htmlFor="build-wo-qty">Quantity ({buildWoPart.unit})</label>
+              <input
+                id="build-wo-qty"
+                type="number"
+                min={1}
+                step="any"
+                className="input mono num"
+                data-testid="shelf-create-wo-qty"
+                required
+                value={buildWoQty}
+                onChange={(e) => setBuildWoQty(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="build-wo-plant">Plant</label>
+              {availableShelfPlants.length > 0 ? (
+                <select
+                  id="build-wo-plant"
+                  className="select mono"
+                  value={buildWoPlantId}
+                  onChange={(e) => setBuildWoPlantId(e.target.value)}
+                >
+                  {availableShelfPlants.map((pid) => (
+                    <option key={pid} value={pid}>
+                      {pid}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="build-wo-plant"
+                  className="input mono"
+                  value={buildWoPlantId}
+                  onChange={(e) => setBuildWoPlantId(e.target.value)}
+                />
+              )}
+            </div>
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="build-wo-due">Due Date</label>
+              <input
+                id="build-wo-due"
+                type="date"
+                className="input mono"
+                required
+                value={buildWoDueDate}
+                onChange={(e) => setBuildWoDueDate(e.target.value)}
+              />
+            </div>
+          </form>
+        )}
       </DrawerModal>
     </>
   );

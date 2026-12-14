@@ -7,6 +7,118 @@ export type ThemeMode = "light" | "dark";
 export type DensityMode = "comfortable" | "dense";
 export type UnitDisplayMode = "dual" | "in" | "mm";
 
+/**
+ * Server-computed per-tenant capabilities emitted by `GET /api/v2/auth/me`
+ * (mirrors `crates/erp-core/src/rbac.rs::CapabilityMap`).
+ */
+export interface CapabilityMap {
+  is_admin: boolean;
+  is_agent: boolean;
+  can_read_all: boolean;
+  can_write_draft: boolean;
+  can_edit_engineering_master: boolean;
+  can_edit_planning_params: boolean;
+  can_manage_procurement: boolean;
+  can_manage_finance_master: boolean;
+  can_manage_quality: boolean;
+  can_post_stock: boolean;
+  can_release_production: boolean;
+  can_approve_po: boolean;
+  can_approve_eco: boolean;
+  can_review_eco: boolean;
+  can_write_sales: boolean;
+  can_configure_quote: boolean;
+  can_post_invoice: boolean;
+  can_post_journal: boolean;
+  can_close_period: boolean;
+  can_export_financials: boolean;
+  can_download_backup: boolean;
+  can_restore_backup: boolean;
+  can_manage_members: boolean;
+  can_manage_agents: boolean;
+  can_manage_credit_and_blocks: boolean;
+  can_create_draft_po: boolean;
+  can_create_requisition: boolean;
+}
+
+export interface AuthTenantMembership {
+  tenant_slug: string;
+  roles: string[];
+  effective_permissions?: string[];
+  capabilities?: Partial<CapabilityMap>;
+}
+
+export const FULL_CAPABILITIES: CapabilityMap = {
+  is_admin: true,
+  is_agent: false,
+  can_read_all: true,
+  can_write_draft: true,
+  can_edit_engineering_master: true,
+  can_edit_planning_params: true,
+  can_manage_procurement: true,
+  can_manage_finance_master: true,
+  can_manage_quality: true,
+  can_post_stock: true,
+  can_release_production: true,
+  can_approve_po: true,
+  can_approve_eco: true,
+  can_review_eco: true,
+  can_write_sales: true,
+  can_configure_quote: true,
+  can_post_invoice: true,
+  can_post_journal: true,
+  can_close_period: true,
+  can_export_financials: true,
+  can_download_backup: true,
+  can_restore_backup: true,
+  can_manage_members: true,
+  can_manage_agents: true,
+  can_manage_credit_and_blocks: true,
+  can_create_draft_po: true,
+  can_create_requisition: true,
+};
+
+export const READ_ONLY_CAPABILITIES: CapabilityMap = {
+  is_admin: false,
+  is_agent: false,
+  can_read_all: true,
+  can_write_draft: false,
+  can_edit_engineering_master: false,
+  can_edit_planning_params: false,
+  can_manage_procurement: false,
+  can_manage_finance_master: false,
+  can_manage_quality: false,
+  can_post_stock: false,
+  can_release_production: false,
+  can_approve_po: false,
+  can_approve_eco: false,
+  can_review_eco: false,
+  can_write_sales: false,
+  can_configure_quote: false,
+  can_post_invoice: false,
+  can_post_journal: false,
+  can_close_period: false,
+  can_export_financials: false,
+  can_download_backup: false,
+  can_restore_backup: false,
+  can_manage_members: false,
+  can_manage_agents: false,
+  can_manage_credit_and_blocks: false,
+  can_create_draft_po: false,
+  can_create_requisition: false,
+};
+
+export function normalizeCapabilityMap(
+  raw?: Partial<CapabilityMap> | null,
+  fallback: CapabilityMap = FULL_CAPABILITIES,
+): CapabilityMap {
+  if (!raw) return fallback;
+  return {
+    ...READ_ONLY_CAPABILITIES,
+    ...raw,
+  };
+}
+
 export type BusinessProfile =
   | "ag_farm"
   | "local_service"
@@ -159,7 +271,7 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "ops.planning",
     area: "operations",
-    label: "Planning (MD04 / MD07 / APS)",
+    label: "Planning & MRP",
     shortLabel: "Planning",
     route: "/operations/planning",
     description: "Pegged supply/demand (MD04), controller exceptions (MD07), CM25 Gantt, and What-If",
@@ -199,7 +311,7 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "ops.master",
     area: "operations",
-    label: "Master Data (21)",
+    label: "Master Data",
     shortLabel: "Master Data",
     route: "/operations/master",
     description: "Full CRUD across all 21 transactional master entities and Chart of Accounts",

@@ -51,7 +51,7 @@ export function AuthModal() {
     authModalOpen,
     setAuthModalOpen,
     authUser,
-    setAuthUser,
+    hydrateAuthSession,
     isLiveServerConnected,
     liveAuthenticated,
     setBackendLive,
@@ -113,9 +113,7 @@ export function AuthModal() {
 
   const hydrateAfterAuth = async () => {
     const [me, tenantRes] = await Promise.all([bomcadApi.authMe(), bomcadApi.listTenants()]);
-    const meEmail = me.email || me.user?.email || "";
-    const meName = me.display_name || me.user?.display_name || meEmail || "Owner";
-    setAuthUser({ email: meEmail, display_name: meName });
+    hydrateAuthSession(me);
     setNeedsSetup(false);
     setBackendLive(true);
     if (Array.isArray(tenantRes.tenants) && tenantRes.tenants.length > 0) {
@@ -164,7 +162,7 @@ export function AuthModal() {
       // ignore
     }
     setStoredBearerToken(null);
-    setAuthUser(null);
+    hydrateAuthSession(null);
     if (isLiveServerConnected) {
       setTenants([]);
       setActiveTenant("");

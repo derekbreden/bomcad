@@ -8,11 +8,11 @@ import {
   Lock,
   Printer,
   RefreshCw,
-  Unlock,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
+import { RowActionMenu } from "../../../components/RowActionMenu";
 import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../../lib/format";
-import { useAppState } from "../../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import type {
   PaperReconcileEntryDto,
   PaperReconcileHistoryItem,
@@ -37,6 +37,8 @@ export function PaperReconcilePanel({
 }: PaperReconcilePanelProps) {
   const { activeTenant, activeTenantObj, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
+  const caps = useCapabilities();
+  const canMutateRecon = caps.can_post_journal || caps.can_close_period;
   const queryClient = useQueryClient();
   const companyCode = activeTenantObj?.companies?.[0];
   const isLiability =
@@ -372,7 +374,8 @@ export function PaperReconcilePanel({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={!report || !isBalanced || completing}
+                disabled={!canMutateRecon || !report || !isBalanced || completing}
+                title={!canMutateRecon ? "Insufficient permissions to lock reconciliation" : undefined}
                 onClick={() => void handleComplete()}
                 data-testid="paper-reconcile-complete-btn"
               >
@@ -540,14 +543,14 @@ export function PaperReconcilePanel({
                         background: entry.cleared ? "var(--accent-subtle)" : undefined,
                       }}
                       onClick={() => {
-                        if (!busy && !report?.is_completed) void handleToggle(entry);
+                        if (canMutateRecon && !busy && !report?.is_completed) void handleToggle(entry);
                       }}
                     >
                       <td style={{ padding: "6px 6px" }} onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           checked={entry.cleared}
-                          disabled={busy || Boolean(report?.is_completed)}
+                          disabled={!canMutateRecon || busy || Boolean(report?.is_completed)}
                           aria-label={`Mark ${refText} cleared`}
                           data-testid={`paper-recon-toggle-${entry.journal_entry_id}`}
                           onChange={() => void handleToggle(entry)}
@@ -670,39 +673,32 @@ export function PaperReconcilePanel({
                         </span>
                       </td>
                       <td className="align-right" style={{ padding: "6px 6px" }}>
-                        <div style={{ display: "inline-flex", gap: 4 }}>
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            style={{ padding: "2px 6px", fontSize: "11px" }}
-                            disabled={downloadingPdf}
-                            onClick={() =>
+                        <RowActionMenu
+                          primary={{
+                            label: "PDF",
+                            disabled: downloadingPdf,
+                            title: "Download Reconciliation PDF",
+                            onClick: () =>
                               void handleDownloadPdf({
                                 statement_date: item.statement_date,
                                 statement_ending_balance: item.ending_balance,
                                 reconciliation_id: item.reconciliation_id,
-                              })
-                            }
-                            title="Download PDF"
-                          >
-                            <Printer size={11} />
-                            <span>PDF</span>
-                          </button>
-                          {isCompleted && (
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              style={{ padding: "2px 6px", fontSize: "11px" }}
-                              disabled={busy}
-                              onClick={() => void handleReopenHistory(item)}
-                              data-testid={`paper-recon-reopen-${item.reconciliation_id}`}
-                              title="Reopen reconciliation to adjust cleared items"
-                            >
-                              <Unlock size={11} />
-                              <span>{busy ? "…" : "Reopen"}</span>
-                            </button>
-                          )}
-                        </div>
+                              }),
+                          }}
+                          secondary={
+                            isCompleted
+                              ? {
+                                  label: busy ? "…" : "Reopen",
+                                  disabled: busy || !canMutateRecon,
+                                  title: canMutateRecon
+                                    ? "Reopen reconciliation to adjust cleared items"
+                                    : "Insufficient permissions to reopen reconciliation",
+                                  testId: `paper-recon-reopen-${item.reconciliation_id}`,
+                                  onClick: () => void handleReopenHistory(item),
+                                }
+                              : undefined
+                          }
+                        />
                       </td>
                     </tr>
                   );

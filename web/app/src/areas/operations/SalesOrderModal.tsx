@@ -3,6 +3,7 @@ import { AlertTriangle, Box, CheckCircle2, Copy, Plus, Save, ShoppingCart, Tag, 
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { useCapabilities } from "../../state/AppStateContext";
 import type {
   CustomerRecord,
   ItemRecord,
@@ -273,6 +274,7 @@ export function SalesOrderModal({
   onSaved,
   onError,
 }: SalesOrderModalProps) {
+  const caps = useCapabilities();
   const isEdit = Boolean(editingOrder);
 
   const defaultPlantId = useMemo(() => {
@@ -548,6 +550,11 @@ export function SalesOrderModal({
     [lines],
   );
 
+  // Sanity check: flag when Requested Ship Date precedes Order Date
+  const shipDateBeforeOrderDate = Boolean(
+    orderDate && requestedDate && requestedDate < orderDate,
+  );
+
   // Detect any line with a blocking MARC.MMSTA status at selected plant
   const blockedMaterialLines = useMemo(() => {
     const flagged: Array<{ lineNo: number; itemId: string; code: string }> = [];
@@ -733,8 +740,12 @@ export function SalesOrderModal({
       ship_to: toPostalAddressOrUndefined(shipTo),
       status,
       lines: validLines,
-      delivery_block: deliveryBlock.trim() || null,
-      billing_block: billingBlock.trim() || null,
+      delivery_block: caps.can_manage_credit_and_blocks
+        ? deliveryBlock.trim() || null
+        : editingOrder?.data.delivery_block ?? null,
+      billing_block: caps.can_manage_credit_and_blocks
+        ? billingBlock.trim() || null
+        : editingOrder?.data.billing_block ?? null,
       credit_status: editingOrder?.data.credit_status ?? null,
       partners: partners ?? null,
       notes: editingOrder?.data.notes ?? [],
@@ -808,7 +819,8 @@ export function SalesOrderModal({
               form="sales-order-modal-form"
               className="btn btn-primary"
               data-testid="so-modal-save-btn"
-              disabled={saving}
+              disabled={saving || !caps.can_write_sales}
+              title={!caps.can_write_sales ? "Read-only role cannot create or edit sales orders" : undefined}
             >
               <Save size={13} />
               <span>{saving ? "Saving…" : isEdit ? "Save Changes" : "Create Sales Order"}</span>
@@ -978,6 +990,29 @@ export function SalesOrderModal({
             />
           </div>
         </div>
+
+        {/* Order Date vs Requested Ship Date sanity warning */}
+        {shipDateBeforeOrderDate && (
+          <div
+            className="blocker-banner blocker-banner--warning"
+            role="status"
+            data-testid="so-modal-date-sanity-warning"
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+              <AlertTriangle size={15} style={{ color: "var(--warn-ink)", marginTop: 2, flexShrink: 0 }} />
+              <div>
+                <div className="blocker-banner-title">
+                  Requested ship date precedes order date
+                </div>
+                <div className="blocker-banner-detail">
+                  Requested Ship Date (<span className="mono">{requestedDate}</span>) is earlier than
+                  Order Date (<span className="mono">{orderDate}</span>). Verify the delivery schedule
+                  with the customer before saving.
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Account-level credit/block heads up when selecting a held Sold-To or Payer customer */}
         {((selectedCustomerObj &&
@@ -1516,42 +1551,57 @@ export function SalesOrderModal({
           </div>
         </div>
 
-        {/* Optional Holds */}
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="so-delivery-block">Initial Delivery Block (Optional)</label>
-            <input
-              id="so-delivery-block"
-              list="so-delivery-block-presets"
-              className="input"
-              value={deliveryBlock}
-              onChange={(e) => setDeliveryBlock(e.target.value)}
-              placeholder="None (ready to ship)"
-            />
-            <datalist id="so-delivery-block-presets">
-              {DELIVERY_BLOCK_PRESETS.filter(Boolean).map((p) => (
-                <option key={p} value={p} />
-              ))}
-            </datalist>
-          </div>
+        {/* Optional Holds — Editable ONLY for roles with can_manage_credit_and_blocks */}
+        {caps.can_manage_credit_and_blocks ? (
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="so-delivery-block">Initial Delivery Block (Optional)</label>
+              <input
+                id="so-delivery-block"
+                list="so-delivery-block-presets"
+                className="input"
+                value={deliveryBlock}
+                onChange={(e) => setDeliveryBlock(e.target.value)}
+                placeholder="None (ready to ship)"
+              />
+              <datalist id="so-delivery-block-presets">
+                {DELIVERY_BLOCK_PRESETS.filter(Boolean).map((p) => (
+                  <option key={p} value={p} />
+                ))}
+              </datalist>
+            </div>
 
-          <div className="field">
-            <label htmlFor="so-billing-block">Initial Billing Block (Optional)</label>
-            <input
-              id="so-billing-block"
-              list="so-billing-block-presets"
-              className="input"
-              value={billingBlock}
-              onChange={(e) => setBillingBlock(e.target.value)}
-              placeholder="None (ready to bill)"
-            />
-            <datalist id="so-billing-block-presets">
-              {BILLING_BLOCK_PRESETS.filter(Boolean).map((p) => (
-                <option key={p} value={p} />
-              ))}
-            </datalist>
+            <div className="field">
+              <label htmlFor="so-billing-block">Initial Billing Block (Optional)</label>
+              <input
+                id="so-billing-block"
+                list="so-billing-block-presets"
+                className="input"
+                value={billingBlock}
+                onChange={(e) => setBillingBlock(e.target.value)}
+                placeholder="None (ready to bill)"
+              />
+              <datalist id="so-billing-block-presets">
+                {BILLING_BLOCK_PRESETS.filter(Boolean).map((p) => (
+                  <option key={p} value={p} />
+                ))}
+              </datalist>
+            </div>
           </div>
-        </div>
+        ) : (deliveryBlock.trim() || billingBlock.trim()) ? (
+          <div className="issue-row warn" data-testid="so-modal-holds-readonly">
+            <div className="issue-head">
+              <span>Active Order Holds (Read-Only)</span>
+              <span className="issue-tag">Managed by Finance / Operations</span>
+            </div>
+            <div className="issue-desc">
+              {deliveryBlock.trim() ? `Delivery block: ${deliveryBlock.trim()}` : "Delivery block: None"}
+              {" · "}
+              {billingBlock.trim() ? `Billing block: ${billingBlock.trim()}` : "Billing block: None"}
+              {" — Use Request Finance Release on the order drawer to escalate hold changes."}
+            </div>
+          </div>
+        ) : null}
       </form>
     </DrawerModal>
   );

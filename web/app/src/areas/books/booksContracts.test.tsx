@@ -2383,4 +2383,354 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("books-qb-file-input")).toBeInTheDocument();
     });
   });
+
+  it("Wave 1 Books UX & Farm Tax Contracts: Mercury Checkbook stock/batch print, Schedule F + Form 4797, 2510 Current Liab, negative Net Income color, Receipt payment sources, and 150% DB MACRS", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.accounts.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            accounts: [
+              { code: "1100", name: "Operating Checking", account_type: "Asset", role: "bank", balance: "54000.00", active: true },
+              { code: "2100", name: "Accounts Payable", account_type: "Liability", role: "accounts_payable", balance: "0.00", active: true },
+              { code: "2510", name: "Operating Line of Credit", account_type: "Liability", role: "operating_loc", balance: "25000.00", active: true },
+              { code: "3000", name: "Owner Capital", account_type: "Equity", role: "owner_equity", balance: "100000.00", active: true },
+              { code: "6280", name: "Machinery Repairs", account_type: "Expense", role: "expense", balance: "4200.00", active: true },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/finance/journal")) {
+        return jsonResp({
+          entries: [
+            {
+              id: "JE-CHK-901",
+              date: "2026-04-10",
+              reference: "1045",
+              description: "Frontier Ag Co-op",
+              is_reversed: false,
+              total_debit: "1450.00",
+              total_credit: "1450.00",
+              account_delta: "-1450.00",
+              running_balance: "54000.00",
+              lines: [
+                { account: "6280", account_name: "Machinery Repairs", debit: "1450.00", credit: "0.00", memo: "Planter chains" },
+                { account: "1100", account_name: "Operating Checking", debit: "0.00", credit: "1450.00", memo: "Check #1045" },
+              ],
+            },
+          ],
+          total: 1,
+          opening_balance: "55450.00",
+          closing_balance: "54000.00",
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.checks.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            checks: [
+              {
+                check_id: "CHK-901",
+                check_number: "1045",
+                date: "2026-04-10",
+                payee_name: "Frontier Ag Co-op",
+                bank_account_code: "1100",
+                total_amount: "1450.00",
+                memo: "Planter chains",
+                status: "open",
+                journal_entry_id: "JE-CHK-901",
+                printed: false,
+              },
+              {
+                check_id: "CHK-902",
+                check_number: "1046",
+                date: "2026-04-11",
+                payee_name: "Boone County Vet Clinic",
+                bank_account_code: "1100",
+                total_amount: "680.00",
+                memo: "Spring herd health",
+                status: "open",
+                journal_entry_id: "JE-CHK-902",
+                printed: false,
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/checks/CHK-901/pdf") || url.pathname.endsWith("/docs/checks/batch")) {
+        return new Response("%PDF-1.4\n%%EOF", {
+          status: 200,
+          headers: { "Content-Type": "application/pdf", "Content-Disposition": 'attachment; filename="checks.pdf"' },
+        });
+      }
+      if (url.pathname.endsWith("/finance/schedule-f")) {
+        return jsonResp({
+          company: "FARM01",
+          from: "2025-01-01",
+          to: "2025-12-31",
+          basis: "cash",
+          currency: "USD",
+          part_i_income: [
+            {
+              line: "2",
+              label: "Sales of livestock, produce, grains, and other products you raised",
+              irs_reference: "Schedule F Part I, Line 2",
+              amount: "180000.00",
+              accounts: [{ account_code: "4120", account_name: "Grain Sales", amount: "180000.00" }],
+            },
+          ],
+          gross_farm_income_line_9: "180000.00",
+          part_ii_expenses: [
+            {
+              line: "25",
+              label: "Repairs and maintenance",
+              irs_reference: "Schedule F Part II, Line 25",
+              amount: "195000.00",
+              accounts: [{ account_code: "6280", account_name: "Machinery Repairs", amount: "195000.00" }],
+            },
+          ],
+          total_farm_expenses_line_33: "195000.00",
+          net_farm_profit_line_34: "-15000.00",
+          form_4797_part_i_iii: [
+            {
+              account_code: "4900",
+              account_name: "Raised Breeding Livestock Sales",
+              form_part: "Form 4797 Part I",
+              tax_line_hint: "Sec. 1231 — Not Subject to SE Tax",
+              net_amount: "22000.00",
+            },
+          ],
+          form_4797_net_total: "22000.00",
+          total_comprehensive_net_income: "7000.00",
+        });
+      }
+      if (url.pathname.endsWith("/finance/statements")) {
+        return jsonResp({
+          income_statement: {
+            account_balances: { "4120": "10000.00", "5100": "500.00", "6280": "14000.00", "6100": "200.00" },
+            account_sections: { "4120": "revenue", "5100": "variance", "6280": "opex", "6100": "fx" },
+            total_revenue: "10000.00",
+            total_cogs: "0.00",
+            gross_margin: "10000.00",
+            total_variances: "500.00",
+            total_opex: "14000.00",
+            total_fx_gain_loss: "-200.00",
+            net_income: "-4700.00",
+          },
+          balance_sheet: {
+            assets: { "1100": "54000.00" },
+            liabilities: { "2100": "3000.00", "2250": "0.00", "2500": "40000.00", "2510": "25000.00" },
+            equity_accounts: { "3000": "10000.00" },
+            total_assets: "54000.00",
+            total_liabilities: "68000.00",
+            current_period_net_income: "-4700.00",
+            total_equity: "5300.00",
+            is_balanced: true,
+          },
+          trial_balance: {
+            lines: [
+              { account: "1100", name: "Operating Checking", account_type: "Asset" },
+              { account: "2100", name: "Accounts Payable", account_type: "Liability" },
+              { account: "2250", name: "Tips Payable", account_type: "Liability" },
+              { account: "2500", name: "Equipment Term Loan", account_type: "Liability" },
+              { account: "2510", name: "Operating Line of Credit", account_type: "Liability" },
+              { account: "3000", name: "Owner Capital", account_type: "Equity" },
+              { account: "4120", name: "Grain Sales", account_type: "Revenue" },
+              { account: "5100", name: "Purchase Price Variance", account_type: "Expense" },
+              { account: "6100", name: "FX Translation Loss", account_type: "Expense" },
+              { account: "6280", name: "Machinery Repairs", account_type: "Expense" },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/overview")) {
+        return jsonResp({
+          books: { checking_balance: "0.00", ar_open_total: "0.00", ap_open_total: "0.00", credit_card_balance: "0.00", ytd_net_income: "0.00", open_invoices_count: 0, open_bills_count: 0 },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.receipts.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            receipts: [
+              {
+                receipt_id: "RCP-W1-1",
+                attachment_id: "ATT-1",
+                sha256: "abcdef1234567890",
+                filename: "coop-diesel.jpg",
+                mime_type: "image/jpeg",
+                status: "needs_review",
+                extracted: { extractor_mode: "local_vision_ocr", vendor: "Heartland Co-op", date: "2026-04-12", total: "820.00", confidence: "high", suggested_category: "6400" },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.assets.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            assets: [
+              {
+                asset_id: "FA-TRAC-1",
+                name: "John Deere 8R 340",
+                in_service_date: "2026-03-01",
+                method: "macrs_7yr",
+                declining_balance_pct: 150,
+                cost_basis: "240000.00",
+                accumulated_depreciation: "0.00",
+                net_book_value: "240000.00",
+                status: "Active",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.assets.register")) {
+        return jsonResp({ ok: true, data: { asset_id: parsedBody?.asset_id ?? "FA-NEW" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.fuel.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            purchases: [
+              { purchase_id: "FUEL-1", date: "2026-04-05", vendor_name: "Heartland Co-op", fuel_kind: "off_road_diesel", gallons: "450", total_cost: "1485.00" },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.reconcile.history")) {
+        return jsonResp({ ok: true, data: [] });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    // 1. BankingReconView: Mercury checkbook, Check Stock & Batch Print Checks
+    const bankView = renderLiveView("callahan-farm", "ag_farm", <BankingReconView />);
+    expect(bankView.container.querySelector(".view-subtitle")).toBeNull();
+    fireEvent.click(screen.getByTestId("tab-checks-batch-print"));
+    await waitFor(() => {
+      expect(screen.getByTestId("checks-batch-print-view")).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByTestId("batch-check-stock-select"), { target: { value: "preprinted" } });
+    fireEvent.click(screen.getByTestId("batch-select-unprinted-btn"));
+    fireEvent.click(screen.getByTestId("batch-print-checks-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/docs/checks/batch") && r.method === "POST")).toBe(true);
+    });
+    const batchReq = requests.find((r) => r.path.endsWith("/docs/checks/batch"))!;
+    expect(batchReq.body).toMatchObject({
+      check_ids: ["CHK-901", "CHK-902"],
+      preprinted_stock: true,
+      draw_form_guides: false,
+    });
+    fireEvent.click(screen.getByTestId("batch-print-single-CHK-901"));
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) => r.path.endsWith("/books/checks/CHK-901/pdf") && r.search.includes("stock=preprinted"),
+        ),
+      ).toBe(true);
+    });
+    bankView.unmount();
+
+    // 2. ReportsCpaView: Tax-Year Switcher, IRS Schedule F + Form 4797, 2510 Current Liab, 2250 stripped, negative Net Income red
+    const repView = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    expect(repView.container.querySelector(".view-subtitle")).toBeNull();
+    fireEvent.click(screen.getByTestId("tax-year-2025-btn"));
+    fireEvent.click(screen.getByTestId("tab-schedule-f"));
+    await waitFor(() => {
+      expect(screen.getByTestId("schedule-f-statement")).toBeInTheDocument();
+      expect(screen.getByTestId("schedule-f-net-profit")).toHaveTextContent("-$15,000.00");
+      expect(screen.getByTestId("schedule-f-form-4797-section")).toBeInTheDocument();
+      expect(screen.getByTestId("schedule-f-form-4797-total")).toHaveTextContent("$22,000.00");
+    });
+    expect(
+      requests.some(
+        (r) => r.path.endsWith("/finance/schedule-f") && r.search.includes("tax_year=2025"),
+      ),
+    ).toBe(true);
+    // Negative Schedule F Net Profit must use money-neg, never money-pos
+    const sfNetCell = screen.getByTestId("schedule-f-net-profit").querySelector(".money");
+    expect(sfNetCell?.className).toContain("money-neg");
+
+    // Balance Sheet classification & negative net income styling
+    fireEvent.click(screen.getByRole("tab", { name: /Balance Sheet/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("bs-current-liab-2510")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("bs-long-term-liab-2510")).toBeNull();
+    expect(screen.queryByTestId("bs-current-liab-2250")).toBeNull();
+    expect(screen.getByTestId("bs-current-period-net-income").className).toContain("money-neg");
+    expect(screen.getByTestId("bs-current-period-net-income").className).not.toContain("money-pos");
+    repView.unmount();
+
+    // 3. MoneyOutView / ReceiptInboxPanel: payment source options include 2100, 2510, 3000, 1100
+    const moView = renderLiveView("callahan-farm", "ag_farm", <MoneyOutView />);
+    expect(moView.container.querySelector(".view-subtitle")).toBeNull();
+    const approveBtn = await screen.findByTestId("approve-receipt-btn-RCP-W1-1");
+    fireEvent.click(approveBtn);
+    const paidFromSelect = await screen.findByTestId("receipt-paid-from-select");
+    const optValues = Array.from(paidFromSelect.querySelectorAll("option")).map((o) => o.value);
+    expect(optValues).toEqual(expect.arrayContaining(["2100", "2510", "3000", "1100", "2050"]));
+    moView.unmount();
+
+    // 4. AssetsLoansTaxView: formatted enums, zero -$0.00, and 150% DB MACRS default on ag_farm
+    const assetsView = renderLiveView("callahan-farm", "ag_farm", <AssetsLoansTaxView />);
+    expect(assetsView.container.querySelector(".view-subtitle")).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByTestId("asset-macrs-label-FA-TRAC-1")).toHaveTextContent("7-yr MACRS (150% DB)");
+      expect(screen.getByTestId("asset-accum-depr-FA-TRAC-1")).toHaveTextContent("$0.00");
+      expect(screen.getByTestId("asset-accum-depr-FA-TRAC-1")).not.toHaveTextContent("-$0.00");
+      expect(screen.getByTestId("fuel-kind-label-FUEL-1")).toHaveTextContent("Off-road diesel");
+    });
+    expect(assetsView.container.textContent).not.toContain("off_road_diesel");
+    expect(assetsView.container.textContent).not.toContain("macrs_7yr");
+
+    fireEvent.click(screen.getByTestId("register-asset-btn"));
+    const dbSelect = (await screen.findByTestId("asset-declining-balance-select")) as HTMLSelectElement;
+    expect(dbSelect.value).toBe("150");
+    fireEvent.change(screen.getByLabelText(/Asset Description/i), {
+      target: { value: "Case IH Magnum 340" },
+    });
+    fireEvent.click(screen.getByTestId("submit-register-asset-btn"));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.assets.register"))).toBe(true);
+    });
+    const regReq = requests.find((r) => r.path.endsWith("/books/op/books.assets.register"))!;
+    expect(regReq.body).toMatchObject({ method: "macrs7", declining_balance_pct: 150 });
+    assetsView.unmount();
+
+    // 5. BooksOverviewView: calm ag_farm blank-slate (zero Create First Invoice, no hardcoded Reconciled)
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/finance/statements")) {
+        return jsonResp({
+          income_statement: { total_revenue: "0.00", total_opex: "0.00", net_income: "0.00" },
+          balance_sheet: { assets: { "1100": "0.00" }, liabilities: {} },
+        });
+      }
+      if (url.pathname.endsWith("/overview")) {
+        return jsonResp({
+          books: { checking_balance: "0.00", ar_open_total: "0.00", ap_open_total: "0.00", credit_card_balance: "0.00", ytd_net_income: "0.00", open_invoices_count: 0, open_bills_count: 0 },
+        });
+      }
+      return jsonResp({ ok: true, data: [] });
+    });
+    const ovView = renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
+    expect(ovView.container.querySelector(".view-subtitle")).toBeNull();
+    const emptyCard = await screen.findByTestId("books-overview-empty");
+    expect(emptyCard).toHaveTextContent(/Write first check/i);
+    expect(emptyCard).toHaveTextContent(/Enter opening balances/i);
+    expect(emptyCard).toHaveTextContent(/Import PcMars or QuickBooks/i);
+    expect(emptyCard).not.toHaveTextContent(/Create First Invoice/i);
+    ovView.unmount();
+  });
 });

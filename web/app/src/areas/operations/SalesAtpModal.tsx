@@ -12,7 +12,9 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
+import { formatEnumLabel } from "../../lib/enumLabels";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { useCapabilities } from "../../state/AppStateContext";
 import type {
   ItemRecord,
   PlantRecord,
@@ -60,14 +62,14 @@ function formatReceiptSource(raw: unknown): string {
     case "stock_transfer_order":
       return "Stock Transfer (STO)";
     default:
-      return text.replace(/_/g, " ");
+      return formatEnumLabel(text);
   }
 }
 
 function describeLegKind(leg: Record<string, unknown>): { label: string; detail: string; badge: string } {
   const kind = leg.kind;
   if (typeof kind === "string") {
-    return { label: kind.replace(/_/g, " "), detail: "", badge: "badge-teal" };
+    return { label: formatEnumLabel(kind), detail: "", badge: "badge-teal" };
   }
   if (kind && typeof kind === "object") {
     const obj = kind as Record<string, unknown>;
@@ -136,6 +138,9 @@ export function SalesAtpModal({
   onToast,
   onError,
 }: SalesAtpModalProps) {
+  const caps = useCapabilities();
+  const canStageSto =
+    caps.can_write_sales || caps.can_write_draft || caps.can_edit_planning_params || caps.is_admin;
   const defaultPlant = plants[0]?.data?.plant_id ?? plants[0]?.id ?? "MAIN";
   const [partId, setPartId] = useState("");
   const [requestedPlant, setRequestedPlant] = useState(defaultPlant);
@@ -516,7 +521,7 @@ export function SalesAtpModal({
                   )}
                 </div>
               </div>
-              <span className="badge badge-teal mono">{result.fulfillment_path}</span>
+              <span className="badge badge-teal">{formatEnumLabel(result.fulfillment_path)}</span>
             </div>
 
             {/* 4 Key ATP Metrics */}
@@ -665,7 +670,8 @@ export function SalesAtpModal({
                           type="button"
                           className="btn btn-primary"
                           data-testid="atp-stage-rescue-sto-btn"
-                          disabled={stagingSto || !stoFromPlant || parseDecimal(stoQty) <= 0}
+                          disabled={!canStageSto || stagingSto || !stoFromPlant || parseDecimal(stoQty) <= 0}
+                          title={!canStageSto ? "Read-only role cannot stage rescue transfers" : undefined}
                           onClick={() => void handleStageRescueSto()}
                         >
                           <Send size={13} />

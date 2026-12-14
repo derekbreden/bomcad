@@ -6,11 +6,10 @@ import {
   ArrowUpRight,
   BookOpen,
   Building2,
-  CheckCircle2,
   Download,
   FileBarChart2,
+  FilePenLine,
   FileSpreadsheet,
-  Landmark,
   ListTree,
   LogIn,
   Receipt,
@@ -23,6 +22,7 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ACCOUNT_LINES, DEMO_BILLS, DEMO_INVOICES } from "../../data/demoWorkspace";
 import {
   formatMoney,
+  normalizeZero,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
@@ -30,7 +30,7 @@ import {
 } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { CompanyTaxInfoModal, OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
 
@@ -51,6 +51,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     pushToast,
     reportApiError,
   } = useAppState();
+  const caps = useCapabilities();
+  const canEditBooks = caps.can_post_journal || caps.can_manage_finance_master;
 
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [qbImportOpen, setQbImportOpen] = useState(false);
@@ -94,6 +96,19 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const reconHistoryQuery = useQuery({
+    queryKey: ["paper-reconcile-history", activeTenant, "1100"],
+    queryFn: () =>
+      bomcadApi.getPaperReconcileHistory(activeTenant, "1100", activeTenantObj?.companies?.[0]),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const latestCompletedRecon = (Array.isArray(reconHistoryQuery.data)
+    ? reconHistoryQuery.data
+    : []
+  ).find((r) => String(r.status ?? "").toLowerCase() === "completed");
 
   useQueryErrorToast("Books overview query", overviewQuery.error, liveAuthenticated);
   useQueryErrorToast("Books statements query", statementsQuery.error, liveAuthenticated);
@@ -280,14 +295,11 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Books Overview</h1>
-          <p className="view-subtitle">
-            Your everyday checkbook, open invoices and bills, financial reports, and local company backups.
-          </p>
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">Books Overview</h1>
         </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+        <div className="page-actions" style={{ flexWrap: "wrap" }}>
           <div className="segmented" role="group" aria-label="Accounting basis">
             <button
               type="button"
@@ -306,52 +318,62 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               Accrual
             </button>
           </div>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setTaxInfoOpen(true)}
-            data-testid="books-overview-tax-info-btn"
-          >
-            <Building2 size={13} />
-            <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setOpeningBalOpen(true)}
-            data-testid="books-overview-opening-bal-btn"
-          >
-            <Scale size={13} />
-            <span>Opening Balances</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={downloadingBackup}
-            onClick={() => void handleDownloadBackup()}
-            data-testid="books-overview-backup-btn"
-          >
-            <Download size={13} />
-            <span>{downloadingBackup ? "Saving Backup…" : "Download Backup"}</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setQbImportOpen(true)}
-            data-testid="books-overview-qb-import-btn"
-          >
-            <FileSpreadsheet size={13} />
-            <span>{isAgFarm ? "Import QuickBooks / PcMars" : "Import from QuickBooks"}</span>
-          </button>
+          {canEditBooks && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setTaxInfoOpen(true)}
+                data-testid="books-overview-tax-info-btn"
+              >
+                <Building2 size={13} />
+                <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setOpeningBalOpen(true)}
+                data-testid="books-overview-opening-bal-btn"
+              >
+                <Scale size={13} />
+                <span>Opening Balances</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setQbImportOpen(true)}
+                data-testid="books-overview-qb-import-btn"
+              >
+                <FileSpreadsheet size={13} />
+                <span>{isAgFarm ? "Import PcMars / QB" : "Import QuickBooks"}</span>
+              </button>
+            </>
+          )}
+          {caps.can_download_backup && (
+            <button
+              type="button"
+              className="btn"
+              disabled={downloadingBackup}
+              onClick={() => void handleDownloadBackup()}
+              data-testid="books-overview-backup-btn"
+            >
+              <Download size={13} />
+              <span>{downloadingBackup ? "Saving Backup…" : "Download Backup"}</span>
+            </button>
+          )}
           <button type="button" className="btn btn-primary" onClick={() => navigate("books.reports")}>
             <FileBarChart2 size={13} />
-            <span>Open P&amp;L &amp; Balance Sheet</span>
+            <span>{isAgFarm ? "Schedule F & Reports" : "P&L & Balance Sheet"}</span>
           </button>
         </div>
       </div>
 
       {isLiveServerConnected && !authUser && (
-        <div className="banner banner-warn" data-testid="books-overview-auth-banner" style={{ justifyContent: "space-between", alignItems: "center" }}>
+        <div
+          className="banner banner-warn"
+          data-testid="books-overview-auth-banner"
+          style={{ justifyContent: "space-between", alignItems: "center" }}
+        >
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
             <div>
@@ -366,7 +388,11 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
       )}
 
       {liveError && (
-        <div className="banner banner-error" data-testid="books-overview-error" style={{ justifyContent: "space-between", alignItems: "center" }}>
+        <div
+          className="banner banner-error"
+          data-testid="books-overview-error"
+          style={{ justifyContent: "space-between", alignItems: "center" }}
+        >
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
             <div>
@@ -393,251 +419,323 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         </div>
       )}
 
-      {liveEmpty && (
-        <div
-          className="banner banner-info"
-          data-testid="books-overview-empty"
-          style={{ justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <CheckCircle2 size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <div>
-              <strong>Your books for {activeTenant} are ready ($0.00 balanced)</strong>
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                Import existing accounts from QuickBooks or a bank CSV, or issue your first invoice to start tracking live balances.
-              </div>
+      {liveEmpty ? (
+        <div className="card" data-testid="books-overview-empty" style={{ maxWidth: 680 }}>
+          <div className="card-header">
+            <h2 className="card-title">
+              {isAgFarm ? "Get started with your farm books" : "Get started with your books"}
+            </h2>
+            <span className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+              {basis === "cash" ? "Cash basis" : "Accrual basis"} · {formatMoney(0)} balanced
+            </span>
+          </div>
+          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+              {isAgFarm
+                ? "Your farm chart of accounts is ready. Start by recording a check, entering bank & loan opening balances, or bringing over prior books from PcMars or QuickBooks."
+                : "Your chart of accounts is ready. Enter opening balances, import existing books from QuickBooks, or record your first transaction."}
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {isAgFarm ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => navigate("books.banking")}
+                    data-testid="books-empty-write-check-btn"
+                  >
+                    <FilePenLine size={13} />
+                    <span>Write first check</span>
+                  </button>
+                  {canEditBooks && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setOpeningBalOpen(true)}
+                      data-testid="books-empty-opening-bal-btn"
+                    >
+                      <Scale size={13} />
+                      <span>Enter opening balances</span>
+                    </button>
+                  )}
+                  {canEditBooks && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setQbImportOpen(true)}
+                      data-testid="books-empty-import-btn"
+                    >
+                      <FileSpreadsheet size={13} />
+                      <span>Import PcMars or QuickBooks</span>
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  {canEditBooks && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setOpeningBalOpen(true)}
+                    >
+                      <Scale size={13} />
+                      <span>Enter opening balances</span>
+                    </button>
+                  )}
+                  {canEditBooks && (
+                    <button type="button" className="btn" onClick={() => setQbImportOpen(true)}>
+                      <FileSpreadsheet size={13} />
+                      <span>Import from QuickBooks</span>
+                    </button>
+                  )}
+                  <button type="button" className="btn" onClick={() => navigate("books.banking")}>
+                    <BookOpen size={13} />
+                    <span>Open Checkbook</span>
+                  </button>
+                  <button type="button" className="btn" onClick={() => navigate("books.money-in")}>
+                    <ArrowDownLeft size={13} />
+                    <span>Create first invoice</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button type="button" className="btn" onClick={() => setOpeningBalOpen(true)}>
-              <Scale size={13} />
-              <span>Enter Opening Balances</span>
-            </button>
-            <button type="button" className="btn" onClick={() => setQbImportOpen(true)}>
-              <FileSpreadsheet size={13} />
-              <span>Import from QuickBooks or PcMars</span>
-            </button>
-            <button type="button" className="btn" onClick={() => navigate("books.banking")}>
-              <Landmark size={13} />
-              <span>Open Checkbook &amp; Bank</span>
-            </button>
-            <button type="button" className="btn btn-primary" onClick={() => navigate("books.money-in")}>
-              <ArrowDownLeft size={13} />
-              <span>Create First Invoice</span>
-            </button>
-          </div>
         </div>
-      )}
-
-      {(!isLiveServerConnected || (liveAuthenticated && !liveError && !liveLoading)) && (
-        <div className="kpi-grid">
-          <div
-            className="kpi-card"
-            onClick={() =>
-              inspect({
-                id: "GL-1100",
-                kind: "Bank Asset Account",
-                area: "books",
-                title: "Operating Checking",
-                status: { label: "Reconciled", tone: "green" },
-                deepLink: `bomcad://${activeTenant}/books/accounts/1100`,
-                sections: [
-                  {
-                    title: "Ledger Balance",
-                    items: [
-                      { label: "GL Code", value: "1100", mono: true },
-                      { label: "Current Balance", value: formatMoney(checking), mono: true },
-                      { label: "Undeposited (1120)", value: formatMoney(undeposited), mono: true },
+      ) : (
+        <>
+          {(!isLiveServerConnected || (liveAuthenticated && !liveError && !liveLoading)) && (
+            <div className="kpi-grid">
+              <div
+                className="kpi-card"
+                data-testid="books-kpi-checking"
+                onClick={() =>
+                  inspect({
+                    id: "GL-1100",
+                    kind: "Bank Asset Account",
+                    area: "books",
+                    title: "Operating Checking",
+                    status: latestCompletedRecon
+                      ? {
+                          label: `Reconciled ${latestCompletedRecon.statement_date}`,
+                          tone: "green",
+                        }
+                      : {
+                          label: "Not reconciled",
+                          tone: "neutral",
+                        },
+                    deepLink: `bomcad://${activeTenant}/books/accounts/1100`,
+                    sections: [
+                      {
+                        title: "Ledger Balance",
+                        items: [
+                          { label: "GL Code", value: "1100", mono: true },
+                          { label: "Current Balance", value: formatMoney(checking), mono: true },
+                          { label: "Reserve (1110)", value: formatMoney(reserve), mono: true },
+                          { label: "Undeposited (1120)", value: formatMoney(undeposited), mono: true },
+                          {
+                            label: "Last Statement Reconciliation",
+                            value: latestCompletedRecon
+                              ? `${latestCompletedRecon.statement_date} (${formatMoney(latestCompletedRecon.ending_balance)})`
+                              : "Not yet reconciled",
+                          },
+                        ],
+                      },
                     ],
-                  },
-                ],
-              })
-            }
-          >
-            <span className="kpi-label">Checking Cash (1100)</span>
-            <span className="kpi-value">{formatMoney(checking)}</span>
-            <span className="kpi-sub">+ {formatMoney(reserve)} reserve (1110)</span>
-          </div>
-          <div className="kpi-card" onClick={() => navigate("books.money-in")}>
-            <span className="kpi-label">Accounts Receivable (1200)</span>
-            <span className="kpi-value">{formatMoney(ar)}</span>
-            <span className="kpi-sub">{openInvoices} open invoices</span>
-          </div>
-          <div className="kpi-card" onClick={() => navigate("books.money-out")}>
-            <span className="kpi-label">{apAccountLabel}</span>
-            <span className="kpi-value">{formatMoney(ap + cc)}</span>
-            <span className="kpi-sub">{openBills} open bills · CC {formatMoney(cc)}</span>
-          </div>
-          <div className="kpi-card" onClick={() => navigate("books.reports")}>
-            <span className="kpi-label">
-              YTD Net Income ({basis === "cash" ? "Cash" : "Accrual"})
-            </span>
-            <span className={`kpi-value ${netIncome >= 0 ? "money-pos" : "money-neg"}`}>
-              {formatMoney(netIncome)}
-            </span>
-            <span className="kpi-sub">
-              Rev {formatMoney(rev)} · OpEx {formatMoney(opex)}
-              {pendingProposals > 0 ? ` · ${pendingProposals} pending review` : ""}
-            </span>
-          </div>
-        </div>
-      )}
+                  })
+                }
+              >
+                <span className="kpi-label">Checking Cash (1100)</span>
+                <span className={`kpi-value money ${normalizeZero(checking) < 0 ? "money-neg" : ""}`}>
+                  {formatMoney(checking)}
+                </span>
+                <span className="kpi-sub">
+                  {latestCompletedRecon
+                    ? `Reconciled ${latestCompletedRecon.statement_date}`
+                    : `+ ${formatMoney(reserve)} reserve (1110)`}
+                </span>
+              </div>
+              <div className="kpi-card" onClick={() => navigate("books.money-in")}>
+                <span className="kpi-label">Accounts Receivable (1200)</span>
+                <span className="kpi-value money">{formatMoney(ar)}</span>
+                <span className="kpi-sub">{openInvoices} open invoices</span>
+              </div>
+              <div className="kpi-card" onClick={() => navigate("books.money-out")}>
+                <span className="kpi-label">{apAccountLabel}</span>
+                <span className="kpi-value money">{formatMoney(ap + cc)}</span>
+                <span className="kpi-sub">
+                  {openBills} open bills · CC {formatMoney(cc)}
+                </span>
+              </div>
+              <div className="kpi-card" onClick={() => navigate("books.reports")}>
+                <span className="kpi-label">
+                  YTD Net Income ({basis === "cash" ? "Cash" : "Accrual"})
+                </span>
+                <span
+                  className={`kpi-value money ${normalizeZero(netIncome) < 0 ? "money-neg" : "money-pos"}`}
+                >
+                  {formatMoney(netIncome)}
+                </span>
+                <span className="kpi-sub">
+                  Rev {formatMoney(rev)} · OpEx {formatMoney(opex)}
+                  {pendingProposals > 0 ? ` · ${pendingProposals} pending` : ""}
+                </span>
+              </div>
+            </div>
+          )}
 
-      {/* Calm Everyday Quick-Jump Actions */}
-      <div className="card" data-testid="books-quick-actions">
-        <div className="card-header">
-          <h2 className="card-title">Everyday Shortcuts</h2>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => navigate(secondaryActionRoute)}
-          >
-            <span>{secondaryActionLabel}</span>
-            <ArrowUpRight size={12} />
-          </button>
-        </div>
-        <div
-          className="card-body"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-            gap: 10,
-          }}
-        >
-          <button
-            type="button"
-            className="btn"
-            style={{
-              height: "auto",
-              padding: "10px 12px",
-              justifyContent: "flex-start",
-              alignItems: "flex-start",
-              textAlign: "left",
-              whiteSpace: "normal",
-              gap: 10,
-            }}
-            onClick={() => navigate("books.banking")}
-            data-testid="books-quick-checkbook"
-          >
-            <BookOpen size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-              <div style={{ fontWeight: 600 }}>Checkbook Register</div>
-              <div
-                style={{
-                  fontSize: "var(--text-xs)",
-                  color: "var(--text-secondary)",
-                  fontWeight: 400,
-                  whiteSpace: "normal",
-                  lineHeight: 1.35,
-                  marginTop: 2,
-                }}
+          {/* Everyday Shortcuts */}
+          <div className="card" data-testid="books-quick-actions">
+            <div className="card-header">
+              <h2 className="card-title">Everyday Shortcuts</h2>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => navigate(secondaryActionRoute)}
               >
-                Running balance, checks, deposits &amp; transfers
-              </div>
+                <span>{secondaryActionLabel}</span>
+                <ArrowUpRight size={12} />
+              </button>
             </div>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            style={{
-              height: "auto",
-              padding: "10px 12px",
-              justifyContent: "flex-start",
-              alignItems: "flex-start",
-              textAlign: "left",
-              whiteSpace: "normal",
-              gap: 10,
-            }}
-            onClick={openChartOfAccounts}
-            data-testid="books-quick-coa"
-          >
-            <ListTree size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-              <div style={{ fontWeight: 600 }}>Chart of Accounts</div>
-              <div
+            <div
+              className="card-body"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                gap: 10,
+              }}
+            >
+              <button
+                type="button"
+                className="btn"
                 style={{
-                  fontSize: "var(--text-xs)",
-                  color: "var(--text-secondary)",
-                  fontWeight: 400,
+                  height: "auto",
+                  padding: "10px 12px",
+                  justifyContent: "flex-start",
+                  alignItems: "flex-start",
+                  textAlign: "left",
                   whiteSpace: "normal",
-                  lineHeight: 1.35,
-                  marginTop: 2,
+                  gap: 10,
                 }}
+                onClick={() => navigate("books.banking")}
+                data-testid="books-quick-checkbook"
               >
-                Manage categories, balances &amp; account registers
-              </div>
-            </div>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            style={{
-              height: "auto",
-              padding: "10px 12px",
-              justifyContent: "flex-start",
-              alignItems: "flex-start",
-              textAlign: "left",
-              whiteSpace: "normal",
-              gap: 10,
-            }}
-            onClick={() => navigate("books.money-in")}
-            data-testid="books-quick-invoice"
-          >
-            <ArrowDownLeft size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-              <div style={{ fontWeight: 600 }}>
-                {isAgFarm ? "Grain Sales & Invoices" : "Send Invoice"}
-              </div>
-              <div
+                <BookOpen size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+                <div style={{ minWidth: 0, whiteSpace: "normal" }}>
+                  <div style={{ fontWeight: 600 }}>Checkbook Register</div>
+                  <div
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--ink-muted)",
+                      fontWeight: 400,
+                      lineHeight: 1.35,
+                      marginTop: 2,
+                    }}
+                  >
+                    Running balance, checks, deposits &amp; reconciliation
+                  </div>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="btn"
                 style={{
-                  fontSize: "var(--text-xs)",
-                  color: "var(--text-secondary)",
-                  fontWeight: 400,
+                  height: "auto",
+                  padding: "10px 12px",
+                  justifyContent: "flex-start",
+                  alignItems: "flex-start",
+                  textAlign: "left",
                   whiteSpace: "normal",
-                  lineHeight: 1.35,
-                  marginTop: 2,
+                  gap: 10,
                 }}
+                onClick={openChartOfAccounts}
+                data-testid="books-quick-coa"
               >
-                {isAgFarm
-                  ? "Scale tickets, grain contracts, invoices & payments"
-                  : "Bill customers, record payments & receipts"}
-              </div>
-            </div>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            style={{
-              height: "auto",
-              padding: "10px 12px",
-              justifyContent: "flex-start",
-              alignItems: "flex-start",
-              textAlign: "left",
-              whiteSpace: "normal",
-              gap: 10,
-            }}
-            onClick={() => navigate("books.money-out")}
-            data-testid="books-quick-bill-check"
-          >
-            <Receipt size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
-            <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-              <div style={{ fontWeight: 600 }}>Enter Bill / Write Check</div>
-              <div
+                <ListTree size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+                <div style={{ minWidth: 0, whiteSpace: "normal" }}>
+                  <div style={{ fontWeight: 600 }}>Chart of Accounts</div>
+                  <div
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--ink-muted)",
+                      fontWeight: 400,
+                      lineHeight: 1.35,
+                      marginTop: 2,
+                    }}
+                  >
+                    Categories, balances &amp; account registers
+                  </div>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="btn"
                 style={{
-                  fontSize: "var(--text-xs)",
-                  color: "var(--text-secondary)",
-                  fontWeight: 400,
+                  height: "auto",
+                  padding: "10px 12px",
+                  justifyContent: "flex-start",
+                  alignItems: "flex-start",
+                  textAlign: "left",
                   whiteSpace: "normal",
-                  lineHeight: 1.35,
-                  marginTop: 2,
+                  gap: 10,
                 }}
+                onClick={() => navigate("books.money-in")}
+                data-testid="books-quick-invoice"
               >
-                Record supplier bills, pay checks &amp; track 1099s
-              </div>
+                <ArrowDownLeft size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+                <div style={{ minWidth: 0, whiteSpace: "normal" }}>
+                  <div style={{ fontWeight: 600 }}>
+                    {isAgFarm ? "Grain Sales & Money In" : "Invoices & Money In"}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--ink-muted)",
+                      fontWeight: 400,
+                      lineHeight: 1.35,
+                      marginTop: 2,
+                    }}
+                  >
+                    {isAgFarm
+                      ? "Scale tickets, grain sales & customer receipts"
+                      : "Invoices, estimates, batch billing & receipts"}
+                  </div>
+                </div>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{
+                  height: "auto",
+                  padding: "10px 12px",
+                  justifyContent: "flex-start",
+                  alignItems: "flex-start",
+                  textAlign: "left",
+                  whiteSpace: "normal",
+                  gap: 10,
+                }}
+                onClick={() => navigate("books.money-out")}
+                data-testid="books-quick-bill-check"
+              >
+                <Receipt size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+                <div style={{ minWidth: 0, whiteSpace: "normal" }}>
+                  <div style={{ fontWeight: 600 }}>Bills, Receipts &amp; 1099s</div>
+                  <div
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--ink-muted)",
+                      fontWeight: 400,
+                      lineHeight: 1.35,
+                      marginTop: 2,
+                    }}
+                  >
+                    Supplier bills, receipt OCR, checks &amp; 1099-NEC
+                  </div>
+                </div>
+              </button>
             </div>
-          </button>
-        </div>
-      </div>
+          </div>
+        </>
+      )}
 
       {offlineQueuedCount > 0 && (
         <div className="banner banner-warn">
@@ -647,49 +745,6 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           </div>
         </div>
       )}
-
-      <div className="grid-3">
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title"><ArrowDownLeft size={14} /><span>Money In</span></h2>
-          </div>
-          <div className="card-body">
-            <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              {isLiveServerConnected
-                ? profileConfig.copy.moneyInSummarySubtitle
-                : "Recurring Friday routes ready for 1-click batch billing + offline field crew visit capture."}
-            </p>
-            <button type="button" className="btn" onClick={() => navigate("books.money-in")}>Open Money In</button>
-          </div>
-        </div>
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title"><Landmark size={14} /><span>Checkbook &amp; Bank</span></h2>
-          </div>
-          <div className="card-body">
-            <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              Checkbook register, Undeposited Funds (1120) batching ({formatMoney(undeposited)}), and bank or card statement reconciliation.
-            </p>
-            <button type="button" className="btn" onClick={() => navigate("books.banking")}>Open Checkbook &amp; Bank</button>
-          </div>
-        </div>
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title"><Scale size={14} /><span>Assets, Loans &amp; Tax</span></h2>
-          </div>
-          <div className="card-body">
-            <p style={{ margin: "0 0 10px", fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              {isAgFarm
-                ? "Machinery & breeding livestock depreciation, farm loans & operating LOC, Form 4136 off-road fuel tax credit, and Form 943 ag payroll."
-                : "Equipment depreciation, loans & lines of credit, payroll tax liabilities, and multi-state sales tax tracking."}
-            </p>
-            <button type="button" className="btn" onClick={() => navigate("books.assets-tax")}>
-              <ArrowUpRight size={13} />
-              <span>Open Assets &amp; Tax</span>
-            </button>
-          </div>
-        </div>
-      </div>
 
       <QuickBooksImportModal
         open={qbImportOpen}

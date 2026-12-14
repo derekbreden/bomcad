@@ -11,7 +11,9 @@ import {
   Save,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney } from "../../lib/format";
+import { useCapabilities } from "../../state/AppStateContext";
 import type { InspectedRecord, SalesEscalationQueueItem } from "../../types/domain";
 
 export interface SalesEscalationsPanelProps {
@@ -65,16 +67,16 @@ function priorityBadgeClass(prio?: string): string {
   }
 }
 
-function statusBadgeMeta(status: string): { label: string; cls: string } {
+function statusBadgeMeta(status: string): { label: string; cls: string; signal: "ok" | "run" | "warn" | "err" } {
   switch ((status || "open").toLowerCase()) {
     case "in_progress":
-      return { label: "In Progress", cls: "badge-blue" };
+      return { label: "In Progress", cls: "badge-blue", signal: "run" };
     case "waiting_on_customer":
-      return { label: "Waiting on Customer", cls: "badge-amber" };
+      return { label: "Waiting on Customer", cls: "badge-amber", signal: "warn" };
     case "resolved":
-      return { label: "Resolved", cls: "badge-green" };
+      return { label: "Resolved", cls: "badge-green", signal: "ok" };
     default:
-      return { label: "Open", cls: "badge-red" };
+      return { label: "Open", cls: "badge-red", signal: "err" };
   }
 }
 
@@ -100,6 +102,9 @@ export function SalesEscalationsPanel({
   onToast,
   onError,
 }: SalesEscalationsPanelProps) {
+  const caps = useCapabilities();
+  const canMutateEscalations =
+    caps.can_write_sales || caps.can_write_draft || caps.can_manage_credit_and_blocks || caps.is_admin;
   const queryClient = useQueryClient();
   const [department, setDepartment] = useState<(typeof DEPARTMENTS)[number]>("All");
   const [statusFilter, setStatusFilter] = useState<"open" | "all">("open");
@@ -197,10 +202,10 @@ export function SalesEscalationsPanel({
             { label: "Customer", value: item.customer_name },
             { label: "Order Value", value: formatMoney(item.order_total, item.currency), mono: true },
             { label: "Department", value: item.department || "Sales" },
-            { label: "Priority", value: (item.priority || "normal").toUpperCase() },
+            { label: "Priority", value: formatStatusLabel(item.priority || "normal") },
             { label: "Assignee", value: item.assignee || "Unassigned" },
             ...(item.linked_blocker_code
-              ? [{ label: "Linked Blocker", value: item.linked_blocker_code, mono: true }]
+              ? [{ label: "Linked Blocker", value: formatEnumLabel(item.linked_blocker_code) }]
               : []),
             ...(item.proposal_id
               ? [{ label: "Approval Proposal", value: item.proposal_id, mono: true }]
@@ -225,60 +230,61 @@ export function SalesEscalationsPanel({
       style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
     >
       {/* Department & Status Filter Bar */}
-      <div className="card">
-        <div className="frontline-table-toolbar">
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            {DEPARTMENTS.map((dept) => {
-              const active = department === dept;
-              const count =
-                dept === "All"
-                  ? data?.open_count ?? 0
-                  : byDept[dept] ?? 0;
-              return (
-                <button
-                  key={dept}
-                  type="button"
-                  className={`btn${active ? " btn-primary" : ""}`}
-                  data-testid={`escalations-dept-${dept.toLowerCase().replace(/\s+/g, "-")}`}
-                  onClick={() => setDepartment(dept)}
-                >
-                  <span>{dept}</span>
-                  {count > 0 && <span className="nav-badge">{count}</span>}
-                </button>
-              );
-            })}
-          </div>
+      <div className="filter-bar">
+        <div className="chip-group">
+          {DEPARTMENTS.map((dept) => {
+            const active = department === dept;
+            const count =
+              dept === "All"
+                ? data?.open_count ?? 0
+                : byDept[dept] ?? 0;
+            return (
+              <button
+                key={dept}
+                type="button"
+                className={`filter-chip${active ? " active" : ""}`}
+                data-testid={`escalations-dept-${dept.toLowerCase().replace(/\s+/g, "-")}`}
+                onClick={() => setDepartment(dept)}
+              >
+                <span>{dept}</span>
+                {count > 0 && <span className="num cell-muted">{count}</span>}
+              </button>
+            );
+          })}
+        </div>
 
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <div className="segmented" role="group" aria-label="Escalation status filter">
-              <button
-                type="button"
-                className={statusFilter === "open" ? "active" : undefined}
-                data-testid="escalations-status-open"
-                onClick={() => setStatusFilter("open")}
-              >
-                Open
-              </button>
-              <button
-                type="button"
-                className={statusFilter === "all" ? "active" : undefined}
-                data-testid="escalations-status-all"
-                onClick={() => setStatusFilter("all")}
-              >
-                All
-              </button>
-            </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <div className="segmented" role="group" aria-label="Escalation status filter">
             <button
               type="button"
-              className="btn"
-              onClick={() => void escalationsQuery.refetch()}
-              disabled={escalationsQuery.isFetching}
-              title="Refresh escalation queue"
+              className={statusFilter === "open" ? "active" : undefined}
+              data-testid="escalations-status-open"
+              onClick={() => setStatusFilter("open")}
             >
-              <RefreshCw size={13} />
+              Open
+            </button>
+            <button
+              type="button"
+              className={statusFilter === "all" ? "active" : undefined}
+              data-testid="escalations-status-all"
+              onClick={() => setStatusFilter("all")}
+            >
+              All
             </button>
           </div>
+          <button
+            type="button"
+            className="icon-btn bordered"
+            onClick={() => void escalationsQuery.refetch()}
+            disabled={escalationsQuery.isFetching}
+            title="Refresh escalation queue"
+          >
+            <RefreshCw size={13} />
+          </button>
         </div>
+      </div>
+
+      <div className="card">
 
         {!isLiveServerConnected ? (
           <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
@@ -353,13 +359,16 @@ export function SalesEscalationsPanel({
                         {item.department || "Sales"}
                       </span>
                       <span className={`badge ${priorityBadgeClass(item.priority)}`}>
-                        {(item.priority || "normal").toUpperCase()}
+                        {formatStatusLabel(item.priority || "normal")}
                       </span>
-                      <span className={`badge ${stMeta.cls}`}>{stMeta.label}</span>
+                      <span className={`status-signal ${stMeta.signal}`}>
+                        <span className="dot" />
+                        <span>{stMeta.label}</span>
+                      </span>
                       {item.linked_blocker_code && (
-                        <span className="badge badge-neutral mono">
+                        <span className="badge badge-neutral">
                           <AlertTriangle size={10} />
-                          <span>{item.linked_blocker_code}</span>
+                          <span>{formatEnumLabel(item.linked_blocker_code)}</span>
                         </span>
                       )}
                       {item.proposal_id && (
@@ -387,7 +396,7 @@ export function SalesEscalationsPanel({
                         aria-label={`Status for ${item.note_id}`}
                         data-testid={`escalation-status-select-${item.note_id}`}
                         value={item.status || (item.resolved ? "resolved" : "open")}
-                        disabled={isBusy}
+                        disabled={isBusy || !canMutateEscalations}
                         onChange={(e) => void handleStatusChange(item, e.target.value)}
                       >
                         <option value="open">Open</option>
@@ -396,24 +405,26 @@ export function SalesEscalationsPanel({
                         <option value="resolved">Resolved</option>
                       </select>
 
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ fontSize: "var(--text-xs)", padding: "3px 8px" }}
-                        onClick={() => {
-                          if (isEditing) {
-                            setEditingNoteKey(null);
-                          } else {
-                            setEditingNoteKey(rowKey);
-                            setEditAssignee(item.assignee ?? "");
-                            setEditWorkaround(item.workaround_summary ?? "");
-                            setEditPriority(item.priority ?? "normal");
-                          }
-                        }}
-                      >
-                        <Edit3 size={11} />
-                        <span>{isEditing ? "Cancel" : "Assign / Workaround"}</span>
-                      </button>
+                      {canMutateEscalations && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ fontSize: "var(--text-xs)", padding: "3px 8px" }}
+                          onClick={() => {
+                            if (isEditing) {
+                              setEditingNoteKey(null);
+                            } else {
+                              setEditingNoteKey(rowKey);
+                              setEditAssignee(item.assignee ?? "");
+                              setEditWorkaround(item.workaround_summary ?? "");
+                              setEditPriority(item.priority ?? "normal");
+                            }
+                          }}
+                        >
+                          <Edit3 size={11} />
+                          <span>{isEditing ? "Cancel" : "Assign / Workaround"}</span>
+                        </button>
+                      )}
 
                       <button
                         type="button"

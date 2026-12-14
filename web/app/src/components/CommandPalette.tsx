@@ -469,7 +469,7 @@ export function CommandPalette() {
 
   // Selecting a route currently collapsed under `hiddenByDefaultRoutes` automatically switches cleanly.
   const navigateClean = useCallback(
-    (dest: DestinationId, sessionHints?: Record<string, string>) => {
+    (dest: DestinationId, sessionHints?: Record<string, string>, preserveInspector = false) => {
       if (sessionHints) {
         emitNavHints(sessionHints);
       }
@@ -480,7 +480,7 @@ export function CommandPalette() {
       ) {
         setShowAllWorkspaces(true);
       }
-      navigate(dest);
+      navigate(dest, { preserveInspector });
       setCommandPaletteOpen(false);
     },
     [

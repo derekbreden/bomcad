@@ -5,6 +5,7 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
+import { useCapabilities } from "../../state/AppStateContext";
 import type {
   DestinationId,
   WorkOrderAvailabilityReport,
@@ -45,6 +46,13 @@ export function WoReleaseModal({
   pushToast,
   reportApiError,
 }: WoReleaseModalProps) {
+  const caps = useCapabilities();
+  const canReleaseCap = !isLiveServerConnected || caps.can_release_production;
+  const canOrderMissingCap =
+    !isLiveServerConnected ||
+    caps.can_create_draft_po ||
+    caps.can_create_requisition ||
+    caps.can_manage_procurement;
   const [allowOverride, setAllowOverride] = useState(false);
   const [overrideReason, setOverrideReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -103,6 +111,7 @@ export function WoReleaseModal({
   const hasMissingParts = missingCount > 0;
   const canRelease = Boolean(
     job &&
+      canReleaseCap &&
       !submitting &&
       (!isLiveServerConnected || !availabilityQuery.isLoading) &&
       (!hasMissingParts || allowOverride),
@@ -181,7 +190,7 @@ export function WoReleaseModal({
           }}
         >
           <div>
-            {hasMissingParts && (
+            {hasMissingParts && canOrderMissingCap && (
               <button
                 type="button"
                 className="btn"
@@ -203,6 +212,7 @@ export function WoReleaseModal({
               className="btn btn-primary"
               data-testid="wo-confirm-release-btn"
               disabled={!canRelease}
+              title={!canReleaseCap ? "Requires production release capability" : undefined}
             >
               <Play size={13} />
               <span>

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Check, Lock, Plus, Shield, Trash2, UserPlus, Users } from "lucide-react";
+import { AlertTriangle, Check, Lock, Plus, Shield, UserPlus, Users } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { useAppState } from "../../state/AppStateContext";
+import { RowActionMenu } from "../../components/RowActionMenu";
+import { formatEnumLabel } from "../../lib/enumLabels";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
 
 const DEFAULT_ROLES = [
@@ -105,7 +107,7 @@ function formatRoleLabel(role: string): string {
     case "auditor":
       return "Auditor / Read-Only";
     default:
-      return role.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      return formatEnumLabel(role);
   }
 }
 
@@ -116,6 +118,7 @@ export interface TeamMembersModalProps {
 
 export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const { activeTenant, activeTenantObj, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -128,7 +131,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
   });
 
   const members: TenantMemberDto[] = membersQuery.data?.members ?? [];
-  const canManage = membersQuery.data?.can_manage !== false;
+  const canManage = caps.can_manage_members && membersQuery.data?.can_manage !== false;
   const availableRoles: string[] = useMemo(() => {
     const raw =
       membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
@@ -494,8 +497,9 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                           )}
                         </td>
                         <td>
-                          <span className={`badge ${m.is_active ? "badge-green" : "badge-neutral"}`}>
-                            {m.is_active ? "Active" : "Inactive"}
+                          <span className={`status-signal ${m.is_active ? "status-signal--ok" : "status-signal--neutral"}`}>
+                            <span className="dot" />
+                            <span>{m.is_active ? "Active" : "Inactive"}</span>
                           </span>
                         </td>
                         <td className="align-right">
@@ -525,31 +529,27 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                               </button>
                             </div>
                           ) : (
-                            <div style={{ display: "inline-flex", gap: 6 }}>
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                onClick={() => startEditMember(m)}
-                                data-testid={`team-edit-member-${m.user_id}`}
-                              >
-                                Edit Roles
-                              </button>
-                              {!m.is_local_owner && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  style={{ padding: "3px 6px", color: "var(--status-red)" }}
-                                  disabled={isBusy}
-                                  title="Remove member"
-                                  aria-label={`Remove ${m.email}`}
-                                  onClick={() => void handleRemoveMember(m)}
-                                  data-testid={`team-remove-member-${m.user_id}`}
-                                >
-                                  <Trash2 size={13} />
-                                </button>
-                              )}
-                            </div>
+                            <RowActionMenu
+                              menuLabel={`Actions for ${m.email}`}
+                              primary={{
+                                label: "Edit roles",
+                                testId: `team-edit-member-${m.user_id}`,
+                                onClick: () => startEditMember(m),
+                              }}
+                              overflow={
+                                !m.is_local_owner
+                                  ? [
+                                      {
+                                        label: "Remove member",
+                                        tone: "danger",
+                                        disabled: isBusy,
+                                        testId: `team-remove-member-${m.user_id}`,
+                                        onClick: () => void handleRemoveMember(m),
+                                      },
+                                    ]
+                                  : []
+                              }
+                            />
                           )}
                         </td>
                       </tr>

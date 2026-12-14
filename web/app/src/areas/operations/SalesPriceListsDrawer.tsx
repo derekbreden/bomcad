@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   Calculator,
   CheckCircle2,
-  Edit3,
   Plus,
   Save,
   Tag,
@@ -12,7 +11,9 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type {
   ItemRecord,
@@ -91,6 +92,9 @@ export function SalesPriceListsDrawer({
   onToast,
   onError,
 }: SalesPriceListsDrawerProps) {
+  const caps = useCapabilities();
+  const canManagePriceLists =
+    caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin;
   const queryClient = useQueryClient();
 
   const priceListsQuery = useQuery({
@@ -288,7 +292,8 @@ export function SalesPriceListsDrawer({
             type="button"
             className="btn"
             data-testid="vk11-new-price-list-btn"
-            disabled={!isLiveServerConnected}
+            disabled={!isLiveServerConnected || !canManagePriceLists}
+            title={!canManagePriceLists ? "Read-only role cannot edit price lists" : undefined}
             onClick={openCreateEditor}
           >
             <Plus size={13} />
@@ -861,7 +866,7 @@ export function SalesPriceListsDrawer({
                       type="submit"
                       className="btn btn-primary"
                       data-testid="vk11-save-btn"
-                      disabled={savingList}
+                      disabled={savingList || !canManagePriceLists}
                     >
                       <Save size={13} />
                       <span>{savingList ? "Saving…" : "Save Price List"}</span>
@@ -916,15 +921,24 @@ export function SalesPriceListsDrawer({
                           </td>
                           <td className="align-right mono num">{Object.keys(pl.entries ?? {}).length}</td>
                           <td className="align-right mono num">{(pl.discount_rules ?? []).length}</td>
-                          <td className="align-right">
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={() => openEditPriceList(pl)}
-                            >
-                              <Edit3 size={12} />
-                              <span>Edit</span>
-                            </button>
+                          <td className="r">
+                            <RowActionMenu
+                              primary={
+                                canManagePriceLists
+                                  ? {
+                                      label: "Edit",
+                                      onClick: () => openEditPriceList(pl),
+                                    }
+                                  : undefined
+                              }
+                              overflow={[
+                                {
+                                  label: "Test in Lookup",
+                                  onClick: () => setLookupPriceListId(pl.id),
+                                },
+                              ]}
+                              menuLabel={`Actions for price list ${pl.name}`}
+                            />
                           </td>
                         </tr>
                       ))}

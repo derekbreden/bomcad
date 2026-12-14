@@ -7,15 +7,13 @@ import {
   Box,
   Calculator,
   Calendar,
+  Check,
   CheckCircle2,
-  ClipboardList,
   Download,
   Edit3,
   FileText,
-  Flag,
   GitBranch,
   Layers,
-  MessageSquarePlus,
   Plus,
   Save,
   Search,
@@ -30,22 +28,31 @@ import {
   Unlock,
   Users,
   Wrench,
+  X,
   XCircle,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { BomcadViewer3D } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import {
   BKQ_SALES_ORDERS,
   isHanaSandboxTenant,
   type HanaSalesOrder,
   type HanaVbfaHop,
 } from "../../data/hanaSandboxData";
-import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
+import {
+  formatMoney,
+  formatShortDate,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+} from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   ConfiguratorFamilyInfo,
   ConfigureVariantResponse,
@@ -77,7 +84,7 @@ import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 
 type SalesSubtab = "orders" | "escalations" | "customers" | "quotes" | "configurator" | "hana-sd";
 type QuoteBuilderMode = "standard" | "cnc";
-type OrdersFilter = "all" | "open" | "ready" | "blocked" | "closed";
+type OrdersFilter = "all" | "blocked" | "needs_review" | "ready" | "open" | "closed";
 
 interface ExtendedSalesOrderBlocker extends SalesOrderBlocker {
   owner_name?: string;
@@ -409,24 +416,6 @@ function humanOrderStatus(status?: string): { label: string; badge: string; tone
   }
 }
 
-function departmentBadgeClass(dept?: string): string {
-  switch ((dept ?? "").toLowerCase()) {
-    case "finance":
-      return "badge-orange";
-    case "engineering":
-      return "badge-blue";
-    case "operations":
-      return "badge-teal";
-    case "pricing":
-      return "badge-amber";
-    case "master data":
-      return "badge-green";
-    case "sales":
-    default:
-      return "badge-neutral";
-  }
-}
-
 function noteKindMeta(kind?: string): { label: string; badge: string } {
   switch ((kind ?? "note").toLowerCase()) {
     case "escalation":
@@ -537,21 +526,21 @@ function buildPreviewSalesOrders(company: string): ExtendedSalesOrderRecord[] {
       status: "confirmed",
       bill_to: {
         street: "4500 Aviation Pkwy",
-        city: "Wichita",
-        state: "KS",
-        postal_code: "67213",
+        city: "Cedar Rapids",
+        state: "IA",
+        postal_code: "52404",
         country_iso2: "US",
       },
       ship_to: {
         street: "4500 Aviation Pkwy, Dock B",
-        city: "Wichita",
-        state: "KS",
-        postal_code: "67213",
+        city: "Cedar Rapids",
+        state: "IA",
+        postal_code: "52404",
         country_iso2: "US",
       },
       partners: {
         sold_to: "AeroDynamics Systems",
-        ship_to_name: "AeroDynamics Wichita Receiving Dock B",
+        ship_to_name: "AeroDynamics Receiving Dock B",
         bill_to_name: "AeroDynamics Accounts Payable",
         payer_name: "AeroDynamics Treasury",
       },
@@ -1325,6 +1314,7 @@ export function SalesCpqView() {
     hanaCreditReleasedOrders,
     simulateHanaOrderReleasePreview,
   } = useAppState();
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -1364,9 +1354,12 @@ export function SalesCpqView() {
     buildPreviewSalesOrders(activeCompany),
   );
   const [selectedSoId, setSelectedSoId] = useState<string | null>(null);
+  const [orderDrawerOpen, setOrderDrawerOpen] = useState<boolean>(false);
   const pendingFocusOrderRef = useRef<string | null>(null);
   const [ordersSearch, setOrdersSearch] = useState("");
   const [ordersFilter, setOrdersFilter] = useState<OrdersFilter>("all");
+  const [ordersPlantFilter, setOrdersPlantFilter] = useState<string>("all");
+  const [downloadingAckId, setDownloadingAckId] = useState<string | null>(null);
 
   // Create / Edit Sales Order Modal
   const [soModalOpen, setSoModalOpen] = useState(false);
@@ -1491,15 +1484,15 @@ export function SalesCpqView() {
   const stdPriceLookupSeqRef = useRef<Record<string, number>>({});
   const [savingStdQuote, setSavingStdQuote] = useState(false);
 
-  // CNC Quantity-Break CPQ state (preserves all existing contracts & IDs!)
+  // CNC quantity-break quoting state.
   const [quoteNumber, setQuoteNumber] = useState("QTE-2026-088");
-  const [customerId, setCustomerId] = useState("CUST-AERO-01");
-  const [customer, setCustomer] = useState("AeroDynamics Systems");
-  const [customerStreet, setCustomerStreet] = useState("4500 Aviation Pkwy");
-  const [customerCity, setCustomerCity] = useState("Wichita");
-  const [customerState, setCustomerState] = useState("KS");
-  const [customerPostal, setCustomerPostal] = useState("67213");
-  const [customerCountry, setCustomerCountry] = useState("US");
+  const [customerId, setCustomerId] = useState("");
+  const [customer, setCustomer] = useState("");
+  const [customerStreet, setCustomerStreet] = useState("");
+  const [customerCity, setCustomerCity] = useState("");
+  const [customerState, setCustomerState] = useState("");
+  const [customerPostal, setCustomerPostal] = useState("");
+  const [customerCountry, setCustomerCountry] = useState("");
   const [partId, setPartId] = useState("PRT-MNT-401");
   const [partDescription, setPartDescription] = useState("CNC Machined Housing Bracket");
   const [revision, setRevision] = useState("C");
@@ -1585,6 +1578,7 @@ export function SalesCpqView() {
     if (focusOrder) {
       pendingFocusOrderRef.current = focusOrder;
       setSelectedSoId(focusOrder);
+      setOrderDrawerOpen(true);
       setSubtab("orders");
     }
     if (focusCust) {
@@ -1614,6 +1608,8 @@ export function SalesCpqView() {
     setLiveMatrixTiers(null);
     pendingFocusOrderRef.current = null;
     setSelectedSoId(null);
+    setOrderDrawerOpen(false);
+    setOrdersPlantFilter("all");
     setFocusedQuoteId(null);
     setStdLinePriceLookups({});
     autoConfiguredFamilyRef.current = null;
@@ -1630,6 +1626,42 @@ export function SalesCpqView() {
       setSubtab("orders");
     }
   }, [subtab, profileConfig.showHanaTabs]);
+
+  // Escape key closes the slide-over Order Detail Drawer when no nested modal is on top
+  useEffect(() => {
+    if (!orderDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "Escape" &&
+        !soModalOpen &&
+        !blocksTarget &&
+        !rescheduleTarget &&
+        !cancelTarget &&
+        !shipOrderTarget &&
+        !atpModalOpen &&
+        !priceListsOpen &&
+        !customFamilyOpen &&
+        !ecoRequestTarget &&
+        !awardQuoteTarget
+      ) {
+        setOrderDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    orderDrawerOpen,
+    soModalOpen,
+    blocksTarget,
+    rescheduleTarget,
+    cancelTarget,
+    shipOrderTarget,
+    atpModalOpen,
+    priceListsOpen,
+    customFamilyOpen,
+    ecoRequestTarget,
+    awardQuoteTarget,
+  ]);
 
   // --------------------------------------------------------------------------
   // Live TanStack Queries
@@ -1875,23 +1907,83 @@ export function SalesCpqView() {
     return { openCount, readyCount, blockedCount, openValue, primaryCurrency };
   }, [salesOrderEntries, customerMap, isLiveServerConnected, readinessSummaryQuery.data]);
 
-  // Filtered Sales Orders (uses batch readiness summary for every row consistently!)
+  // Classify order lifecycle state consistently across table rows, chips, and sorting
+  const classifyOrderRow = (entry: { id: string; data: ExtendedSalesOrderRecord }) => {
+    const ord = entry.data;
+    const cust = customerMap.get(ord.customer_id);
+    const closed = isOrderClosedStatus(ord.status);
+    const rowReadiness = readinessByOrder[ord.id];
+    const errorCount = rowReadiness
+      ? rowReadiness.error_count
+      : !closed && orderHasHeaderBlock(ord, cust)
+        ? 1
+        : 0;
+    const warningCount = rowReadiness?.warning_count ?? 0;
+    const blocked = !closed && (rowReadiness ? !rowReadiness.can_ship || errorCount > 0 : errorCount > 0);
+    const statusLower = (ord.status ?? "confirmed").toLowerCase();
+    const hasOpenEscalation = (ord.notes ?? []).some(
+      (n) => !n.resolved && (n.kind === "escalation" || n.kind === "workaround"),
+    );
+    const dateInvalid = Boolean(ord.order_date && ord.requested_date && ord.requested_date < ord.order_date);
+    const needsReview =
+      !closed &&
+      !blocked &&
+      (warningCount > 0 ||
+        statusLower === "draft" ||
+        statusLower === "partially_shipped" ||
+        hasOpenEscalation ||
+        dateInvalid);
+    const ready = !closed && !blocked && (rowReadiness ? rowReadiness.can_ship : true);
+    const sortBucket = blocked ? 0 : needsReview ? 1 : ready ? 2 : !closed ? 3 : 4;
+    return {
+      closed,
+      rowReadiness,
+      errorCount,
+      warningCount,
+      blocked,
+      needsReview,
+      ready,
+      statusLower,
+      dateInvalid,
+      sortBucket,
+    };
+  };
+
+  // Exact counts for calm filter chips (scoped to active plant filter)
+  const orderFilterCounts = useMemo(() => {
+    let all = 0;
+    let blocked = 0;
+    let needsReview = 0;
+    let ready = 0;
+    let closed = 0;
+    for (const entry of salesOrderEntries) {
+      if (ordersPlantFilter !== "all" && entry.data.plant_id !== ordersPlantFilter) continue;
+      all += 1;
+      const cls = classifyOrderRow(entry);
+      if (cls.closed) closed += 1;
+      else if (cls.blocked) blocked += 1;
+      else if (cls.needsReview) needsReview += 1;
+      else if (cls.ready) ready += 1;
+    }
+    return { all, blocked, needsReview, ready, closed };
+  }, [salesOrderEntries, ordersPlantFilter, customerMap, readinessByOrder]);
+
+  // Filtered & Deterministically Sorted Sales Orders:
+  // Exceptions/blockers first -> Needs review -> Ready to ship -> Confirmed -> Shipped,
+  // then earliest Requested Ship Date ascending.
   const filteredOrderEntries = useMemo(() => {
     const q = ordersSearch.trim().toLowerCase();
-    return salesOrderEntries.filter((entry) => {
+    const matched = salesOrderEntries.filter((entry) => {
       const ord = entry.data;
-      const cust = customerMap.get(ord.customer_id);
+      if (ordersPlantFilter !== "all" && ord.plant_id !== ordersPlantFilter) return false;
       const custName = resolveCustomerName(ord.customer_id, ord).toLowerCase();
-      const closed = isOrderClosedStatus(ord.status);
-      const rowReadiness = readinessByOrder[ord.id];
-      const blocked = rowReadiness
-        ? !rowReadiness.can_ship
-        : orderHasHeaderBlock(ord, cust);
+      const cls = classifyOrderRow(entry);
 
-      if (ordersFilter === "open" && closed) return false;
-      if (ordersFilter === "ready" && (closed || blocked)) return false;
-      if (ordersFilter === "blocked" && (closed || !blocked)) return false;
-      if (ordersFilter === "closed" && !closed) return false;
+      if (ordersFilter === "open" && cls.closed) return false;
+      if (ordersFilter === "blocked" && !cls.blocked) return false;
+      if (ordersFilter === "needs_review" && !cls.needsReview) return false;
+      if (ordersFilter === "ready" && (cls.closed || cls.blocked || !cls.ready)) return false;
+      if (ordersFilter === "closed" && !cls.closed) return false;
 
       if (!q) return true;
       return (
@@ -1899,6 +1991,7 @@ export function SalesCpqView() {
         ord.customer_id.toLowerCase().includes(q) ||
         custName.includes(q) ||
         (ord.customer_po ?? "").toLowerCase().includes(q) ||
+        (ord.plant_id ?? "").toLowerCase().includes(q) ||
         (ord.lines ?? []).some(
           (l) =>
             l.item_id.toLowerCase().includes(q) ||
@@ -1906,18 +1999,82 @@ export function SalesCpqView() {
         )
       );
     });
-  }, [salesOrderEntries, ordersSearch, ordersFilter, customerMap, readinessByOrder]);
 
-  // Inspect selected Sales Order in always-on right-side Properties Inspector
+    return [...matched].sort((a, b) => {
+      const ca = classifyOrderRow(a);
+      const cb = classifyOrderRow(b);
+      if (ca.sortBucket !== cb.sortBucket) return ca.sortBucket - cb.sortBucket;
+      const da = a.data.requested_date || "9999-99-99";
+      const db = b.data.requested_date || "9999-99-99";
+      if (da !== db) return da.localeCompare(db);
+      return a.data.id.localeCompare(b.data.id);
+    });
+  }, [salesOrderEntries, ordersSearch, ordersFilter, ordersPlantFilter, customerMap, readinessByOrder]);
+
+  // Open slide-over Order & Blocker Drawer
+  const openOrderDrawer = (order: ExtendedSalesOrderRecord) => {
+    setSelectedSoId(order.id);
+    setOrderDrawerOpen(true);
+  };
+
+  // Download Sales Order Acknowledgement PDF (live backend endpoint)
+  const handleDownloadOrderAckPdf = async (order: ExtendedSalesOrderRecord) => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Order Acknowledgement PDF (${order.id})`,
+        detail: "Connect to your live workspace to download Sales Order Acknowledgement PDFs.",
+      });
+      return;
+    }
+    setDownloadingAckId(order.id);
+    try {
+      const res = await bomcadApi.downloadSalesOrderAckPdf(activeTenant, order.id);
+      triggerBlobDownload(res.blob, res.filename || `${order.id}-acknowledgement.pdf`);
+      pushToast({
+        tone: "ok",
+        title: `Downloaded Order Acknowledgement (${res.filename || `${order.id}.pdf`})`,
+      });
+    } catch (err) {
+      reportApiError(`Download order acknowledgement PDF for ${order.id}`, err);
+    } finally {
+      setDownloadingAckId(null);
+    }
+  };
+
+  // Inspect selected Sales Order in global Properties Inspector (strictly consistent with real blockers!)
   const inspectSalesOrder = (
     order: ExtendedSalesOrderRecord,
     diag?: SalesOrderDiagnosticsResponse | null,
   ) => {
     const custName = resolveCustomerName(order.customer_id, order);
+    const cust = customerMap.get(order.customer_id);
     const total = computeOrderTotal(order);
     const statusInfo = humanOrderStatus(order.status);
     const blockers = diag?.blockers ?? [];
-    const errorCount = blockers.filter((b) => b.severity === "error").length;
+    const errorBlockers = blockers.filter((b) => b.severity === "error");
+    const hasCreditBlocker =
+      (order.credit_status ?? "").toLowerCase() === "blocked" ||
+      Boolean(cust?.credit_hold && (order.credit_status ?? "").toLowerCase() !== "released") ||
+      blockers.some((b) =>
+        ["CREDIT_BLOCKED", "CUSTOMER_CREDIT_HOLD", "CREDIT_LIMIT_EXCEEDED"].includes(
+          b.code.toUpperCase(),
+        ),
+      );
+    const effectiveDeliveryBlock =
+      order.delivery_block?.trim() ||
+      cust?.delivery_block?.trim() ||
+      blockers.find((b) =>
+        ["ORDER_DELIVERY_BLOCK", "CUSTOMER_DELIVERY_BLOCK"].includes(b.code.toUpperCase()),
+      )?.title ||
+      null;
+    const effectiveBillingBlock =
+      order.billing_block?.trim() ||
+      cust?.billing_block?.trim() ||
+      blockers.find((b) =>
+        ["ORDER_BILLING_BLOCK", "CUSTOMER_BILLING_BLOCK"].includes(b.code.toUpperCase()),
+      )?.title ||
+      null;
 
     inspect({
       id: order.id,
@@ -1926,11 +2083,23 @@ export function SalesCpqView() {
       title: `${custName} — ${formatMoney(total, order.currency)}`,
       subtitle: order.customer_po ? `Customer PO ${order.customer_po}` : undefined,
       status:
-        errorCount > 0
-          ? { label: `${errorCount} Blocker${errorCount === 1 ? "" : "s"}`, tone: "red" }
+        errorBlockers.length > 0
+          ? { label: `${errorBlockers.length} Blocker${errorBlockers.length === 1 ? "" : "s"}`, tone: "red" }
           : { label: statusInfo.label, tone: statusInfo.tone },
       deepLink: `bomcad://${activeTenant}/operations/sales/orders/${order.id}`,
       sections: [
+        ...(blockers.length > 0
+          ? [
+              {
+                title: `Open Issues (${blockers.length})`,
+                items: blockers.map((b) => ({
+                  label: `${b.department} · ${b.title}`,
+                  value: b.detail,
+                  tone: (b.severity === "error" ? "red" : "amber") as StatusTone,
+                })),
+              },
+            ]
+          : []),
         {
           title: "Order Summary",
           items: [
@@ -1948,28 +2117,30 @@ export function SalesCpqView() {
           items: [
             {
               label: "Credit Status",
-              value:
-                (order.credit_status ?? "ok") === "blocked"
-                  ? "On Credit Hold"
-                  : order.credit_status === "released"
-                    ? "Finance Released"
+              value: hasCreditBlocker
+                ? "On Credit Hold"
+                : order.credit_status === "released"
+                  ? "Finance Released"
+                  : errorBlockers.length > 0
+                    ? "Not blocking (see issues)"
                     : "In Good Standing",
-              tone:
-                order.credit_status === "blocked"
-                  ? "red"
-                  : order.credit_status === "released"
-                    ? "green"
+              tone: hasCreditBlocker
+                ? "red"
+                : order.credit_status === "released"
+                  ? "green"
+                  : errorBlockers.length > 0
+                    ? "neutral"
                     : "teal",
             },
             {
               label: "Delivery Block",
-              value: order.delivery_block?.trim() || "None",
-              tone: order.delivery_block?.trim() ? "orange" : "green",
+              value: effectiveDeliveryBlock ?? "None",
+              tone: effectiveDeliveryBlock ? "orange" : errorBlockers.length > 0 ? "neutral" : "green",
             },
             {
               label: "Billing Block",
-              value: order.billing_block?.trim() || "None",
-              tone: order.billing_block?.trim() ? "amber" : "green",
+              value: effectiveBillingBlock ?? "None",
+              tone: effectiveBillingBlock ? "amber" : errorBlockers.length > 0 ? "neutral" : "green",
             },
             {
               label: "Notes & Escalations",
@@ -2275,7 +2446,7 @@ export function SalesCpqView() {
 
   const handleSaveBlocks = async (e: React.FormEvent) => {
     e.preventDefault();
-    await submitBlocksUpdate(false);
+    await submitBlocksUpdate(!caps.can_manage_credit_and_blocks);
   };
 
   const openRescheduleDrawerFor = (so: ExtendedSalesOrderRecord) => {
@@ -2887,6 +3058,15 @@ export function SalesCpqView() {
       return;
     }
 
+    const hasCustomerAddr = Boolean(addr?.street?.trim() || addr?.city?.trim());
+    if (!hasCustomerAddr) {
+      pushToast({
+        tone: "warn",
+        title: "Customer address missing on file",
+        detail: "Quote PDF will omit blank address fields — update the customer profile to include a mailing address.",
+      });
+    }
+
     const payload: QuotePdfDoc = {
       quote_number: stdQuoteNumber.trim() || "QTE-2026-201",
       quote_date: today,
@@ -2894,11 +3074,11 @@ export function SalesCpqView() {
       currency: "USD",
       customer: {
         name: custObj?.name || stdCustomerName.trim() || stdCustomerId || "Customer",
-        street: addr?.street || "100 Main St",
-        city: addr?.city || "Austin",
-        state: addr?.state || "TX",
-        postal_code: addr?.postal_code || "78701",
-        country_iso2: addr?.country_iso2 || "US",
+        street: addr?.street?.trim() || "",
+        city: addr?.city?.trim() || "",
+        state: addr?.state?.trim() || "",
+        postal_code: addr?.postal_code?.trim() || "",
+        country_iso2: addr?.country_iso2?.trim() || "",
       },
       project_title: stdTitle.trim() || "Customer Quote",
       payment_terms: custObj?.payment_terms_days ? `Net ${custObj.payment_terms_days}` : "Net 30",
@@ -3081,18 +3261,34 @@ export function SalesCpqView() {
 
   const handleDownloadCncQuotePdf = async () => {
     const today = todayIsoDate();
+    const custObj = customerId.trim() ? customerMap.get(customerId.trim()) : undefined;
+    const addr = custObj?.billing_address ?? custObj?.shipping_address;
+    const resolvedStreet = customerStreet.trim() || addr?.street?.trim() || "";
+    const resolvedCity = customerCity.trim() || addr?.city?.trim() || "";
+    const resolvedState = customerState.trim() || addr?.state?.trim() || "";
+    const resolvedPostal = customerPostal.trim() || addr?.postal_code?.trim() || "";
+    const resolvedCountry = customerCountry.trim().toUpperCase() || addr?.country_iso2?.trim() || "";
+
+    if (!resolvedStreet && !resolvedCity) {
+      pushToast({
+        tone: "warn",
+        title: "Customer address missing",
+        detail: "Quote PDF will omit blank address fields — enter a customer address or select a customer with an address on file.",
+      });
+    }
+
     const payload: QuotePdfDoc = {
       quote_number: quoteNumber.trim() || "QTE-2026-088",
       quote_date: today,
       valid_until: addDaysIso(today, 30),
       currency: "USD",
       customer: {
-        name: customer.trim() || "Customer",
-        street: customerStreet.trim() || "100 Industrial Way",
-        city: customerCity.trim() || "Wichita",
-        state: customerState.trim() || "KS",
-        postal_code: customerPostal.trim() || "67213",
-        country_iso2: customerCountry.trim().toUpperCase() || "US",
+        name: customer.trim() || custObj?.name || "Customer",
+        street: resolvedStreet,
+        city: resolvedCity,
+        state: resolvedState,
+        postal_code: resolvedPostal,
+        country_iso2: resolvedCountry,
       },
       project_title: `${partId} Rev ${revision} — CNC Quantity-Break Quote`,
       payment_terms: "Net 30",
@@ -3259,12 +3455,11 @@ export function SalesCpqView() {
     return Array.from(byId.values());
   }, [quotesQuery.data, booksEstimatesQuery.data, customerMap]);
 
-  // Keep right-side Properties Inspector synchronized when live diagnostics arrives for selected order
+  // Never auto-open the global Properties Inspector on mount; only sync if already open for this order.
   useEffect(() => {
-    if (subtab !== "orders" || !activeSelectedOrder || !activeDiagnostics) return;
+    if (subtab !== "orders" || !orderDrawerOpen || !activeSelectedOrder || !activeDiagnostics) return;
     if (activeDiagnostics.order?.id !== activeSelectedOrder.id) return;
-    inspectSalesOrder(activeSelectedOrder, activeDiagnostics);
-  }, [subtab, activeSelectedOrder?.id, activeDiagnostics]);
+  }, [subtab, orderDrawerOpen, activeSelectedOrder?.id, activeDiagnostics]);
 
   // Sync Properties Inspector when a quote is focused via ⌘K or Customer 360 jump
   useEffect(() => {
@@ -3733,7 +3928,7 @@ export function SalesCpqView() {
     const part = configResult.configured_sku || activeFamily.family_id;
     const title = `ETO Engineering Exception — ${activeFamily.name} (${part})`;
     const reason = [
-      `3D Configurator blocked variant (${configResult.status}).`,
+      `3D Configurator blocked variant (${formatStatusLabel(configResult.status)}).`,
       `Selections: ${selSummary}.`,
       findings ? `Findings: ${findings}` : configResult.error || "",
     ]
@@ -4011,14 +4206,23 @@ export function SalesCpqView() {
   // ==========================================================================
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Sales Orders &amp; Quotes</h1>
-          <p className="view-subtitle">
-            Manage customer orders, shipment readiness checks, quotes, and 3D product configurations.
-          </p>
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">Sales Orders</h1>
         </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+        <div className="page-actions">
+          <div className="inline-metric">
+            <span>Open backlog ({orderKpis.openCount})</span>
+            <strong className="num">
+              {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
+            </strong>
+            {orderKpis.blockedCount > 0 && (
+              <span style={{ color: "var(--err-ink)" }}>
+                · {orderKpis.blockedCount} blocked
+              </span>
+            )}
+          </div>
+
           {subtab === "quotes" && quoteMode === "cnc" && (
             <>
               {isLiveServerConnected && (
@@ -4031,18 +4235,20 @@ export function SalesCpqView() {
                     onClick={() => void handleEvaluateLiveMatrix()}
                   >
                     <Calculator size={13} />
-                    <span>{evaluatingMatrix ? "Evaluating…" : "Evaluate Live Matrix"}</span>
+                    <span>{evaluatingMatrix ? "Evaluating…" : "Evaluate Matrix"}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="save-quote-btn"
-                    disabled={savingQuote}
-                    onClick={() => void handleSaveCncQuote()}
-                  >
-                    <Save size={13} />
-                    <span>{savingQuote ? "Saving…" : "Save Quote"}</span>
-                  </button>
+                  {caps.can_write_sales && (
+                    <button
+                      type="button"
+                      className="btn"
+                      data-testid="save-quote-btn"
+                      disabled={savingQuote}
+                      onClick={() => void handleSaveCncQuote()}
+                    >
+                      <Save size={13} />
+                      <span>{savingQuote ? "Saving…" : "Save Quote"}</span>
+                    </button>
+                  )}
                 </>
               )}
               <button
@@ -4052,23 +4258,25 @@ export function SalesCpqView() {
                 onClick={() => void handleDownloadCncQuotePdf()}
               >
                 <Download size={13} />
-                <span>Download Quote PDF</span>
+                <span>Quote PDF</span>
               </button>
             </>
           )}
 
           {subtab === "quotes" && quoteMode === "standard" && (
             <>
-              <button
-                type="button"
-                className="btn"
-                data-testid="save-standard-quote-btn"
-                disabled={savingStdQuote}
-                onClick={() => void handleSaveStandardQuote()}
-              >
-                <Save size={13} />
-                <span>{savingStdQuote ? "Saving…" : "Save Quote"}</span>
-              </button>
+              {caps.can_write_sales && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="save-standard-quote-btn"
+                  disabled={savingStdQuote}
+                  onClick={() => void handleSaveStandardQuote()}
+                >
+                  <Save size={13} />
+                  <span>{savingStdQuote ? "Saving…" : "Save Quote"}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn"
@@ -4076,28 +4284,30 @@ export function SalesCpqView() {
                 onClick={() => void handleDownloadStandardQuotePdf()}
               >
                 <Download size={13} />
-                <span>Download PDF</span>
+                <span>Quote PDF</span>
               </button>
             </>
           )}
 
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-testid="new-sales-order-btn"
-            onClick={() => {
-              setEditingOrderEntry(null);
-              setSoPrefill(null);
-              setSoModalOpen(true);
-            }}
-          >
-            <Plus size={14} />
-            <span>New Sales Order</span>
-          </button>
+          {caps.can_write_sales && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="new-sales-order-btn"
+              onClick={() => {
+                setEditingOrderEntry(null);
+                setSoPrefill(null);
+                setSoModalOpen(true);
+              }}
+            >
+              <Plus size={14} />
+              <span>New Sales Order</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Clean Front-Line Subtabs */}
+      {/* Clean Hairline Subtabs */}
       <div className="subtabs" role="tablist" aria-label="Sales sections">
         <button
           type="button"
@@ -4107,35 +4317,8 @@ export function SalesCpqView() {
           data-testid="sales-tab-orders"
           onClick={() => setSubtab("orders")}
         >
-          <ShoppingCart size={13} />
-          <span>Sales Orders</span>
-          <span className="nav-badge">{orderKpis.openCount}</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "escalations"}
-          className={`subtab${subtab === "escalations" ? " active" : ""}`}
-          data-testid="sales-tab-escalations"
-          onClick={() => setSubtab("escalations")}
-        >
-          <Flag size={13} />
-          <span>Escalations</span>
-          {openEscalationsCount > 0 && <span className="nav-badge">{openEscalationsCount}</span>}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "customers"}
-          className={`subtab${subtab === "customers" ? " active" : ""}`}
-          data-testid="sales-tab-customers"
-          onClick={() => setSubtab("customers")}
-        >
-          <Users size={13} />
-          <span>Customers (360)</span>
-          {liveCustomers.length > 0 && <span className="nav-badge">{liveCustomers.length}</span>}
+          <span>Orders</span>
+          <span className="tab-count">{salesOrderEntries.length}</span>
         </button>
 
         <button
@@ -4146,9 +4329,20 @@ export function SalesCpqView() {
           data-testid="sales-tab-quotes"
           onClick={() => setSubtab("quotes")}
         >
-          <FileText size={13} />
           <span>Quotes</span>
-          {unifiedQuotes.length > 0 && <span className="nav-badge">{unifiedQuotes.length}</span>}
+          {unifiedQuotes.length > 0 && <span className="tab-count">{unifiedQuotes.length}</span>}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "escalations"}
+          className={`subtab${subtab === "escalations" ? " active" : ""}`}
+          data-testid="sales-tab-escalations"
+          onClick={() => setSubtab("escalations")}
+        >
+          <span>Escalations</span>
+          {openEscalationsCount > 0 && <span className="tab-count">{openEscalationsCount}</span>}
         </button>
 
         <button
@@ -4159,8 +4353,55 @@ export function SalesCpqView() {
           data-testid="sales-tab-configurator"
           onClick={() => setSubtab("configurator")}
         >
-          <Box size={13} />
-          <span>3D Configurator</span>
+          <span>Configurator</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={atpModalOpen}
+          className="subtab"
+          data-testid="sales-tab-atp"
+          onClick={() => {
+            setAtpInitial(
+              activeSelectedOrder?.lines?.[0]
+                ? {
+                    partId: activeSelectedOrder.lines[0].item_id,
+                    description: activeSelectedOrder.lines[0].description,
+                    requestedPlant: activeSelectedOrder.plant_id,
+                    qtyRequested: activeSelectedOrder.lines[0].qty_ordered,
+                    requestedDate: activeSelectedOrder.requested_date,
+                    salesOrderId: activeSelectedOrder.id,
+                  }
+                : null,
+            );
+            setAtpModalOpen(true);
+          }}
+        >
+          <span>ATP</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "customers"}
+          className={`subtab${subtab === "customers" ? " active" : ""}`}
+          data-testid="sales-tab-customers"
+          onClick={() => setSubtab("customers")}
+        >
+          <span>Customer 360</span>
+          {liveCustomers.length > 0 && <span className="tab-count">{liveCustomers.length}</span>}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={priceListsOpen}
+          className="subtab"
+          data-testid="sales-tab-price-lists"
+          onClick={() => setPriceListsOpen(true)}
+        >
+          <span>Price Lists</span>
         </button>
 
         {profileConfig.showHanaTabs && (
@@ -4172,131 +4413,84 @@ export function SalesCpqView() {
             data-testid="sales-tab-hana"
             onClick={() => setSubtab("hana-sd")}
           >
-            <Layers size={13} />
             <span>SAP SD Sandbox</span>
           </button>
         )}
       </div>
 
       {/* =====================================================================
-       * TAB 1: SALES ORDERS (DEFAULT FRONT-LINE WORKBENCH)
+       * TAB 1: SALES ORDERS (STRIPE + MERCURY EXCEPTION-FIRST WORKBENCH)
        * ===================================================================== */}
       {subtab === "orders" && (
         <div
           data-testid="sales-orders-panel"
-          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
-          {/* Calm Top KPI Strip */}
-          <div className="kpi-grid">
-            <div
-              className={`kpi-card${ordersFilter === "open" ? " selected" : ""}`}
-              data-testid="kpi-open-orders"
-              onClick={() => setOrdersFilter((f) => (f === "open" ? "all" : "open"))}
-            >
-              <span className="kpi-label">Open Orders</span>
-              <span className="kpi-value mono num">{orderKpis.openCount}</span>
-              <span className="kpi-sub">{salesOrderEntries.length} total on file</span>
+          {/* Calm Filter Bar (Zero 4-KPI-Box Row Pushing Table Below the Fold!) */}
+          <div className="filter-bar">
+            <div className="chip-group" role="group" aria-label="Filter orders">
+              {(
+                [
+                  ["all", "All", orderFilterCounts.all],
+                  ["blocked", "Blocked", orderFilterCounts.blocked],
+                  ["needs_review", "Needs review", orderFilterCounts.needsReview],
+                  ["ready", "Ready to ship", orderFilterCounts.ready],
+                  ["closed", "Shipped", orderFilterCounts.closed],
+                ] as const
+              ).map(([key, label, count]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`filter-chip${ordersFilter === key ? " active" : ""}`}
+                  data-testid={`orders-filter-${key}`}
+                  onClick={() => setOrdersFilter(key)}
+                >
+                  <span>{label}</span>
+                  <span className="num cell-muted">{count}</span>
+                </button>
+              ))}
             </div>
 
-            <div
-              className={`kpi-card${ordersFilter === "ready" ? " selected" : ""}`}
-              data-testid="kpi-ready-to-ship"
-              onClick={() => setOrdersFilter((f) => (f === "ready" ? "all" : "ready"))}
-            >
-              <span className="kpi-label">Ready to Ship</span>
-              <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                {orderKpis.readyCount}
-              </span>
-              <span className="kpi-sub">No active holds on order</span>
-            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <label className="table-search">
+                <Search size={13} />
+                <input
+                  type="text"
+                  value={ordersSearch}
+                  onChange={(e) => setOrdersSearch(e.target.value)}
+                  placeholder="Filter order, customer, PO"
+                  aria-label="Search sales orders"
+                />
+              </label>
 
-            <div
-              className={`kpi-card${ordersFilter === "blocked" ? " selected" : ""}`}
-              data-testid="kpi-blocked-orders"
-              onClick={() => setOrdersFilter((f) => (f === "blocked" ? "all" : "blocked"))}
-            >
-              <span className="kpi-label">Needs Attention</span>
-              <span
-                className="kpi-value mono num"
-                style={{
-                  color: orderKpis.blockedCount > 0 ? "var(--status-red)" : "var(--text-primary)",
-                }}
-              >
-                {orderKpis.blockedCount}
-              </span>
-              <span className="kpi-sub">
-                {orderKpis.blockedCount === 0
-                  ? "No blocked orders"
-                  : "Credit, delivery, or billing hold"}
-              </span>
-            </div>
-
-            <div
-              className="kpi-card"
-              data-testid="kpi-open-order-value"
-              onClick={() => setOrdersFilter("all")}
-            >
-              <span className="kpi-label">Open Order Value</span>
-              <span className="kpi-value mono money">
-                {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
-              </span>
-              <span className="kpi-sub">Unshipped backlog</span>
+              {livePlants.length > 1 && (
+                <select
+                  className="select inline-select"
+                  aria-label="Filter by plant"
+                  value={ordersPlantFilter}
+                  onChange={(e) => setOrdersPlantFilter(e.target.value)}
+                >
+                  <option value="all">Plant: All</option>
+                  {livePlants.map((p) => {
+                    const pid = p.data.plant_id || p.id;
+                    return (
+                      <option key={pid} value={pid}>
+                        Plant: {pid}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
             </div>
           </div>
 
-          {/* Clickable Open Sales Orders Table */}
-          <div className="card">
-            <div className="frontline-table-toolbar">
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 240px" }}>
-                <div style={{ position: "relative", flex: "1 1 220px", maxWidth: 340 }}>
-                  <Search
-                    size={13}
-                    style={{
-                      position: "absolute",
-                      left: 9,
-                      top: "50%",
-                      transform: "translateY(-50%)",
-                      color: "var(--text-muted)",
-                      pointerEvents: "none",
-                    }}
-                  />
-                  <input
-                    className="input"
-                    style={{ paddingLeft: 28 }}
-                    value={ordersSearch}
-                    onChange={(e) => setOrdersSearch(e.target.value)}
-                    placeholder="Search order #, customer, PO, or part…"
-                    aria-label="Search sales orders"
-                  />
-                </div>
-              </div>
-              <div className="segmented" role="group" aria-label="Filter orders">
-                {(
-                  [
-                    ["all", "All"],
-                    ["open", "Open"],
-                    ["ready", "Ready"],
-                    ["blocked", "Blocked"],
-                    ["closed", "Shipped / Closed"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={ordersFilter === key ? "active" : undefined}
-                    onClick={() => setOrdersFilter(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+          {/* Compact Single-Line Hairline Sales Orders Table */}
+          {salesOrdersQuery.isLoading && isLiveServerConnected ? (
+            <div className="card">
+              <div className="card-body cell-muted">Loading customer sales orders…</div>
             </div>
-
-            {salesOrdersQuery.isLoading && isLiveServerConnected ? (
-              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                Loading customer sales orders…
-              </div>
-            ) : filteredOrderEntries.length === 0 ? (
+          ) : filteredOrderEntries.length === 0 ? (
+            <div className="card">
               <div
                 className="card-body"
                 style={{
@@ -4305,22 +4499,21 @@ export function SalesCpqView() {
                   justifyContent: "space-between",
                   flexWrap: "wrap",
                   gap: 12,
-                  color: "var(--text-secondary)",
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                  <div className="cell-focal">
                     {salesOrderEntries.length === 0
                       ? "No sales orders yet"
                       : "No orders match your current filter"}
                   </div>
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
+                  <div className="cell-muted" style={{ marginTop: 2 }}>
                     {salesOrderEntries.length === 0
                       ? "Create a new sales order, award a quote, or configure a 3D variant."
-                      : "Clear the search box or switch the filter above to see all orders."}
+                      : "Clear the search input or switch filter chips above to view all orders."}
                   </div>
                 </div>
-                {salesOrderEntries.length === 0 && (
+                {salesOrderEntries.length === 0 && caps.can_write_sales && (
                   <button
                     type="button"
                     className="btn btn-primary"
@@ -4331,144 +4524,257 @@ export function SalesCpqView() {
                     }}
                   >
                     <Plus size={13} />
-                    <span>Create First Sales Order</span>
+                    <span>New Sales Order</span>
                   </button>
                 )}
               </div>
-            ) : (
+            </div>
+          ) : (
+            <div>
               <div className="table-wrap">
-                <table className="data-table" data-testid="sales-orders-table">
+                <table
+                  className="data-table"
+                  data-testid="sales-orders-table"
+                  style={{ width: "100%", tableLayout: "fixed" }}
+                >
+                  <colgroup>
+                    <col style={{ width: 104 }} />
+                    <col />
+                    <col style={{ width: 118 }} />
+                    <col style={{ width: 60 }} />
+                    <col style={{ width: 78 }} />
+                    <col style={{ width: 208 }} />
+                    <col style={{ width: 102 }} />
+                    <col style={{ width: 106 }} />
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th>Order #</th>
+                      <th>Order</th>
                       <th>Customer</th>
-                      <th className="align-right">Lines</th>
-                      <th>Requested Ship</th>
-                      <th className="align-right">Total</th>
+                      <th>Customer PO</th>
+                      <th>Plant</th>
+                      <th>Req. Ship</th>
                       <th>Status</th>
-                      <th className="align-right">Quick Actions</th>
+                      <th className="r">Total</th>
+                      <th className="r" />
                     </tr>
                   </thead>
                   <tbody>
                     {filteredOrderEntries.map((entry) => {
                       const ord = entry.data;
-                      const selected = ord.id === selectedSoId;
-                      const cust = customerMap.get(ord.customer_id);
+                      const selected = orderDrawerOpen && ord.id === selectedSoId;
                       const custName = resolveCustomerName(ord.customer_id, ord);
                       const total = computeOrderTotal(ord);
                       const statusMeta = humanOrderStatus(ord.status);
-                      const closed = isOrderClosedStatus(ord.status);
-                      const rowReadiness = readinessByOrder[ord.id];
-                      const rowBlockerCount = rowReadiness
-                        ? rowReadiness.error_count
-                        : !closed && orderHasHeaderBlock(ord, cust)
-                          ? 1
-                          : 0;
-                      const rowBlocked = !closed && rowBlockerCount > 0;
-                      const rowReady = !closed && (rowReadiness ? rowReadiness.can_ship : !rowBlocked);
-                      const rowBlockerTip = rowReadiness?.top_blocker_title
-                        ? `${rowReadiness.top_blocker_department ? `${rowReadiness.top_blocker_department}: ` : ""}${rowReadiness.top_blocker_title}`
-                        : "Order has active readiness blockers — open order details to resolve before shipping.";
+                      const cls = classifyOrderRow(entry);
+                      const topBlocker = cls.rowReadiness?.top_blocker_title;
+                      const rowBlockerTip = topBlocker
+                        ? `${cls.rowReadiness?.top_blocker_department ? `${cls.rowReadiness.top_blocker_department}: ` : ""}${topBlocker}`
+                        : "Order has active blockers — click row to inspect and resolve.";
+                      const shortBlockerText = topBlocker
+                        ? topBlocker.length > 26
+                          ? `${topBlocker.slice(0, 25)}…`
+                          : topBlocker
+                        : cls.errorCount > 1
+                          ? `${cls.errorCount} blockers`
+                          : "Hold";
 
                       return (
                         <tr
                           key={ord.id}
                           className={selected ? "selected" : undefined}
                           data-testid={`so-row-${ord.id}`}
-                          onClick={() => {
-                            setSelectedSoId(ord.id);
-                            inspectSalesOrder(
-                              ord,
-                              ord.id === selectedSoId ? activeDiagnostics : undefined,
-                            );
-                          }}
+                          onClick={() => openOrderDrawer(ord)}
                         >
+                          <td className="mono nowrap" style={{ fontSize: "12.5px" }}>
+                            {ord.id}
+                          </td>
+                          <td
+                            className="cell-focal"
+                            title={custName}
+                            style={{
+                              maxWidth: 260,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {custName}
+                          </td>
+                          <td
+                            className="mono cell-muted nowrap"
+                            style={{ fontSize: "12px" }}
+                            title={ord.customer_po || undefined}
+                          >
+                            {ord.customer_po || "—"}
+                          </td>
+                          <td className="mono cell-muted nowrap" style={{ fontSize: "12px" }}>
+                            {ord.plant_id}
+                          </td>
+                          <td
+                            className="date-cell cell-secondary"
+                            title={
+                              cls.dateInvalid
+                                ? `Requested ship (${ord.requested_date}) precedes order date (${ord.order_date})`
+                                : ord.requested_date || undefined
+                            }
+                            style={cls.dateInvalid ? { color: "var(--warn-ink)", fontWeight: 550 } : undefined}
+                          >
+                            {formatShortDate(ord.requested_date)}
+                          </td>
                           <td>
-                            <div className="mono" style={{ fontWeight: 700 }}>
-                              {ord.id}
-                            </div>
-                            {ord.customer_po && (
-                              <div
-                                className="mono"
-                                style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                            {cls.blocked ? (
+                              <span
+                                className="status-signal err"
+                                data-testid={`so-row-blocker-badge-${ord.id}`}
+                                title={rowBlockerTip}
                               >
-                                PO {ord.customer_po}
-                              </div>
+                                <span className="dot" />
+                                <span>Blocked · {shortBlockerText}</span>
+                              </span>
+                            ) : cls.needsReview ? (
+                              <span className="status-signal warn" title={rowBlockerTip}>
+                                <span className="dot" />
+                                <span>
+                                  {cls.dateInvalid
+                                    ? "Date mismatch"
+                                    : cls.statusLower === "partially_shipped"
+                                      ? "Partially shipped"
+                                      : cls.statusLower === "draft"
+                                        ? "Draft · Review"
+                                        : "Pending review"}
+                                </span>
+                              </span>
+                            ) : cls.ready ? (
+                              <span
+                                className="status-signal ok"
+                                data-testid={`so-row-ready-badge-${ord.id}`}
+                              >
+                                <span className="dot" />
+                                <span>Ready to ship</span>
+                              </span>
+                            ) : cls.statusLower === "draft" ? (
+                              <span className="status-signal neutral">
+                                <span className="dot hollow" />
+                                <span>Draft</span>
+                              </span>
+                            ) : cls.statusLower === "cancelled" ? (
+                              <span className="status-signal neutral">
+                                <span className="dot hollow" />
+                                <span>Cancelled</span>
+                              </span>
+                            ) : cls.closed ? (
+                              <span className="status-signal neutral">
+                                <Check size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                                <span>{statusMeta.label}</span>
+                              </span>
+                            ) : (
+                              <span className="status-signal neutral">
+                                <span className="dot" />
+                                <span>{statusMeta.label}</span>
+                              </span>
                             )}
                           </td>
-                          <td>
-                            <div style={{ fontWeight: 600 }}>{custName}</div>
-                            <div
-                              className="mono"
-                              style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
-                            >
-                              {ord.customer_id} · Plant {ord.plant_id}
-                            </div>
-                          </td>
-                          <td className="align-right mono num">{(ord.lines ?? []).length}</td>
-                          <td className="mono date-cell">{ord.requested_date ?? "—"}</td>
-                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                          <td className="r num money">
                             {formatMoney(total, ord.currency)}
                           </td>
-                          <td>
-                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
-                              <span className={`badge ${statusMeta.badge}`}>
-                                {statusMeta.label}
-                              </span>
-                              {rowBlocked && (
-                                <span
-                                  className="badge badge-red"
-                                  data-testid={`so-row-blocker-badge-${ord.id}`}
-                                  title={rowBlockerTip}
-                                >
-                                  <ShieldAlert size={11} />
-                                  <span>
-                                    {rowBlockerCount} Blocker{rowBlockerCount === 1 ? "" : "s"}
-                                  </span>
-                                </span>
-                              )}
-                              {rowReady && (
-                                <span
-                                  className="badge badge-green"
-                                  data-testid={`so-row-ready-badge-${ord.id}`}
-                                >
-                                  Ready
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="align-right">
-                            <div
-                              style={{ display: "inline-flex", gap: 4 }}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                className={`btn${!rowBlocked && !closed ? " btn-primary" : ""}`}
-                                disabled={closed || rowBlocked}
-                                title={rowBlocked ? rowBlockerTip : "Post outbound shipment"}
-                                onClick={() => openShipDrawerFor(ord)}
-                              >
-                                <Truck size={12} />
-                                <span>{rowBlocked ? `Blocked (${rowBlockerCount})` : "Ship"}</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={() => {
-                                  setEditingOrderEntry({
-                                    id: entry.id,
-                                    version: entry.version,
-                                    data: ord,
-                                  });
-                                  setSoPrefill(null);
-                                  setSoModalOpen(true);
-                                }}
-                              >
-                                <Edit3 size={12} />
-                                <span>Edit</span>
-                              </button>
-                            </div>
+                          <td className="r" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              primary={
+                                cls.blocked
+                                  ? {
+                                      label: "Resolve",
+                                      onClick: () => openOrderDrawer(ord),
+                                    }
+                                  : cls.ready && !cls.closed && caps.can_post_stock
+                                    ? {
+                                        label: "Ship",
+                                        onClick: () => openShipDrawerFor(ord),
+                                      }
+                                    : !cls.closed
+                                      ? {
+                                          label: "Inspect",
+                                          onClick: () => openOrderDrawer(ord),
+                                        }
+                                      : {
+                                          label: downloadingAckId === ord.id ? "PDF…" : "Ack PDF",
+                                          disabled: downloadingAckId === ord.id,
+                                          onClick: () => void handleDownloadOrderAckPdf(ord),
+                                        }
+                              }
+                              overflow={[
+                                {
+                                  label: cls.blocked ? "Inspect / Resolve" : "Inspect Order",
+                                  onClick: () => openOrderDrawer(ord),
+                                },
+                                {
+                                  label: "Order Ack PDF",
+                                  disabled: downloadingAckId === ord.id,
+                                  onClick: () => void handleDownloadOrderAckPdf(ord),
+                                },
+                                {
+                                  label: "Check ATP",
+                                  onClick: () => {
+                                    const firstLine = ord.lines?.[0];
+                                    setAtpInitial({
+                                      partId: firstLine?.item_id ?? "",
+                                      description: firstLine?.description,
+                                      requestedPlant: ord.plant_id,
+                                      qtyRequested: firstLine?.qty_ordered ?? "1",
+                                      requestedDate: firstLine?.requested_date || ord.requested_date,
+                                      salesOrderId: ord.id,
+                                    });
+                                    setAtpModalOpen(true);
+                                  },
+                                },
+                                ...(caps.can_write_sales && !cls.closed
+                                  ? [
+                                      {
+                                        label: "Edit Order",
+                                        onClick: () => {
+                                          setEditingOrderEntry({
+                                            id: entry.id,
+                                            version: entry.version,
+                                            data: ord,
+                                          });
+                                          setSoPrefill(null);
+                                          setSoModalOpen(true);
+                                        },
+                                      },
+                                      {
+                                        label: "Reschedule",
+                                        onClick: () => openRescheduleDrawerFor(ord),
+                                      },
+                                    ]
+                                  : []),
+                                ...(caps.can_post_stock && !cls.closed
+                                  ? [
+                                      {
+                                        label: cls.blocked
+                                          ? `Ship (Blocked · ${cls.errorCount})`
+                                          : "Ship Order",
+                                        disabled: cls.blocked,
+                                        title: cls.blocked ? rowBlockerTip : "Post outbound shipment",
+                                        onClick: () => openShipDrawerFor(ord),
+                                      },
+                                    ]
+                                  : []),
+                                ...(caps.can_write_sales && !cls.closed
+                                  ? [
+                                      {
+                                        label: "Cancel Order",
+                                        tone: "danger" as const,
+                                        dividerBefore: true,
+                                        onClick: () => {
+                                          setCancelTarget(ord);
+                                          setCancelReason("");
+                                        },
+                                      },
+                                    ]
+                                  : []),
+                              ]}
+                              menuLabel={`Actions for ${ord.id}`}
+                            />
                           </td>
                         </tr>
                       );
@@ -4476,925 +4782,935 @@ export function SalesCpqView() {
                   </tbody>
                 </table>
               </div>
-            )}
-          </div>
 
-          {/* Order Detail & Live Diagnostics Panel */}
-          {activeSelectedOrder && selectedSoEntry && (
-            <div
-              className="card"
-              data-testid="sales-order-detail-panel"
-              style={{ display: "flex", flexDirection: "column" }}
-            >
-              {/* Detail Header + Action Bar */}
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">
-                    <ClipboardList size={15} />
-                    <span>
-                      {activeSelectedOrder.id} —{" "}
-                      {resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder)}
-                    </span>
-                    <span
-                      className={`badge ${humanOrderStatus(activeSelectedOrder.status).badge}`}
-                    >
-                      {humanOrderStatus(activeSelectedOrder.status).label}
-                    </span>
-                  </h2>
-                  <div
-                    style={{
-                      fontSize: "var(--text-xs)",
-                      color: "var(--text-secondary)",
-                      marginTop: 3,
-                    }}
-                  >
-                    Order Date {activeSelectedOrder.order_date} · Requested Ship{" "}
-                    {activeSelectedOrder.requested_date ?? "Not set"} · Plant{" "}
-                    {activeSelectedOrder.plant_id}
-                    {activeSelectedOrder.customer_po
-                      ? ` · Customer PO ${activeSelectedOrder.customer_po}`
-                      : ""}
-                    {" · "}
-                    <strong className="mono money">
-                      {formatMoney(computeOrderTotal(activeSelectedOrder), activeSelectedOrder.currency)}
-                    </strong>
-                  </div>
-                </div>
-
-                {/* Order Action Bar */}
-                {(() => {
-                  const detailErrCount =
-                    activeDiagnostics?.error_count ??
-                    readinessByOrder[activeSelectedOrder.id]?.error_count ??
-                    0;
-                  const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
-                  const shipBlocked = !shipClosed && detailErrCount > 0;
-                  const shipTooltip = shipBlocked
-                    ? `Shipment blocked by ${detailErrCount} active issue${detailErrCount === 1 ? "" : "s"}: ${(
-                        activeDiagnostics?.blockers ?? []
-                      )
-                        .filter((b) => b.severity === "error")
-                        .map((b) => b.title)
-                        .join("; ") || readinessByOrder[activeSelectedOrder.id]?.top_blocker_title || "Clear holds below before shipping."}`
-                    : "Post outbound shipment and deduct stock";
-
-                  return (
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className={`btn${!shipBlocked && !shipClosed ? " btn-primary" : ""}`}
-                        data-testid="so-action-ship"
-                        disabled={shipClosed || shipBlocked}
-                        title={shipTooltip}
-                        onClick={() => openShipDrawerFor(activeSelectedOrder)}
-                      >
-                        <Truck size={13} />
-                        <span>{shipBlocked ? `Blocked (${detailErrCount})` : "Ship Order"}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="so-action-edit"
-                        onClick={() => {
-                          setEditingOrderEntry({
-                            id: selectedSoEntry.id,
-                            version: selectedSoEntry.version,
-                            data: activeSelectedOrder,
-                          });
-                          setSoPrefill(null);
-                          setSoModalOpen(true);
-                        }}
-                      >
-                        <Edit3 size={13} />
-                        <span>Edit Order</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="so-action-blocks"
-                        onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
-                      >
-                        <Unlock size={13} />
-                        <span>Release Credit / Manage Blocks</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="so-action-request-eco"
-                        disabled={shipClosed}
-                        onClick={() => openEcoRequestForOrder(activeSelectedOrder)}
-                      >
-                        <Wrench size={13} />
-                        <span>Request Engineering ECO</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="so-action-reschedule"
-                        disabled={shipClosed}
-                        onClick={() => openRescheduleDrawerFor(activeSelectedOrder)}
-                      >
-                        <Calendar size={13} />
-                        <span>Reschedule</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="so-action-cancel"
-                        disabled={shipClosed}
-                        onClick={() => {
-                          setCancelTarget(activeSelectedOrder);
-                          setCancelReason("");
-                        }}
-                      >
-                        <XCircle size={13} />
-                        <span>Cancel Order</span>
-                      </button>
-                    </div>
-                  );
-                })()}
+              <div className="table-footer">
+                <span>
+                  Showing {filteredOrderEntries.length} of {salesOrderEntries.length} orders ·{" "}
+                  {orderKpis.openCount} open ({orderKpis.blockedCount} blocked)
+                </span>
+                <span>
+                  {livePlants.length > 0
+                    ? `Plants ${livePlants.map((p) => p.data.plant_id || p.id).join(", ")}`
+                    : activeCompany}
+                </span>
               </div>
+            </div>
+          )}
 
-              <div
-                className="card-body"
-                style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
-              >
-                {/* Staged Approval Banner (VKM3 202 Accepted) & Created ECO Banner */}
-                {stagedApprovalBanner && stagedApprovalBanner.orderId === activeSelectedOrder.id && (
-                  <div
-                    className="blocker-banner blocker-banner--warning"
-                    data-testid="so-staged-approval-banner"
-                  >
-                    <div style={{ flex: "1 1 280px" }}>
-                      <div className="blocker-banner-title">
-                        Approval Request Staged
-                        {stagedApprovalBanner.proposalId
-                          ? ` — ${stagedApprovalBanner.proposalId}`
-                          : ""}
-                      </div>
-                      <div className="blocker-banner-detail">
-                        {stagedApprovalBanner.message} Track or sign off in Operations → Pending Review.
-                      </div>
-                    </div>
-                    <div className="blocker-banner-actions">
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        data-testid="so-open-pending-review-btn"
-                        onClick={() => {
-                          if (stagedApprovalBanner.proposalId) {
-                            setFocusedProposalId(stagedApprovalBanner.proposalId);
-                          }
-                          navigate("ops.review");
-                        }}
-                      >
-                        <span>Open Pending Review</span>
-                        <ArrowRight size={13} />
-                      </button>
-                    </div>
-                  </div>
-                )}
+          {/* Non-Buried Slide-Over Sales Order & Blocker Drawer (Mercury / Stripe Pattern) */}
+          {orderDrawerOpen && activeSelectedOrder && selectedSoEntry && (() => {
+            const custName = resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder);
+            const custObj = customerMap.get(activeSelectedOrder.customer_id);
+            const orderTotal = computeOrderTotal(activeSelectedOrder);
+            const statusMeta = humanOrderStatus(activeSelectedOrder.status);
+            const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
+            const blockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
+            const detailErrCount =
+              activeDiagnostics?.error_count ??
+              readinessByOrder[activeSelectedOrder.id]?.error_count ??
+              blockers.filter((b) => b.severity === "error").length;
+            const shipBlocked = !shipClosed && detailErrCount > 0;
+            const dateMismatch = Boolean(
+              activeSelectedOrder.order_date &&
+                activeSelectedOrder.requested_date &&
+                activeSelectedOrder.requested_date < activeSelectedOrder.order_date,
+            );
+            const canMutateNotes =
+              caps.can_write_sales ||
+              caps.can_write_draft ||
+              caps.can_manage_credit_and_blocks ||
+              caps.is_admin;
+            const canReleaseMto =
+              caps.can_release_production || caps.can_edit_planning_params || caps.is_admin;
 
-                {createdEcoBanner && createdEcoBanner.context === "order" && (
-                  <div className="blocker-banner blocker-banner--ok" data-testid="so-created-eco-banner">
-                    <div style={{ flex: "1 1 280px" }}>
-                      <div className="blocker-banner-title">
-                        Engineering Change {createdEcoBanner.ecoId} Created
-                      </div>
-                      <div className="blocker-banner-detail">{createdEcoBanner.title}</div>
-                    </div>
-                    <div className="blocker-banner-actions">
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => {
-                          emitNavHints({ "bomcad.eco.focusEcoId": createdEcoBanner.ecoId });
-                          navigate("eng.eco");
-                        }}
-                      >
-                        <span>Open in Engineering ECO</span>
-                        <ArrowRight size={13} />
-                      </button>
-                    </div>
-                  </div>
-                )}
+            // Consistent hold derivation matching open blockers.
+            const hasCreditBlocker =
+              (activeSelectedOrder.credit_status ?? "").toLowerCase() === "blocked" ||
+              Boolean(
+                custObj?.credit_hold &&
+                  (activeSelectedOrder.credit_status ?? "").toLowerCase() !== "released",
+              ) ||
+              blockers.some((b) =>
+                ["CREDIT_BLOCKED", "CUSTOMER_CREDIT_HOLD", "CREDIT_LIMIT_EXCEEDED"].includes(
+                  b.code.toUpperCase(),
+                ),
+              );
+            const effectiveDeliveryBlock =
+              activeSelectedOrder.delivery_block?.trim() ||
+              custObj?.delivery_block?.trim() ||
+              blockers.find((b) =>
+                ["ORDER_DELIVERY_BLOCK", "CUSTOMER_DELIVERY_BLOCK"].includes(b.code.toUpperCase()),
+              )?.title ||
+              null;
+            const effectiveBillingBlock =
+              activeSelectedOrder.billing_block?.trim() ||
+              custObj?.billing_block?.trim() ||
+              blockers.find((b) =>
+                ["ORDER_BILLING_BLOCK", "CUSTOMER_BILLING_BLOCK"].includes(b.code.toUpperCase()),
+              )?.title ||
+              null;
+            const hasHoldOrCreditIssue =
+              hasCreditBlocker || Boolean(effectiveDeliveryBlock) || Boolean(effectiveBillingBlock);
 
-                {releasedMtoWoBanner && releasedMtoWoBanner.orderId === activeSelectedOrder.id && (
-                  <div
-                    className="blocker-banner blocker-banner--ok"
-                    data-testid="so-released-mto-wo-banner"
-                  >
-                    <div style={{ flex: "1 1 280px" }}>
-                      <div className="blocker-banner-title">
-                        MTO Work Order <span className="mono">{releasedMtoWoBanner.woId}</span>{" "}
-                        Created ({releasedMtoWoBanner.status})
-                      </div>
-                      <div className="blocker-banner-detail">
-                        Line {releasedMtoWoBanner.lineNo} ({releasedMtoWoBanner.sku}) hydrated with
-                        configured BOM &amp; shop routing.
-                      </div>
-                    </div>
-                    <div className="blocker-banner-actions">
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        data-testid="so-open-mto-wo-mes-btn"
-                        onClick={() => {
-                          emitNavHints({
-                            "bomcad.mes.focusWoId": releasedMtoWoBanner.woId,
-                            "bomcad.mes.focusWorkOrderId": releasedMtoWoBanner.woId,
-                          });
-                          navigate("ops.mes");
-                        }}
-                      >
-                        <span>Open in Work Orders &amp; Shop</span>
-                        <ArrowRight size={13} />
-                      </button>
-                    </div>
-                  </div>
-                )}
+            const shipTooltip = shipBlocked
+              ? `Shipment blocked by ${detailErrCount} active issue${detailErrCount === 1 ? "" : "s"}: ${
+                  blockers
+                    .filter((b) => b.severity === "error")
+                    .map((b) => b.title)
+                    .join("; ") ||
+                  readinessByOrder[activeSelectedOrder.id]?.top_blocker_title ||
+                  "Clear holds below before shipping."
+                }`
+              : "Post outbound shipment and deduct stock";
 
-                {/* Plain-English Readiness & Blocker Banners */}
+            return (
+              <>
                 <div
-                  data-testid="so-diagnostics-banners"
-                  style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                  className="drawer-scrim open"
+                  onClick={() => setOrderDrawerOpen(false)}
+                />
+                <aside
+                  className="detail-drawer open"
+                  role="dialog"
+                  aria-label={`Sales Order ${activeSelectedOrder.id}`}
+                  data-testid="sales-order-detail-panel"
+                  style={{ width: "min(560px, calc(100vw - 40px))" }}
                 >
-                  {isLiveServerConnected && diagnosticsQuery.isLoading ? (
-                    <div className="blocker-banner">
-                      <span style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                        Checking stock availability, customer credit, engineering holds, and shipping details…
-                      </span>
+                  <div className="drawer-head">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="drawer-kicker">
+                        <span className="mono">{activeSelectedOrder.id}</span>
+                        {activeSelectedOrder.customer_po && (
+                          <span>PO {activeSelectedOrder.customer_po}</span>
+                        )}
+                        <span className="mono">Plant {activeSelectedOrder.plant_id}</span>
+                      </div>
+                      <h2 className="drawer-title">{custName}</h2>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "baseline",
+                          gap: 12,
+                          flexWrap: "wrap",
+                          marginTop: 5,
+                        }}
+                      >
+                        <div className="drawer-amount num" style={{ marginTop: 0 }}>
+                          {formatMoney(orderTotal, activeSelectedOrder.currency)}
+                        </div>
+                        {shipBlocked ? (
+                          <span className="status-signal err">
+                            <span className="dot" />
+                            <span>
+                              Blocked ({detailErrCount} issue{detailErrCount === 1 ? "" : "s"})
+                            </span>
+                          </span>
+                        ) : !shipClosed && activeDiagnostics?.can_ship ? (
+                          <span className="status-signal ok">
+                            <span className="dot" />
+                            <span>Ready to ship</span>
+                          </span>
+                        ) : (
+                          <span className="status-signal neutral">
+                            <span className="dot" />
+                            <span>{statusMeta.label}</span>
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  ) : activeDiagnostics ? (
-                    <>
-                      {activeDiagnostics.can_ship && (
-                        <div
-                          className="blocker-banner blocker-banner--ok"
-                          data-testid="so-ready-to-ship-banner"
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setOrderDrawerOpen(false)}
+                      title="Close (Esc)"
+                      aria-label="Close order drawer"
+                      data-testid="so-drawer-close-btn"
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+
+                  <div className="drawer-body">
+                    {/* Drawer Action Strip — Capability-Gated + Order Ack PDF */}
+                    <div className="drawer-actions-row">
+                      {caps.can_post_stock && !shipClosed && (
+                        <button
+                          type="button"
+                          className={`btn${!shipBlocked ? " btn-primary" : ""}`}
+                          data-testid="so-action-ship"
+                          disabled={shipBlocked}
+                          title={shipTooltip}
+                          onClick={() => openShipDrawerFor(activeSelectedOrder)}
                         >
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <ShieldCheck
-                              size={16}
-                              style={{ color: "var(--status-green)", flexShrink: 0 }}
-                            />
-                            <div>
-                              <div className="blocker-banner-title">
-                                Ready to Ship — all stock, credit, and address checks passed
-                              </div>
-                              {activeDiagnostics.warning_count > 0 && (
-                                <div className="blocker-banner-detail">
-                                  {activeDiagnostics.warning_count} non-blocking heads-up note
-                                  {activeDiagnostics.warning_count === 1 ? "" : "s"} below.
-                                </div>
-                              )}
-                            </div>
+                          <Truck size={13} />
+                          <span>{shipBlocked ? `Blocked (${detailErrCount})` : "Ship Order"}</span>
+                        </button>
+                      )}
+
+                      {!caps.can_manage_credit_and_blocks && !shipClosed && hasHoldOrCreditIssue && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          data-testid="so-action-blocks"
+                          onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                        >
+                          <Send size={13} />
+                          <span>Request Finance Release</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="so-action-ack-pdf"
+                        disabled={downloadingAckId === activeSelectedOrder.id}
+                        onClick={() => void handleDownloadOrderAckPdf(activeSelectedOrder)}
+                      >
+                        <Download size={13} />
+                        <span>
+                          {downloadingAckId === activeSelectedOrder.id
+                            ? "Downloading…"
+                            : "Order Ack PDF"}
+                        </span>
+                      </button>
+
+                      {caps.can_write_sales && !shipClosed && (
+                        <button
+                          type="button"
+                          className="btn"
+                          data-testid="so-action-edit"
+                          onClick={() => {
+                            setEditingOrderEntry({
+                              id: selectedSoEntry.id,
+                              version: selectedSoEntry.version,
+                              data: activeSelectedOrder,
+                            });
+                            setSoPrefill(null);
+                            setSoModalOpen(true);
+                          }}
+                        >
+                          <Edit3 size={13} />
+                          <span>Edit</span>
+                        </button>
+                      )}
+
+                      {caps.can_manage_credit_and_blocks && !shipClosed && (
+                        <button
+                          type="button"
+                          className="btn"
+                          data-testid="so-action-blocks"
+                          onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                        >
+                          <Unlock size={13} />
+                          <span>Manage Holds</span>
+                        </button>
+                      )}
+
+                      <RowActionMenu
+                        overflow={[
+                          ...(!caps.can_manage_credit_and_blocks &&
+                          !shipClosed &&
+                          !hasHoldOrCreditIssue
+                            ? [
+                                {
+                                  label: "Request Finance Release",
+                                  onClick: () => openBlocksDrawerFor(activeSelectedOrder),
+                                  testId: "so-action-blocks",
+                                },
+                              ]
+                            : []),
+                          ...(!shipClosed && (caps.can_write_sales || caps.can_write_draft)
+                            ? [
+                                {
+                                  label: "Request Engineering ECO",
+                                  onClick: () => openEcoRequestForOrder(activeSelectedOrder),
+                                  testId: "so-action-request-eco",
+                                },
+                              ]
+                            : []),
+                          ...(!shipClosed && caps.can_write_sales
+                            ? [
+                                {
+                                  label: "Reschedule Ship Date",
+                                  onClick: () => openRescheduleDrawerFor(activeSelectedOrder),
+                                  testId: "so-action-reschedule",
+                                },
+                              ]
+                            : []),
+                          {
+                            label: "Open in Side Inspector",
+                            onClick: () => inspectSalesOrder(activeSelectedOrder, activeDiagnostics),
+                          },
+                          ...(!shipClosed && caps.can_write_sales
+                            ? [
+                                {
+                                  label: "Cancel Order",
+                                  tone: "danger" as const,
+                                  dividerBefore: true,
+                                  onClick: () => {
+                                    setCancelTarget(activeSelectedOrder);
+                                    setCancelReason("");
+                                  },
+                                  testId: "so-action-cancel",
+                                },
+                              ]
+                            : []),
+                        ]}
+                        menuLabel={`More actions for ${activeSelectedOrder.id}`}
+                      />
+                    </div>
+
+                    {/* Staged Approval / ECO / MTO WO Feedback */}
+                    {stagedApprovalBanner &&
+                      stagedApprovalBanner.orderId === activeSelectedOrder.id && (
+                        <div className="issue-row warn" data-testid="so-staged-approval-banner">
+                          <div className="issue-head">
+                            <span>
+                              Approval Request Staged
+                              {stagedApprovalBanner.proposalId
+                                ? ` · ${stagedApprovalBanner.proposalId}`
+                                : ""}
+                            </span>
+                            <span className="issue-tag">Pending Review</span>
+                          </div>
+                          <div className="issue-desc">{stagedApprovalBanner.message}</div>
+                          <div className="issue-acts">
+                            <button
+                              type="button"
+                              className="btn-link"
+                              data-testid="so-open-pending-review-btn"
+                              onClick={() => {
+                                if (stagedApprovalBanner.proposalId) {
+                                  setFocusedProposalId(stagedApprovalBanner.proposalId);
+                                }
+                                navigate("ops.review");
+                              }}
+                            >
+                              Open Pending Review →
+                            </button>
                           </div>
                         </div>
                       )}
 
-                      {activeDiagnostics.blockers.map((rawBlocker, idx) => {
-                        const blocker = rawBlocker as ExtendedSalesOrderBlocker;
-                        const isErr = blocker.severity === "error";
-                        const code = blocker.code.toUpperCase();
-
-                        const resolveBlockerAction = (): { label: string; run: () => void } | null => {
-                          if (code === "ENGINEERING_ECO_HOLD" || blocker.target_route === "eng.eco") {
-                            return {
-                              label: "Open ECO",
-                              run: () => {
-                                if (blocker.target_id) {
-                                  emitNavHints({ "bomcad.eco.focusEcoId": blocker.target_id });
-                                }
-                                navigate("eng.eco");
-                              },
-                            };
-                          }
-                          if (code === "STOCK_SHORTAGE" || code === "STOCK_PARTIAL_SHORTAGE") {
-                            const matchedLine = (activeSelectedOrder.lines ?? []).find(
-                              (l) => l.item_id === blocker.target_id,
-                            );
-                            const matchedAvail = activeDiagnostics.line_availability.find(
-                              (a) => a.item_id === (matchedLine?.item_id ?? blocker.target_id),
-                            );
-                            return {
-                              label: "Check Multi-Plant ATP",
-                              run: () => {
-                                setAtpInitial({
-                                  partId: matchedLine?.item_id || blocker.target_id || activeSelectedOrder.lines?.[0]?.item_id || "",
-                                  description: matchedLine?.description,
-                                  requestedPlant: activeSelectedOrder.plant_id,
-                                  qtyRequested: matchedAvail?.qty_open || matchedLine?.qty_ordered || "1",
-                                  requestedDate: matchedLine?.requested_date || activeSelectedOrder.requested_date,
-                                  salesOrderId: activeSelectedOrder.id,
-                                });
-                                setAtpModalOpen(true);
-                              },
-                            };
-                          }
-                          if (
-                            code === "CREDIT_BLOCKED" ||
-                            code === "CUSTOMER_CREDIT_HOLD" ||
-                            code === "CREDIT_LIMIT_EXCEEDED"
-                          ) {
-                            return {
-                              label: "Request Credit Release",
-                              run: () => openBlocksDrawerFor(activeSelectedOrder),
-                            };
-                          }
-                          if (code === "ORDER_DELIVERY_BLOCK" || code === "ORDER_BILLING_BLOCK") {
-                            return {
-                              label: "Manage Blocks",
-                              run: () => openBlocksDrawerFor(activeSelectedOrder),
-                            };
-                          }
-                          if (
-                            code === "MISSING_TAX_EXEMPTION_CERT" ||
-                            code === "CUSTOMER_DELIVERY_BLOCK" ||
-                            code === "CUSTOMER_BILLING_BLOCK"
-                          ) {
-                            return {
-                              label: "Edit Customer",
-                              run: () => {
-                                setFocusCustomerId(blocker.target_id || activeSelectedOrder.customer_id);
-                                setSubtab("customers");
-                              },
-                            };
-                          }
-                          if (
-                            code === "MISSING_SHIP_TO" ||
-                            code === "MISSING_BILL_TO" ||
-                            code === "MISSING_LINE_ITEMS" ||
-                            code === "INVALID_UNIT_PRICE" ||
-                            code === "BELOW_MARGIN_FLOOR" ||
-                            code === "BELOW_STANDARD_COST"
-                          ) {
-                            return {
-                              label: "Edit Order",
-                              run: () => {
-                                setEditingOrderEntry({
-                                  id: selectedSoEntry.id,
-                                  version: selectedSoEntry.version,
-                                  data: activeSelectedOrder,
-                                });
-                                setSoPrefill(null);
-                                setSoModalOpen(true);
-                              },
-                            };
-                          }
-                          if (
-                            code === "UNKNOWN_CUSTOMER" ||
-                            code === "UNKNOWN_PAYER" ||
-                            code === "UNCATALOGED_SKU"
-                          ) {
-                            return {
-                              label: "Open Master Data",
-                              run: () => navigate("ops.master"),
-                            };
-                          }
-                          if (
-                            code === "MATERIAL_STATUS_BLOCKED" ||
-                            code === "ITEM_INACTIVE" ||
-                            code === "ITEM_DISCONTINUED"
-                          ) {
-                            return {
-                              label: "Inspect Part",
-                              run: () => navigate("eng.parts"),
-                            };
-                          }
-                          if (blocker.target_route) {
-                            return {
-                              label: "Open",
-                              run: () => navigate(blocker.target_route as DestinationId),
-                            };
-                          }
-                          return null;
-                        };
-
-                        const primaryAction = resolveBlockerAction();
-
-                        return (
-                          <div
-                            key={`${blocker.code}-${idx}`}
-                            className={`blocker-banner ${
-                              isErr ? "blocker-banner--error" : "blocker-banner--warning"
-                            }`}
-                            data-testid={`so-blocker-${blocker.code}`}
-                          >
-                            <div style={{ flex: "1 1 320px", minWidth: 0 }}>
-                              <div
-                                style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: 6,
-                                  flexWrap: "wrap",
-                                  marginBottom: 4,
-                                }}
-                              >
-                                <span
-                                  className={`badge ${isErr ? "badge-red" : "badge-amber"}`}
-                                >
-                                  {isErr ? "Action Required" : "Heads Up"}
-                                </span>
-                                <span
-                                  className={`badge ${departmentBadgeClass(blocker.department)}`}
-                                >
-                                  {blocker.department}
-                                </span>
-                                <span className="blocker-banner-title">{blocker.title}</span>
-                                {blocker.owner_name && (
-                                  <span
-                                    style={{
-                                      fontSize: "var(--text-xs)",
-                                      color: "var(--text-muted)",
-                                    }}
-                                  >
-                                    · Owner: <strong>{blocker.owner_name}</strong>
-                                    {blocker.owner_contact ? ` (${blocker.owner_contact})` : ""}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="blocker-banner-detail">{blocker.detail}</div>
-                              <div
-                                className="blocker-banner-detail"
-                                style={{ color: "var(--text-primary)", marginTop: 4 }}
-                              >
-                                <strong>Suggested next step:</strong> {blocker.suggested_action}
-                              </div>
-                            </div>
-                            <div className="blocker-banner-actions">
-                              {code === "BELOW_MARGIN_FLOOR" && (
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  data-testid="so-blocker-request-pricing-approval"
-                                  disabled={requestingPricingApproval}
-                                  onClick={() =>
-                                    void handleRequestPricingApproval(activeSelectedOrder, blocker)
-                                  }
-                                >
-                                  <Send size={12} />
-                                  <span>
-                                    {requestingPricingApproval
-                                      ? "Staging…"
-                                      : "Request Margin Approval"}
-                                  </span>
-                                </button>
-                              )}
-                              {primaryAction && (
-                                <button
-                                  type="button"
-                                  className={
-                                    code === "BELOW_MARGIN_FLOOR" ? "btn" : "btn btn-primary"
-                                  }
-                                  data-testid={`so-blocker-action-${blocker.code}`}
-                                  onClick={primaryAction.run}
-                                >
-                                  <span>{primaryAction.label}</span>
-                                  <ArrowRight size={12} />
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                className="btn"
-                                data-testid={`so-blocker-escalate-${blocker.code}`}
-                                onClick={() => handlePrefillEscalationFromBlocker(blocker)}
-                              >
-                                <Flag size={12} />
-                                <span>Log Escalation &amp; Workaround</span>
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </>
-                  ) : null}
-                </div>
-
-                {/* Line Items & Live Stock Availability Table */}
-                <div className="card">
-                  <div className="card-header">
-                    <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
-                      <Layers size={13} />
-                      <span>Line Items &amp; Stock Availability</span>
-                    </h3>
-                    <span className="badge badge-neutral mono">
-                      Plant {activeSelectedOrder.plant_id}
-                    </span>
-                  </div>
-                  <div className="table-wrap">
-                    <table
-                      className="data-table"
-                      data-testid="so-lines-availability-table"
-                      style={{ tableLayout: "fixed", width: "100%" }}
-                    >
-                      <colgroup>
-                        <col style={{ width: 34 }} />
-                        <col />
-                        <col style={{ width: 58 }} />
-                        <col style={{ width: 42 }} />
-                        <col style={{ width: 62 }} />
-                        <col style={{ width: 84 }} />
-                        <col style={{ width: 78 }} />
-                        <col style={{ width: 86 }} />
-                        <col style={{ width: 116 }} />
-                      </colgroup>
-                      <thead>
-                        <tr>
-                          <th style={{ padding: "5px 6px" }}>#</th>
-                          <th style={{ padding: "5px 6px" }}>Part / Description</th>
-                          <th className="align-right" style={{ padding: "5px 6px" }}>
-                            Ord
-                          </th>
-                          <th className="align-right" style={{ padding: "5px 6px" }}>
-                            Ship
-                          </th>
-                          <th className="align-right" style={{ padding: "5px 6px" }}>
-                            On Hand
-                          </th>
-                          <th className="align-right" style={{ padding: "5px 6px" }}>
-                            Avail
-                          </th>
-                          <th className="align-right" style={{ padding: "5px 6px" }}>
-                            Unit
-                          </th>
-                          <th className="align-right" style={{ padding: "5px 6px" }}>
-                            Ext
-                          </th>
-                          <th className="align-right" style={{ padding: "5px 6px" }}>
-                            ATP
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(activeSelectedOrder.lines ?? []).map((line) => {
-                          const avail = activeDiagnostics?.line_availability?.find(
-                            (a) => a.line_no === line.line_no,
-                          );
-                          const ext =
-                            parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
-                          const stockStatus = avail?.status ?? "available";
-                          const stockBadge =
-                            stockStatus === "available"
-                              ? { label: "In Stock", cls: "badge-green" }
-                              : stockStatus === "partial"
-                                ? { label: "Partial", cls: "badge-amber" }
-                                : { label: "Short", cls: "badge-red" };
-                          const isConfiguredMto = Boolean(
-                            line.is_configured_mto || line.configured_sku,
-                          );
-                          const mtoKey = `${activeSelectedOrder.id}:${line.line_no}`;
-                          const isReleasingMto = releasingMtoLineKey === mtoKey;
-
-                          return (
-                            <tr
-                              key={line.line_no}
-                              onClick={() =>
-                                inspectSalesOrderLine(activeSelectedOrder, line, avail)
-                              }
-                            >
-                              <td className="mono" style={{ padding: "5px 6px" }}>
-                                {line.line_no}
-                              </td>
-                              <td style={{ padding: "5px 6px", overflow: "hidden" }}>
-                                <div
-                                  className="mono"
-                                  title={line.item_id}
-                                  style={{
-                                    fontWeight: 650,
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 4,
-                                    minWidth: 0,
-                                  }}
-                                >
-                                  <span
-                                    style={{
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    {line.item_id}
-                                  </span>
-                                  {isConfiguredMto && (
-                                    <span
-                                      className="badge badge-blue"
-                                      style={{
-                                        fontSize: "10px",
-                                        padding: "1px 5px",
-                                        flexShrink: 0,
-                                      }}
-                                    >
-                                      3D MTO
-                                    </span>
-                                  )}
-                                </div>
-                                <div
-                                  title={line.description}
-                                  style={{
-                                    fontSize: "var(--text-xs)",
-                                    color: "var(--text-secondary)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {line.description}
-                                </div>
-                              </td>
-                              <td
-                                className="align-right mono num"
-                                title={`${line.qty_ordered} ${line.unit.toUpperCase()}`}
-                                style={{
-                                  padding: "5px 6px",
-                                  fontSize: "var(--text-xs)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {line.qty_ordered} {line.unit.toUpperCase()}
-                              </td>
-                              <td
-                                className="align-right mono num"
-                                style={{ padding: "5px 6px", fontSize: "var(--text-xs)" }}
-                              >
-                                {line.qty_shipped ?? "0"}
-                              </td>
-                              <td
-                                className="align-right mono num"
-                                style={{ padding: "5px 6px", fontSize: "var(--text-xs)" }}
-                              >
-                                {avail ? avail.on_hand : "—"}
-                              </td>
-                              <td
-                                className="align-right"
-                                style={{ padding: "5px 6px" }}
-                              >
-                                <div
-                                  className="mono num"
-                                  style={{ fontWeight: 650, fontSize: "var(--text-xs)" }}
-                                >
-                                  {avail ? avail.available : "—"}
-                                </div>
-                                <div style={{ marginTop: 2 }}>
-                                  <span
-                                    className={`badge ${stockBadge.cls}`}
-                                    style={{ fontSize: "10px", padding: "1px 5px" }}
-                                  >
-                                    {stockBadge.label}
-                                  </span>
-                                </div>
-                                {avail && parseDecimal(avail.shortfall) > 0 && (
-                                  <div
-                                    className="mono"
-                                    style={{
-                                      fontSize: "10px",
-                                      color: "var(--status-red)",
-                                      marginTop: 1,
-                                    }}
-                                  >
-                                    Short {avail.shortfall}
-                                  </div>
-                                )}
-                              </td>
-                              <td
-                                className="align-right money"
-                                style={{
-                                  padding: "5px 6px",
-                                  fontSize: "var(--text-xs)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                }}
-                              >
-                                {formatMoney(line.unit_price, activeSelectedOrder.currency)}
-                              </td>
-                              <td
-                                className="align-right money"
-                                style={{
-                                  padding: "5px 6px",
-                                  fontWeight: 650,
-                                  fontSize: "var(--text-xs)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                }}
-                              >
-                                {formatMoney(ext, activeSelectedOrder.currency)}
-                              </td>
-                              <td
-                                className="align-right"
-                                style={{ padding: "5px 6px" }}
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    alignItems: "flex-end",
-                                    gap: 4,
-                                  }}
-                                >
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    data-testid={`so-line-atp-${line.line_no}`}
-                                    style={{
-                                      fontSize: "11px",
-                                      padding: "2px 7px",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                    onClick={() => {
-                                      setAtpInitial({
-                                        partId: line.item_id,
-                                        description: line.description,
-                                        requestedPlant: activeSelectedOrder.plant_id,
-                                        qtyRequested: avail?.qty_open || line.qty_ordered,
-                                        requestedDate:
-                                          line.requested_date ||
-                                          activeSelectedOrder.requested_date,
-                                        salesOrderId: activeSelectedOrder.id,
-                                      });
-                                      setAtpModalOpen(true);
-                                    }}
-                                  >
-                                    ATP (CO09)
-                                  </button>
-                                  {isConfiguredMto && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-primary"
-                                      data-testid={`so-line-release-mto-${line.line_no}`}
-                                      disabled={
-                                        isOrderClosedStatus(activeSelectedOrder.status) ||
-                                        isReleasingMto
-                                      }
-                                      style={{
-                                        fontSize: "10.5px",
-                                        padding: "2px 6px",
-                                        whiteSpace: "nowrap",
-                                      }}
-                                      onClick={() =>
-                                        void handleReleaseMtoWorkOrder(activeSelectedOrder, line)
-                                      }
-                                    >
-                                      {isReleasingMto ? "Releasing…" : "Release MTO WO"}
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                {/* 4-Party Partners & Addresses + Order Notes & Escalations Log */}
-                <div className="grid-2">
-                  {/* 4-Party Partners & Addresses */}
-                  <div className="card" data-testid="so-partners-addresses-card">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
-                        <Users size={13} />
-                        <span>Partners &amp; Addresses</span>
-                      </h3>
-                      <span className="badge badge-neutral">
-                        Net {activeSelectedOrder.payment_terms_days ?? 30} days
-                      </span>
-                    </div>
-                    <div
-                      className="card-body"
-                      style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}
-                    >
-                      <div
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "var(--radius-sm)",
-                          border: "1px solid var(--border-hairline)",
-                          background: "var(--bg-panel)",
-                        }}
-                      >
-                        <div className="kpi-label">Sold-To</div>
-                        <div style={{ fontWeight: 650, marginTop: 2 }}>
-                          {activeSelectedOrder.partners?.sold_to ||
-                            resolveCustomerName(
-                              activeSelectedOrder.customer_id,
-                              activeSelectedOrder,
-                            )}
+                    {createdEcoBanner && createdEcoBanner.context === "order" && (
+                      <div className="issue-row warn" data-testid="so-created-eco-banner">
+                        <div className="issue-head">
+                          <span>Engineering Change {createdEcoBanner.ecoId} Created</span>
+                          <span className="issue-tag">ECO</span>
                         </div>
-                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          {activeSelectedOrder.customer_id}
+                        <div className="issue-desc">{createdEcoBanner.title}</div>
+                        <div className="issue-acts">
+                          <button
+                            type="button"
+                            className="btn-link"
+                            onClick={() => {
+                              emitNavHints({ "bomcad.eco.focusEcoId": createdEcoBanner.ecoId });
+                              navigate("eng.eco");
+                            }}
+                          >
+                            Open in Engineering ECO →
+                          </button>
                         </div>
                       </div>
+                    )}
 
-                      <div
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "var(--radius-sm)",
-                          border: "1px solid var(--border-hairline)",
-                          background: "var(--bg-panel)",
-                        }}
-                      >
-                        <div className="kpi-label">Payer</div>
-                        <div style={{ fontWeight: 650, marginTop: 2 }}>
-                          {activeSelectedOrder.partners?.payer_name ||
-                            resolveCustomerName(
-                              activeSelectedOrder.customer_id,
-                              activeSelectedOrder,
-                            )}
+                    {releasedMtoWoBanner &&
+                      releasedMtoWoBanner.orderId === activeSelectedOrder.id && (
+                        <div className="issue-row warn" data-testid="so-released-mto-wo-banner">
+                          <div className="issue-head">
+                            <span>
+                              MTO Work Order {releasedMtoWoBanner.woId} ({formatStatusLabel(releasedMtoWoBanner.status)})
+                            </span>
+                            <span className="issue-tag">Production</span>
+                          </div>
+                          <div className="issue-desc">
+                            Line {releasedMtoWoBanner.lineNo} ({releasedMtoWoBanner.sku}) hydrated
+                            with configured BOM &amp; shop routing.
+                          </div>
+                          <div className="issue-acts">
+                            <button
+                              type="button"
+                              className="btn-link"
+                              data-testid="so-open-mto-wo-mes-btn"
+                              onClick={() => {
+                                emitNavHints({
+                                  "bomcad.mes.focusWoId": releasedMtoWoBanner.woId,
+                                  "bomcad.mes.focusWorkOrderId": releasedMtoWoBanner.woId,
+                                });
+                                navigate("ops.mes");
+                              }}
+                            >
+                              Open Work Orders &amp; Shop →
+                            </button>
+                          </div>
                         </div>
-                        {activeDiagnostics?.customer?.credit_limit && (
-                          <div
-                            className="mono"
-                            style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}
-                          >
-                            Limit{" "}
-                            {formatMoney(
-                              activeDiagnostics.customer.credit_limit,
-                              activeSelectedOrder.currency,
-                            )}{" "}
-                            · Exposure{" "}
-                            {formatMoney(
-                              activeDiagnostics.customer.total_exposure,
-                              activeSelectedOrder.currency,
-                            )}
+                      )}
+
+                    {/* Order Date vs Requested Ship Date Sanity Warning */}
+                    {dateMismatch && (
+                      <div className="issue-row warn" data-testid="so-drawer-date-sanity-warning">
+                        <div className="issue-head">
+                          <span>Requested ship date precedes order date</span>
+                          <span className="issue-tag">Schedule Check</span>
+                        </div>
+                        <div className="issue-desc">
+                          Requested ship ({activeSelectedOrder.requested_date}) is earlier than
+                          order date ({activeSelectedOrder.order_date}). Confirm delivery date with
+                          the customer.
+                        </div>
+                        {caps.can_write_sales && !shipClosed && (
+                          <div className="issue-acts">
+                            <button
+                              type="button"
+                              className="btn-link"
+                              onClick={() => openRescheduleDrawerFor(activeSelectedOrder)}
+                            >
+                              Reschedule ship date →
+                            </button>
                           </div>
                         )}
                       </div>
+                    )}
 
-                      <div
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "var(--radius-sm)",
-                          border: "1px solid var(--border-hairline)",
-                          background: "var(--bg-panel)",
-                        }}
-                      >
-                        <div className="kpi-label">Ship-To</div>
-                        <div style={{ fontWeight: 650, marginTop: 2 }}>
-                          {activeSelectedOrder.partners?.ship_to_name ||
-                            resolveCustomerName(
-                              activeSelectedOrder.customer_id,
-                              activeSelectedOrder,
-                            )}
-                        </div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                          {formatPostalAddress(
-                            activeSelectedOrder.ship_to ??
-                              customerMap.get(activeSelectedOrder.customer_id)?.shipping_address,
-                          ) || "No shipping address on file"}
-                        </div>
-                      </div>
-
-                      <div
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "var(--radius-sm)",
-                          border: "1px solid var(--border-hairline)",
-                          background: "var(--bg-panel)",
-                        }}
-                      >
-                        <div className="kpi-label">Bill-To</div>
-                        <div style={{ fontWeight: 650, marginTop: 2 }}>
-                          {activeSelectedOrder.partners?.bill_to_name ||
-                            resolveCustomerName(
-                              activeSelectedOrder.customer_id,
-                              activeSelectedOrder,
-                            )}
-                        </div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                          {formatPostalAddress(
-                            activeSelectedOrder.bill_to ??
-                              customerMap.get(activeSelectedOrder.customer_id)?.billing_address,
-                          ) || "No billing address on file"}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Order Notes & Escalations Log */}
-                  <div className="card" data-testid="so-notes-section">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
-                        <MessageSquarePlus size={13} />
-                        <span>Notes &amp; Escalations</span>
-                      </h3>
-                      <span className="badge badge-neutral mono">
-                        {(activeSelectedOrder.notes ?? []).length}
-                      </span>
-                    </div>
+                    {/* Real Diagnostics & Open Issues (.issue-row 2px left rule) */}
                     <div
-                      className="card-body"
+                      data-testid="so-diagnostics-banners"
                       style={{ display: "flex", flexDirection: "column", gap: 10 }}
                     >
+                      {isLiveServerConnected && diagnosticsQuery.isLoading ? (
+                        <div className="cell-muted">
+                          Checking stock availability, credit holds, engineering gates, and shipping
+                          details…
+                        </div>
+                      ) : activeDiagnostics ? (
+                        <>
+                          {activeDiagnostics.can_ship && (
+                            <div
+                              data-testid="so-ready-to-ship-banner"
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 8,
+                                padding: "8px 10px",
+                                borderRadius: "var(--radius-sm)",
+                                background: "var(--bg-subtle)",
+                                borderLeft: "2px solid var(--ok-dot)",
+                              }}
+                            >
+                              <ShieldCheck
+                                size={15}
+                                style={{ color: "var(--ok-ink)", flexShrink: 0 }}
+                              />
+                              <div style={{ fontSize: "12.5px" }}>
+                                <strong style={{ color: "var(--ink-primary)" }}>
+                                  Ready to ship
+                                </strong>{" "}
+                                <span style={{ color: "var(--ink-secondary)" }}>
+                                  — all stock, credit, and address checks passed.
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          {blockers.length > 0 && (
+                            <div>
+                              <h3 className="drawer-section-title">
+                                Open Issues ({blockers.length})
+                              </h3>
+                              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                                {blockers.map((blocker, idx) => {
+                                  const isErr = blocker.severity === "error";
+                                  const code = blocker.code.toUpperCase();
+
+                                  const resolveBlockerAction = (): {
+                                    label: string;
+                                    run: () => void;
+                                  } | null => {
+                                    if (
+                                      code === "ENGINEERING_ECO_HOLD" ||
+                                      blocker.target_route === "eng.eco"
+                                    ) {
+                                      return {
+                                        label: "Open ECO →",
+                                        run: () => {
+                                          if (blocker.target_id) {
+                                            emitNavHints({
+                                              "bomcad.eco.focusEcoId": blocker.target_id,
+                                            });
+                                          }
+                                          navigate("eng.eco");
+                                        },
+                                      };
+                                    }
+                                    if (
+                                      code === "STOCK_SHORTAGE" ||
+                                      code === "STOCK_PARTIAL_SHORTAGE"
+                                    ) {
+                                      const matchedLine = (activeSelectedOrder.lines ?? []).find(
+                                        (l) => l.item_id === blocker.target_id,
+                                      );
+                                      const matchedAvail =
+                                        activeDiagnostics.line_availability.find(
+                                          (a) =>
+                                            a.item_id ===
+                                            (matchedLine?.item_id ?? blocker.target_id),
+                                        );
+                                      return {
+                                        label: "Check Multi-Plant ATP →",
+                                        run: () => {
+                                          setAtpInitial({
+                                            partId:
+                                              matchedLine?.item_id ||
+                                              blocker.target_id ||
+                                              activeSelectedOrder.lines?.[0]?.item_id ||
+                                              "",
+                                            description: matchedLine?.description,
+                                            requestedPlant: activeSelectedOrder.plant_id,
+                                            qtyRequested:
+                                              matchedAvail?.qty_open ||
+                                              matchedLine?.qty_ordered ||
+                                              "1",
+                                            requestedDate:
+                                              matchedLine?.requested_date ||
+                                              activeSelectedOrder.requested_date,
+                                            salesOrderId: activeSelectedOrder.id,
+                                          });
+                                          setAtpModalOpen(true);
+                                        },
+                                      };
+                                    }
+                                    if (
+                                      code === "CREDIT_BLOCKED" ||
+                                      code === "CUSTOMER_CREDIT_HOLD" ||
+                                      code === "CREDIT_LIMIT_EXCEEDED"
+                                    ) {
+                                      return {
+                                        label: caps.can_manage_credit_and_blocks
+                                          ? "Release Credit →"
+                                          : "Request Finance Release →",
+                                        run: () => openBlocksDrawerFor(activeSelectedOrder),
+                                      };
+                                    }
+                                    if (
+                                      code === "ORDER_DELIVERY_BLOCK" ||
+                                      code === "ORDER_BILLING_BLOCK"
+                                    ) {
+                                      return {
+                                        label: caps.can_manage_credit_and_blocks
+                                          ? "Manage Holds →"
+                                          : "Request Finance Release →",
+                                        run: () => openBlocksDrawerFor(activeSelectedOrder),
+                                      };
+                                    }
+                                    if (
+                                      code === "MISSING_TAX_EXEMPTION_CERT" ||
+                                      code === "CUSTOMER_DELIVERY_BLOCK" ||
+                                      code === "CUSTOMER_BILLING_BLOCK"
+                                    ) {
+                                      return {
+                                        label:
+                                          !caps.can_manage_credit_and_blocks &&
+                                          code !== "MISSING_TAX_EXEMPTION_CERT"
+                                            ? "Request Finance Release →"
+                                            : "Open Customer 360 →",
+                                        run: () => {
+                                          if (
+                                            !caps.can_manage_credit_and_blocks &&
+                                            code !== "MISSING_TAX_EXEMPTION_CERT"
+                                          ) {
+                                            openBlocksDrawerFor(activeSelectedOrder);
+                                          } else {
+                                            setFocusCustomerId(
+                                              blocker.target_id || activeSelectedOrder.customer_id,
+                                            );
+                                            setOrderDrawerOpen(false);
+                                            setSubtab("customers");
+                                          }
+                                        },
+                                      };
+                                    }
+                                    if (
+                                      code === "MISSING_SHIP_TO" ||
+                                      code === "MISSING_BILL_TO" ||
+                                      code === "MISSING_LINE_ITEMS" ||
+                                      code === "INVALID_UNIT_PRICE" ||
+                                      code === "BELOW_MARGIN_FLOOR" ||
+                                      code === "BELOW_STANDARD_COST"
+                                    ) {
+                                      if (!caps.can_write_sales) return null;
+                                      return {
+                                        label:
+                                          code === "MISSING_SHIP_TO"
+                                            ? "Add ship-to →"
+                                            : code === "MISSING_BILL_TO"
+                                              ? "Add bill-to →"
+                                              : "Edit order →",
+                                        run: () => {
+                                          setEditingOrderEntry({
+                                            id: selectedSoEntry.id,
+                                            version: selectedSoEntry.version,
+                                            data: activeSelectedOrder,
+                                          });
+                                          setSoPrefill(null);
+                                          setSoModalOpen(true);
+                                        },
+                                      };
+                                    }
+                                    if (
+                                      code === "UNKNOWN_CUSTOMER" ||
+                                      code === "UNKNOWN_PAYER" ||
+                                      code === "UNCATALOGED_SKU"
+                                    ) {
+                                      return {
+                                        label: "Open Master Data →",
+                                        run: () => navigate("ops.master"),
+                                      };
+                                    }
+                                    if (
+                                      code === "MATERIAL_STATUS_BLOCKED" ||
+                                      code === "ITEM_INACTIVE" ||
+                                      code === "ITEM_DISCONTINUED"
+                                    ) {
+                                      return {
+                                        label: "Inspect Part →",
+                                        run: () => navigate("eng.parts"),
+                                      };
+                                    }
+                                    if (blocker.target_route) {
+                                      return {
+                                        label: "Open →",
+                                        run: () => navigate(blocker.target_route as DestinationId),
+                                      };
+                                    }
+                                    return null;
+                                  };
+
+                                  const primaryAction = resolveBlockerAction();
+
+                                  return (
+                                    <div
+                                      key={`${blocker.code}-${idx}`}
+                                      className={`issue-row${isErr ? "" : " warn"}`}
+                                      data-testid={`so-blocker-${blocker.code}`}
+                                    >
+                                      <div className="issue-head">
+                                        <span>{blocker.title}</span>
+                                        <span className="issue-tag">
+                                          {isErr ? "Blocker" : "Warning"} · {blocker.department}
+                                        </span>
+                                      </div>
+                                      <div className="issue-desc">
+                                        {blocker.detail}
+                                        {blocker.suggested_action
+                                          ? ` ${blocker.suggested_action}`
+                                          : ""}
+                                        {blocker.owner_name
+                                          ? ` (Owner: ${blocker.owner_name}${blocker.owner_contact ? `, ${blocker.owner_contact}` : ""})`
+                                          : ""}
+                                      </div>
+                                      <div className="issue-acts">
+                                        {code === "BELOW_MARGIN_FLOOR" && (
+                                          <button
+                                            type="button"
+                                            className="btn-link"
+                                            data-testid="so-blocker-request-pricing-approval"
+                                            disabled={requestingPricingApproval}
+                                            onClick={() =>
+                                              void handleRequestPricingApproval(
+                                                activeSelectedOrder,
+                                                blocker,
+                                              )
+                                            }
+                                          >
+                                            {requestingPricingApproval
+                                              ? "Staging…"
+                                              : "Request margin approval →"}
+                                          </button>
+                                        )}
+                                        {primaryAction && (
+                                          <button
+                                            type="button"
+                                            className="btn-link"
+                                            data-testid={`so-blocker-action-${blocker.code}`}
+                                            onClick={primaryAction.run}
+                                          >
+                                            {primaryAction.label}
+                                          </button>
+                                        )}
+                                        {canMutateNotes && (
+                                          <button
+                                            type="button"
+                                            className="btn-link"
+                                            style={{ color: "var(--ink-secondary)" }}
+                                            data-testid={`so-blocker-escalate-${blocker.code}`}
+                                            onClick={() =>
+                                              handlePrefillEscalationFromBlocker(blocker)
+                                            }
+                                          >
+                                            Log escalation
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      ) : null}
+                    </div>
+
+                    <hr className="drawer-divider" />
+
+                    {/* Line Items & ATP */}
+                    <div>
+                      <h3 className="drawer-section-title">
+                        Line Items &amp; ATP ({(activeSelectedOrder.lines ?? []).length})
+                      </h3>
+                      <div className="table-wrap">
+                        <table
+                          className="data-table"
+                          data-testid="so-lines-availability-table"
+                        >
+                          <thead>
+                            <tr>
+                              <th>Part</th>
+                              <th className="r">Qty</th>
+                              <th>Stock</th>
+                              <th className="r">Ext</th>
+                              <th className="r" style={{ width: 68 }} />
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(activeSelectedOrder.lines ?? []).map((line) => {
+                              const avail = activeDiagnostics?.line_availability?.find(
+                                (a) => a.line_no === line.line_no,
+                              );
+                              const ext =
+                                parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
+                              const stockStatus = avail?.status ?? "available";
+                              const isConfiguredMto = Boolean(
+                                line.is_configured_mto || line.configured_sku,
+                              );
+                              const mtoKey = `${activeSelectedOrder.id}:${line.line_no}`;
+                              const isReleasingMto = releasingMtoLineKey === mtoKey;
+
+                              return (
+                                <tr
+                                  key={line.line_no}
+                                  onClick={() =>
+                                    inspectSalesOrderLine(activeSelectedOrder, line, avail)
+                                  }
+                                >
+                                  <td style={{ maxWidth: 185 }}>
+                                    <div
+                                      className="cell-focal mono"
+                                      title={line.item_id}
+                                      style={{
+                                        fontSize: "12px",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {line.item_id}
+                                      {isConfiguredMto && " · 3D MTO"}
+                                    </div>
+                                    <div
+                                      className="cell-muted"
+                                      title={line.description}
+                                      style={{
+                                        fontSize: "11.5px",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {line.description}
+                                    </div>
+                                  </td>
+                                  <td className="r mono num nowrap" style={{ fontSize: "12px" }}>
+                                    {line.qty_ordered} {line.unit.toUpperCase()}
+                                  </td>
+                                  <td>
+                                    <span
+                                      className={`status-signal ${
+                                        stockStatus === "available"
+                                          ? "ok"
+                                          : stockStatus === "partial"
+                                            ? "warn"
+                                            : "err"
+                                      }`}
+                                    >
+                                      <span className="dot" />
+                                      <span>
+                                        {avail
+                                          ? stockStatus === "available"
+                                            ? `${avail.available} avail`
+                                            : `Short ${avail.shortfall}`
+                                          : "Scheduled"}
+                                      </span>
+                                    </span>
+                                  </td>
+                                  <td className="r num money" style={{ fontSize: "12.5px" }}>
+                                    {formatMoney(ext, activeSelectedOrder.currency)}
+                                  </td>
+                                  <td className="r" onClick={(e) => e.stopPropagation()}>
+                                    <RowActionMenu
+                                      primary={{
+                                        label: "ATP",
+                                        testId: `so-line-atp-${line.line_no}`,
+                                        onClick: () => {
+                                          setAtpInitial({
+                                            partId: line.item_id,
+                                            description: line.description,
+                                            requestedPlant: activeSelectedOrder.plant_id,
+                                            qtyRequested: avail?.qty_open || line.qty_ordered,
+                                            requestedDate:
+                                              line.requested_date ||
+                                              activeSelectedOrder.requested_date,
+                                            salesOrderId: activeSelectedOrder.id,
+                                          });
+                                          setAtpModalOpen(true);
+                                        },
+                                      }}
+                                      overflow={
+                                        isConfiguredMto && canReleaseMto
+                                          ? [
+                                              {
+                                                label: isReleasingMto
+                                                  ? "Releasing…"
+                                                  : "Release MTO Work Order",
+                                                disabled: shipClosed || isReleasingMto,
+                                                testId: `so-line-release-mto-${line.line_no}`,
+                                                onClick: () =>
+                                                  void handleReleaseMtoWorkOrder(
+                                                    activeSelectedOrder,
+                                                    line,
+                                                  ),
+                                              },
+                                            ]
+                                          : []
+                                      }
+                                      menuLabel={`Actions for line ${line.line_no}`}
+                                    />
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <hr className="drawer-divider" />
+
+                    {/* Delivery, Credit & 4-Party Partners (Consistent with Blockers!) */}
+                    <div data-testid="so-partners-addresses-card">
+                      <h3 className="drawer-section-title">Delivery, Credit &amp; Partners</h3>
+                      <div className="kv-list">
+                        <span className="kv-k">Order Date</span>
+                        <span className="kv-v num">{activeSelectedOrder.order_date}</span>
+                        <span className="kv-k">Requested Ship</span>
+                        <span
+                          className="kv-v num"
+                          style={dateMismatch ? { color: "var(--warn-ink)" } : undefined}
+                        >
+                          {activeSelectedOrder.requested_date ?? "Not set"}
+                        </span>
+                        <span className="kv-k">Plant</span>
+                        <span className="kv-v mono">{activeSelectedOrder.plant_id}</span>
+                        <span className="kv-k">Payment Terms</span>
+                        <span className="kv-v">
+                          Net {activeSelectedOrder.payment_terms_days ?? 30} days
+                        </span>
+                        <span className="kv-k">Credit Status</span>
+                        <span
+                          className="kv-v"
+                          style={{
+                            color: hasCreditBlocker
+                              ? "var(--err-ink)"
+                              : activeSelectedOrder.credit_status === "released"
+                                ? "var(--ok-ink)"
+                                : "var(--ink-primary)",
+                          }}
+                        >
+                          {hasCreditBlocker
+                            ? "Blocked — Credit hold / limit"
+                            : activeSelectedOrder.credit_status === "released"
+                              ? "Finance released"
+                              : shipBlocked
+                                ? "No credit hold (see open issues)"
+                                : "In good standing"}
+                        </span>
+                        {activeDiagnostics?.customer?.credit_limit && (
+                          <>
+                            <span className="kv-k">Credit Exposure</span>
+                            <span className="kv-v num">
+                              {formatMoney(
+                                activeDiagnostics.customer.total_exposure,
+                                activeSelectedOrder.currency,
+                              )}{" "}
+                              /{" "}
+                              {formatMoney(
+                                activeDiagnostics.customer.credit_limit,
+                                activeSelectedOrder.currency,
+                              )}
+                            </span>
+                          </>
+                        )}
+                        <span className="kv-k">Delivery Block</span>
+                        <span
+                          className="kv-v"
+                          style={{
+                            color: effectiveDeliveryBlock ? "var(--err-ink)" : "var(--ink-secondary)",
+                          }}
+                        >
+                          {effectiveDeliveryBlock ?? "None"}
+                        </span>
+                        <span className="kv-k">Billing Block</span>
+                        <span
+                          className="kv-v"
+                          style={{
+                            color: effectiveBillingBlock ? "var(--warn-ink)" : "var(--ink-secondary)",
+                          }}
+                        >
+                          {effectiveBillingBlock ?? "None"}
+                        </span>
+                        <span className="kv-k">Sold-To / Payer</span>
+                        <span className="kv-v">
+                          {activeSelectedOrder.partners?.sold_to || custName}
+                          {activeSelectedOrder.partners?.payer_name &&
+                          activeSelectedOrder.partners.payer_name !==
+                            (activeSelectedOrder.partners?.sold_to || custName)
+                            ? ` · Payer: ${activeSelectedOrder.partners.payer_name}`
+                            : ""}
+                        </span>
+                        <span className="kv-k">Ship-To</span>
+                        <span className="kv-v">
+                          {formatPostalAddress(
+                            activeSelectedOrder.ship_to ?? custObj?.shipping_address,
+                          ) || "Missing ship-to address"}
+                        </span>
+                        <span className="kv-k">Bill-To</span>
+                        <span className="kv-v">
+                          {formatPostalAddress(
+                            activeSelectedOrder.bill_to ?? custObj?.billing_address,
+                          ) || "Missing bill-to address"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <hr className="drawer-divider" />
+
+                    {/* Order Notes & Escalations Log inside Drawer */}
+                    <div data-testid="so-notes-section">
+                      <h3 className="drawer-section-title">
+                        Notes &amp; Escalations ({(activeSelectedOrder.notes ?? []).length})
+                      </h3>
                       {(activeSelectedOrder.notes ?? []).length === 0 ? (
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                        <div className="cell-muted" style={{ marginBottom: 10 }}>
                           No notes or escalations logged for this order yet.
                         </div>
                       ) : (
@@ -5402,9 +5718,8 @@ export function SalesCpqView() {
                           style={{
                             display: "flex",
                             flexDirection: "column",
-                            gap: 8,
-                            maxHeight: 240,
-                            overflowY: "auto",
+                            gap: 10,
+                            marginBottom: 12,
                           }}
                         >
                           {[...(activeSelectedOrder.notes ?? [])].reverse().map((note) => {
@@ -5414,57 +5729,28 @@ export function SalesCpqView() {
                               <div
                                 key={note.id}
                                 data-testid={`so-note-item-${note.id}`}
+                                className={`issue-row${note.resolved ? " warn" : ""}`}
                                 style={{
-                                  padding: "8px 10px",
-                                  borderRadius: "var(--radius-sm)",
-                                  border: "1px solid var(--border-hairline)",
-                                  background: "var(--bg-panel)",
+                                  borderLeftColor: note.resolved
+                                    ? "var(--ok-dot)"
+                                    : note.kind === "escalation"
+                                      ? "var(--err-dot)"
+                                      : "var(--line-strong)",
                                   opacity: note.resolved ? 0.72 : 1,
                                 }}
                               >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 6,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                                    <span className={`badge ${kindInfo.badge}`}>
-                                      {kindInfo.label}
-                                    </span>
-                                    {note.department && (
-                                      <span
-                                        className={`badge ${departmentBadgeClass(note.department)}`}
-                                      >
-                                        {note.department}
-                                      </span>
-                                    )}
-                                    {note.priority && note.priority !== "normal" && (
-                                      <span
-                                        className={`badge ${
-                                          note.priority === "critical"
-                                            ? "badge-red"
-                                            : note.priority === "high"
-                                              ? "badge-orange"
-                                              : "badge-neutral"
-                                        }`}
-                                      >
-                                        {note.priority.toUpperCase()}
-                                      </span>
-                                    )}
-                                    {note.linked_blocker_code && (
-                                      <span className="badge badge-neutral mono">
-                                        {note.linked_blocker_code}
-                                      </span>
-                                    )}
+                                <div className="issue-head">
+                                  <span>
+                                    {kindInfo.label}
+                                    {note.department ? ` · ${note.department}` : ""}
+                                    {note.assignee ? ` · ${note.assignee}` : ""}
+                                  </span>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                                     {note.proposal_id && (
                                       <button
                                         type="button"
-                                        className="badge badge-blue mono"
-                                        style={{ cursor: "pointer", border: "none" }}
+                                        className="btn-link mono"
+                                        style={{ fontSize: "11.5px" }}
                                         onClick={() => {
                                           setFocusedProposalId(note.proposal_id!);
                                           navigate("ops.review");
@@ -5473,77 +5759,72 @@ export function SalesCpqView() {
                                         {note.proposal_id} →
                                       </button>
                                     )}
-                                    {note.resolved && (
-                                      <span className="badge badge-green">Resolved</span>
+                                    {canMutateNotes && (
+                                      <select
+                                        className="select inline-select"
+                                        aria-label={`Ticket status for ${note.id}`}
+                                        data-testid={`so-note-status-${note.id}`}
+                                        disabled={togglingNoteId === note.id}
+                                        value={effStatus}
+                                        style={{ fontSize: "11.5px", padding: "2px 6px" }}
+                                        onChange={(e) =>
+                                          void handlePatchOrderNoteStatus(
+                                            activeSelectedOrder.id,
+                                            note,
+                                            e.target.value,
+                                          )
+                                        }
+                                      >
+                                        <option value="open">Open</option>
+                                        <option value="in_progress">In Progress</option>
+                                        <option value="waiting_on_customer">Waiting Customer</option>
+                                        <option value="resolved">Resolved</option>
+                                      </select>
                                     )}
-                                  </div>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                                    <select
-                                      className="select inline-select"
-                                      aria-label={`Ticket status for ${note.id}`}
-                                      data-testid={`so-note-status-${note.id}`}
-                                      disabled={togglingNoteId === note.id}
-                                      value={effStatus}
-                                      style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
-                                      onChange={(e) =>
-                                        void handlePatchOrderNoteStatus(
-                                          activeSelectedOrder.id,
-                                          note,
-                                          e.target.value,
-                                        )
-                                      }
-                                    >
-                                      <option value="open">Open</option>
-                                      <option value="in_progress">In Progress</option>
-                                      <option value="waiting_on_customer">Waiting Customer</option>
-                                      <option value="resolved">Resolved</option>
-                                    </select>
-                                    <button
-                                      type="button"
-                                      className="btn btn-ghost"
-                                      data-testid={`so-note-resolve-${note.id}`}
-                                      disabled={togglingNoteId === note.id}
-                                      style={{ fontSize: "var(--text-xs)", padding: "2px 7px" }}
-                                      onClick={() =>
-                                        void handleToggleResolveNote(activeSelectedOrder.id, note)
-                                      }
-                                    >
-                                      {note.resolved ? "Reopen" : "Resolve"}
-                                    </button>
                                   </div>
                                 </div>
                                 <div
+                                  className="issue-desc"
                                   style={{
-                                    fontSize: "var(--text-sm)",
-                                    marginTop: 5,
                                     textDecoration: note.resolved ? "line-through" : "none",
                                   }}
                                 >
                                   {note.body}
                                 </div>
                                 {note.workaround_summary && (
-                                  <div
-                                    style={{
-                                      fontSize: "var(--text-xs)",
-                                      marginTop: 4,
-                                      padding: "4px 7px",
-                                      borderRadius: "var(--radius-sm)",
-                                      background: "var(--bg-card)",
-                                      border: "1px solid var(--border-hairline)",
-                                    }}
-                                  >
+                                  <div className="issue-desc">
                                     <strong>Workaround:</strong> {note.workaround_summary}
                                   </div>
                                 )}
                                 <div
                                   style={{
-                                    fontSize: "var(--text-xs)",
-                                    color: "var(--text-muted)",
-                                    marginTop: 4,
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    alignItems: "center",
+                                    fontSize: "11.5px",
+                                    color: "var(--ink-muted)",
                                   }}
                                 >
-                                  {note.author} · {formatNoteTimestamp(note.created_at)}
-                                  {note.assignee ? ` · Owner: ${note.assignee}` : ""}
+                                  <span>
+                                    {note.author} · {formatNoteTimestamp(note.created_at)}
+                                    {note.linked_blocker_code
+                                      ? ` · ${formatEnumLabel(note.linked_blocker_code)}`
+                                      : ""}
+                                  </span>
+                                  {canMutateNotes && (
+                                    <button
+                                      type="button"
+                                      className="btn-link"
+                                      style={{ fontSize: "11.5px" }}
+                                      data-testid={`so-note-resolve-${note.id}`}
+                                      disabled={togglingNoteId === note.id}
+                                      onClick={() =>
+                                        void handleToggleResolveNote(activeSelectedOrder.id, note)
+                                      }
+                                    >
+                                      {note.resolved ? "Reopen" : "Resolve"}
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             );
@@ -5551,127 +5832,132 @@ export function SalesCpqView() {
                         </div>
                       )}
 
-                      {/* Inline Add Note / Escalation / Workaround Form */}
-                      <form
-                        ref={noteFormRef}
-                        data-testid="so-add-note-form"
-                        onSubmit={(e) => void handleAddOrderNote(e)}
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
-                          paddingTop: 8,
-                          borderTop: "1px solid var(--border-hairline)",
-                        }}
-                      >
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                          <select
-                            className="select inline-select"
-                            aria-label="Note type"
-                            data-testid="so-note-kind-select"
-                            value={noteKind}
-                            onChange={(e) =>
-                              setNoteKind(e.target.value as "note" | "escalation" | "workaround")
-                            }
-                          >
-                            <option value="note">Note</option>
-                            <option value="escalation">Escalation</option>
-                            <option value="workaround">Workaround</option>
-                          </select>
-                          <select
-                            className="select inline-select"
-                            aria-label="Department"
-                            data-testid="so-note-dept-select"
-                            value={noteDept}
-                            onChange={(e) => setNoteDept(e.target.value)}
-                          >
-                            <option value="Sales">Sales</option>
-                            <option value="Operations">Operations</option>
-                            <option value="Finance">Finance</option>
-                            <option value="Engineering">Engineering</option>
-                            <option value="Master Data">Master Data</option>
-                            <option value="Pricing">Pricing</option>
-                          </select>
-                          <select
-                            className="select inline-select"
-                            aria-label="Priority"
-                            data-testid="so-note-priority-select"
-                            value={notePriority}
-                            onChange={(e) =>
-                              setNotePriority(
-                                e.target.value as "low" | "normal" | "high" | "critical",
-                              )
-                            }
-                          >
-                            <option value="low">Low</option>
-                            <option value="normal">Normal</option>
-                            <option value="high">High</option>
-                            <option value="critical">Critical</option>
-                          </select>
-                          <input
-                            className="input"
-                            style={{ flex: "1 1 120px", minWidth: 110 }}
-                            data-testid="so-note-assignee-input"
-                            value={noteAssignee}
-                            onChange={(e) => setNoteAssignee(e.target.value)}
-                            placeholder="Owner / Assignee"
-                            aria-label="Escalation owner"
-                          />
-                          {noteLinkedBlocker && (
-                            <span className="badge badge-orange mono">
-                              Blocker: {noteLinkedBlocker}
-                              <button
-                                type="button"
-                                style={{
-                                  marginLeft: 4,
-                                  background: "none",
-                                  border: "none",
-                                  cursor: "pointer",
-                                  color: "inherit",
-                                }}
-                                onClick={() => setNoteLinkedBlocker("")}
-                                aria-label="Clear linked blocker"
-                              >
-                                ×
-                              </button>
-                            </span>
+                      {canMutateNotes && (
+                        <form
+                          ref={noteFormRef}
+                          data-testid="so-add-note-form"
+                          onSubmit={(e) => void handleAddOrderNote(e)}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--line-subtle)",
+                          }}
+                        >
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            <select
+                              className="select inline-select"
+                              aria-label="Note type"
+                              data-testid="so-note-kind-select"
+                              value={noteKind}
+                              onChange={(e) =>
+                                setNoteKind(
+                                  e.target.value as "note" | "escalation" | "workaround",
+                                )
+                              }
+                            >
+                              <option value="note">Note</option>
+                              <option value="escalation">Escalation</option>
+                              <option value="workaround">Workaround</option>
+                            </select>
+                            <select
+                              className="select inline-select"
+                              aria-label="Department"
+                              data-testid="so-note-dept-select"
+                              value={noteDept}
+                              onChange={(e) => setNoteDept(e.target.value)}
+                            >
+                              <option value="Sales">Sales</option>
+                              <option value="Operations">Operations</option>
+                              <option value="Finance">Finance</option>
+                              <option value="Engineering">Engineering</option>
+                              <option value="Master Data">Master Data</option>
+                              <option value="Pricing">Pricing</option>
+                            </select>
+                            <select
+                              className="select inline-select"
+                              aria-label="Priority"
+                              data-testid="so-note-priority-select"
+                              value={notePriority}
+                              onChange={(e) =>
+                                setNotePriority(
+                                  e.target.value as "low" | "normal" | "high" | "critical",
+                                )
+                              }
+                            >
+                              <option value="low">Low</option>
+                              <option value="normal">Normal</option>
+                              <option value="high">High</option>
+                              <option value="critical">Critical</option>
+                            </select>
+                            <input
+                              className="input"
+                              style={{ flex: "1 1 120px", minWidth: 100 }}
+                              data-testid="so-note-assignee-input"
+                              value={noteAssignee}
+                              onChange={(e) => setNoteAssignee(e.target.value)}
+                              placeholder="Owner / Assignee"
+                              aria-label="Escalation owner"
+                            />
+                            {noteLinkedBlocker && (
+                              <span className="badge badge-orange">
+                                {formatEnumLabel(noteLinkedBlocker)}
+                                <button
+                                  type="button"
+                                  style={{
+                                    marginLeft: 4,
+                                    background: "none",
+                                    border: "none",
+                                    cursor: "pointer",
+                                    color: "inherit",
+                                  }}
+                                  onClick={() => setNoteLinkedBlocker("")}
+                                  aria-label="Clear linked blocker"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            )}
+                          </div>
+                          {(noteKind === "escalation" ||
+                            noteKind === "workaround" ||
+                            noteWorkaround) && (
+                            <input
+                              className="input"
+                              data-testid="so-note-workaround-input"
+                              value={noteWorkaround}
+                              onChange={(e) => setNoteWorkaround(e.target.value)}
+                              placeholder="Workaround or recovery plan…"
+                              aria-label="Workaround summary"
+                            />
                           )}
-                        </div>
-                        {(noteKind === "escalation" || noteKind === "workaround" || noteWorkaround) && (
-                          <input
-                            className="input"
-                            data-testid="so-note-workaround-input"
-                            value={noteWorkaround}
-                            onChange={(e) => setNoteWorkaround(e.target.value)}
-                            placeholder="Workaround or recovery plan (e.g. split shipment, deposit override, cross-plant transfer)…"
-                            aria-label="Workaround summary"
-                          />
-                        )}
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <input
-                            className="input"
-                            data-testid="so-note-body-input"
-                            value={noteBody}
-                            onChange={(e) => setNoteBody(e.target.value)}
-                            placeholder="Add an order note, department escalation, or workaround…"
-                            aria-label="Order note message"
-                          />
-                          <button
-                            type="submit"
-                            className="btn btn-primary"
-                            data-testid="so-add-note-submit"
-                            disabled={submittingNote || !noteBody.trim()}
-                          >
-                            {submittingNote ? "Posting…" : "Post"}
-                          </button>
-                        </div>
-                      </form>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <input
+                              className="input"
+                              data-testid="so-note-body-input"
+                              value={noteBody}
+                              onChange={(e) => setNoteBody(e.target.value)}
+                              placeholder="Add a note, department escalation, or workaround…"
+                              aria-label="Order note message"
+                            />
+                            <button
+                              type="submit"
+                              className="btn btn-primary"
+                              data-testid="so-add-note-submit"
+                              disabled={submittingNote || !noteBody.trim()}
+                            >
+                              {submittingNote ? "Posting…" : "Post"}
+                            </button>
+                          </div>
+                        </form>
+                      )}
                     </div>
                   </div>
-                </div>
-              </div>
-            </div>
-          )}
+                </aside>
+              </>
+            );
+          })()}
         </div>
       )}
 
@@ -5685,6 +5971,7 @@ export function SalesCpqView() {
           isLiveServerConnected={isLiveServerConnected}
           onOpenOrder={(orderId) => {
             setSelectedSoId(orderId);
+            setOrderDrawerOpen(true);
             setSubtab("orders");
           }}
           onOpenProposal={(proposalId) => {
@@ -5710,6 +5997,7 @@ export function SalesCpqView() {
           onFocusConsumed={() => setFocusCustomerId(null)}
           onOpenOrder={(orderId) => {
             setSelectedSoId(orderId);
+            setOrderDrawerOpen(true);
             setSubtab("orders");
           }}
           onOpenQuote={(quoteId) => {
@@ -5723,6 +6011,23 @@ export function SalesCpqView() {
           }}
           onOpenPriceLists={() => setPriceListsOpen(true)}
           onOpenBooksReceivables={() => navigate("books.money-in")}
+          onRequestFinanceRelease={(custId, custName) => {
+            const heldOrder = salesOrderEntries.find(
+              (e) => e.data.customer_id === custId && !isOrderClosedStatus(e.data.status),
+            );
+            if (heldOrder) {
+              setSelectedSoId(heldOrder.id);
+              setSubtab("orders");
+              setOrderDrawerOpen(true);
+              openBlocksDrawerFor(heldOrder.data);
+            } else {
+              pushToast({
+                tone: "info",
+                title: `Finance release requested for ${custName}`,
+                detail: "No open orders on hold; notify Finance in Escalations to adjust account credit limit or hold.",
+              });
+            }
+          }}
           onInspect={inspect}
           onToast={pushToast}
           onError={reportApiError}
@@ -6661,101 +6966,108 @@ export function SalesCpqView() {
                           <td className="align-right mono money">{q.totalDisplay}</td>
                           <td>
                             <span
-                              className={`badge ${
-                                alreadyConverted || q.status === "approved"
-                                  ? "badge-green"
-                                  : "badge-neutral"
+                              className={`status-signal ${
+                                alreadyConverted || q.status === "approved" ? "ok" : "neutral"
                               }`}
                             >
-                              {q.status}
+                              <span
+                                className={`dot${
+                                  alreadyConverted || q.status === "approved" ? "" : " hollow"
+                                }`}
+                              />
+                              <span>{formatStatusLabel(q.status)}</span>
                             </span>
                           </td>
-                          <td className="align-right">
-                            <div
-                              style={{ display: "inline-flex", gap: 4 }}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                disabled={alreadyConverted || !isLiveServerConnected}
-                                onClick={() => {
-                                  setAwardQuoteTarget({
-                                    id: q.id,
-                                    title: q.title,
-                                    source: q.source,
-                                    mode: q.mode,
-                                    customerId: q.customerId,
-                                    lines: q.lines,
-                                    options: q.qtyOptions,
-                                  });
-                                  if (q.qtyOptions[0]) setAwardSelectedQty(q.qtyOptions[0].qty);
-                                  else setAwardSelectedQty(q.lines[0]?.qty ?? "1");
-                                  setAwardCreateWo(q.mode === "mutually_exclusive_qty_breaks");
-                                }}
-                              >
-                                <Award size={11} />
-                                <span>Award</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={async () => {
-                                  try {
-                                    const isMaster = (quotesQuery.data?.quotes ?? []).some(
-                                      (mq) => String(mq.id ?? "") === q.id,
-                                    );
-                                    if (isMaster) {
-                                      const pdf = await bomcadApi.downloadSalesQuotePdf(
-                                        activeTenant,
-                                        q.id,
-                                        { company: activeCompany },
-                                      );
-                                      triggerBlobDownload(pdf.blob, pdf.filename);
-                                      pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
-                                    } else {
-                                      const custObj = customerMap.get(q.customerId);
-                                      const addr =
-                                        custObj?.billing_address ?? custObj?.shipping_address;
-                                      const pdf = await bomcadApi.downloadQuotePdf(activeTenant, {
-                                        quote_number: q.id,
-                                        quote_date: q.date || todayIsoDate(),
-                                        valid_until: q.validUntil || addDaysIso(todayIsoDate(), 30),
-                                        currency: "USD",
-                                        customer: {
-                                          name: q.customerName || "Customer",
-                                          street: addr?.street || "100 Main St",
-                                          city: addr?.city || "Austin",
-                                          state: addr?.state || "TX",
-                                          postal_code: addr?.postal_code || "78701",
-                                          country_iso2: addr?.country_iso2 || "US",
-                                        },
-                                        project_title: q.title,
-                                        pricing: {
-                                          mode: "line_items",
-                                          lines: q.lines.map((l, idx) => ({
-                                            line_no: l.line_no || (idx + 1) * 10,
-                                            item_code: l.item_id,
-                                            description: l.description || q.title,
-                                            quantity: l.qty || "1",
-                                            unit: l.unit.toUpperCase(),
-                                            unit_price: parseDecimal(l.unit_price).toFixed(2),
-                                            taxable: true,
-                                          })),
-                                        },
-                                      });
-                                      triggerBlobDownload(pdf.blob, pdf.filename);
-                                      pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
+                          <td className="r" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              primary={
+                                caps.can_write_sales
+                                  ? {
+                                      label: "Award",
+                                      disabled: alreadyConverted || !isLiveServerConnected,
+                                      onClick: () => {
+                                        setAwardQuoteTarget({
+                                          id: q.id,
+                                          title: q.title,
+                                          source: q.source,
+                                          mode: q.mode,
+                                          customerId: q.customerId,
+                                          lines: q.lines,
+                                          options: q.qtyOptions,
+                                        });
+                                        if (q.qtyOptions[0]) setAwardSelectedQty(q.qtyOptions[0].qty);
+                                        else setAwardSelectedQty(q.lines[0]?.qty ?? "1");
+                                        setAwardCreateWo(q.mode === "mutually_exclusive_qty_breaks");
+                                      },
                                     }
-                                  } catch (err) {
-                                    reportApiError(`Download quote ${q.id} PDF`, err);
-                                  }
-                                }}
-                              >
-                                <Download size={11} />
-                                <span>PDF</span>
-                              </button>
-                            </div>
+                                  : undefined
+                              }
+                              secondary={{
+                                label: "PDF",
+                                onClick: () => {
+                                  void (async () => {
+                                    try {
+                                      const isMaster = (quotesQuery.data?.quotes ?? []).some(
+                                        (mq) => String(mq.id ?? "") === q.id,
+                                      );
+                                      if (isMaster) {
+                                        const pdf = await bomcadApi.downloadSalesQuotePdf(
+                                          activeTenant,
+                                          q.id,
+                                          { company: activeCompany },
+                                        );
+                                        triggerBlobDownload(pdf.blob, pdf.filename);
+                                        pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
+                                      } else {
+                                        const custObj = customerMap.get(q.customerId);
+                                        const addr =
+                                          custObj?.billing_address ?? custObj?.shipping_address;
+                                        if (!addr?.street?.trim() && !addr?.city?.trim()) {
+                                          pushToast({
+                                            tone: "warn",
+                                            title: "Customer address missing on file",
+                                            detail:
+                                              "Quote PDF will omit blank address fields — update the customer profile to include a mailing address.",
+                                          });
+                                        }
+                                        const pdf = await bomcadApi.downloadQuotePdf(activeTenant, {
+                                          quote_number: q.id,
+                                          quote_date: q.date || todayIsoDate(),
+                                          valid_until: q.validUntil || addDaysIso(todayIsoDate(), 30),
+                                          currency: "USD",
+                                          customer: {
+                                            name: q.customerName || custObj?.name || "Customer",
+                                            street: addr?.street?.trim() || "",
+                                            city: addr?.city?.trim() || "",
+                                            state: addr?.state?.trim() || "",
+                                            postal_code: addr?.postal_code?.trim() || "",
+                                            country_iso2: addr?.country_iso2?.trim() || "",
+                                          },
+                                          project_title: q.title,
+                                          pricing: {
+                                            mode: "line_items",
+                                            lines: q.lines.map((l, idx) => ({
+                                              line_no: l.line_no || (idx + 1) * 10,
+                                              item_code: l.item_id,
+                                              description: l.description || q.title,
+                                              quantity: l.qty || "1",
+                                              unit: l.unit.toUpperCase(),
+                                              unit_price: parseDecimal(l.unit_price).toFixed(2),
+                                              taxable: true,
+                                            })),
+                                          },
+                                        });
+                                        triggerBlobDownload(pdf.blob, pdf.filename);
+                                        pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
+                                      }
+                                    } catch (err) {
+                                      reportApiError(`Download quote ${q.id} PDF`, err);
+                                    }
+                                  })();
+                                },
+                              }}
+                              menuLabel={`Actions for quote ${q.id}`}
+                            />
                           </td>
                         </tr>
                       );
@@ -6824,15 +7136,17 @@ export function SalesCpqView() {
                     );
                   })}
                 </div>
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="configurator-custom-family-btn"
-                  onClick={() => setCustomFamilyOpen(true)}
-                >
-                  <Plus size={13} />
-                  <span>Custom Product Family</span>
-                </button>
+                {caps.can_configure_quote && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="configurator-custom-family-btn"
+                    onClick={() => setCustomFamilyOpen(true)}
+                  >
+                    <Plus size={13} />
+                    <span>Custom Product Family</span>
+                  </button>
+                )}
               </div>
 
               {configuratorFamilies.length === 0 ? (
@@ -7131,25 +7445,29 @@ export function SalesCpqView() {
                                 </div>
                               </div>
                               <div className="blocker-banner-actions">
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  data-testid="configurator-save-quote-btn"
-                                  disabled={savingConfigQuote}
-                                  onClick={() => void handleSaveConfigAsQuote()}
-                                >
-                                  <FileText size={13} />
-                                  <span>{savingConfigQuote ? "Saving…" : "Save as Quote"}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  data-testid="configurator-create-order-btn"
-                                  onClick={handleCreateOrderFromConfig}
-                                >
-                                  <ShoppingCart size={13} />
-                                  <span>Create Order from Configuration</span>
-                                </button>
+                                {caps.can_configure_quote && caps.can_write_sales && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      data-testid="configurator-save-quote-btn"
+                                      disabled={savingConfigQuote}
+                                      onClick={() => void handleSaveConfigAsQuote()}
+                                    >
+                                      <FileText size={13} />
+                                      <span>{savingConfigQuote ? "Saving…" : "Save as Quote"}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary"
+                                      data-testid="configurator-create-order-btn"
+                                      onClick={handleCreateOrderFromConfig}
+                                    >
+                                      <ShoppingCart size={13} />
+                                      <span>Create Order from Configuration</span>
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             </div>
                           ) : (
@@ -8381,7 +8699,10 @@ export function SalesCpqView() {
                                 <td className="mono date-cell">{b.fkdat}</td>
                                 <td className="align-right money">{b.netwr}</td>
                                 <td>
-                                  <span className="badge badge-green">{b.status}</span>
+                                  <span className="status-signal ok">
+                                    <span className="dot" />
+                                    <span>{formatStatusLabel(b.status)}</span>
+                                  </span>
                                 </td>
                               </tr>
                             ))}
@@ -8396,7 +8717,10 @@ export function SalesCpqView() {
                                 <td className="mono date-cell">{m.afdat}</td>
                                 <td className="align-right money">{m.amount}</td>
                                 <td>
-                                  <span className="badge badge-teal">{m.status}</span>
+                                  <span className="status-signal neutral">
+                                    <span className="dot" />
+                                    <span>{formatStatusLabel(m.status)}</span>
+                                  </span>
                                 </td>
                               </tr>
                             ))}
@@ -8588,8 +8912,8 @@ export function SalesCpqView() {
             ]);
           }
           setSelectedSoId(savedOrder.id);
+          setOrderDrawerOpen(true);
           setSubtab("orders");
-          inspectSalesOrder(savedOrder);
           pushToast({
             tone: "ok",
             title: isEdit
@@ -8604,12 +8928,20 @@ export function SalesCpqView() {
         onError={reportApiError}
       />
 
-      {/* Manage Blocks & Credit Hold Drawer */}
+      {/* Manage Blocks & Credit Hold Drawer — Server-Truth RBAC via useCapabilities() */}
       <DrawerModal
         open={Boolean(blocksTarget)}
         onClose={() => setBlocksTarget(null)}
-        title={`Release Credit & Manage Holds — ${blocksTarget?.id ?? ""}`}
-        subtitle="Update delivery block, billing block, or credit release status. Every change is logged automatically in the order's notes."
+        title={
+          caps.can_manage_credit_and_blocks
+            ? `Release Credit & Manage Holds — ${blocksTarget?.id ?? ""}`
+            : `Request Finance Release — ${blocksTarget?.id ?? ""}`
+        }
+        subtitle={
+          caps.can_manage_credit_and_blocks
+            ? "Update delivery block, billing block, or credit release status. Every change is logged automatically in the order's notes."
+            : "Credit limits and order holds are managed by Finance. Submit a release request to Approvals for sign-off."
+        }
         width="sm"
         testId="so-blocks-drawer"
         footer={
@@ -8619,24 +8951,32 @@ export function SalesCpqView() {
             </button>
             <button
               type="button"
-              className="btn"
+              className={caps.can_manage_credit_and_blocks ? "btn" : "btn btn-primary"}
               data-testid="so-blocks-request-approval-btn"
               disabled={submittingBlocks}
               onClick={() => void submitBlocksUpdate(true)}
             >
               <Send size={13} />
-              <span>{submittingBlocks ? "Staging…" : "Request Approval (Finance / Engineering)"}</span>
+              <span>
+                {submittingBlocks
+                  ? "Submitting…"
+                  : caps.can_manage_credit_and_blocks
+                    ? "Request Approval (Finance / Engineering)"
+                    : "Request Finance Release"}
+              </span>
             </button>
-            <button
-              type="submit"
-              form="so-blocks-form"
-              className="btn btn-primary"
-              data-testid="so-blocks-save-btn"
-              disabled={submittingBlocks}
-            >
-              <Unlock size={13} />
-              <span>{submittingBlocks ? "Saving…" : "Save Hold Changes"}</span>
-            </button>
+            {caps.can_manage_credit_and_blocks && (
+              <button
+                type="submit"
+                form="so-blocks-form"
+                className="btn btn-primary"
+                data-testid="so-blocks-save-btn"
+                disabled={submittingBlocks}
+              >
+                <Unlock size={13} />
+                <span>{submittingBlocks ? "Saving…" : "Save Hold Changes"}</span>
+              </button>
+            )}
           </div>
         }
       >
@@ -8645,87 +8985,110 @@ export function SalesCpqView() {
           onSubmit={(e) => void handleSaveBlocks(e)}
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <button
-              type="button"
-              className="btn"
-              data-testid="so-blocks-clear-all-btn"
-              onClick={() => {
-                setBlockDeliveryInput("");
-                setBlockBillingInput("");
-                setBlockCreditStatus("released");
-                setBlockDepartment("Finance");
-                if (!blockReason.trim()) {
-                  setBlockReason("Cleared delivery/billing blocks and approved credit release.");
-                }
-              }}
-            >
-              <ShieldCheck size={13} />
-              <span>Clear All Holds &amp; Release Credit</span>
-            </button>
-          </div>
-          <div className="field">
-            <label htmlFor="so-block-credit-select">Credit Status</label>
-            <select
-              id="so-block-credit-select"
-              data-testid="so-block-credit-select"
-              className="select"
-              value={blockCreditStatus}
-              onChange={(e) =>
-                setBlockCreditStatus(e.target.value as "" | "ok" | "blocked" | "released")
-              }
-            >
-              <option value="">Default (Check customer credit limit)</option>
-              <option value="ok">OK — Clear order credit hold</option>
-              <option value="released">Released — Finance approved override</option>
-              <option value="blocked">Blocked — Hold order for credit review</option>
-            </select>
-          </div>
+          {caps.can_manage_credit_and_blocks ? (
+            <>
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="so-blocks-clear-all-btn"
+                  onClick={() => {
+                    setBlockDeliveryInput("");
+                    setBlockBillingInput("");
+                    setBlockCreditStatus("released");
+                    setBlockDepartment("Finance");
+                    if (!blockReason.trim()) {
+                      setBlockReason("Cleared delivery/billing blocks and approved credit release.");
+                    }
+                  }}
+                >
+                  <ShieldCheck size={13} />
+                  <span>Clear All Holds &amp; Release Credit</span>
+                </button>
+              </div>
+              <div className="field">
+                <label htmlFor="so-block-credit-select">Credit Status</label>
+                <select
+                  id="so-block-credit-select"
+                  data-testid="so-block-credit-select"
+                  className="select"
+                  value={blockCreditStatus}
+                  onChange={(e) =>
+                    setBlockCreditStatus(e.target.value as "" | "ok" | "blocked" | "released")
+                  }
+                >
+                  <option value="">Default (Check customer credit limit)</option>
+                  <option value="ok">OK — Clear order credit hold</option>
+                  <option value="released">Released — Finance approved override</option>
+                  <option value="blocked">Blocked — Hold order for credit review</option>
+                </select>
+              </div>
 
-          <div className="field">
-            <label htmlFor="so-block-delivery-input">Delivery Block</label>
-            <input
-              id="so-block-delivery-input"
-              data-testid="so-block-delivery-input"
-              className="input"
-              value={blockDeliveryInput}
-              onChange={(e) => setBlockDeliveryInput(e.target.value)}
-              placeholder="Leave blank to clear delivery block"
-            />
-            <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
-                onClick={() => setBlockDeliveryInput("")}
-              >
-                Clear block
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
-                onClick={() => setBlockDeliveryInput("Engineering Sign-Off Required")}
-              >
-                Engineering Sign-Off
-              </button>
+              <div className="field">
+                <label htmlFor="so-block-delivery-input">Delivery Block</label>
+                <input
+                  id="so-block-delivery-input"
+                  data-testid="so-block-delivery-input"
+                  className="input"
+                  value={blockDeliveryInput}
+                  onChange={(e) => setBlockDeliveryInput(e.target.value)}
+                  placeholder="Leave blank to clear delivery block"
+                />
+                <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
+                    onClick={() => setBlockDeliveryInput("")}
+                  >
+                    Clear block
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: "var(--text-xs)", padding: "2px 6px" }}
+                    onClick={() => setBlockDeliveryInput("Engineering Sign-Off Required")}
+                  >
+                    Engineering Sign-Off
+                  </button>
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="so-block-billing-input">Billing Block</label>
+                <input
+                  id="so-block-billing-input"
+                  data-testid="so-block-billing-input"
+                  className="input"
+                  value={blockBillingInput}
+                  onChange={(e) => setBlockBillingInput(e.target.value)}
+                  placeholder="Leave blank to clear billing block"
+                />
+              </div>
+            </>
+          ) : (
+            <div className="issue-row warn" data-testid="so-blocks-readonly-summary">
+              <div className="issue-head">
+                <span>Current Order Holds (Read-Only)</span>
+                <span className="issue-tag">Finance Approval Required</span>
+              </div>
+              <div className="kv-list" style={{ marginTop: 6 }}>
+                <span className="kv-k">Credit Status</span>
+                <span className="kv-v">
+                  {blocksTarget?.credit_status
+                    ? formatStatusLabel(blocksTarget.credit_status)
+                    : "Subject to credit check"}
+                </span>
+                <span className="kv-k">Delivery Block</span>
+                <span className="kv-v">{blocksTarget?.delivery_block?.trim() || "None"}</span>
+                <span className="kv-k">Billing Block</span>
+                <span className="kv-v">{blocksTarget?.billing_block?.trim() || "None"}</span>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="field">
-            <label htmlFor="so-block-billing-input">Billing Block</label>
-            <input
-              id="so-block-billing-input"
-              data-testid="so-block-billing-input"
-              className="input"
-              value={blockBillingInput}
-              onChange={(e) => setBlockBillingInput(e.target.value)}
-              placeholder="Leave blank to clear billing block"
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="so-block-dept">Department</label>
+            <label htmlFor="so-block-dept">Route To Department</label>
             <select
               id="so-block-dept"
               className="select"
@@ -8742,7 +9105,7 @@ export function SalesCpqView() {
           </div>
 
           <div className="field">
-            <label htmlFor="so-block-reason">Reason (Recorded in Order Notes)</label>
+            <label htmlFor="so-block-reason">Reason / Supporting Notes</label>
             <textarea
               id="so-block-reason"
               data-testid="so-block-reason-input"
@@ -8750,7 +9113,7 @@ export function SalesCpqView() {
               rows={3}
               value={blockReason}
               onChange={(e) => setBlockReason(e.target.value)}
-              placeholder="e.g. Wire deposit received; Finance approved shipment"
+              placeholder="e.g. Wire deposit received; requesting Finance credit release"
             />
           </div>
         </form>
@@ -8992,7 +9355,8 @@ export function SalesCpqView() {
               form="ship-so-form"
               className="btn btn-primary"
               data-testid="ship-so-submit-btn"
-              disabled={submittingShip}
+              disabled={submittingShip || !caps.can_post_stock}
+              title={!caps.can_post_stock ? "Warehouse or shipping permission required to post goods issue" : undefined}
             >
               <Truck size={13} />
               <span>{submittingShip ? "Shipping…" : "Post Shipment"}</span>
@@ -9135,7 +9499,7 @@ export function SalesCpqView() {
             ? `Request Engineering ECO — ${ecoRequestTarget.orderId}`
             : "Request ETO / Engineering Exception"
         }
-        subtitle="Creates a fast-track Engineering Change Order (special_order_fast_track) linked to this customer request."
+        subtitle="Creates a fast-track Engineering Change Order linked to this customer request."
         width="sm"
         testId="sales-request-eco-drawer"
         footer={

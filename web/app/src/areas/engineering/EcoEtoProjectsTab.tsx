@@ -1,21 +1,19 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowUpRight,
-  CheckCircle2,
   FolderKanban,
-  GitBranch,
   Lock,
   Plus,
-  Snowflake,
   Sparkles,
   Trash2,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RowActionMenu } from "../../components/RowActionMenu";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CompanyRecord,
   EcoRecordDto,
@@ -39,8 +37,10 @@ export interface EcoEtoProjectsTabProps {
 
 export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjectsTabProps) {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const { activeTenant, activeTenantObj, liveAuthenticated, inspect, navigate, pushToast, reportApiError } =
     useAppState();
+  const canEditEng = caps.can_edit_engineering_master;
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
   const projectsQuery = useQuery({
@@ -355,38 +355,36 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                         </div>
                       </td>
                       <td className="mono">
-                        {eco.part_id} · Rev {eco.from_rev} → {eco.to_rev}
+                        {eco.part_id} · {eco.from_rev ? `Rev ${eco.from_rev}` : "—"} → {eco.to_rev || "—"}
                       </td>
                       <td>
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                           <span
-                            className={`badge ${
-                              stLower === "implemented"
-                                ? "badge-green"
-                                : stLower === "approved"
-                                  ? "badge-teal"
+                            className={`status-signal ${
+                              stLower === "implemented" || stLower === "approved"
+                                ? "status-signal--ok"
+                                : stLower === "rejected"
+                                  ? "status-signal--err"
                                   : stLower === "in_review"
-                                    ? "badge-blue"
-                                    : stLower === "rejected"
-                                      ? "badge-red"
-                                      : "badge-amber"
+                                    ? "status-signal--warn"
+                                    : "status-signal--neutral"
                             }`}
                           >
-                            {stLower.replace(/_/g, " ")}
+                            <span className="dot" />
+                            <span>{formatStatusLabel(stLower)}</span>
                           </span>
                           {eco.wbs_id && (
                             <span className="badge badge-teal mono">WBS {eco.wbs_id}</span>
                           )}
                         </div>
                       </td>
-                      <td className="align-right">
-                        <div style={{ display: "inline-flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                            data-testid={`eto-open-eco-btn-${eco.eco_id}`}
-                            onClick={() => {
+                      <td className="align-right nowrap">
+                        <RowActionMenu
+                          menuLabel={`Actions for ${eco.eco_id}`}
+                          primary={{
+                            label: "Open ECO",
+                            testId: `eto-open-eco-btn-${eco.eco_id}`,
+                            onClick: () => {
                               if (onOpenEco) {
                                 onOpenEco(eco.eco_id);
                               } else {
@@ -395,22 +393,18 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                                   "bomcad.eco.focusEcoId": eco.eco_id,
                                 });
                               }
-                            }}
-                          >
-                            <ArrowUpRight size={11} />
-                            <span>Open ECO</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                            data-testid={`eto-create-from-eco-btn-${eco.eco_id}`}
-                            onClick={() => openCreateFromEco(eco)}
-                          >
-                            <GitBranch size={11} />
-                            <span>Create ETO Project</span>
-                          </button>
-                        </div>
+                            },
+                          }}
+                          secondary={
+                            canEditEng
+                              ? {
+                                  label: "Create ETO",
+                                  testId: `eto-create-from-eco-btn-${eco.eco_id}`,
+                                  onClick: () => openCreateFromEco(eco),
+                                }
+                              : undefined
+                          }
+                        />
                       </td>
                     </tr>
                   );
@@ -427,18 +421,20 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
             <FolderKanban size={14} />
             <span>Engineer-to-Order (ETO) Projects &amp; Progressive BOM Release</span>
           </h2>
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-testid="eto-create-btn"
-            onClick={() => {
-              setSourceEcoForProject(null);
-              setCreateOpen(true);
-            }}
-          >
-            <Plus size={13} />
-            <span>New ETO Project</span>
-          </button>
+          {canEditEng && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="eto-create-btn"
+              onClick={() => {
+                setSourceEcoForProject(null);
+                setCreateOpen(true);
+              }}
+            >
+              <Plus size={13} />
+              <span>New ETO Project</span>
+            </button>
+          )}
         </div>
 
         {projectsQuery.isLoading ? (
@@ -533,27 +529,31 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                           )}
                         </div>
                       </td>
-                      <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          className={`btn ${summary.is_fully_frozen ? "" : "btn-primary"}`}
-                          style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                          disabled={isBusy || summary.is_fully_frozen}
-                          data-testid={`eto-freeze-bom-btn-${proj.project_id}`}
-                          onClick={() => void handleFreezeProgressiveBom(proj)}
-                        >
-                          {summary.is_fully_frozen ? (
-                            <>
-                              <CheckCircle2 size={11} />
-                              <span>Frozen</span>
-                            </>
-                          ) : (
-                            <>
-                              <Snowflake size={11} />
-                              <span>{isBusy ? "Freezing…" : "Freeze BOM"}</span>
-                            </>
-                          )}
-                        </button>
+                      <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                        <RowActionMenu
+                          menuLabel={`Actions for ${proj.project_id}`}
+                          primary={
+                            canEditEng && !summary.is_fully_frozen
+                              ? {
+                                  label: isBusy ? "Freezing…" : "Freeze BOM",
+                                  disabled: isBusy,
+                                  testId: `eto-freeze-bom-btn-${proj.project_id}`,
+                                  onClick: () => void handleFreezeProgressiveBom(proj),
+                                }
+                              : {
+                                  label: summary.is_fully_frozen ? "Frozen" : "Select",
+                                  disabled: summary.is_fully_frozen,
+                                  testId: `eto-freeze-bom-btn-${proj.project_id}`,
+                                  onClick: () => setSelectedProjectId(proj.project_id),
+                                }
+                          }
+                          overflow={[
+                            {
+                              label: "View phases & BOM",
+                              onClick: () => setSelectedProjectId(proj.project_id),
+                            },
+                          ]}
+                        />
                       </td>
                     </tr>
                   );
@@ -596,53 +596,65 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                         </td>
                         <td>
                           <span
-                            className={`badge ${
+                            className={`status-signal ${
                               wbsStatus === "completed" || wbsStatus === "closed"
-                                ? "badge-green"
+                                ? "status-signal--ok"
                                 : wbsStatus === "in_progress" || wbsStatus === "released"
-                                  ? "badge-blue"
-                                  : "badge-neutral"
+                                  ? "status-signal--warn"
+                                  : "status-signal--neutral"
                             }`}
                           >
-                            {wbsStatus.replace(/_/g, " ")}
+                            <span className="dot" />
+                            <span>{formatStatusLabel(wbsStatus)}</span>
                           </span>
                         </td>
-                        <td className="align-right">
-                          <div style={{ display: "inline-flex", gap: 4 }}>
-                            {wbsStatus === "planned" && (
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={busyProjectId === selectedProject.project_id}
-                                onClick={() => void handleTransitionWbsPhase(selectedProject, wbsId, "released")}
-                              >
-                                Release
-                              </button>
-                            )}
-                            {(wbsStatus === "released" || wbsStatus === "planned") && (
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={busyProjectId === selectedProject.project_id}
-                                onClick={() => void handleTransitionWbsPhase(selectedProject, wbsId, "in_progress")}
-                              >
-                                Start
-                              </button>
-                            )}
-                            {wbsStatus !== "completed" && wbsStatus !== "closed" && (
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
-                                disabled={busyProjectId === selectedProject.project_id}
-                                onClick={() => void handleTransitionWbsPhase(selectedProject, wbsId, "completed")}
-                              >
-                                Complete
-                              </button>
-                            )}
-                          </div>
+                        <td className="align-right nowrap">
+                          {!canEditEng || wbsStatus === "completed" || wbsStatus === "closed" ? (
+                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              {wbsStatus === "completed" || wbsStatus === "closed" ? "Done" : "View only"}
+                            </span>
+                          ) : (
+                            <RowActionMenu
+                              menuLabel={`Phase actions for ${wbsId}`}
+                              primary={
+                                wbsStatus === "planned"
+                                  ? {
+                                      label: "Release",
+                                      disabled: busyProjectId === selectedProject.project_id,
+                                      onClick: () =>
+                                        void handleTransitionWbsPhase(selectedProject, wbsId, "released"),
+                                    }
+                                  : {
+                                      label: "Complete",
+                                      disabled: busyProjectId === selectedProject.project_id,
+                                      onClick: () =>
+                                        void handleTransitionWbsPhase(selectedProject, wbsId, "completed"),
+                                    }
+                              }
+                              overflow={[
+                                ...(wbsStatus === "planned" || wbsStatus === "released"
+                                  ? [
+                                      {
+                                        label: "Start work",
+                                        disabled: busyProjectId === selectedProject.project_id,
+                                        onClick: () =>
+                                          void handleTransitionWbsPhase(selectedProject, wbsId, "in_progress"),
+                                      },
+                                    ]
+                                  : []),
+                                ...(wbsStatus === "planned"
+                                  ? [
+                                      {
+                                        label: "Mark complete",
+                                        disabled: busyProjectId === selectedProject.project_id,
+                                        onClick: () =>
+                                          void handleTransitionWbsPhase(selectedProject, wbsId, "completed"),
+                                      },
+                                    ]
+                                  : []),
+                              ]}
+                            />
+                          )}
                         </td>
                       </tr>
                     );
@@ -688,15 +700,16 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                           </td>
                           <td>
                             <span
-                              className={`badge ${
+                              className={`status-signal ${
                                 maturity.includes("frozen")
-                                  ? "badge-green"
+                                  ? "status-signal--ok"
                                   : maturity.includes("long_lead")
-                                    ? "badge-blue"
-                                    : "badge-amber"
+                                    ? "status-signal--warn"
+                                    : "status-signal--neutral"
                               }`}
                             >
-                              {maturity.replace(/_/g, " ")}
+                              <span className="dot" />
+                              <span>{formatEnumLabel(maturity)}</span>
                             </span>
                           </td>
                         </tr>

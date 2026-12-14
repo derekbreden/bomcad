@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { Box, CheckCircle2, Cpu, Layers, Play, Printer, TriangleAlert, Upload } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
@@ -12,8 +13,9 @@ import {
   SAMPLE_HAAS_NC,
   type EngineeringPart,
 } from "../../data/demoWorkspace";
+import { formatEnumLabel } from "../../lib/enumLabels";
 import { arrayBufferToBase64, formatDualLength, formatMoney } from "../../lib/format";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
 
 interface NcToolRow {
@@ -422,6 +424,7 @@ function parseLocalNcHonest(source: string): {
 
 export function CncGcodeView() {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const {
     activeTenant,
     tenants,
@@ -437,6 +440,7 @@ export function CncGcodeView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const canEditEng = !isLiveServerConnected || caps.can_edit_engineering_master;
 
   const activeTenantObj = useMemo(
     () => tenants.find((t) => t.slug === activeTenant),
@@ -465,7 +469,7 @@ export function CncGcodeView() {
         return {
           id: String(d.id ?? it.id),
           name: String(d.name ?? d.sku ?? it.id),
-          material: String(d.description || d.kind || "Machined Part"),
+          material: String(d.description || (d.kind ? formatEnumLabel(String(d.kind)) : "Machined Part")),
           obbMm: null,
           mrrPct: null,
           holeCount: null,
@@ -523,7 +527,9 @@ export function CncGcodeView() {
   const cncCadFiles = useMemo<TenantFileMeta[]>(
     () =>
       (filesQuery.data?.files ?? []).filter(
-        (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
+        (f) =>
+          f.linked_entity_kind !== "configurator_quote" &&
+          (isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename)),
       ),
     [filesQuery.data],
   );
@@ -531,6 +537,7 @@ export function CncGcodeView() {
   const printableFiles = useMemo<TenantFileMeta[]>(
     () =>
       (filesQuery.data?.files ?? []).filter((f) => {
+        if (f.linked_entity_kind === "configurator_quote") return false;
         const lower = f.filename.toLowerCase();
         return (
           isLocalDirectCadFormat(f.filename) ||
@@ -927,6 +934,59 @@ export function CncGcodeView() {
     });
   };
 
+  const inspectToolRow = useCallback(
+    (row: NcToolRow) => {
+      setSelectedToolId(row.tool);
+      const partId = part?.id ?? "NC-PROGRAM";
+      inspect({
+        id: `${partId}:${row.tool}`,
+        kind: "CNC Toolpath Op",
+        area: "engineering",
+        title: row.description,
+        status: {
+          label:
+            staleness.status === "stale"
+              ? "CAM Stale"
+              : staleness.status === "fresh"
+                ? "CAD Matched"
+                : "Unverified",
+          tone:
+            staleness.status === "stale"
+              ? "red"
+              : staleness.status === "fresh"
+                ? "green"
+                : "amber",
+        },
+        deepLink: `bomcad://${activeTenant}/engineering/cnc/${partId}/${row.tool}`,
+        sections: [
+          {
+            title: "Cutting Parameters",
+            items: [
+              { label: "Tool Slot", value: row.tool, mono: true },
+              { label: "Work Offset", value: row.workOffset, mono: true },
+              {
+                label: "Spindle Speed",
+                value: row.rpm > 0 ? `${row.rpm.toLocaleString()} RPM` : "—",
+                mono: true,
+              },
+              {
+                label: "Feed Rate",
+                value: row.feedIpm > 0 ? `${row.feedIpm.toFixed(1)} IPM` : "—",
+                mono: true,
+              },
+              {
+                label: "Est. Runtime",
+                value: row.estMinutes !== null ? `${row.estMinutes.toFixed(2)} min` : "Unanalyzed",
+                mono: true,
+              },
+            ],
+          },
+        ],
+      });
+    },
+    [activeTenant, inspect, part?.id, staleness.status],
+  );
+
   const columns = useMemo<ColumnDef<NcToolRow, unknown>[]>(
     () => [
       {
@@ -974,8 +1034,22 @@ export function CncGcodeView() {
           </span>
         ),
       },
+      {
+        id: "actions",
+        header: "",
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <RowActionMenu
+            menuLabel={`Actions for ${row.original.tool}`}
+            primary={{
+              label: "Inspect",
+              onClick: () => inspectToolRow(row.original),
+            }}
+          />
+        ),
+      },
     ],
-    [],
+    [inspectToolRow],
   );
 
   const displayedObb = dfmResult?.obbMm ?? part?.obbMm ?? null;
@@ -1130,10 +1204,7 @@ export function CncGcodeView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">CNC & G-Code Analysis</h1>
-          <p className="view-subtitle">
-            Machinability metrics, bar stock sizing, Haas/Fanuc NC toolpaths, and 3D print costing from your uploaded CAD files.
-          </p>
+          <h1 className="view-title">CNC &amp; G-Code Analysis</h1>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           <select
@@ -1190,20 +1261,22 @@ export function CncGcodeView() {
                       ))
                     )}
                   </select>
-                  <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
-                    <Upload size={13} />
-                    <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
-                    <input
-                      type="file"
-                      accept=".step,.stp,.stl,.mesh,.glb,.3mf"
-                      hidden
-                      disabled={uploadingCad}
-                      onChange={(e) => {
-                        void handleUploadCadToVault(e.target.files?.[0] ?? null);
-                        e.currentTarget.value = "";
-                      }}
-                    />
-                  </label>
+                  {canEditEng && (
+                    <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
+                      <Upload size={13} />
+                      <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
+                      <input
+                        type="file"
+                        accept=".step,.stp,.stl,.mesh,.glb,.3mf"
+                        hidden
+                        disabled={uploadingCad}
+                        onChange={(e) => {
+                          void handleUploadCadToVault(e.target.files?.[0] ?? null);
+                          e.currentTarget.value = "";
+                        }}
+                      />
+                    </label>
+                  )}
                 </>
               )}
               <div className="segmented">
@@ -1228,16 +1301,18 @@ export function CncGcodeView() {
                 <Box size={13} />
                 <span>{analyzingDfm ? "Analyzing DFM…" : "Analyze STEP / Part DFM"}</span>
               </button>
-              <label className="btn" style={{ cursor: "pointer" }}>
-                <Upload size={13} />
-                <span>Load NC</span>
-                <input
-                  type="file"
-                  accept=".nc,.tap,.gcode,.ngc,.cnc,.txt"
-                  hidden
-                  onChange={(e) => void handleUploadNc(e.target.files?.[0] ?? null)}
-                />
-              </label>
+              {canEditEng && (
+                <label className="btn" style={{ cursor: "pointer" }}>
+                  <Upload size={13} />
+                  <span>Load NC</span>
+                  <input
+                    type="file"
+                    accept=".nc,.tap,.gcode,.ngc,.cnc,.txt"
+                    hidden
+                    onChange={(e) => void handleUploadNc(e.target.files?.[0] ?? null)}
+                  />
+                </label>
+              )}
               <button
                 type="button"
                 className="btn btn-primary"
@@ -1251,7 +1326,7 @@ export function CncGcodeView() {
           )}
           {subtab === "additive" && (
             <>
-              {isLiveServerConnected && (
+              {isLiveServerConnected && canEditEng && (
                 <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
                   <Upload size={13} />
                   <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
@@ -1444,55 +1519,7 @@ export function CncGcodeView() {
             columns={columns}
             getRowId={(r) => r.tool}
             selectedId={selectedToolId}
-            onSelectRow={(row) => {
-              setSelectedToolId(row.tool);
-              const partId = part?.id ?? "NC-PROGRAM";
-              inspect({
-                id: `${partId}:${row.tool}`,
-                kind: "CNC Toolpath Op",
-                area: "engineering",
-                title: row.description,
-                status: {
-                  label:
-                    staleness.status === "stale"
-                      ? "CAM Stale"
-                      : staleness.status === "fresh"
-                        ? "CAD Matched"
-                        : "Unverified",
-                  tone:
-                    staleness.status === "stale"
-                      ? "red"
-                      : staleness.status === "fresh"
-                        ? "green"
-                        : "amber",
-                },
-                deepLink: `bomcad://${activeTenant}/engineering/cnc/${partId}/${row.tool}`,
-                sections: [
-                  {
-                    title: "Cutting Parameters",
-                    items: [
-                      { label: "Tool Slot", value: row.tool, mono: true },
-                      { label: "Work Offset", value: row.workOffset, mono: true },
-                      {
-                        label: "Spindle Speed",
-                        value: row.rpm > 0 ? `${row.rpm.toLocaleString()} RPM` : "—",
-                        mono: true,
-                      },
-                      {
-                        label: "Feed Rate",
-                        value: row.feedIpm > 0 ? `${row.feedIpm.toFixed(1)} IPM` : "—",
-                        mono: true,
-                      },
-                      {
-                        label: "Est. Runtime",
-                        value: row.estMinutes !== null ? `${row.estMinutes.toFixed(2)} min` : "Unanalyzed",
-                        mono: true,
-                      },
-                    ],
-                  },
-                ],
-              });
-            }}
+            onSelectRow={(row) => inspectToolRow(row)}
           />
         </div>
 
@@ -1761,19 +1788,17 @@ export function CncGcodeView() {
                     <th className="align-right">Density</th>
                     <th className="align-right">Nozzle / Bed</th>
                     <th className="align-right">Ref Filament ($/kg)</th>
+                    <th className="align-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(Object.values(FFF_MATERIALS) as FffMaterialSpec[]).map((spec) => (
                     <tr
                       key={spec.code}
+                      className={spec.code === printMaterial ? "selected" : undefined}
                       onClick={() => {
                         setPrintMaterial(spec.code);
                         setFilamentCostPerKg(spec.costPerKgUsd);
-                      }}
-                      style={{
-                        background:
-                          spec.code === printMaterial ? "var(--bg-selection)" : undefined,
                       }}
                     >
                       <td className="mono" style={{ fontWeight: 700 }}>{spec.code}</td>
@@ -1786,6 +1811,19 @@ export function CncGcodeView() {
                       <td className="align-right mono num">{spec.densityGcm3.toFixed(2)} g/cm³</td>
                       <td className="align-right mono num">{spec.nozzleTempC}°C / {spec.bedTempC}°C</td>
                       <td className="align-right money">{formatMoney(spec.costPerKgUsd)}</td>
+                      <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                        <RowActionMenu
+                          menuLabel={`Actions for ${spec.code}`}
+                          primary={{
+                            label: spec.code === printMaterial ? "Selected" : "Use polymer",
+                            disabled: spec.code === printMaterial,
+                            onClick: () => {
+                              setPrintMaterial(spec.code);
+                              setFilamentCostPerKg(spec.costPerKgUsd);
+                            },
+                          }}
+                        />
+                      </td>
                     </tr>
                   ))}
                 </tbody>

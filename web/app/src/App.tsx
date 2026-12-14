@@ -5,6 +5,7 @@ import { useTenantEventStream } from "./api/sse";
 import { useQueryErrorToast } from "./api/useQueryErrorToast";
 import { AgentConnectModal } from "./components/AgentConnectModal";
 import { AuthModal } from "./components/AuthModal";
+import { BottomDock } from "./components/BottomDock";
 import { CommandPalette } from "./components/CommandPalette";
 import { CreateTenantModal } from "./components/CreateTenantModal";
 import { PropertiesInspector } from "./components/PropertiesInspector";
@@ -64,7 +65,7 @@ function WorkspaceShell() {
     liveAuthenticated,
     setNeedsSetup,
     authUser,
-    setAuthUser,
+    hydrateAuthSession,
     handleDeepLink,
     pushToast,
   } = useAppState();
@@ -226,7 +227,7 @@ function WorkspaceShell() {
       if (serverNeedsSetup && !exchange.exchanged) {
         setTenants([]);
         setActiveTenant("");
-        setAuthUser(null);
+        hydrateAuthSession(null);
         setIsLiveServerConnected(true);
         return;
       }
@@ -234,8 +235,6 @@ function WorkspaceShell() {
       try {
         const me = await bomcadApi.authMe();
         if (cancelled) return;
-        const email = me.email || me.user?.email || "";
-        const displayName = me.display_name || me.user?.display_name || email || "Owner";
         let resolvedTenants: TenantSummary[] = [];
         try {
           const tenantList = await bomcadApi.listTenants();
@@ -265,7 +264,7 @@ function WorkspaceShell() {
           setActiveTenant("");
         }
 
-        setAuthUser({ email, display_name: displayName });
+        hydrateAuthSession(me);
         setNeedsSetup(false);
         setIsLiveServerConnected(true);
       } catch {
@@ -273,7 +272,7 @@ function WorkspaceShell() {
         if (cancelled) return;
         setTenants([]);
         setActiveTenant("");
-        setAuthUser(null);
+        hydrateAuthSession(null);
         setIsLiveServerConnected(true);
       }
     };
@@ -336,34 +335,57 @@ function WorkspaceShell() {
   const isColdStartGate = showAuthGate || showOnboardingGate;
 
   const isMobileOverlayActive = !isColdStartGate && viewportWidth <= 780 && sidebarOpen;
-  const isInspectorOverlayActive = !isColdStartGate && viewportWidth < 1024 && inspectorOpen;
+  const isInspectorOverlayActive = !isColdStartGate && inspectorOpen;
   const showDrawerScrim = isMobileOverlayActive || isInspectorOverlayActive;
+  const isFullBleedStudio = !isColdStartGate && destination === "eng.parts";
 
   const shellClass = [
     "app-shell",
+    "app-frame",
     isColdStartGate || !sidebarOpen ? "sidebar-closed" : "",
     isColdStartGate || !inspectorOpen ? "inspector-closed" : "",
+    isFullBleedStudio ? "is-studio-view" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   return (
     <div className={shellClass}>
-      <Topbar
-        offlineSync={offlineSync}
-        streamStatus={stream.status}
-        isColdStartGate={isColdStartGate}
-      />
-      {!isColdStartGate && sidebarOpen && (
-        <Sidebar
-          pendingReviewCount={effectivePendingReviewCount}
-          cocBlockedCount={cocBlockedCount}
-          offlineQueuedCount={offlineSync.queued.length}
+      <div className={`app-body${isColdStartGate || !sidebarOpen ? " sidebar-collapsed" : ""}`}>
+        {!isColdStartGate && sidebarOpen && (
+          <Sidebar
+            pendingReviewCount={effectivePendingReviewCount}
+            cocBlockedCount={cocBlockedCount}
+            offlineQueuedCount={offlineSync.queued.length}
+          />
+        )}
+        <div className="main-col">
+          <Topbar
+            offlineSync={offlineSync}
+            streamStatus={stream.status}
+            isColdStartGate={isColdStartGate}
+          />
+          <main className={`main-pane${isFullBleedStudio ? " main-pane--studio" : ""}`} tabIndex={-1}>
+            {showAuthGate ? (
+              <WelcomeSetupView mode="auth" />
+            ) : showOnboardingGate ? (
+              <WelcomeSetupView mode="onboarding" />
+            ) : (
+              renderDestination()
+            )}
+          </main>
+        </div>
+      </div>
+      {!isColdStartGate && (
+        <BottomDock
+          offlineSync={offlineSync}
+          streamStatus={stream.status}
+          isColdStartGate={isColdStartGate}
         />
       )}
       {showDrawerScrim && (
         <div
-          className="drawer-scrim"
+          className="drawer-scrim open"
           aria-hidden="true"
           data-testid="drawer-scrim"
           onClick={() => {
@@ -372,15 +394,6 @@ function WorkspaceShell() {
           }}
         />
       )}
-      <main className="main-pane" tabIndex={-1}>
-        {showAuthGate ? (
-          <WelcomeSetupView mode="auth" />
-        ) : showOnboardingGate ? (
-          <WelcomeSetupView mode="onboarding" />
-        ) : (
-          renderDestination()
-        )}
-      </main>
       {!isColdStartGate && <PropertiesInspector />}
       <CommandPalette />
       <CreateTenantModal />

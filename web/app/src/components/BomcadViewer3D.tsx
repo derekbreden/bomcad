@@ -110,8 +110,10 @@ export interface BomcadViewer3DProps {
   selectedSolid?: string | null;
   /** When true, switches non-selected solids (or all solids) to x-ray inspection mode. */
   xray?: boolean;
-  /** When true, hides `<bomcad-viewer>`'s built-in floating toolbar so host React chrome avoids duplicate controls. */
+  /** When true, hides `<bomcad-viewer>`'s built-in floating toolbar & sha256 info strip. */
   hideBuiltinToolbar?: boolean;
+  /** When true, renders transparent background so host studio lighting shows through cleanly. */
+  transparent?: boolean;
   /** Incrementing signal that frames the full 3D scene in the camera. */
   frameSignal?: number;
   /** Optional viewport height (default `"420px"`). */
@@ -128,7 +130,7 @@ export interface BomcadViewer3DProps {
   onError?: (message: string, detail?: { message?: string; src?: string }) => void;
 }
 
-const VIEWER_SCRIPT_URL = "/viewer/bomcad-viewer.js";
+const VIEWER_SCRIPT_URLS = ["./viewer/bomcad-viewer.js", "/viewer/bomcad-viewer.js"];
 let viewerModuleLoadPromise: Promise<void> | null = null;
 
 /**
@@ -207,7 +209,10 @@ function ensureToolbarStyleRule(): void {
   if (document.querySelector('style[data-bomcad-viewer-host-style="true"]')) return;
   const style = document.createElement("style");
   style.dataset.bomcadViewerHostStyle = "true";
-  style.textContent = `bomcad-viewer[data-hide-toolbar="true"]::part(toolbar) { display: none !important; }`;
+  style.textContent = `
+    bomcad-viewer[data-hide-toolbar="true"]::part(toolbar),
+    bomcad-viewer[data-hide-toolbar="true"]::part(info) { display: none !important; }
+  `;
   document.head.appendChild(style);
 }
 
@@ -247,7 +252,7 @@ function ensureViewerScriptLoaded(): Promise<void> {
 
   viewerModuleLoadPromise = new Promise<void>((resolve, reject) => {
     const existing = document.querySelector<HTMLScriptElement>(
-      `script[data-bomcad-viewer="true"], script[src="${VIEWER_SCRIPT_URL}"]`,
+      `script[data-bomcad-viewer="true"]`,
     );
     if (existing) {
       if (typeof customElements !== "undefined" && customElements.get("bomcad-viewer")) {
@@ -263,25 +268,35 @@ function ensureViewerScriptLoaded(): Promise<void> {
       return;
     }
 
-    const script = document.createElement("script");
-    script.type = "module";
-    script.src = VIEWER_SCRIPT_URL;
-    script.dataset.bomcadViewer = "true";
-    script.onload = () => {
-      if (typeof customElements !== "undefined" && typeof customElements.whenDefined === "function") {
-        void customElements
-          .whenDefined("bomcad-viewer")
-          .then(() => resolve())
-          .catch(() => resolve());
-      } else {
-        resolve();
-      }
+    const tryLoad = (idx: number) => {
+      const url = VIEWER_SCRIPT_URLS[idx];
+      const script = document.createElement("script");
+      script.type = "module";
+      script.src = url;
+      script.dataset.bomcadViewer = "true";
+      script.onload = () => {
+        if (typeof customElements !== "undefined" && typeof customElements.whenDefined === "function") {
+          void customElements
+            .whenDefined("bomcad-viewer")
+            .then(() => resolve())
+            .catch(() => resolve());
+        } else {
+          resolve();
+        }
+      };
+      script.onerror = () => {
+        script.remove();
+        if (idx + 1 < VIEWER_SCRIPT_URLS.length) {
+          tryLoad(idx + 1);
+        } else {
+          viewerModuleLoadPromise = null;
+          reject(new Error("Unable to load the 3D viewer module."));
+        }
+      };
+      document.head.appendChild(script);
     };
-    script.onerror = () => {
-      viewerModuleLoadPromise = null;
-      reject(new Error("Unable to load the 3D viewer module."));
-    };
-    document.head.appendChild(script);
+
+    tryLoad(0);
   });
 
   return viewerModuleLoadPromise;
@@ -298,6 +313,7 @@ export function BomcadViewer3D({
   selectedSolid,
   xray = false,
   hideBuiltinToolbar = false,
+  transparent = false,
   frameSignal,
   height = 420,
   className,
@@ -350,7 +366,7 @@ export function BomcadViewer3D({
         if (!cancelled) {
           const message = err instanceof Error ? err.message : "Unable to load the 3D viewer module.";
           setScriptError(message);
-          callbacksRef.current.onError?.(message, { message, src: VIEWER_SCRIPT_URL });
+          callbacksRef.current.onError?.(message, { message, src: VIEWER_SCRIPT_URLS[0] });
         }
       });
     return () => {
@@ -616,6 +632,7 @@ export function BomcadViewer3D({
         file: fileName,
         mode,
         theme,
+        transparent: transparent ? "" : undefined,
         "data-hide-toolbar": hideBuiltinToolbar ? "true" : undefined,
         "data-testid": "bomcad-viewer-3d",
         style: {

@@ -1,9 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { formatApiError, listenTauriEvent, type HanaCoverageResponse } from "../api/client";
+import {
+  formatApiError,
+  listenTauriEvent,
+  type AuthMeResponse,
+  type HanaCoverageResponse,
+} from "../api/client";
 import {
   DESTINATIONS,
+  FULL_CAPABILITIES,
+  normalizeCapabilityMap,
+  type AuthTenantMembership,
   type BomcadArea,
   type BusinessProfile,
+  type CapabilityMap,
   type DensityMode,
   type DestinationId,
   type HanaSandboxDelta,
@@ -143,7 +152,7 @@ interface AppStateContextValue {
   area: BomcadArea;
   destination: DestinationId;
   setArea: (area: BomcadArea) => void;
-  navigate: (destination: DestinationId) => void;
+  navigate: (destination: DestinationId, opts?: { preserveInspector?: boolean }) => void;
   applyExternalRoute: (detail: ExternalRouteDetail) => void;
   handleDeepLink: (rawUrl: string) => void;
   theme: ThemeMode;
@@ -191,8 +200,12 @@ interface AppStateContextValue {
   setBackendLive: (live: boolean) => void;
   authUser: { email: string; display_name: string } | null;
   setAuthUser: (user: { email: string; display_name: string } | null) => void;
+  hydrateAuthSession: (me: AuthMeResponse | null) => void;
+  activeRoles: string[];
+  capabilities: CapabilityMap;
   inspected: InspectedRecord | null;
   inspect: (record: InspectedRecord) => void;
+  clearInspected: () => void;
   toasts: ToastItem[];
   pushToast: (toast: Omit<ToastItem, "id">) => void;
   reportApiError: (actionLabel: string, err: unknown) => void;
@@ -231,6 +244,13 @@ function readInitialTheme(): ThemeMode {
   if (typeof document !== "undefined") {
     const ds = document.documentElement.dataset.theme;
     if (ds === "dark" || ds === "light") return ds;
+  }
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try {
+      if (window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
+    } catch {
+      // ignore
+    }
   }
   return "light";
 }
@@ -321,9 +341,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const [isNativeEmbed] = useState<boolean>(readInitialNativeEmbed);
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() =>
-    typeof window === "undefined" ? true : window.innerWidth >= 1024,
-  );
+  // Contextual Mercury slide-over drawer starts closed on all viewports.
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window === "undefined" ? true : window.innerWidth >= 780,
   );
@@ -344,6 +363,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   activeTenantRef.current = activeTenant;
   const [isLiveServerConnected, setIsLiveServerConnected] = useState(false);
   const [authUser, setAuthUser] = useState<{ email: string; display_name: string } | null>(null);
+  const [authMemberships, setAuthMemberships] = useState<AuthTenantMembership[]>([]);
+  const [defaultCapabilities, setDefaultCapabilities] = useState<CapabilityMap>(FULL_CAPABILITIES);
   const [inspected, setInspected] = useState<InspectedRecord | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [hanaSandboxDeltas, setHanaSandboxDeltas] = useState<HanaSandboxDelta[]>([]);
@@ -374,6 +395,48 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     () => normalizeBusinessProfile(activeTenantObj?.business_profile),
     [activeTenantObj],
   );
+
+  const hydrateAuthSession = useCallback((me: AuthMeResponse | null) => {
+    if (!me) {
+      setAuthUser(null);
+      setAuthMemberships([]);
+      setDefaultCapabilities(FULL_CAPABILITIES);
+      return;
+    }
+    const email = me.email || me.user?.email || "";
+    const displayName = me.display_name || me.user?.display_name || email || "Owner";
+    setAuthUser({ email, display_name: displayName });
+    const memberships = Array.isArray(me.memberships) ? me.memberships : [];
+    setAuthMemberships(memberships);
+    if (me.default_capabilities && typeof me.default_capabilities === "object") {
+      setDefaultCapabilities(normalizeCapabilityMap(me.default_capabilities));
+    } else if (me.is_agent) {
+      setDefaultCapabilities(normalizeCapabilityMap({ is_agent: true, can_read_all: true, can_write_draft: true }));
+    } else {
+      // Default to owner capabilities when /auth/me omits memberships and default_capabilities.
+      setDefaultCapabilities(FULL_CAPABILITIES);
+    }
+  }, []);
+
+  const activeMembership = useMemo(
+    () => authMemberships.find((m) => m.tenant_slug === activeTenant),
+    [authMemberships, activeTenant],
+  );
+
+  const activeRoles = useMemo<string[]>(
+    () => (Array.isArray(activeMembership?.roles) ? activeMembership.roles : []),
+    [activeMembership],
+  );
+
+  const capabilities = useMemo<CapabilityMap>(() => {
+    if (!isLiveServerConnected || !authUser) {
+      return FULL_CAPABILITIES;
+    }
+    if (activeMembership?.capabilities) {
+      return normalizeCapabilityMap(activeMembership.capabilities);
+    }
+    return defaultCapabilities;
+  }, [isLiveServerConnected, authUser, activeMembership, defaultCapabilities]);
 
   const setLiveHanaMetaForTenant = useCallback((tenant: string, meta: ActiveHanaMeta | null) => {
     setLiveHanaMetaState((prev) => {
@@ -467,6 +530,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setSelectedPartId(null);
       setSelectedCadFileId(null);
       setFocusedProposalId(null);
+      setInspected(null);
+      setInspectorOpen(false);
+      setToasts((prev) => prev.filter((t) => t.tone !== "error"));
     }
     setActiveTenantState(slug);
     try {
@@ -491,17 +557,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isNativeEmbed]);
 
-  // Collapse or restore overlay panes cleanly when viewport crosses tablet/mobile breakpoints.
+  // Collapse sidebar cleanly when crossing mobile breakpoint without reopening the slide-over inspector.
   useEffect(() => {
     if (typeof window === "undefined") return;
     let prevWidth = window.innerWidth;
     const onResize = () => {
       const nextWidth = window.innerWidth;
-      if (prevWidth >= 1024 && nextWidth < 1024) {
-        setInspectorOpen(false);
-      } else if (prevWidth < 1024 && nextWidth >= 1024) {
-        setInspectorOpen(true);
-      }
       if (prevWidth >= 780 && nextWidth < 780) {
         setSidebarOpen(false);
       } else if (prevWidth < 780 && nextWidth >= 780) {
@@ -513,8 +574,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const navigate = useCallback((nextDest: DestinationId) => {
+  const navigate = useCallback((nextDest: DestinationId, opts?: { preserveInspector?: boolean }) => {
     setDestination(nextDest);
+    if (!opts?.preserveInspector) {
+      setInspected(null);
+      setInspectorOpen(false);
+    }
+    setToasts((prev) => prev.filter((t) => t.tone !== "error"));
     const meta = DESTINATIONS.find((d) => d.id === nextDest);
     if (meta) {
       setLastDestByArea((prev) => ({ ...prev, [meta.area]: nextDest }));
@@ -524,13 +590,19 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const setArea = useCallback(
     (nextArea: BomcadArea) => {
       const target = lastDestByArea[nextArea] ?? DEFAULT_DEST_BY_AREA[nextArea];
-      setDestination(target);
+      navigate(target);
     },
-    [lastDestByArea],
+    [lastDestByArea, navigate],
   );
 
   const inspect = useCallback((record: InspectedRecord) => {
     setInspected(record);
+    setInspectorOpen(true);
+  }, []);
+
+  const clearInspected = useCallback(() => {
+    setInspected(null);
+    setInspectorOpen(false);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -728,9 +800,20 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     };
   }, [applyExternalRoute, handleDeepLink, navigate, setActiveTenant, setDensity, setTheme]);
 
-  // Global keyboard shortcuts matching app/DESIGN.md
+  // Global keyboard shortcuts matching app/DESIGN.md + Escape closes slide-over drawer
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "Escape" &&
+        inspectorOpen &&
+        !commandPaletteOpen &&
+        !createTenantOpen &&
+        !authModalOpen &&
+        !agentConnectOpen
+      ) {
+        setInspectorOpen(false);
+        return;
+      }
       const isCmd = e.metaKey || e.ctrlKey;
       // ⌘K — Command Palette
       if (isCmd && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
@@ -784,7 +867,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigate, setArea]);
+  }, [
+    agentConnectOpen,
+    authModalOpen,
+    commandPaletteOpen,
+    createTenantOpen,
+    inspectorOpen,
+    navigate,
+    setArea,
+  ]);
 
   const value = useMemo<AppStateContextValue>(
     () => ({
@@ -838,8 +929,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setBackendLive: setIsLiveServerConnected,
       authUser,
       setAuthUser,
+      hydrateAuthSession,
+      activeRoles,
+      capabilities,
       inspected,
       inspect,
+      clearInspected,
       toasts,
       pushToast,
       reportApiError,
@@ -885,8 +980,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setShowAllWorkspaces,
       isLiveServerConnected,
       authUser,
+      hydrateAuthSession,
+      activeRoles,
+      capabilities,
       inspected,
       inspect,
+      clearInspected,
       toasts,
       pushToast,
       reportApiError,
@@ -905,4 +1004,8 @@ export function useAppState(): AppStateContextValue {
   const ctx = useContext(AppStateContext);
   if (!ctx) throw new Error("useAppState must be used inside AppStateProvider");
   return ctx;
+}
+
+export function useCapabilities(): CapabilityMap {
+  return useAppState().capabilities;
 }

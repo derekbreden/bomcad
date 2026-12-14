@@ -3,9 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   AlertTriangle,
-  Ban,
   Building2,
-  CreditCard,
   Download,
   FileUp,
   Landmark,
@@ -17,8 +15,10 @@ import {
   Users,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { DEMO_BILLS, type DemoVendorBill } from "../../data/demoWorkspace";
+import { formatStatusLabel } from "../../lib/enumLabels";
 import {
   fileToBase64,
   formatMoney,
@@ -27,7 +27,7 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { getProfileConfig } from "../../lib/profiles";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   AllocationBasis,
   LandedCostCharge,
@@ -231,6 +231,18 @@ function extractCoaOptions(raw: unknown): Array<{ code: string; name: string }> 
     .map((a) => ({ code: String(a.code), name: String(a.name ?? a.code) }));
 }
 
+function formatEntityTypeLabel(raw: string | undefined): string {
+  if (!raw) return "Corporation";
+  const key = raw.trim().toLowerCase();
+  if (key === "c_corp" || key === "ccorp") return "C-Corp";
+  if (key === "s_corp" || key === "scorp") return "S-Corp";
+  if (key === "llc_corp" || key === "llc_c_corp" || key === "llc_s_corp") return "LLC (Taxed as Corp)";
+  if (key === "sole_prop" || key === "sole_proprietor") return "Sole Proprietor";
+  if (key === "partnership") return "Partnership";
+  if (key === "llc") return "LLC";
+  return formatStatusLabel(raw);
+}
+
 export function MoneyOutView() {
   const {
     activeTenant,
@@ -244,6 +256,7 @@ export function MoneyOutView() {
     pushToast,
     reportApiError,
   } = useAppState();
+  const caps = useCapabilities();
   const queryClient = useQueryClient();
 
   const profileCfg = useMemo(
@@ -282,8 +295,10 @@ export function MoneyOutView() {
   const [nachaModalOpen, setNachaModalOpen] = useState(false);
   const [writeCheckModalOpen, setWriteCheckModalOpen] = useState(false);
 
-  // Check Writer State (C6 unified WriteCheckV2 + PDF)
+  // Check Writer State (C6 unified WriteCheckV2 + PDF + Check Stock)
   const [checkBankAccount, setCheckBankAccount] = useState("1100");
+  const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("blank");
+  const [batchPrintingChecks, setBatchPrintingChecks] = useState(false);
   const [checkPayee, setCheckPayee] = useState(() =>
     isLiveServerConnected ? "" : "Midwest Anodize & Plating LLC",
   );
@@ -585,6 +600,7 @@ export function MoneyOutView() {
     payeeName: string;
     amount: string;
     memo: string;
+    stock?: "preprinted" | "blank";
     stubLines: Array<{
       reference: string;
       date?: string;
@@ -593,12 +609,18 @@ export function MoneyOutView() {
       amount: string;
     }>;
   }) => {
+    const chosenStock = args.stock ?? checkStock;
     if (args.checkId) {
       try {
-        const res = await bomcadApi.downloadBookCheckPdf(activeTenant, args.checkId, {
-          company: activeTenantObj?.companies?.[0],
-        });
-        triggerBlobDownload(res.blob, res.filename);
+        const pdfRes = await bomcadApi.downloadCheckPdfWithStock(
+          activeTenant,
+          args.checkId,
+          chosenStock,
+        );
+        triggerBlobDownload(
+          pdfRes.blob,
+          pdfRes.filename || `check-${args.checkNumber || args.checkId}-${chosenStock}.pdf`,
+        );
         return;
       } catch (err) {
         const is404 =
@@ -616,9 +638,43 @@ export function MoneyOutView() {
       payee_name: args.payeeName,
       amount: args.amount,
       memo: args.memo,
+      preprinted_stock: chosenStock === "preprinted",
+      draw_form_guides: chosenStock === "blank",
       stub_lines: args.stubLines,
     });
     triggerBlobDownload(res.blob, res.filename);
+  };
+
+  const handleBatchPrintUnprintedChecks = async () => {
+    const ids = liveChecks
+      .filter((c) => c.status.toLowerCase() !== "voided" && c.status.toLowerCase() !== "cleared")
+      .map((c) => c.check_id);
+    if (ids.length === 0) {
+      pushToast({ tone: "warn", title: "No open checks available to batch print" });
+      return;
+    }
+    setBatchPrintingChecks(true);
+    try {
+      const pdfRes = await bomcadApi.batchPrintChecksPdf(activeTenant, {
+        company: activeTenantObj?.companies?.[0],
+        check_ids: ids,
+        preprinted_stock: checkStock === "preprinted",
+        draw_form_guides: checkStock === "blank",
+      });
+      triggerBlobDownload(
+        pdfRes.blob,
+        pdfRes.filename || `checks-batch-${todayIsoDate()}-${checkStock}.pdf`,
+      );
+      pushToast({
+        tone: "ok",
+        title: `Downloaded ${ids.length} check(s) PDF`,
+        detail: checkStock === "preprinted" ? "Pre-printed check stock layout." : "Blank check stock layout.",
+      });
+    } catch (err) {
+      reportApiError("Batch print checks PDF", err);
+    } finally {
+      setBatchPrintingChecks(false);
+    }
   };
 
   /** C6: Unified `books.checks.write` (GL + AP bill settlement) + real PDF download */
@@ -945,80 +1001,77 @@ export function MoneyOutView() {
           const b = row.original;
           if (b.status === "Paid") return null;
           return (
-            <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() =>
+            <RowActionMenu
+              menuLabel={`Actions for bill ${b.id}`}
+              primary={{
+                label: "Pay Bill",
+                disabled: !caps.can_post_journal,
+                onClick: () =>
                   setPayBillTarget({
                     id: b.id,
                     vendor: b.vendor,
                     vendorId: b.vendorId,
                     amount: b.openAmount,
-                  })
-                }
-              >
-                <CreditCard size={11} />
-                <span>Pay Bill</span>
-              </button>
-            </div>
+                  }),
+              }}
+            />
           );
         },
       },
     ],
-    [],
+    [caps.can_post_journal],
   );
 
   return (
     <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Money Out — Bills, Receipts, Checks & 1099s</h1>
-          <p className="view-subtitle">
-            Vendor bills (GL 2100 AP), persisted receipt OCR inbox, 3-part laser voucher checks,
-            landed cost capitalization, NACHA ACH, and IRS 1099 IRIS.
-          </p>
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">Money Out — Bills, Receipts, Checks &amp; 1099s</h1>
         </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setNewBillOpen(true)}
-            data-testid="new-vendor-bill-btn"
-          >
-            <Plus size={13} />
-            <span>New Vendor Bill</span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setNachaModalOpen(true)}
-            data-testid="open-nacha-btn"
-          >
-            <Landmark size={13} />
-            <span>NACHA ACH</span>
-          </button>
-          <label
-            className="btn btn-primary"
-            style={{ cursor: "pointer" }}
-            data-testid="binary-receipt-upload"
-          >
-            <FileUp size={13} />
-            <span>Upload Receipts (PDF/JPG/PNG)</span>
-            <input
-              type="file"
-              accept="application/pdf,image/*"
-              multiple
-              hidden
-              onChange={(e) => {
-                const files = e.target.files;
-                if (files && files.length > 0) {
-                  void handleReceiptFilesUpload(files);
-                }
-                e.currentTarget.value = "";
-              }}
-            />
-          </label>
+        <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          {caps.can_post_journal && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setNewBillOpen(true)}
+                data-testid="new-vendor-bill-btn"
+              >
+                <Plus size={13} />
+                <span>New Vendor Bill</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setNachaModalOpen(true)}
+                data-testid="open-nacha-btn"
+              >
+                <Landmark size={13} />
+                <span>NACHA ACH</span>
+              </button>
+              <label
+                className="btn btn-primary"
+                style={{ cursor: "pointer" }}
+                data-testid="binary-receipt-upload"
+              >
+                <FileUp size={13} />
+                <span>Upload Receipts</span>
+                <input
+                  type="file"
+                  accept="application/pdf,image/*"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    const files = e.target.files;
+                    if (files && files.length > 0) {
+                      void handleReceiptFilesUpload(files);
+                    }
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+            </>
+          )}
         </div>
       </div>
 
@@ -1131,15 +1184,17 @@ export function MoneyOutView() {
               </h2>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <span className="badge badge-teal mono">Check #{checkNumber}</span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setWriteCheckModalOpen(true)}
-                  data-testid="checks-tab-write-check-btn"
-                >
-                  <Plus size={12} />
-                  <span>Write Check (Multi-Line Splits)</span>
-                </button>
+                {caps.can_post_journal && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setWriteCheckModalOpen(true)}
+                    data-testid="checks-tab-write-check-btn"
+                  >
+                    <Plus size={12} />
+                    <span>Write Check (Multi-Line Splits)</span>
+                  </button>
+                )}
               </div>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1154,6 +1209,21 @@ export function MoneyOutView() {
                   >
                     <option value="1100">1100 — Operating Checking</option>
                     <option value="1105">1105 — Secondary Checking</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="chk-stock">Check Stock</label>
+                  <select
+                    id="chk-stock"
+                    className="select"
+                    value={checkStock}
+                    onChange={(e) =>
+                      setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")
+                    }
+                    data-testid="money-out-check-stock-select"
+                  >
+                    <option value="blank">Blank Check Stock (with guides)</option>
+                    <option value="preprinted">Pre-Printed Check Stock (data only)</option>
                   </select>
                 </div>
                 <div className="field">
@@ -1284,7 +1354,7 @@ export function MoneyOutView() {
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={writingCheck}
+                  disabled={writingCheck || !caps.can_post_journal}
                   data-testid="write-print-check-btn"
                 >
                   <Printer size={13} />
@@ -1302,6 +1372,16 @@ export function MoneyOutView() {
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">Check Register ({liveChecks.length})</h2>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={batchPrintingChecks || liveChecks.length === 0}
+                  onClick={() => void handleBatchPrintUnprintedChecks()}
+                  data-testid="money-out-batch-print-btn"
+                >
+                  <Printer size={12} />
+                  <span>{batchPrintingChecks ? "Building PDF…" : "Batch Print Open Checks"}</span>
+                </button>
               </div>
               <div className="table-wrap">
                 <table className="data-table">
@@ -1346,15 +1426,15 @@ export function MoneyOutView() {
                                     : "badge-teal"
                               }`}
                             >
-                              {c.status}
+                              {formatStatusLabel(c.status)}
                             </span>
                           </td>
                           <td className="align-right">
-                            <div style={{ display: "inline-flex", gap: 4 }}>
-                              <button
-                                type="button"
-                                className="btn btn-ghost"
-                                onClick={() =>
+                            <RowActionMenu
+                              menuLabel={`Actions for check #${c.check_number}`}
+                              primary={{
+                                label: "Print PDF",
+                                onClick: () =>
                                   void streamCheckPdfWithFallback({
                                     checkId: c.check_id,
                                     checkNumber: c.check_number,
@@ -1362,6 +1442,7 @@ export function MoneyOutView() {
                                     payeeName: c.payee_name,
                                     amount: c.total_amount,
                                     memo: c.memo,
+                                    stock: checkStock,
                                     stubLines: [
                                       {
                                         reference: c.check_id,
@@ -1370,23 +1451,70 @@ export function MoneyOutView() {
                                         amount: c.total_amount,
                                       },
                                     ],
-                                  }).catch((err) => reportApiError(`Reprint check #${c.check_number}`, err))
-                                }
-                              >
-                                <Printer size={12} />
-                                <span>PDF</span>
-                              </button>
-                              {c.status !== "voided" && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  onClick={() => void handleVoidCheck(c)}
-                                >
-                                  <Ban size={12} />
-                                  <span>Void</span>
-                                </button>
-                              )}
-                            </div>
+                                  }).catch((err) =>
+                                    reportApiError(`Reprint check #${c.check_number}`, err),
+                                  ),
+                              }}
+                              overflow={[
+                                {
+                                  label: "Print Check (Pre-Printed)",
+                                  onClick: () =>
+                                    void streamCheckPdfWithFallback({
+                                      checkId: c.check_id,
+                                      checkNumber: c.check_number,
+                                      date: c.date,
+                                      payeeName: c.payee_name,
+                                      amount: c.total_amount,
+                                      memo: c.memo,
+                                      stock: "preprinted",
+                                      stubLines: [
+                                        {
+                                          reference: c.check_id,
+                                          date: c.date,
+                                          description: c.memo || c.payee_name,
+                                          amount: c.total_amount,
+                                        },
+                                      ],
+                                    }).catch((err) =>
+                                      reportApiError(`Reprint check #${c.check_number}`, err),
+                                    ),
+                                },
+                                {
+                                  label: "Print Check (Blank Stock)",
+                                  onClick: () =>
+                                    void streamCheckPdfWithFallback({
+                                      checkId: c.check_id,
+                                      checkNumber: c.check_number,
+                                      date: c.date,
+                                      payeeName: c.payee_name,
+                                      amount: c.total_amount,
+                                      memo: c.memo,
+                                      stock: "blank",
+                                      stubLines: [
+                                        {
+                                          reference: c.check_id,
+                                          date: c.date,
+                                          description: c.memo || c.payee_name,
+                                          amount: c.total_amount,
+                                        },
+                                      ],
+                                    }).catch((err) =>
+                                      reportApiError(`Reprint check #${c.check_number}`, err),
+                                    ),
+                                },
+                                ...(c.status !== "voided"
+                                  ? [
+                                      {
+                                        label: "Void Check",
+                                        tone: "danger" as const,
+                                        dividerBefore: true,
+                                        disabled: !caps.can_post_journal,
+                                        onClick: () => void handleVoidCheck(c),
+                                      },
+                                    ]
+                                  : []),
+                              ]}
+                            />
                           </td>
                         </tr>
                       ))
@@ -1408,24 +1536,26 @@ export function MoneyOutView() {
           <form className="card" onSubmit={(e) => void handleApplyLandedCost(e)}>
             <div className="card-header">
               <h2 className="card-title">Purchase Order Landed Cost Capitalization</h2>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setPoModalMode("create")}
-                >
-                  <Plus size={12} />
-                  <span>New PO</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setPoModalMode("receive")}
-                >
-                  <Truck size={12} />
-                  <span>Receive PO</span>
-                </button>
-              </div>
+                {(caps.can_manage_procurement || caps.can_post_journal) && (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setPoModalMode("create")}
+                    >
+                      <Plus size={12} />
+                      <span>New PO</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setPoModalMode("receive")}
+                    >
+                      <Truck size={12} />
+                      <span>Receive PO</span>
+                    </button>
+                  </div>
+                )}
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <datalist id="live-po-list">
@@ -1527,7 +1657,7 @@ export function MoneyOutView() {
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={postingLanded}
+                  disabled={postingLanded || !(caps.can_manage_procurement || caps.can_post_journal)}
                   data-testid="capitalize-landed-cost-btn"
                 >
                   {postingLanded ? "Allocating…" : "Capitalize onto Inventory Layers"}
@@ -1622,54 +1752,62 @@ export function MoneyOutView() {
                   ariaLabel="1099 Tax Year"
                   testId="tax-year-1099-select"
                 />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setCompanyTaxModalOpen(true)}
-                  data-testid="1099-company-tax-info-btn"
-                >
-                  <Building2 size={12} />
-                  <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setW9ModalOpen(true)}
-                  data-testid="add-vendor-w9-btn"
-                >
-                  <UserCheck size={12} />
-                  <span>Vendor W-9 Profile</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={exportingIris || payerEinMissing}
-                  title={
-                    payerEinMissing
-                      ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS CSV."
-                      : undefined
-                  }
-                  onClick={() => void handleDownload1099Iris("csv")}
-                  data-testid="download-1099-iris-csv-btn"
-                >
-                  <Download size={12} />
-                  <span>Download 1099 IRIS CSV</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={exportingIris || payerEinMissing}
-                  title={
-                    payerEinMissing
-                      ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS XML."
-                      : undefined
-                  }
-                  onClick={() => void handleDownload1099Iris("xml")}
-                  data-testid="download-1099-iris-xml-btn"
-                >
-                  <Download size={12} />
-                  <span>IRIS XML</span>
-                </button>
+                {(caps.can_manage_finance_master || caps.can_post_journal) && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setCompanyTaxModalOpen(true)}
+                      data-testid="1099-company-tax-info-btn"
+                    >
+                      <Building2 size={12} />
+                      <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setW9ModalOpen(true)}
+                      data-testid="add-vendor-w9-btn"
+                    >
+                      <UserCheck size={12} />
+                      <span>Vendor W-9 Profile</span>
+                    </button>
+                  </>
+                )}
+                {caps.can_export_financials && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={exportingIris || payerEinMissing}
+                      title={
+                        payerEinMissing
+                          ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS CSV."
+                          : undefined
+                      }
+                      onClick={() => void handleDownload1099Iris("csv")}
+                      data-testid="download-1099-iris-csv-btn"
+                    >
+                      <Download size={12} />
+                      <span>Download 1099 IRIS CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={exportingIris || payerEinMissing}
+                      title={
+                        payerEinMissing
+                          ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS XML."
+                          : undefined
+                      }
+                      onClick={() => void handleDownload1099Iris("xml")}
+                      data-testid="download-1099-iris-xml-btn"
+                    >
+                      <Download size={12} />
+                      <span>IRIS XML</span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
             <div className="table-wrap">
@@ -1786,7 +1924,7 @@ export function MoneyOutView() {
                     {excludedCorporate1099.map((v) => (
                       <tr key={`corp-${v.id}`}>
                         <td style={{ fontWeight: 550 }}>{v.vendor}</td>
-                        <td className="mono">{v.entityType ?? "Corporation"}</td>
+                        <td>{formatEntityTypeLabel(v.entityType)}</td>
                         <td className="align-right money">{formatMoney(v.amount)}</td>
                         <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                           {v.exclusionReason || "Exempt corporate entity (non-attorney / non-medical)"}

@@ -9,6 +9,7 @@ import {
   Download,
   Edit3,
   ExternalLink,
+  FileText,
   GitBranch,
   History,
   Layers,
@@ -26,9 +27,10 @@ import {
 } from "lucide-react";
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
+import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   EcoAuditEvent,
   EcoBomChangeDto,
@@ -136,11 +138,26 @@ function formatEcoStatus(raw?: string): string {
   const k = (raw ?? "draft").trim().toLowerCase();
   if (k === "in_review") return "In Review";
   if (k === "changes_requested") return "Changes Requested";
-  if (k === "approved") return "Approved";
-  if (k === "implemented") return "Implemented";
-  if (k === "rejected") return "Rejected";
-  if (k === "draft") return "Draft";
-  return k.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return formatStatusLabel(k);
+}
+
+function formatRevDisplay(rev?: string | null): string {
+  const cleaned = (rev ?? "").trim();
+  if (!cleaned || cleaned === "—" || cleaned === "-") return "—";
+  return `Rev ${cleaned}`;
+}
+
+function formatWipWarningText(w: Record<string, unknown>): string {
+  if (typeof w.message === "string" && w.message.trim()) return w.message.trim();
+  if (typeof w.reason === "string" && w.reason.trim()) {
+    const wo = w.work_order_id ? `${String(w.work_order_id)}: ` : "";
+    return `${wo}${w.reason.trim()}`;
+  }
+  const parts: string[] = [];
+  if (w.work_order_id) parts.push(`WO ${String(w.work_order_id)}`);
+  if (w.status) parts.push(formatStatusLabel(String(w.status)));
+  if (w.warning || w.code) parts.push(String(w.warning ?? w.code));
+  return parts.join(" · ") || "Active WIP cutover review required";
 }
 
 function statusBadgeClass(raw?: string): string {
@@ -208,9 +225,14 @@ export function EcoDetailDrawer({
   liveItems,
 }: EcoDetailDrawerProps) {
   const queryClient = useQueryClient();
+  const caps = useCapabilities();
   const { activeTenant, activeTenantObj, liveAuthenticated, navigate, pushToast, reportApiError } =
     useAppState();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
+  const canEditEng = caps.can_edit_engineering_master;
+  const canReviewEco = caps.can_review_eco || caps.can_approve_eco;
+  const canApproveEco = caps.can_approve_eco;
+  const canPushWoCap = caps.can_approve_eco || caps.can_release_production;
 
   const detailQuery = useQuery({
     queryKey: ["ecm-eco-detail", activeTenant, ecoId],
@@ -271,6 +293,7 @@ export function EcoDetailDrawer({
   // Push to Open Work Orders checklist
   const [selectedWoIds, setSelectedWoIds] = useState<string[]>([]);
   const [pushWoSummary, setPushWoSummary] = useState<string | null>(null);
+  const [pushWoWarnings, setPushWoWarnings] = useState<Array<Record<string, unknown>>>([]);
 
   // Export to JIRA inline panel
   const [showJiraPanel, setShowJiraPanel] = useState(false);
@@ -294,6 +317,7 @@ export function EcoDetailDrawer({
     setShowJiraPanel(false);
     setJiraResult(null);
     setPushWoSummary(null);
+    setPushWoWarnings([]);
     setCommentBody("");
   }, [ecoId]);
 
@@ -530,6 +554,20 @@ export function EcoDetailDrawer({
     }
   };
 
+  const handleDownloadPacketPdf = async () => {
+    if (!eco) return;
+    setBusyAction("packet-pdf");
+    try {
+      const res = await bomcadApi.downloadEcoPacketPdf(activeTenant, eco.eco_id);
+      triggerBlobDownload(res.blob, res.filename || `${eco.eco_id}-packet.pdf`);
+      pushToast({ tone: "ok", title: `Downloaded ${eco.eco_id} ECO Packet PDF` });
+    } catch (err) {
+      reportApiError(`Download ${eco.eco_id} packet PDF`, err);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handlePushToWorkOrders = async () => {
     if (!eco || selectedWoIds.length === 0) {
       pushToast({ tone: "warn", title: "Select at least one open work order" });
@@ -537,22 +575,29 @@ export function EcoDetailDrawer({
     }
     setBusyAction("push-wo");
     try {
-      const res = await bomcadApi.pushEcoToWorkOrders(activeTenant, eco.eco_id, {
+      const res = (await bomcadApi.pushEcoToWorkOrders(activeTenant, eco.eco_id, {
         company: activeCompany,
         work_order_ids: selectedWoIds,
-      });
+      })) as Awaited<ReturnType<typeof bomcadApi.pushEcoToWorkOrders>> & {
+        wip_cutover_warnings?: Array<Record<string, unknown>>;
+      };
       await Promise.all([
         refreshEco(),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
       ]);
+      const warnings = Array.isArray(res.wip_cutover_warnings) ? res.wip_cutover_warnings : [];
+      setPushWoWarnings(warnings);
       const summary = `Updated ${res.updated_count} work order(s)${
         res.updated_work_order_ids.length > 0 ? `: ${res.updated_work_order_ids.join(", ")}` : ""
       }${res.skipped_work_order_ids.length > 0 ? ` (${res.skipped_work_order_ids.length} skipped)` : ""}.`;
       setPushWoSummary(summary);
       pushToast({
-        tone: "ok",
+        tone: warnings.length > 0 ? "warn" : "ok",
         title: "Pushed BOM redlines to open work orders",
-        detail: summary,
+        detail:
+          warnings.length > 0
+            ? `${summary} ${warnings.length} WIP cutover warning(s) flagged.`
+            : summary,
       });
     } catch (err) {
       reportApiError("Push BOM redlines to work orders", err);
@@ -808,13 +853,44 @@ export function EcoDetailDrawer({
     ? whereUsedQuery.data.parents
     : [];
   const statusLower = String(eco?.status ?? "draft").toLowerCase();
-  const canEditDraft = statusLower === "draft" || statusLower === "changes_requested";
-  const canPushToWorkOrders = statusLower === "approved" || statusLower === "implemented";
+  const canEditDraft = canEditEng && (statusLower === "draft" || statusLower === "changes_requested");
+  const canPushToWorkOrders =
+    canPushWoCap && (statusLower === "approved" || statusLower === "implemented");
+
+  const detailRecord = detail as (typeof detail & Record<string, unknown>) | null;
+  const workflowVersion = useMemo(() => {
+    const wfRec = detail?.workflow as ({ version?: number } & Record<string, unknown>) | null | undefined;
+    const raw = eco?.workflow_version ?? detailRecord?.workflow_version ?? wfRec?.version;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [detail?.workflow, detailRecord?.workflow_version, eco?.workflow_version]);
+
+  const activeStageName = useMemo(() => {
+    const raw = eco?.active_stage_name ?? detailRecord?.active_stage_name;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  }, [detailRecord?.active_stage_name, eco?.active_stage_name]);
+
+  const slaDueAt = useMemo(() => {
+    const raw = eco?.sla_due_at ?? detailRecord?.sla_due_at;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  }, [detailRecord?.sla_due_at, eco?.sla_due_at]);
+
+  const escalationRole = useMemo(() => {
+    const raw = eco?.escalation_role ?? detailRecord?.escalation_role;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  }, [detailRecord?.escalation_role, eco?.escalation_role]);
+
   const isOverdue = useMemo(() => {
-    if (!eco?.due_date) return false;
     if (statusLower === "implemented" || statusLower === "rejected") return false;
+    const explicit = eco?.is_overdue ?? detailRecord?.is_overdue;
+    if (typeof explicit === "boolean") return explicit;
+    if (slaDueAt) {
+      const dueMs = Date.parse(slaDueAt);
+      if (Number.isFinite(dueMs) && Date.now() > dueMs) return true;
+    }
+    if (!eco?.due_date) return false;
     return eco.due_date < todayIsoDate();
-  }, [eco?.due_date, statusLower]);
+  }, [detailRecord?.is_overdue, eco?.due_date, eco?.is_overdue, slaDueAt, statusLower]);
 
   useEffect(() => {
     if (!canEditDraft) setEditingDraft(false);
@@ -843,11 +919,24 @@ export function EcoDetailDrawer({
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           {/* Status, Metadata & Origin Strip */}
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          <div
+            style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}
+            data-testid="eco-detail-sla-strip"
+          >
             <span className={`badge ${statusBadgeClass(eco.status)}`} data-testid="eco-detail-status">
               {formatEcoStatus(eco.status)}
             </span>
             <span className="badge badge-teal">{formatLaneLabel(eco.lane)}</span>
+            {workflowVersion && (
+              <span className="badge badge-neutral mono" data-testid="eco-detail-workflow-version">
+                Workflow v{workflowVersion}
+              </span>
+            )}
+            {activeStageName && (
+              <span className="badge badge-blue" data-testid="eco-detail-active-stage">
+                Stage: {activeStageName}
+              </span>
+            )}
             {eco.priority && (
               <span
                 className={`badge ${
@@ -856,14 +945,25 @@ export function EcoDetailDrawer({
                     : "badge-neutral"
                 }`}
               >
-                Priority: {eco.priority}
+                Priority: {formatEnumLabel(eco.priority)}
               </span>
             )}
             {eco.assignee && <span className="badge badge-neutral">Assignee: {eco.assignee}</span>}
-            {eco.due_date && (
-              <span className={`badge ${isOverdue ? "badge-red" : "badge-neutral"} mono`}>
+            {(slaDueAt || eco.due_date) && (
+              <span
+                className={`badge ${isOverdue ? "badge-red" : "badge-neutral"} mono`}
+                data-testid="eco-detail-sla-badge"
+              >
                 <Clock size={11} />
-                <span>{isOverdue ? `Overdue SLA (${eco.due_date})` : `Due ${eco.due_date}`}</span>
+                <span>
+                  {isOverdue ? "Overdue SLA" : "SLA Due"}{" "}
+                  {slaDueAt ? slaDueAt.slice(0, 16).replace("T", " ") : eco.due_date}
+                </span>
+              </span>
+            )}
+            {escalationRole && (
+              <span className="badge badge-orange" data-testid="eco-detail-escalation-role">
+                Escalates to: {formatEnumLabel(escalationRole)}
               </span>
             )}
             {eco.effective_date && (
@@ -971,7 +1071,7 @@ export function EcoDetailDrawer({
               background: "var(--bg-panel)",
             }}
           >
-            {(statusLower === "draft" || statusLower === "changes_requested") && (
+            {canEditEng && (statusLower === "draft" || statusLower === "changes_requested") && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -983,19 +1083,22 @@ export function EcoDetailDrawer({
                 <span>{busyAction === "submit" ? "Submitting…" : "Submit for Review"}</span>
               </button>
             )}
-            {(statusLower === "draft" || statusLower === "in_review" || statusLower === "changes_requested") && (
-              <button
-                type="button"
-                className="btn"
-                disabled={busyAction !== null}
-                onClick={() => void handleApprove(false)}
-                data-testid="eco-detail-approve-btn"
-              >
-                <CheckCircle2 size={12} />
-                <span>{busyAction === "approve" ? "Approving…" : "Approve"}</span>
-              </button>
-            )}
-            {statusLower !== "implemented" && statusLower !== "rejected" && (
+            {canApproveEco &&
+              (statusLower === "draft" ||
+                statusLower === "in_review" ||
+                statusLower === "changes_requested") && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleApprove(false)}
+                  data-testid="eco-detail-approve-btn"
+                >
+                  <CheckCircle2 size={12} />
+                  <span>{busyAction === "approve" ? "Approving…" : "Approve"}</span>
+                </button>
+              )}
+            {canReviewEco && statusLower !== "implemented" && statusLower !== "rejected" && (
               <>
                 <button
                   type="button"
@@ -1025,7 +1128,7 @@ export function EcoDetailDrawer({
                 </button>
               </>
             )}
-            {statusLower !== "implemented" && (
+            {canApproveEco && statusLower !== "implemented" && (
               <button
                 type="button"
                 className={`btn ${statusLower === "approved" ? "btn-primary" : ""}`}
@@ -1052,6 +1155,16 @@ export function EcoDetailDrawer({
             <button
               type="button"
               className="btn"
+              disabled={busyAction === "packet-pdf"}
+              onClick={() => void handleDownloadPacketPdf()}
+              data-testid="eco-detail-download-pdf-btn"
+            >
+              <FileText size={12} />
+              <span>{busyAction === "packet-pdf" ? "Generating PDF…" : "ECO Packet PDF"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
               onClick={() => setShowJiraPanel((v) => !v)}
               data-testid="eco-detail-export-jira-btn"
             >
@@ -1072,31 +1185,36 @@ export function EcoDetailDrawer({
                 <span>Separation of Duties Blocked Self-Approval</span>
               </div>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                You drafted this ECO, so the active workflow expects an independent reviewer. If you are operating as a sole workspace owner, you can record an audited Single-Owner Admin Override.
+                You drafted this ECO, so the active workflow expects an independent reviewer.
+                {caps.is_admin
+                  ? " If you are operating as a sole workspace owner, you can record an audited Single-Owner Admin Override."
+                  : " Ask another reviewer or Workspace Admin to complete approval."}
               </div>
               <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="eco-single-owner-override-btn"
-                  disabled={busyAction !== null}
-                  onClick={() => {
-                    if (sodOverrideContext.kind === "approve") {
-                      void handleApprove(true);
-                    } else {
-                      void handleStageSignoff(
-                        sodOverrideContext.stageId,
-                        sodOverrideContext.stageName,
-                        "approved",
-                        sodOverrideContext.role,
-                        true,
-                      );
-                    }
-                  }}
-                >
-                  <ShieldCheck size={13} />
-                  <span>Approve with Single-Owner Admin Override</span>
-                </button>
+                {caps.is_admin && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="eco-single-owner-override-btn"
+                    disabled={busyAction !== null}
+                    onClick={() => {
+                      if (sodOverrideContext.kind === "approve") {
+                        void handleApprove(true);
+                      } else {
+                        void handleStageSignoff(
+                          sodOverrideContext.stageId,
+                          sodOverrideContext.stageName,
+                          "approved",
+                          sodOverrideContext.role,
+                          true,
+                        );
+                      }
+                    }}
+                  >
+                    <ShieldCheck size={13} />
+                    <span>Approve with Single-Owner Admin Override</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn"
@@ -1715,7 +1833,10 @@ export function EcoDetailDrawer({
                     ).length;
                     const minNeeded = Math.max(1, stage.min_approvals ?? 1);
                     const satisfied = approvedCount >= minNeeded;
-                    const canAct = statusLower !== "implemented" && statusLower !== "rejected";
+                    const canAct =
+                      (canReviewEco || canApproveEco) &&
+                      statusLower !== "implemented" &&
+                      statusLower !== "rejected";
                     return (
                       <div
                         key={stage.stage_id}
@@ -1744,7 +1865,7 @@ export function EcoDetailDrawer({
                               </span>
                             )}
                             <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginLeft: 8 }}>
-                              Roles: {stage.roles.join(", ")} · Need {minNeeded}
+                              Roles: {stage.roles.map(formatEnumLabel).join(", ")} · Need {minNeeded}
                             </span>
                           </div>
                           <span className={`badge ${satisfied ? "badge-green" : "badge-amber"}`}>
@@ -1805,57 +1926,63 @@ export function EcoDetailDrawer({
                                 setStageComments((prev) => ({ ...prev, [stage.stage_id]: e.target.value }))
                               }
                             />
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                              disabled={busyAction !== null}
-                              data-testid={`eco-signoff-approve-${stage.stage_id}`}
-                              onClick={() =>
-                                void handleStageSignoff(
-                                  stage.stage_id,
-                                  stage.name,
-                                  "approved",
-                                  stage.roles[0],
-                                )
-                              }
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                              disabled={busyAction !== null}
-                              data-testid={`eco-signoff-changes-${stage.stage_id}`}
-                              onClick={() =>
-                                void handleStageSignoff(
-                                  stage.stage_id,
-                                  stage.name,
-                                  "changes_requested",
-                                  stage.roles[0],
-                                )
-                              }
-                            >
-                              Request Changes
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-danger"
-                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                              disabled={busyAction !== null}
-                              data-testid={`eco-signoff-reject-${stage.stage_id}`}
-                              onClick={() =>
-                                void handleStageSignoff(
-                                  stage.stage_id,
-                                  stage.name,
-                                  "rejected",
-                                  stage.roles[0],
-                                )
-                              }
-                            >
-                              Reject
-                            </button>
+                            {canApproveEco && (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                disabled={busyAction !== null}
+                                data-testid={`eco-signoff-approve-${stage.stage_id}`}
+                                onClick={() =>
+                                  void handleStageSignoff(
+                                    stage.stage_id,
+                                    stage.name,
+                                    "approved",
+                                    stage.roles[0],
+                                  )
+                                }
+                              >
+                                Approve
+                              </button>
+                            )}
+                            {canReviewEco && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                  disabled={busyAction !== null}
+                                  data-testid={`eco-signoff-changes-${stage.stage_id}`}
+                                  onClick={() =>
+                                    void handleStageSignoff(
+                                      stage.stage_id,
+                                      stage.name,
+                                      "changes_requested",
+                                      stage.roles[0],
+                                    )
+                                  }
+                                >
+                                  Request Changes
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-danger"
+                                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                                  disabled={busyAction !== null}
+                                  data-testid={`eco-signoff-reject-${stage.stage_id}`}
+                                  onClick={() =>
+                                    void handleStageSignoff(
+                                      stage.stage_id,
+                                      stage.name,
+                                      "rejected",
+                                      stage.roles[0],
+                                    )
+                                  }
+                                >
+                                  Reject
+                                </button>
+                              </>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1903,7 +2030,7 @@ export function EcoDetailDrawer({
                       <input
                         type="checkbox"
                         checked={item.completed}
-                        disabled={statusLower === "implemented" || busyAction === `chk-${item.id}`}
+                        disabled={!canEditEng || statusLower === "implemented" || busyAction === `chk-${item.id}`}
                         data-testid={`eco-checklist-item-${item.id}`}
                         onChange={(e) => void handleToggleChecklist(item.id, e.target.checked)}
                       />
@@ -2141,6 +2268,20 @@ export function EcoDetailDrawer({
                   <span>{pushWoSummary}</span>
                 </div>
               )}
+              {pushWoWarnings.length > 0 && (
+                <div
+                  className="banner banner-warn"
+                  data-testid="eco-push-wo-warnings"
+                  style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
+                >
+                  <strong>WIP Cutover Warnings ({pushWoWarnings.length})</strong>
+                  {pushWoWarnings.map((w, idx) => (
+                    <div key={idx} style={{ fontSize: "var(--text-xs)" }}>
+                      {formatWipWarningText(w)}
+                    </div>
+                  ))}
+                </div>
+              )}
               {openWorkOrders.length === 0 ? (
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                   No open work orders currently reference {eco.part_id}.
@@ -2176,10 +2317,14 @@ export function EcoDetailDrawer({
                           }
                         />
                         <strong className="mono">{wo.id}</strong>
-                        <span className="mono">{wo.item_id} (Rev {wo.revision || "—"})</span>
+                        <span className="mono">
+                          {wo.item_id} ({formatRevDisplay(wo.revision)})
+                        </span>
                         <span>Qty {wo.qty_ordered}</span>
                       </span>
-                      <span className="badge badge-neutral">{wo.status || "open"}</span>
+                      <span className="badge badge-neutral">
+                        {formatStatusLabel(wo.status || "open")}
+                      </span>
                     </label>
                   );
                 })
@@ -2284,7 +2429,9 @@ export function EcoDetailDrawer({
                           <td>
                             <div className="mono" style={{ fontWeight: 650 }}>
                               {p.parent_part_id}{" "}
-                              <span className="badge badge-neutral">Rev {p.parent_rev || "—"}</span>
+                              <span className="badge badge-neutral">
+                                {formatRevDisplay(p.parent_rev)}
+                              </span>
                             </div>
                             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                               {p.parent_name}
