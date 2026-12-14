@@ -1753,6 +1753,8 @@ components:
       type: object
     CreateWorkOrderBody:
       properties:
+        allow_missing_parts_override:
+          type: boolean
         auto_release:
           type: boolean
         bom_id:
@@ -1768,6 +1770,8 @@ components:
         is_rush:
           type: boolean
         item_id:
+          type: string
+        override_reason:
           type: string
         plant_id:
           type: string
@@ -6908,7 +6912,8 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - admin
   /api/tenants/{tenant}/cad/fit-rules/run:
     post:
       operationId: run_cad_fit_rules
@@ -6998,7 +7003,8 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - admin
   /api/tenants/{tenant}/cad/fit-runs:
     get:
       operationId: list_cad_fit_runs
@@ -9566,7 +9572,8 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - admin
   /api/tenants/{tenant}/ecm/ecos/{id}:
     patch:
       operationId: patch_ecm_eco
@@ -9614,7 +9621,8 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - admin
   /api/tenants/{tenant}/ecm/ecos/{id}/approve:
     post:
       operationId: approve_ecm_eco
@@ -9713,9 +9721,17 @@ paths:
         - ecm
       x-bomcad-access:
         allow_agent: false
-        kind: tenant
-        permissions:
-          - write_draft
+        kind: tenant_roles
+        roles:
+          - admin
+          - engineer
+          - buyer
+          - planner
+          - warehouse_operator
+          - shop_floor_operator
+          - sales_rep
+          - accountant
+          - quality_inspector
   /api/tenants/{tenant}/ecm/ecos/{id}/comments:
     get:
       operationId: list_ecm_eco_comments
@@ -10353,7 +10369,8 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - admin
   /api/tenants/{tenant}/ecm/workflows:
     get:
       operationId: list_ecm_workflows
@@ -11480,7 +11497,9 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - manage_quality
+          - admin
   /api/tenants/{tenant}/files/{file_id}/balloons/{balloon_id}:
     delete:
       operationId: delete_drawing_balloon
@@ -11532,7 +11551,9 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - manage_quality
+          - admin
   /api/tenants/{tenant}/files/{file_id}/checkin:
     post:
       operationId: checkin_tenant_file
@@ -17716,7 +17737,12 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_planning_params
+          - release_production
+          - approve_po
+          - manage_procurement_master
+          - manage_master_data
+          - admin
   /api/tenants/{tenant}/mrp/planned-orders/{id}/convert:
     post:
       operationId: convert_planned_order
@@ -17764,7 +17790,12 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_planning_params
+          - release_production
+          - approve_po
+          - manage_procurement_master
+          - manage_master_data
+          - admin
   /api/tenants/{tenant}/mrp/planned-orders/{id}/firm:
     post:
       operationId: firm_planned_order
@@ -17812,7 +17843,9 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_planning_params
+          - manage_master_data
+          - admin
   /api/tenants/{tenant}/mrp/planned-orders/{id}/split:
     post:
       operationId: split_planned_order
@@ -17860,7 +17893,9 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_planning_params
+          - manage_master_data
+          - admin
   /api/tenants/{tenant}/mrp/planned-orders/{id}/unfirm:
     post:
       operationId: unfirm_planned_order
@@ -17908,7 +17943,9 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_planning_params
+          - manage_master_data
+          - admin
   /api/tenants/{tenant}/mrp/run:
     post:
       operationId: run_mrp
@@ -22593,9 +22630,9 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_sales
           - manage_finance_master
-          - manage_master_data
+          - post_journal
+          - admin
   /api/tenants/{tenant}/sales/price-lookup:
     post:
       operationId: lookup_sales_price

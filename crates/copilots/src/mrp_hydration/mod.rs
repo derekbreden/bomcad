@@ -14,12 +14,12 @@ use bomcad_erp_core::{
 };
 use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::{
-    BomRecord, CompanyRecord, ItemRecord, MasterStore, PlannedOrderKind as MasterPlannedOrderKind,
-    PlannedOrderRecord, PlannedOrderStatus, PlanningStrategy as MasterPlanningStrategy,
-    PlantMrpSettings, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingRecord, SalesOrderRecord,
-    SalesOrderStatus, StoredEntity, WorkCenterRecord, WorkOrderRecord,
-    WorkOrderStatus as MasterWorkOrderStatus,
+    BomRecord, CompanyRecord, EntityKind, ItemRecord, MasterStore,
+    PlannedOrderKind as MasterPlannedOrderKind, PlannedOrderRecord, PlannedOrderStatus,
+    PlanningStrategy as MasterPlanningStrategy, PlantMrpSettings, PlantRecord,
+    PurchaseOrderRecord, PurchaseOrderStatus, PurchaseRequisitionRecord, PurchaseRequisitionStatus,
+    RoutingRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity,
+    WorkCenterRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mrp::sap_extensions::{
     BatchExpiryRecord, DateEffectiveBomEdge, QuotaArrangement, SourceListEntry,
@@ -943,102 +943,90 @@ pub fn hydrate_live_tenant_mrp(
         ..Default::default()
     })?;
     let so_agg_ids: BTreeSet<String> = so_events.into_iter().map(|e| e.aggregate_id).collect();
+    let mut ev_so_by_id: BTreeMap<String, SalesOrder> = BTreeMap::new();
     for so_id in so_agg_ids {
         if let Ok(so) = SalesOrder::replay_from_store_for_company(store, company, &so_id) {
-            seen_so_ids.insert(so.id.clone());
-            if matches!(
-                so.status,
-                CoreSalesOrderStatus::Created
-                    | CoreSalesOrderStatus::Allocated
-                    | CoreSalesOrderStatus::PartiallyShipped
-            ) {
-                for line in &so.lines {
-                    let open_qty = line.open_to_ship();
-                    if open_qty <= Decimal::ZERO {
-                        continue;
-                    }
-                    let dem_id = format!("{}-L{}", so.id, line.line_no);
-                    if registered_part_plants.insert((line.part_id.clone(), so.plant.clone())) {
-                        if let Some(it) = items_by_id.get(&line.part_id) {
-                            let settings = it
-                                .plant_mrp
-                                .get(so.plant.as_str())
-                                .cloned()
-                                .unwrap_or_default();
-                            let has_bom = bom_parents_by_plant
-                                .contains(&(line.part_id.clone(), so.plant.clone()));
-                            mrp_input
-                                .parts
-                                .push(map_item_to_mrp_part(it, &so.plant, &settings, has_bom));
-                        } else {
-                            mrp_input.parts.push(MrpPartV2::new(
-                                line.part_id.clone(),
-                                so.plant.clone(),
-                                MakeOrBuyV2::Make,
-                                5,
-                                Decimal::ZERO,
-                            ));
-                        }
-                    }
-                    mrp_input.independent_demands.push(IndependentDemand {
-                        id: dem_id,
-                        part_id: line.part_id.clone(),
-                        plant: so.plant.clone(),
-                        source: match &line.wbs_id {
-                            Some(wbs) => DemandSource::Wbs(wbs.clone()),
-                            None => DemandSource::SalesOrder,
-                        },
-                        due_date: line.promised_date.unwrap_or(so.requested_delivery_date),
-                        qty: open_qty,
-                    });
-                }
-            }
+            ev_so_by_id.insert(so.id.clone(), so);
         }
     }
+
+    let register_demand_part = |part_id: &PartId,
+                                plant: &PlantId,
+                                registered: &mut BTreeSet<(PartId, PlantId)>,
+                                input: &mut MrpV2Input| {
+        if registered.insert((part_id.clone(), plant.clone())) {
+            if let Some(it) = items_by_id.get(part_id) {
+                let settings = it
+                    .plant_mrp
+                    .get(plant.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                let has_bom = bom_parents_by_plant.contains(&(part_id.clone(), plant.clone()));
+                input
+                    .parts
+                    .push(map_item_to_mrp_part(it, plant, &settings, has_bom));
+            } else {
+                input.parts.push(MrpPartV2::new(
+                    part_id.clone(),
+                    plant.clone(),
+                    MakeOrBuyV2::Make,
+                    5,
+                    Decimal::ZERO,
+                ));
+            }
+        }
+    };
+
+    // Reconcile MasterStore orders first so MasterStore edits (SKU, qty, per-line plant,
+    // requested_date, terminal status) supersede stale EventStore copies while preserving the
+    // highest recorded shipped quantity across both stores.
     for so in &master_sos {
-        if seen_so_ids.contains(&so.id)
-            || matches!(
-                so.status,
-                SalesOrderStatus::Cancelled
-                    | SalesOrderStatus::Closed
-                    | SalesOrderStatus::Shipped
-                    | SalesOrderStatus::Invoiced
+        seen_so_ids.insert(so.id.clone());
+        let ev_so = ev_so_by_id.get(&so.id);
+        let master_terminal = matches!(
+            so.status,
+            SalesOrderStatus::Cancelled
+                | SalesOrderStatus::Closed
+                | SalesOrderStatus::Shipped
+                | SalesOrderStatus::Invoiced
+        );
+        let ev_terminal = ev_so.is_some_and(|e| {
+            matches!(
+                e.status,
+                CoreSalesOrderStatus::Cancelled
+                    | CoreSalesOrderStatus::Closed
+                    | CoreSalesOrderStatus::Shipped
+                    | CoreSalesOrderStatus::Invoiced
             )
-        {
+        });
+        if master_terminal || ev_terminal {
             continue;
         }
         for line in &so.lines {
-            let open_qty = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+            let ev_shipped = ev_so
+                .and_then(|e| {
+                    e.lines
+                        .iter()
+                        .find(|el| el.line_no == line.line_no && el.part_id == line.item_id)
+                })
+                .map(|el| el.shipped_qty)
+                .unwrap_or(Decimal::ZERO);
+            let shipped_qty = ev_shipped.max(line.qty_shipped);
+            let open_qty = (line.qty_ordered - shipped_qty).max(Decimal::ZERO);
             if open_qty <= Decimal::ZERO {
                 continue;
             }
-            let dem_id = format!("{}-L{}", so.id, line.line_no);
-            if registered_part_plants.insert((line.item_id.clone(), so.plant_id.clone())) {
-                if let Some(it) = items_by_id.get(&line.item_id) {
-                    let settings = it
-                        .plant_mrp
-                        .get(so.plant_id.as_str())
-                        .cloned()
-                        .unwrap_or_default();
-                    let has_bom = bom_parents_by_plant
-                        .contains(&(line.item_id.clone(), so.plant_id.clone()));
-                    mrp_input
-                        .parts
-                        .push(map_item_to_mrp_part(it, &so.plant_id, &settings, has_bom));
-                } else {
-                    mrp_input.parts.push(MrpPartV2::new(
-                        line.item_id.clone(),
-                        so.plant_id.clone(),
-                        MakeOrBuyV2::Make,
-                        5,
-                        Decimal::ZERO,
-                    ));
-                }
-            }
+            let line_plant = master_so_line_plant(so, line);
+            register_demand_part(
+                &line.item_id,
+                &line_plant,
+                &mut registered_part_plants,
+                &mut mrp_input,
+            );
             mrp_input.independent_demands.push(IndependentDemand {
-                id: dem_id,
+                id: format!("{}-L{}", so.id, line.line_no),
                 part_id: line.item_id.clone(),
-                plant: so.plant_id.clone(),
+                plant: line_plant,
                 source: match &line.wbs_id {
                     Some(wbs) => DemandSource::Wbs(wbs.clone()),
                     None => DemandSource::SalesOrder,
@@ -1049,6 +1037,54 @@ pub fn hydrate_live_tenant_mrp(
                     .unwrap_or(so.order_date),
                 qty: open_qty,
             });
+        }
+    }
+
+    // Hydrate EventStore-only sales orders unless they were archived in MasterStore.
+    for (so_id, so) in &ev_so_by_id {
+        if seen_so_ids.contains(so_id) {
+            continue;
+        }
+        let archived_in_master = db.with_reader(|conn| {
+            Ok(MasterStore::get_raw(conn, EntityKind::SalesOrder, so_id)?
+                .is_some_and(|r| r.company == *company && r.status.eq_ignore_ascii_case("archived")))
+        })?;
+        if archived_in_master {
+            continue;
+        }
+        if matches!(
+            so.status,
+            CoreSalesOrderStatus::Created
+                | CoreSalesOrderStatus::Allocated
+                | CoreSalesOrderStatus::PartiallyShipped
+        ) {
+            for line in &so.lines {
+                let open_qty = line.open_to_ship();
+                if open_qty <= Decimal::ZERO {
+                    continue;
+                }
+                let line_plant = line
+                    .source_plant
+                    .clone()
+                    .unwrap_or_else(|| so.plant.clone());
+                register_demand_part(
+                    &line.part_id,
+                    &line_plant,
+                    &mut registered_part_plants,
+                    &mut mrp_input,
+                );
+                mrp_input.independent_demands.push(IndependentDemand {
+                    id: format!("{}-L{}", so.id, line.line_no),
+                    part_id: line.part_id.clone(),
+                    plant: line_plant,
+                    source: match &line.wbs_id {
+                        Some(wbs) => DemandSource::Wbs(wbs.clone()),
+                        None => DemandSource::SalesOrder,
+                    },
+                    due_date: line.promised_date.unwrap_or(so.requested_delivery_date),
+                    qty: open_qty,
+                });
+            }
         }
     }
 
@@ -1288,4 +1324,230 @@ pub fn hydrate_live_tenant_mrp(
         wo_priority_by_id,
         cm25_wc_overrides,
     })
+}
+
+fn master_so_line_plant(order: &SalesOrderRecord, line: &SalesOrderLineRecord) -> PlantId {
+    line.configuration_json
+        .as_ref()
+        .and_then(|v| v.get("fulfillment_plant_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new)
+        .unwrap_or_else(|| order.plant_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::{Actor, CustomerId};
+    use bomcad_sales::SalesOrderLine;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn mrp_hydration_reconciles_master_store_edits_and_cancellations_over_stale_event_store() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let company = CompanyCode::new("US01");
+        let admin = Actor::system_admin("admin-1");
+        let order_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let old_due = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let new_due = NaiveDate::from_ymd_opt(2026, 7, 10).unwrap();
+
+        let make_ev_line = |line_no: u32, part: &str, ordered: i64, shipped: i64| SalesOrderLine {
+            line_no,
+            part_id: PartId::new(part),
+            description: part.to_string(),
+            ordered_qty: Decimal::from(ordered),
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: Decimal::from(shipped),
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            list_unit_price: Decimal::from(100),
+            discount_pct: Decimal::ZERO,
+            net_unit_price: Decimal::from(100),
+            line_total: Decimal::from(ordered * 100),
+            commodity_code: None,
+            wbs_id: None,
+            source_plant: Some(PlantId::new("P100")),
+            fulfillment_path: None,
+            promised_date: Some(old_due),
+        };
+
+        // 1. Order present in both EventStore (stale qty/plant/date + 3 already shipped on L1)
+        // and MasterStore (updated qty, per-line plant override, swapped SKU on L2, new date).
+        SalesOrder::create(
+            "SO-SYNC-1",
+            company.clone(),
+            PlantId::new("P100"),
+            CustomerId::new("CUST-1"),
+            None,
+            None,
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            order_date,
+            old_due,
+            vec![
+                make_ev_line(1, "PART-A", 10, 3),
+                make_ev_line(2, "PART-OLD", 5, 0),
+            ],
+            None,
+            &admin,
+            &db,
+            "sales",
+        )
+        .expect("create SO-SYNC-1 in event store");
+
+        // 2. Order cancelled in MasterStore while EventStore still shows Created.
+        SalesOrder::create(
+            "SO-CANCELLED-1",
+            company.clone(),
+            PlantId::new("P100"),
+            CustomerId::new("CUST-1"),
+            None,
+            None,
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            order_date,
+            old_due,
+            vec![make_ev_line(1, "PART-CAN", 8, 0)],
+            None,
+            &admin,
+            &db,
+            "sales",
+        )
+        .expect("create SO-CANCELLED-1 in event store");
+
+        // 3. Order archived in MasterStore while EventStore still shows Created.
+        SalesOrder::create(
+            "SO-ARCHIVED-1",
+            company.clone(),
+            PlantId::new("P100"),
+            CustomerId::new("CUST-1"),
+            None,
+            None,
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            order_date,
+            old_due,
+            vec![make_ev_line(1, "PART-ARC", 6, 0)],
+            None,
+            &admin,
+            &db,
+            "sales",
+        )
+        .expect("create SO-ARCHIVED-1 in event store");
+
+        let so_sync_master: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-SYNC-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-01",
+            "requested_date": "2026-07-10",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::PartiallyShipped,
+            "lines": [
+                {
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve A",
+                    "qty_ordered": "15",
+                    "qty_shipped": "1",
+                    "unit": Unit::Ea,
+                    "unit_price": "100.00",
+                    "requested_date": "2026-07-10",
+                    "configuration_json": { "fulfillment_plant_id": "P200" }
+                },
+                {
+                    "line_no": 2,
+                    "item_id": "PART-NEW",
+                    "description": "Swapped SKU",
+                    "qty_ordered": "7",
+                    "qty_shipped": "0",
+                    "unit": Unit::Ea,
+                    "unit_price": "120.00",
+                    "requested_date": "2026-07-10"
+                }
+            ]
+        }))
+        .expect("so_sync_master");
+        let so_cancelled_master: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-CANCELLED-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-01",
+            "requested_date": "2026-06-15",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Cancelled,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-CAN",
+                "description": "Cancelled Part",
+                "qty_ordered": "8",
+                "qty_shipped": "0",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("so_cancelled_master");
+        let so_archived_master: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-ARCHIVED-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-01",
+            "requested_date": "2026-06-15",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-ARC",
+                "description": "Archived Part",
+                "qty_ordered": "6",
+                "qty_shipped": "0",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("so_archived_master");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &so_sync_master)?;
+            MasterStore::create(tx, &so_cancelled_master)?;
+            MasterStore::create(tx, &so_archived_master)?;
+            MasterStore::archive(tx, EntityKind::SalesOrder, "SO-ARCHIVED-1", 1)?;
+            Ok(())
+        })
+        .expect("seed master store");
+
+        let hydrated =
+            hydrate_live_tenant_mrp(&db, &company, Some("P100"), order_date, None).expect("mrp");
+        let demands = &hydrated.mrp_input.independent_demands;
+        assert_eq!(demands.len(), 2, "only SO-SYNC-1 open lines expected: {demands:?}");
+
+        let d1 = demands
+            .iter()
+            .find(|d| d.id == "SO-SYNC-1-L1")
+            .expect("line 1 demand");
+        assert_eq!(d1.part_id, PartId::new("PART-A"));
+        assert_eq!(d1.plant, PlantId::new("P200"));
+        assert_eq!(d1.due_date, new_due);
+        // 15 ordered minus max(ev_shipped=3, master_shipped=1) = 12 open.
+        assert_eq!(d1.qty, Decimal::from(12));
+
+        let d2 = demands
+            .iter()
+            .find(|d| d.id == "SO-SYNC-1-L2")
+            .expect("line 2 demand");
+        assert_eq!(d2.part_id, PartId::new("PART-NEW"));
+        assert_eq!(d2.plant, PlantId::new("P100"));
+        assert_eq!(d2.due_date, new_due);
+        assert_eq!(d2.qty, Decimal::from(7));
+    }
 }

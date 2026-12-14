@@ -2,7 +2,6 @@ use std::str::FromStr;
 
 use bomcad_erp_core::{Actor, CompanyCode, ErpError, Permission};
 use bomcad_platform_db::TenantDb;
-use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,10 +9,11 @@ use serde_json::{Value, json};
 use crate::coa_templates::{MasterAccount, UpsertAccountInput};
 use crate::governance::{
     FINANCE_MASTER_PERMS, MasterError, MasterResult, MasterWriteAction, WorkOrderWipLookup,
-    authorize_any_for_company, authorize_read_for_company, is_agent_actor, parse_entity_slug,
-    permissions_for_master_kind, permissions_for_sequence_prefix,
-    require_human_with_any_permission, validate_master_create_governance,
-    validate_master_update_governance, validate_work_order_wip_archive,
+    authorize_any_for_company, authorize_read_for_company, is_agent_actor,
+    is_bom_or_routing_released, parse_entity_slug, permissions_for_master_kind,
+    permissions_for_sequence_prefix, require_human_with_any_permission,
+    validate_master_create_governance, validate_master_update_governance,
+    validate_sales_order_archive, validate_work_order_wip_archive,
 };
 use crate::schema::has_master_schema;
 use crate::store::{ListPage, ListQuery, MasterStore, StoredEntity};
@@ -189,6 +189,108 @@ impl MasterEngine {
         dispatch_master_entity!(kind, update_typed, db, actor, id, expected_version, payload)
     }
 
+    /// Pre-checks Released BOM/Routing immutability before optimistic-concurrency version parsing
+    /// so unauthorized callers fail closed with `Forbidden` and immutable released revisions
+    /// return `ReleasedRevisionConflict` even when `expected_version` is omitted.
+    pub fn check_released_revision_immutability(
+        db: &TenantDb,
+        actor: &Actor,
+        kind_slug: &str,
+        id: &str,
+        action: MasterWriteAction,
+    ) -> MasterResult<()> {
+        let Some(kind) = parse_entity_slug(kind_slug) else {
+            return Ok(());
+        };
+        if !matches!(kind, EntityKind::Bom | EntityKind::Routing) {
+            return Ok(());
+        }
+        if is_agent_actor(actor) {
+            return Err(MasterError::Forbidden(
+                "agent tokens are read-only on master data mutations".into(),
+            ));
+        }
+        let perms = permissions_for_master_kind(kind, action);
+        require_human_with_any_permission(actor, perms)?;
+
+        match kind {
+            EntityKind::Bom => {
+                if let Some(existing) = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    MasterStore::get::<BomRecord>(conn, id)
+                })? {
+                    authorize_any_for_company(actor, &existing.data.company, perms)?;
+                    if is_bom_or_routing_released(
+                        db,
+                        &existing.data.company,
+                        existing.data.parent_item_id.as_str(),
+                        existing.data.revision.as_str(),
+                        existing.data.valid_from,
+                        existing.data.valid_to,
+                    )? {
+                        let message = match action {
+                            MasterWriteAction::Archive => {
+                                "Released BOM cannot be archived; supersede it through an ECO instead"
+                            }
+                            _ => {
+                                "Released BOM/Routing cannot be edited in place; create an ECO or a new Draft revision"
+                            }
+                        };
+                        return Err(MasterError::ReleasedRevisionConflict {
+                            message: message.into(),
+                            details: json!({
+                                "entity_kind": "bom",
+                                "id": existing.data.id,
+                                "part_id": existing.data.parent_item_id.as_str(),
+                                "revision": existing.data.revision.as_str(),
+                            }),
+                        });
+                    }
+                }
+            }
+            EntityKind::Routing => {
+                if let Some(existing) = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    MasterStore::get::<RoutingRecord>(conn, id)
+                })? {
+                    authorize_any_for_company(actor, &existing.data.company, perms)?;
+                    if is_bom_or_routing_released(
+                        db,
+                        &existing.data.company,
+                        existing.data.item_id.as_str(),
+                        existing.data.revision.as_str(),
+                        None,
+                        None,
+                    )? {
+                        let message = match action {
+                            MasterWriteAction::Archive => {
+                                "Released Routing cannot be archived; supersede it through an ECO instead"
+                            }
+                            _ => {
+                                "Released BOM/Routing cannot be edited in place; create an ECO or a new Draft revision"
+                            }
+                        };
+                        return Err(MasterError::ReleasedRevisionConflict {
+                            message: message.into(),
+                            details: json!({
+                                "entity_kind": "routing",
+                                "id": existing.data.id,
+                                "part_id": existing.data.item_id.as_str(),
+                                "revision": existing.data.revision.as_str(),
+                            }),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn archive_entity(
         db: &TenantDb,
         actor: &Actor,
@@ -229,63 +331,24 @@ impl MasterEngine {
             authorize_any_for_company(actor, &existing.data.company, perms)?;
             let live_ops = wip_lookup.and_then(|f| f(&existing.data.company, &existing.data.id));
             validate_work_order_wip_archive(&existing.data, live_ops.as_ref())?;
-        } else if kind == EntityKind::Bom
+        } else if kind == EntityKind::SalesOrder
             && let Some(existing) = db.with_reader(|conn| {
                 if !has_master_schema(conn)? {
                     return Ok(None);
                 }
-                MasterStore::get::<BomRecord>(conn, id)
+                MasterStore::get::<SalesOrderRecord>(conn, id)
             })?
         {
             authorize_any_for_company(actor, &existing.data.company, perms)?;
-            if is_bom_or_routing_released_for_archive(
+            validate_sales_order_archive(&existing.data)?;
+        } else if matches!(kind, EntityKind::Bom | EntityKind::Routing) {
+            Self::check_released_revision_immutability(
                 db,
-                &existing.data.company,
-                existing.data.parent_item_id.as_str(),
-                existing.data.revision.as_str(),
-                existing.data.valid_from,
-                existing.data.valid_to,
-            )? {
-                return Err(MasterError::ReleasedRevisionConflict {
-                    message: "Released BOM cannot be archived; supersede it through an ECO instead"
-                        .into(),
-                    details: json!({
-                        "entity_kind": "bom",
-                        "id": existing.data.id,
-                        "part_id": existing.data.parent_item_id.as_str(),
-                        "revision": existing.data.revision.as_str(),
-                    }),
-                });
-            }
-        } else if kind == EntityKind::Routing
-            && let Some(existing) = db.with_reader(|conn| {
-                if !has_master_schema(conn)? {
-                    return Ok(None);
-                }
-                MasterStore::get::<RoutingRecord>(conn, id)
-            })?
-        {
-            authorize_any_for_company(actor, &existing.data.company, perms)?;
-            if is_bom_or_routing_released_for_archive(
-                db,
-                &existing.data.company,
-                existing.data.item_id.as_str(),
-                existing.data.revision.as_str(),
-                None,
-                None,
-            )? {
-                return Err(MasterError::ReleasedRevisionConflict {
-                    message:
-                        "Released Routing cannot be archived; supersede it through an ECO instead"
-                            .into(),
-                    details: json!({
-                        "entity_kind": "routing",
-                        "id": existing.data.id,
-                        "part_id": existing.data.item_id.as_str(),
-                        "revision": existing.data.revision.as_str(),
-                    }),
-                });
-            }
+                actor,
+                kind_slug,
+                id,
+                MasterWriteAction::Archive,
+            )?;
         }
 
         let new_version = db.with_writer_tx(|tx| {
@@ -780,75 +843,6 @@ fn list_typed<T: MasterEntity>(
     Ok(serde_json::to_value(&page).map_err(ErpError::from)?)
 }
 
-fn is_draft_revision_for_archive(rev: &str) -> bool {
-    let trimmed = rev.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    upper == "0"
-        || upper == "00"
-        || upper == "DRAFT"
-        || upper == "WIP"
-        || upper == "PRELIM"
-        || upper == "PRELIMINARY"
-        || upper.starts_with("DRAFT-")
-        || upper.starts_with("DRAFT_")
-        || upper.starts_with("WIP-")
-        || upper.starts_with("WIP_")
-        || upper.ends_with("-DRAFT")
-        || upper.ends_with("_DRAFT")
-        || upper.ends_with("-WIP")
-        || upper.ends_with("_WIP")
-}
-
-fn is_bom_or_routing_released_for_archive(
-    db: &TenantDb,
-    company: &CompanyCode,
-    part_id: &str,
-    revision: &str,
-    valid_from: Option<NaiveDate>,
-    valid_to: Option<NaiveDate>,
-) -> MasterResult<bool> {
-    let rev = revision.trim();
-    if is_draft_revision_for_archive(rev) {
-        return Ok(false);
-    }
-
-    let item_matches_rev = db.with_reader(|conn| {
-        if !has_master_schema(conn)? {
-            return Ok(false);
-        }
-        Ok(MasterStore::get::<ItemRecord>(conn, part_id)?
-            .filter(|s| s.data.company == *company)
-            .and_then(|s| s.data.revision)
-            .is_some_and(|r| r.as_str().trim().eq_ignore_ascii_case(rev)))
-    })?;
-    if item_matches_rev {
-        return Ok(true);
-    }
-
-    let implemented_ecos = db.list_ecos(company, Some(part_id), Some("implemented"))?;
-    if implemented_ecos.iter().any(|e| {
-        e.from_rev.trim().eq_ignore_ascii_case(rev) || e.to_rev.trim().eq_ignore_ascii_case(rev)
-    }) {
-        return Ok(true);
-    }
-
-    let part_files = db.list_tenant_files(company, Some(part_id))?;
-    if part_files.iter().any(|f| {
-        f.pdm_state.trim().eq_ignore_ascii_case("released")
-            && f.revision
-                .as_deref()
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case(rev))
-    }) {
-        return Ok(true);
-    }
-
-    let today = Utc::now().date_naive();
-    Ok(valid_to.is_some() || valid_from.is_some_and(|d| d <= today))
-}
-
 #[cfg(test)]
 mod tests {
     use bomcad_erp_core::{Actor, CompanyCode, Role};
@@ -960,5 +954,120 @@ mod tests {
         let archived_rtg = MasterEngine::archive_entity(&db, &eng, "routings", "RTG-BRK-DRAFT", 1)
             .expect("draft routing");
         assert_eq!(archived_rtg["archived"], true);
+
+        // Pre-version immutability check enforces ReleasedRevisionConflict for released revisions
+        // and Forbidden for unauthorized roles.
+        assert!(matches!(
+            MasterEngine::check_released_revision_immutability(
+                &db,
+                &eng,
+                "boms",
+                "BOM-BRK-A",
+                MasterWriteAction::Archive,
+            ),
+            Err(MasterError::ReleasedRevisionConflict { .. })
+        ));
+        assert!(matches!(
+            MasterEngine::check_released_revision_immutability(
+                &db,
+                &eng,
+                "routings",
+                "RTG-BRK-A",
+                MasterWriteAction::Update,
+            ),
+            Err(MasterError::ReleasedRevisionConflict { .. })
+        ));
+        let sales_rep = Actor {
+            id: "shari".into(),
+            display_name: "Shari Sales".into(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: vec![],
+        };
+        assert!(matches!(
+            MasterEngine::check_released_revision_immutability(
+                &db,
+                &sales_rep,
+                "boms",
+                "BOM-BRK-A",
+                MasterWriteAction::Archive,
+            ),
+            Err(MasterError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn archive_blocks_shipped_sales_orders_and_allows_unshipped_orders() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let admin = Actor::system_admin("admin-1");
+
+        for (so_id, status, qty_shipped) in [
+            ("SO-ARCH-PARTIAL", "partially_shipped", "4"),
+            ("SO-ARCH-SHIPPED", "shipped", "10"),
+            ("SO-ARCH-INVOICED", "invoiced", "10"),
+            ("SO-ARCH-LINE-SHIP", "confirmed", "2"),
+        ] {
+            MasterEngine::create_entity(
+                &db,
+                &admin,
+                "sales-orders",
+                json!({
+                    "id": so_id,
+                    "company": "US01",
+                    "plant_id": "P100",
+                    "customer_id": "CUST-01",
+                    "order_date": "2026-06-01",
+                    "requested_date": "2026-06-15",
+                    "currency": "USD",
+                    "status": status,
+                    "lines": [{
+                        "line_no": 1,
+                        "item_id": "PART-A",
+                        "description": "Valve",
+                        "qty_ordered": "10",
+                        "qty_shipped": qty_shipped,
+                        "unit": "ea",
+                        "unit_price": "100.00"
+                    }]
+                }),
+            )
+            .expect("create sales order");
+            assert!(
+                matches!(
+                    MasterEngine::archive_entity(&db, &admin, "sales-orders", so_id, 1),
+                    Err(MasterError::Conflict { .. })
+                ),
+                "expected Conflict archiving {so_id}"
+            );
+        }
+
+        MasterEngine::create_entity(
+            &db,
+            &admin,
+            "sales-orders",
+            json!({
+                "id": "SO-ARCH-UNSHIPPED",
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-01",
+                "order_date": "2026-06-01",
+                "requested_date": "2026-06-15",
+                "currency": "USD",
+                "status": "cancelled",
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve",
+                    "qty_ordered": "10",
+                    "qty_shipped": "0",
+                    "unit": "ea",
+                    "unit_price": "100.00"
+                }]
+            }),
+        )
+        .expect("create unshipped order");
+        let archived = MasterEngine::archive_entity(&db, &admin, "sales-orders", "SO-ARCH-UNSHIPPED", 1)
+            .expect("unshipped order archives cleanly");
+        assert_eq!(archived["archived"], true);
     }
 }

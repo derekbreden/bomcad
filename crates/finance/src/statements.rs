@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     accounts, AccountCode, AccountType, CompanyCode, Currency, ErpError, ErpResult, EventStore,
-    WbsId,
+    JournalEntry, WbsId,
 };
 
 use crate::gl::{
@@ -157,7 +157,7 @@ pub struct BalanceSheet {
     pub total_liabilities: Decimal,
     /// Posted Equity accounts (`3000`, `3100`, `3200`, ...) signed as `Cr - Dr`.
     pub equity_accounts: BTreeMap<AccountCode, Decimal>,
-    /// Cumulative unclosed Net Income (`Revenue - Expense`) through `as_of`.
+    /// Current fiscal year unclosed Net Income (`Revenue - Expense`) through `as_of`.
     #[serde(with = "rust_decimal::serde::str")]
     pub current_period_net_income: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -594,6 +594,67 @@ pub fn build_income_statement_from_accounts(
     }
 }
 
+/// Returns the first day of the fiscal year containing `as_of` for `fiscal_year_start_month`
+/// (`1..=12`).
+pub fn fiscal_year_start(as_of: NaiveDate, fiscal_year_start_month: u32) -> NaiveDate {
+    let month = fiscal_year_start_month.clamp(1, 12);
+    let year = if as_of.month() >= month {
+        as_of.year()
+    } else {
+        as_of.year() - 1
+    };
+    NaiveDate::from_ymd_opt(year, month, 1).expect("valid first day of fiscal year")
+}
+
+/// Returns `true` when `entry` is a year-end closing entry transferring `Revenue` and `Expense`
+/// balances into Retained Earnings (`3100`).
+pub fn is_year_end_closing_entry(entry: &JournalEntry, coa: &ChartOfAccounts) -> bool {
+    if entry.lines.is_empty() {
+        return false;
+    }
+    let has_pnl = entry.lines.iter().any(|l| {
+        matches!(
+            coa.classify(&l.account),
+            AccountType::Revenue | AccountType::Expense
+        )
+    });
+    if !has_pnl {
+        return false;
+    }
+    let id_upper = entry.id.trim().to_ascii_uppercase();
+    let ref_upper = entry.reference.trim().to_ascii_uppercase();
+    let explicit_marker = id_upper.starts_with("CLOSE-")
+        || id_upper.starts_with("YE-CLOSE")
+        || id_upper.starts_with("CLOSING-")
+        || id_upper.starts_with("CLOSING:")
+        || id_upper.starts_with("REV-CLOSE-")
+        || id_upper.starts_with("REV-YE-CLOSE")
+        || id_upper.starts_with("REV-CLOSING-")
+        || ref_upper.starts_with("CLOSE-")
+        || ref_upper.starts_with("CLOSE:")
+        || ref_upper.starts_with("YE-CLOSE")
+        || ref_upper.starts_with("CLOSING-")
+        || ref_upper.starts_with("CLOSING:");
+    if explicit_marker {
+        return entry
+            .lines
+            .iter()
+            .any(|l| coa.classify(&l.account) == AccountType::Equity);
+    }
+    let is_retained_earnings =
+        |code: &AccountCode| sap_alpha_strip(code.as_str()) == accounts::RETAINED_EARNINGS;
+    let touches_retained_earnings = entry.lines.iter().any(|l| is_retained_earnings(&l.account));
+    if !touches_retained_earnings {
+        return false;
+    }
+    entry.lines.iter().all(|l| {
+        matches!(
+            coa.classify(&l.account),
+            AccountType::Revenue | AccountType::Expense
+        ) || is_retained_earnings(&l.account)
+    })
+}
+
 impl FinanceEngine {
     /// Generates the entity Trial Balance for leading ledger `"0L"` as of `as_of`, verifying
     /// `total_debits == total_credits`. Parallel ledgers (e.g., `"2L"` US GAAP) are excluded so
@@ -607,6 +668,24 @@ impl FinanceEngine {
         self.trial_balance_for_ledger(store, company, as_of, "0L")
     }
 
+    /// Generates the entity Trial Balance for leading ledger `"0L"` as of `as_of`, rolling
+    /// prior-fiscal-year `Revenue` and `Expense` balances into Retained Earnings (`3100`).
+    pub fn trial_balance_with_fy_start(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+        fiscal_year_start_month: u32,
+    ) -> ErpResult<TrialBalance> {
+        self.trial_balance_for_ledger_with_fy_start(
+            store,
+            company,
+            as_of,
+            "0L",
+            fiscal_year_start_month,
+        )
+    }
+
     /// Generates the entity Trial Balance strictly for `ledger` (`RLDNR`, e.g. `"0L"` or `"2L"`)
     /// as of `as_of`, verifying `total_debits == total_credits`.
     pub fn trial_balance_for_ledger(
@@ -615,6 +694,20 @@ impl FinanceEngine {
         company: &CompanyCode,
         as_of: NaiveDate,
         ledger: &str,
+    ) -> ErpResult<TrialBalance> {
+        self.trial_balance_for_ledger_with_fy_start(store, company, as_of, ledger, 1)
+    }
+
+    /// Generates the entity Trial Balance strictly for `ledger` (`RLDNR`) as of `as_of`, rolling
+    /// prior-fiscal-year `Revenue` and `Expense` balances into Retained Earnings (`3100`) while
+    /// keeping current-fiscal-year income statement accounts isolated to `[fy_start, as_of]`.
+    pub fn trial_balance_for_ledger_with_fy_start(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+        ledger: &str,
+        fiscal_year_start_month: u32,
     ) -> ErpResult<TrialBalance> {
         let entries = self.load_journal_entries_for_ledger(store, company, ledger)?;
         let filtered: Vec<_> = entries
@@ -628,12 +721,44 @@ impl FinanceEngine {
             resolve_functional_currency(company, &filtered)?
         };
 
+        let fy_start = fiscal_year_start(as_of, fiscal_year_start_month);
         let mut sums: BTreeMap<AccountCode, (Decimal, Decimal)> = BTreeMap::new();
+        let mut prior_pnl_net = Decimal::ZERO;
         for entry in &filtered {
+            let is_prior_fy = entry.posting_date < fy_start;
             for line in &entry.lines {
-                let acc = sums.entry(line.account.clone()).or_default();
-                acc.0 += line.functional_debit;
-                acc.1 += line.functional_credit;
+                if is_prior_fy
+                    && matches!(
+                        self.coa.classify(&line.account),
+                        AccountType::Revenue | AccountType::Expense
+                    )
+                {
+                    prior_pnl_net += line.functional_credit - line.functional_debit;
+                } else {
+                    let acc = sums.entry(line.account.clone()).or_default();
+                    acc.0 += line.functional_debit;
+                    acc.1 += line.functional_credit;
+                }
+            }
+        }
+
+        if !prior_pnl_net.is_zero() {
+            let re_code = sums
+                .keys()
+                .find(|k| sap_alpha_strip(k.as_str()) == accounts::RETAINED_EARNINGS)
+                .cloned()
+                .or_else(|| {
+                    self.coa
+                        .all()
+                        .find(|d| sap_alpha_strip(d.code.as_str()) == accounts::RETAINED_EARNINGS)
+                        .map(|d| d.code.clone())
+                })
+                .unwrap_or_else(|| AccountCode::from(accounts::RETAINED_EARNINGS));
+            let acc = sums.entry(re_code).or_default();
+            if prior_pnl_net > Decimal::ZERO {
+                acc.1 += prior_pnl_net;
+            } else {
+                acc.0 += -prior_pnl_net;
             }
         }
 
@@ -656,8 +781,20 @@ impl FinanceEngine {
             total_net_debits += net_debit;
             total_net_credits += net_credit;
 
+            let name = self
+                .coa
+                .get(&account)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| {
+                    if sap_alpha_strip(account.as_str()) == accounts::RETAINED_EARNINGS {
+                        "Retained Earnings".to_string()
+                    } else {
+                        self.coa.name_or_code(&account)
+                    }
+                });
+
             lines.push(TrialBalanceLine {
-                name: self.coa.name_or_code(&account),
+                name,
                 account,
                 account_type,
                 normal_balance,
@@ -725,7 +862,10 @@ impl FinanceEngine {
 
         let mut account_balances: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
         for entry in &entries {
-            if entry.posting_date < from || entry.posting_date > to {
+            if entry.posting_date < from
+                || entry.posting_date > to
+                || is_year_end_closing_entry(entry, &self.coa)
+            {
                 continue;
             }
             for line in &entry.lines {
@@ -768,6 +908,25 @@ impl FinanceEngine {
         self.balance_sheet_for_ledger(store, company, as_of, "0L")
     }
 
+    /// Generates the Balance Sheet for leading ledger `"0L"` as of `as_of`, rolling
+    /// prior-fiscal-year earnings into Retained Earnings (`3100`) and keeping
+    /// `current_period_net_income` scoped to `[fy_start, as_of]`.
+    pub fn balance_sheet_with_fy_start(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+        fiscal_year_start_month: u32,
+    ) -> ErpResult<BalanceSheet> {
+        self.balance_sheet_for_ledger_with_fy_start(
+            store,
+            company,
+            as_of,
+            "0L",
+            fiscal_year_start_month,
+        )
+    }
+
     /// Generates the Balance Sheet strictly for `ledger` (`RLDNR`) as of `as_of`, asserting
     /// `total_assets == total_liabilities + total_equity`.
     pub fn balance_sheet_for_ledger(
@@ -777,7 +936,27 @@ impl FinanceEngine {
         as_of: NaiveDate,
         ledger: &str,
     ) -> ErpResult<BalanceSheet> {
-        let tb = self.trial_balance_for_ledger(store, company, as_of, ledger)?;
+        self.balance_sheet_for_ledger_with_fy_start(store, company, as_of, ledger, 1)
+    }
+
+    /// Generates the Balance Sheet strictly for `ledger` (`RLDNR`) as of `as_of`, rolling
+    /// prior-fiscal-year earnings into Retained Earnings (`3100`) and asserting
+    /// `total_assets == total_liabilities + total_equity`.
+    pub fn balance_sheet_for_ledger_with_fy_start(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+        ledger: &str,
+        fiscal_year_start_month: u32,
+    ) -> ErpResult<BalanceSheet> {
+        let tb = self.trial_balance_for_ledger_with_fy_start(
+            store,
+            company,
+            as_of,
+            ledger,
+            fiscal_year_start_month,
+        )?;
         let mut assets = BTreeMap::new();
         let mut liabilities = BTreeMap::new();
         let mut equity_accounts = BTreeMap::new();
@@ -927,9 +1106,7 @@ impl FinanceEngine {
             - sum_assets_matching(&beg_bs, &is_other_asset));
         let investing_cash_flow = change_in_other_assets;
 
-        let beg_posted_eq: Decimal = beg_bs.equity_accounts.values().copied().sum();
-        let end_posted_eq: Decimal = end_bs.equity_accounts.values().copied().sum();
-        let change_in_equity = end_posted_eq - beg_posted_eq;
+        let change_in_equity = (end_bs.total_equity - beg_bs.total_equity) - is.net_income;
         let financing_cash_flow = change_in_equity;
 
         let beginning_cash = sum_assets_matching(&beg_bs, &is_cash);
@@ -1144,5 +1321,318 @@ mod tests {
             .map(|(_, v)| *v)
             .sum();
         assert_eq!(opex_sum, is.total_opex);
+    }
+
+    #[test]
+    fn multi_year_trial_balance_and_balance_sheet_roll_prior_earnings_into_retained_earnings() {
+        use bomcad_erp_core::{Actor, FiscalPeriod, InMemoryEventStore, JournalLine};
+
+        let store = InMemoryEventStore::new();
+        let engine = FinanceEngine::new("multi-year-rollforward");
+        let admin = Actor::system_admin("admin");
+        let co = CompanyCode::new("FARM01");
+        let nd = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        let post = |id: &str, date: NaiveDate, lines: Vec<JournalLine>| {
+            engine
+                .post_journal(
+                    &store,
+                    &admin,
+                    JournalEntry {
+                        id: id.into(),
+                        company: co.clone(),
+                        posting_date: date,
+                        document_date: date,
+                        period: FiscalPeriod::from_date(date),
+                        reference: id.into(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines,
+                        posted_by: admin.id.clone(),
+                    },
+                )
+                .unwrap();
+        };
+
+        // 2025: Opening equity $50,000, revenue $40,000, expense $15,000 -> 2025 NI = $25,000.
+        post(
+            "OPEN-2025",
+            nd(2025, 1, 1),
+            vec![
+                JournalLine::debit(accounts::CASH, d("50000.00"), Currency::USD, "opening cash"),
+                JournalLine::credit(
+                    accounts::COMMON_STOCK,
+                    d("50000.00"),
+                    Currency::USD,
+                    "opening equity",
+                ),
+            ],
+        );
+        post(
+            "REV-2025",
+            nd(2025, 6, 15),
+            vec![
+                JournalLine::debit(accounts::CASH, d("40000.00"), Currency::USD, "2025 sale"),
+                JournalLine::credit(
+                    accounts::PRODUCT_REVENUE,
+                    d("40000.00"),
+                    Currency::USD,
+                    "2025 revenue",
+                ),
+            ],
+        );
+        post(
+            "EXP-2025",
+            nd(2025, 9, 10),
+            vec![
+                JournalLine::debit(accounts::COGS, d("15000.00"), Currency::USD, "2025 inputs"),
+                JournalLine::credit(accounts::CASH, d("15000.00"), Currency::USD, "cash paid"),
+            ],
+        );
+
+        // 2026: Revenue $30,000, expense $18,000 -> 2026 NI = $12,000.
+        post(
+            "REV-2026",
+            nd(2026, 5, 20),
+            vec![
+                JournalLine::debit(accounts::CASH, d("30000.00"), Currency::USD, "2026 sale"),
+                JournalLine::credit(
+                    accounts::PRODUCT_REVENUE,
+                    d("30000.00"),
+                    Currency::USD,
+                    "2026 revenue",
+                ),
+            ],
+        );
+        post(
+            "EXP-2026",
+            nd(2026, 8, 5),
+            vec![
+                JournalLine::debit(accounts::COGS, d("18000.00"), Currency::USD, "2026 inputs"),
+                JournalLine::credit(accounts::CASH, d("18000.00"), Currency::USD, "cash paid"),
+            ],
+        );
+
+        let bs_2025 = engine.balance_sheet(&store, &co, nd(2025, 12, 31)).unwrap();
+        assert!(bs_2025.is_balanced);
+        assert_eq!(bs_2025.equity(accounts::RETAINED_EARNINGS), Decimal::ZERO);
+        assert_eq!(bs_2025.current_period_net_income, d("25000.00"));
+        assert_eq!(bs_2025.total_equity, d("75000.00"));
+
+        let tb_2026 = engine.trial_balance(&store, &co, nd(2026, 12, 31)).unwrap();
+        assert!(tb_2026.is_balanced);
+        assert_eq!(tb_2026.total_debits, tb_2026.total_credits);
+        assert_eq!(tb_2026.total_net_debits, tb_2026.total_net_credits);
+        assert_eq!(
+            -tb_2026.account_debit_minus_credit(accounts::RETAINED_EARNINGS),
+            d("25000.00")
+        );
+        assert_eq!(
+            -tb_2026.account_debit_minus_credit(accounts::PRODUCT_REVENUE),
+            d("30000.00")
+        );
+        assert_eq!(
+            tb_2026.account_debit_minus_credit(accounts::COGS),
+            d("18000.00")
+        );
+
+        let is_2026 = engine
+            .income_statement(&store, &co, nd(2026, 1, 1), nd(2026, 12, 31))
+            .unwrap();
+        assert_eq!(is_2026.total_revenue, d("30000.00"));
+        assert_eq!(is_2026.total_cogs, d("18000.00"));
+        assert_eq!(is_2026.net_income, d("12000.00"));
+
+        let bs_2026 = engine.balance_sheet(&store, &co, nd(2026, 12, 31)).unwrap();
+        assert!(bs_2026.is_balanced);
+        assert_eq!(bs_2026.asset(accounts::CASH), d("87000.00"));
+        assert_eq!(bs_2026.equity(accounts::COMMON_STOCK), d("50000.00"));
+        assert_eq!(bs_2026.equity(accounts::RETAINED_EARNINGS), d("25000.00"));
+        assert_eq!(bs_2026.current_period_net_income, is_2026.net_income);
+        assert_eq!(bs_2026.total_equity, d("87000.00"));
+        assert_eq!(
+            bs_2026.total_assets,
+            bs_2026.total_liabilities + bs_2026.total_equity
+        );
+
+        // Cash Flow across the 2025 -> 2026 boundary reconciles with zero phantom financing equity change.
+        let cf_2026 = engine
+            .cash_flow_statement(&store, &co, nd(2026, 1, 1), nd(2026, 12, 31))
+            .unwrap();
+        assert!(cf_2026.reconciles_to_gl);
+        assert_eq!(cf_2026.beginning_cash, d("75000.00"));
+        assert_eq!(cf_2026.operating_cash_flow, d("12000.00"));
+        assert_eq!(cf_2026.change_in_equity, Decimal::ZERO);
+        assert_eq!(cf_2026.ending_cash, d("87000.00"));
+    }
+
+    #[test]
+    fn year_end_closing_entry_preserves_income_statement_and_avoids_retained_earnings_double_count()
+    {
+        use bomcad_erp_core::{Actor, FiscalPeriod, InMemoryEventStore, JournalLine};
+
+        let store = InMemoryEventStore::new();
+        let engine = FinanceEngine::new("closing-entry-test");
+        let admin = Actor::system_admin("admin");
+        let co = CompanyCode::new("FARM02");
+        let nd = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        let post = |id: &str, reference: &str, date: NaiveDate, lines: Vec<JournalLine>| {
+            engine
+                .post_journal(
+                    &store,
+                    &admin,
+                    JournalEntry {
+                        id: id.into(),
+                        company: co.clone(),
+                        posting_date: date,
+                        document_date: date,
+                        period: FiscalPeriod::from_date(date),
+                        reference: reference.into(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines,
+                        posted_by: admin.id.clone(),
+                    },
+                )
+                .unwrap();
+        };
+
+        post(
+            "REV-2025",
+            "SALE-2025",
+            nd(2025, 10, 1),
+            vec![
+                JournalLine::debit(accounts::CASH, d("20000.00"), Currency::USD, "grain sale"),
+                JournalLine::credit(
+                    accounts::PRODUCT_REVENUE,
+                    d("20000.00"),
+                    Currency::USD,
+                    "revenue",
+                ),
+            ],
+        );
+        post(
+            "EXP-2025",
+            "SEED-2025",
+            nd(2025, 10, 15),
+            vec![
+                JournalLine::debit(accounts::COGS, d("7000.00"), Currency::USD, "seed"),
+                JournalLine::credit(accounts::CASH, d("7000.00"), Currency::USD, "cash"),
+            ],
+        );
+        post(
+            "CLOSE-2025",
+            "YE-CLOSE-2025",
+            nd(2025, 12, 31),
+            vec![
+                JournalLine::debit(
+                    accounts::PRODUCT_REVENUE,
+                    d("20000.00"),
+                    Currency::USD,
+                    "close rev",
+                ),
+                JournalLine::credit(accounts::COGS, d("7000.00"), Currency::USD, "close exp"),
+                JournalLine::credit(
+                    accounts::RETAINED_EARNINGS,
+                    d("13000.00"),
+                    Currency::USD,
+                    "close to retained earnings",
+                ),
+            ],
+        );
+        post(
+            "REV-2026",
+            "SALE-2026",
+            nd(2026, 3, 1),
+            vec![
+                JournalLine::debit(accounts::CASH, d("9000.00"), Currency::USD, "2026 sale"),
+                JournalLine::credit(
+                    accounts::PRODUCT_REVENUE,
+                    d("9000.00"),
+                    Currency::USD,
+                    "2026 rev",
+                ),
+            ],
+        );
+
+        let is_2025 = engine
+            .income_statement(&store, &co, nd(2025, 1, 1), nd(2025, 12, 31))
+            .unwrap();
+        assert_eq!(is_2025.total_revenue, d("20000.00"));
+        assert_eq!(is_2025.total_cogs, d("7000.00"));
+        assert_eq!(is_2025.net_income, d("13000.00"));
+
+        let cf_2025 = engine
+            .cash_flow_statement(&store, &co, nd(2025, 1, 1), nd(2025, 12, 31))
+            .unwrap();
+        assert!(cf_2025.reconciles_to_gl);
+        assert_eq!(cf_2025.change_in_equity, Decimal::ZERO);
+
+        let bs_2026 = engine.balance_sheet(&store, &co, nd(2026, 12, 31)).unwrap();
+        assert!(bs_2026.is_balanced);
+        assert_eq!(bs_2026.equity(accounts::RETAINED_EARNINGS), d("13000.00"));
+        assert_eq!(bs_2026.current_period_net_income, d("9000.00"));
+        assert_eq!(bs_2026.total_equity, d("22000.00"));
+    }
+
+    #[test]
+    fn custom_fiscal_year_start_month_rolls_prior_loss_at_fiscal_boundary() {
+        use bomcad_erp_core::{Actor, FiscalPeriod, InMemoryEventStore, JournalLine};
+
+        let nd = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        assert_eq!(fiscal_year_start(nd(2026, 3, 31), 4), nd(2025, 4, 1));
+        assert_eq!(fiscal_year_start(nd(2026, 4, 1), 4), nd(2026, 4, 1));
+
+        let store = InMemoryEventStore::new();
+        let engine = FinanceEngine::new("custom-fy-test");
+        let admin = Actor::system_admin("admin");
+        let co = CompanyCode::new("FYAPR");
+
+        for (id, date, dr_acct, cr_acct, amt) in [
+            ("OPEN", nd(2025, 4, 1), accounts::CASH, accounts::COMMON_STOCK, "20000.00"),
+            ("LOSS-FY25", nd(2026, 2, 15), accounts::COGS, accounts::CASH, "4000.00"),
+            ("REV-FY26", nd(2026, 5, 10), accounts::CASH, accounts::PRODUCT_REVENUE, "11000.00"),
+        ] {
+            engine
+                .post_journal(
+                    &store,
+                    &admin,
+                    JournalEntry {
+                        id: id.into(),
+                        company: co.clone(),
+                        posting_date: date,
+                        document_date: date,
+                        period: FiscalPeriod::from_date(date),
+                        reference: id.into(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines: vec![
+                            JournalLine::debit(dr_acct, d(amt), Currency::USD, id),
+                            JournalLine::credit(cr_acct, d(amt), Currency::USD, id),
+                        ],
+                        posted_by: admin.id.clone(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let tb_mar = engine
+            .trial_balance_with_fy_start(&store, &co, nd(2026, 3, 31), 4)
+            .unwrap();
+        assert!(tb_mar.is_balanced);
+        assert_eq!(
+            tb_mar.account_debit_minus_credit(accounts::RETAINED_EARNINGS),
+            Decimal::ZERO
+        );
+        assert_eq!(tb_mar.account_debit_minus_credit(accounts::COGS), d("4000.00"));
+
+        let bs_may = engine
+            .balance_sheet_with_fy_start(&store, &co, nd(2026, 5, 31), 4)
+            .unwrap();
+        assert!(bs_may.is_balanced);
+        assert_eq!(bs_may.equity(accounts::RETAINED_EARNINGS), d("-4000.00"));
+        assert_eq!(bs_may.current_period_net_income, d("11000.00"));
+        assert_eq!(bs_may.total_equity, d("27000.00"));
     }
 }

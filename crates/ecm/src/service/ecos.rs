@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_cad_bridge::service::CompanyOnlyQuery;
-use bomcad_erp_core::{EventEnvelope, EventFilter, EventStore, PartId, Permission, Revision, WbsId};
+use bomcad_erp_core::{
+    Authorizer, CompanyCode, EventEnvelope, EventFilter, EventStore, PartId, Permission, Revision,
+    WbsId,
+};
 use bomcad_ledger::inventory_service::{
     company_currency, enforce_read, enforce_write, list_all_master, resolve_company_code,
 };
@@ -12,7 +15,7 @@ use bomcad_master::{
     BomLineRecord, BomRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemRecord,
     MasterStore, SalesOrderRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
-use bomcad_platform_db::{EcoCommentRow, EcoWorkflowRow, TenantDb};
+use bomcad_platform_db::{EcoCommentRow, EcoSignoffRow, EcoWorkflowRow, TenantDb};
 use bomcad_procure::PoStatus;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -23,12 +26,13 @@ use uuid::Uuid;
 use crate::impact::compute_special_order_eco_impact;
 
 use super::governance::{
-    capture_eco_workflow_snapshot, compute_eco_sla_status, enrich_eco_json_with_sla,
+    EcoWorkflowStage, actor_matches_stage_roles, capture_eco_workflow_snapshot,
+    compute_eco_sla_status, enforce_eco_separation_of_duties, enrich_eco_json_with_sla,
     ensure_overdue_ccb_stage_escalation, evaluate_checklist_linked_fit_rule_gates,
     evaluate_eco_fit_rule_gates, evaluate_workflow_approval_progress,
-    load_all_eco_workflow_snapshots, merge_fit_gate_failures, resolve_active_workflow_for_eco,
-    resolve_live_workflow_for_eco, serialize_eco_workflow, supersede_approved_signoffs,
-    validate_eco_after_file_id,
+    load_all_eco_workflow_snapshots, merge_fit_gate_failures, parse_workflow_stages,
+    resolve_active_workflow_for_eco, resolve_live_workflow_for_eco, serialize_eco_workflow,
+    stage_approved_actor_count, supersede_approved_signoffs, validate_eco_after_file_id,
 };
 use super::{
     ECM_WRITER_ID, EcmCaller, EcmOutcome, EcmServiceError, EcmServiceResult,
@@ -38,6 +42,14 @@ use super::{
     serialize_eco_checklist_item, serialize_eco_comment, serialize_eco_signoff,
     validate_eco_bom_changes, validate_eco_routing_changes,
 };
+
+pub const PERMS_ECO_EDIT: &[Permission] = &[Permission::EditEngineeringMaster, Permission::Admin];
+
+pub const PERMS_ECO_CHECKLIST_WRITE: &[Permission] = &[
+    Permission::EditEngineeringMaster,
+    Permission::ManageQuality,
+    Permission::Admin,
+];
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListEcosQuery {
@@ -278,7 +290,7 @@ pub fn create_eco(
 ) -> EcmServiceResult<EcmOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_write(lc, &company, None, Permission::EditEngineeringMaster)?;
 
     let part_id = req.part_id.trim();
     if part_id.is_empty() {
@@ -751,7 +763,7 @@ pub fn patch_eco(
 ) -> EcmServiceResult<EcmOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_write(lc, &company, None, Permission::EditEngineeringMaster)?;
 
     let mut eco = find_company_eco(db, &company, eco_id)?;
     let status_lower = eco.status.trim().to_ascii_lowercase();
@@ -926,6 +938,65 @@ pub fn patch_eco(
     ))
 }
 
+fn active_pending_ccb_stages(
+    workflow: &EcoWorkflowRow,
+    signoffs: &[EcoSignoffRow],
+) -> Vec<EcoWorkflowStage> {
+    let mut ordered: Vec<(usize, EcoWorkflowStage)> = parse_workflow_stages(workflow)
+        .into_iter()
+        .enumerate()
+        .collect();
+    ordered.sort_by_key(|(orig_idx, st)| (st.order, *orig_idx));
+    let sorted: Vec<EcoWorkflowStage> = ordered.into_iter().map(|(_, st)| st).collect();
+
+    let mut active = Vec::new();
+    for (idx, st) in sorted.iter().enumerate() {
+        let required_approvals = st.min_approvals.max(1) as usize;
+        if stage_approved_actor_count(&st.stage_id, signoffs) >= required_approvals {
+            continue;
+        }
+        let is_sequential = st.mode.trim().eq_ignore_ascii_case("sequential");
+        let blocked = sorted[..idx].iter().any(|prev| {
+            let must_precede = prev.order < st.order || is_sequential;
+            must_precede
+                && stage_approved_actor_count(&prev.stage_id, signoffs)
+                    < prev.min_approvals.max(1) as usize
+        });
+        if !blocked {
+            active.push(st.clone());
+        }
+    }
+    active
+}
+
+fn enforce_checklist_write(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+) -> EcmServiceResult<()> {
+    enforce_ccb_human_actor(caller, company, "update ECO checklist items")?;
+    if Authorizer::check_any(caller.actor, PERMS_ECO_CHECKLIST_WRITE, company, None).is_ok() {
+        return Ok(());
+    }
+    if eco.status.eq_ignore_ascii_case("in_review")
+        && let Some(workflow) = resolve_active_workflow_for_eco(db, company, eco, true)?
+    {
+        let signoffs = db.list_eco_signoffs(company, &eco.eco_id)?;
+        let active_stages = active_pending_ccb_stages(&workflow, &signoffs);
+        let is_stage_reviewer = active_stages.iter().any(|st| {
+            !st.roles.is_empty() && actor_matches_stage_roles(&caller.actor.roles, &st.roles)
+        });
+        if is_stage_reviewer {
+            return Ok(());
+        }
+    }
+    Err(EcmServiceError::Forbidden(
+        "Updating ECO checklist items requires Engineering, Quality, Administrator, or active CCB stage reviewer permission"
+            .into(),
+    ))
+}
+
 /// Updates completion state (and optionally label/required status) of an ECO checklist item.
 pub fn patch_checklist_item(
     db: &TenantDb,
@@ -936,9 +1007,14 @@ pub fn patch_checklist_item(
 ) -> EcmServiceResult<EcmOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_ccb_human_actor(caller, &company, "update ECO checklist items")?;
 
     let mut eco = find_company_eco(db, &company, eco_id)?;
+    enforce_checklist_write(db, caller, &company, &eco)?;
+    if req.required.is_some() || req.label.is_some() {
+        enforce_write(lc, &company, None, Permission::ApproveEco)?;
+    }
+
     let existing_items = db.list_eco_checklist_items(&company, eco_id)?;
     let mut item = existing_items
         .into_iter()
@@ -949,9 +1025,6 @@ pub fn patch_checklist_item(
             ))
         })?;
 
-    if req.required.is_some() || req.label.is_some() {
-        enforce_write(lc, &company, None, Permission::ApproveEco)?;
-    }
     let status_lower = eco.status.trim().to_ascii_lowercase();
     if matches!(
         status_lower.as_str(),
@@ -1012,7 +1085,8 @@ pub fn patch_checklist_item(
     )];
 
     let mut auto_approved = false;
-    if eco.status.eq_ignore_ascii_case("in_review") {
+    let mut auto_approval_note: Option<String> = None;
+    if req.completed && eco.status.eq_ignore_ascii_case("in_review") {
         let workflow = resolve_active_workflow_for_eco(db, &company, &eco, true)?;
         let signoffs = db.list_eco_signoffs(&company, eco_id)?;
         let checklist = db.list_eco_checklist_items(&company, eco_id)?;
@@ -1035,36 +1109,64 @@ pub fn patch_checklist_item(
             )?,
         );
         if progress.ready_to_approve && fit_gate_failures.is_empty() {
-            let previous_status = eco.status.clone();
-            eco.status = "approved".to_string();
-            auto_approved = true;
-            db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
-            audit_events.push(EventEnvelope::new(
-                company.clone(),
-                None,
-                &caller.actor.id,
-                ECM_WRITER_ID,
-                "eco",
-                &eco.eco_id,
-                "eco.approved",
-                json!({
-                    "eco_id": eco.eco_id,
-                    "approved_by": caller.user_id,
-                    "stage_id": Value::Null,
-                    "previous_status": previous_status,
-                    "auto_approved": true,
-                    "checklist_item_id": item.id,
-                }),
-            ));
+            let has_approve_perm =
+                Authorizer::check(caller.actor, Permission::ApproveEco, &company, None).is_ok();
+            let passes_sod = enforce_eco_separation_of_duties(
+                db,
+                &company,
+                &eco,
+                workflow.as_ref(),
+                caller,
+                false,
+                false,
+            )
+            .is_ok();
+            if has_approve_perm && passes_sod {
+                let previous_status = eco.status.clone();
+                eco.status = "approved".to_string();
+                auto_approved = true;
+                db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
+                audit_events.push(EventEnvelope::new(
+                    company.clone(),
+                    None,
+                    &caller.actor.id,
+                    ECM_WRITER_ID,
+                    "eco",
+                    &eco.eco_id,
+                    "eco.approved",
+                    json!({
+                        "eco_id": eco.eco_id,
+                        "approved_by": caller.user_id,
+                        "stage_id": Value::Null,
+                        "previous_status": previous_status,
+                        "auto_approved": true,
+                        "checklist_item_id": item.id,
+                    }),
+                ));
+            } else if !has_approve_perm {
+                auto_approval_note = Some(
+                    "Checklist item saved. An authorized approver must sign off or approve this ECO."
+                        .to_string(),
+                );
+            } else {
+                auto_approval_note = Some(
+                    "Checklist item saved. Separation of duties requires another authorized approver to approve this ECO."
+                        .to_string(),
+                );
+            }
         }
     }
     db.append(&audit_events)?;
 
-    Ok(EcmOutcome::ok(json!({
+    let mut payload = json!({
         "item": serialize_eco_checklist_item(caller, &item),
         "eco": eco,
         "auto_approved": auto_approved,
-    })))
+    });
+    if let Some(note) = auto_approval_note {
+        payload["note"] = json!(note);
+    }
+    Ok(EcmOutcome::ok(payload))
 }
 
 /// Lists threaded review comments on an ECO.
@@ -1134,4 +1236,537 @@ pub fn create_comment(
         json!({ "comment": serialize_eco_comment(&row) }),
         notify,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use bomcad_cad_bridge::service::CadHostRoots;
+    use bomcad_erp_core::{Actor, ErpError, Role};
+
+    use super::*;
+    use crate::service::governance::EcoWorkflowChecklistTemplate;
+    use crate::service::lifecycle::{
+        EcoSignoffRequest, SubmitEcoRequest, signoff_eco, submit_eco,
+    };
+    use crate::service::workflows::{UpsertEcoWorkflowRequest, create_workflow};
+
+    fn test_roots() -> CadHostRoots {
+        CadHostRoots {
+            tenant_dir: PathBuf::from("/tmp/bomcad-ecm-ecos-test"),
+            tenants_dir: PathBuf::from("/tmp/bomcad-ecm-ecos-test"),
+            workspace_root: None,
+        }
+    }
+
+    fn make_caller<'a>(
+        actor: &'a Actor,
+        is_agent: bool,
+        roots: &'a CadHostRoots,
+        names: &'a BTreeMap<String, String>,
+        resolver: &'a dyn Fn(&str) -> Option<(String, String)>,
+    ) -> EcmCaller<'a> {
+        EcmCaller {
+            tenant: "test-co",
+            user_id: actor.id.as_str(),
+            display_name: actor.display_name.as_str(),
+            actor,
+            is_agent,
+            is_local_owner: false,
+            active_member_count: 3,
+            host_roots: roots,
+            resolve_user: resolver,
+            member_names: names,
+        }
+    }
+
+    fn is_forbidden(err: &EcmServiceError) -> bool {
+        matches!(
+            err,
+            EcmServiceError::Forbidden(_) | EcmServiceError::Erp(ErpError::Unauthorized { .. })
+        )
+    }
+
+    fn actor_with(id: &str, name: &str, role: Role, company: &CompanyCode) -> Actor {
+        Actor {
+            id: id.into(),
+            display_name: name.into(),
+            roles: vec![role],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        }
+    }
+
+    #[test]
+    fn create_and_patch_eco_require_engineering_master_permission() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let company = CompanyCode::new("US01");
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+
+        let make_create = |eco_id: &str| -> CreateEcoRequest {
+            serde_json::from_value(json!({
+                "company": "US01",
+                "eco_id": eco_id,
+                "part_id": "BRK-200",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Tighten bore tolerance",
+            }))
+            .expect("create eco request")
+        };
+
+        let eng_actor = actor_with("eng-1", "Kelly Engineer", Role::Engineer, &company);
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        create_eco(&db, &eng, make_create("ECO-RBAC-1")).expect("engineer creates ECO");
+        patch_eco(
+            &db,
+            &eng,
+            "ECO-RBAC-1",
+            PatchEcoRequest {
+                company: Some("US01".into()),
+                priority: Some("high".into()),
+                ..Default::default()
+            },
+        )
+        .expect("engineer patches draft ECO");
+
+        for denied_role in [
+            Role::SalesRep,
+            Role::Accountant,
+            Role::WarehouseOperator,
+            Role::Buyer,
+            Role::Planner,
+            Role::ShopFloorOperator,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ] {
+            let actor = actor_with(
+                &format!("u-{denied_role:?}"),
+                &format!("User {denied_role:?}"),
+                denied_role,
+                &company,
+            );
+            let caller = make_caller(&actor, denied_role == Role::Agent, &roots, &names, &resolver);
+            let create_err = create_eco(&db, &caller, make_create("ECO-DENIED"))
+                .expect_err("non-engineering role must not create ECO");
+            assert!(
+                is_forbidden(&create_err),
+                "role {denied_role:?} create error={create_err:?}"
+            );
+            let patch_err = patch_eco(
+                &db,
+                &caller,
+                "ECO-RBAC-1",
+                PatchEcoRequest {
+                    company: Some("US01".into()),
+                    title: Some("Unauthorized edit".into()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("non-engineering role must not patch ECO");
+            assert!(
+                is_forbidden(&patch_err),
+                "role {denied_role:?} patch error={patch_err:?}"
+            );
+        }
+
+        let eng_agent = make_caller(&eng_actor, true, &roots, &names, &resolver);
+        let err = create_eco(&db, &eng_agent, make_create("ECO-AGENT"))
+            .expect_err("agent token must not create ECO");
+        assert!(is_forbidden(&err));
+    }
+
+    #[test]
+    fn checklist_patch_restricts_roles_and_allows_active_ccb_stage_reviewer() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let company = CompanyCode::new("US01");
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+
+        let admin_actor = Actor::system_admin("admin-1");
+        let eng_actor = actor_with("eng-1", "Kelly Engineer", Role::Engineer, &company);
+        let qa_actor = actor_with("qa-1", "Quinn Quality", Role::QualityInspector, &company);
+        let planner_actor = actor_with("pln-1", "Austin Planner", Role::Planner, &company);
+        let admin = make_caller(&admin_actor, false, &roots, &names, &resolver);
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        let qa = make_caller(&qa_actor, false, &roots, &names, &resolver);
+        let planner = make_caller(&planner_actor, false, &roots, &names, &resolver);
+
+        create_workflow(
+            &db,
+            &admin,
+            UpsertEcoWorkflowRequest {
+                company: Some("US01".into()),
+                workflow_id: Some("WF-SEQ-CHK".into()),
+                name: "QA then Mfg Release".into(),
+                lane: "standard_ccb".into(),
+                mode: None,
+                sla_hours: Some(24),
+                stages: vec![
+                    EcoWorkflowStage {
+                        stage_id: "stg-qa".into(),
+                        name: "Quality Review".into(),
+                        order: 1,
+                        mode: "sequential".into(),
+                        roles: vec!["quality_inspector".into()],
+                        min_approvals: 1,
+                        sla_hours: Some(12),
+                        escalation_role: None,
+                        escalation_user_id: None,
+                    },
+                    EcoWorkflowStage {
+                        stage_id: "stg-mfg".into(),
+                        name: "Manufacturing Release".into(),
+                        order: 2,
+                        mode: "sequential".into(),
+                        roles: vec!["planner".into()],
+                        min_approvals: 1,
+                        sla_hours: Some(12),
+                        escalation_role: None,
+                        escalation_user_id: None,
+                    },
+                ],
+                required_checklist: vec![EcoWorkflowChecklistTemplate {
+                    label: "Drawing tolerances verified".into(),
+                    required: true,
+                    linked_rule_id: None,
+                }],
+                required_artifacts: Vec::new(),
+                block_self_approval: true,
+                is_default: false,
+            },
+        )
+        .expect("create workflow");
+
+        let create_req: CreateEcoRequest = serde_json::from_value(json!({
+            "company": "US01",
+            "eco_id": "ECO-CHK-ROLE-1",
+            "part_id": "BRK-300",
+            "from_rev": "A",
+            "to_rev": "B",
+            "title": "Update mounting hole chamfer",
+            "workflow_id": "WF-SEQ-CHK",
+        }))
+        .expect("create eco req");
+        create_eco(&db, &eng, create_req).expect("create eco");
+
+        let sub = submit_eco(
+            &db,
+            &eng,
+            "ECO-CHK-ROLE-1",
+            SubmitEcoRequest {
+                company: Some("US01".into()),
+                workflow_id: None,
+                note: None,
+            },
+        )
+        .expect("submit eco");
+        let item_id = sub.data["checklist"][0]["id"]
+            .as_str()
+            .expect("item id")
+            .to_string();
+
+        // While stage 1 (QA) is pending, Planner (stage 2) and non-CCB roles are blocked.
+        for denied_role in [
+            Role::SalesRep,
+            Role::Accountant,
+            Role::WarehouseOperator,
+            Role::Buyer,
+            Role::Planner,
+            Role::Auditor,
+            Role::Agent,
+        ] {
+            let actor = actor_with(
+                &format!("chk-{denied_role:?}"),
+                &format!("Chk {denied_role:?}"),
+                denied_role,
+                &company,
+            );
+            let caller = make_caller(&actor, denied_role == Role::Agent, &roots, &names, &resolver);
+            let err = patch_checklist_item(
+                &db,
+                &caller,
+                "ECO-CHK-ROLE-1",
+                &item_id,
+                PatchEcoChecklistItemRequest {
+                    company: Some("US01".into()),
+                    completed: true,
+                    label: None,
+                    required: None,
+                    note: None,
+                },
+            )
+            .expect_err("unauthorized caller must not update checklist item");
+            assert!(
+                is_forbidden(&err),
+                "role {denied_role:?} checklist error={err:?}"
+            );
+        }
+
+        // QA signs stage 1, activating stage 2 (Planner).
+        signoff_eco(
+            &db,
+            &qa,
+            "ECO-CHK-ROLE-1",
+            EcoSignoffRequest {
+                company: Some("US01".into()),
+                stage_id: "stg-qa".into(),
+                stage_name: None,
+                role: Some("quality_inspector".into()),
+                decision: "approved".into(),
+                comment: None,
+                single_owner_override: false,
+            },
+        )
+        .expect("qa signoff");
+
+        // Now Planner matches the active pending CCB stage and may update the checklist item.
+        let pln_res = patch_checklist_item(
+            &db,
+            &planner,
+            "ECO-CHK-ROLE-1",
+            &item_id,
+            PatchEcoChecklistItemRequest {
+                company: Some("US01".into()),
+                completed: true,
+                label: None,
+                required: None,
+                note: Some("Shop routing checked".into()),
+            },
+        )
+        .expect("active CCB stage reviewer should update checklist item");
+        assert_eq!(pln_res.data["item"]["completed"], true);
+        assert_eq!(pln_res.data["auto_approved"], false);
+        assert_eq!(pln_res.data["eco"]["status"], "in_review");
+    }
+
+    #[test]
+    fn checklist_completion_blocks_auto_approve_for_non_approver_and_eco_author() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let company = CompanyCode::new("US01");
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+
+        let admin_actor = Actor::system_admin("admin-1");
+        let author_actor = actor_with("eng-author", "Kelly Author", Role::Engineer, &company);
+        let peer_eng_actor = actor_with("eng-peer", "Dana Reviewer", Role::Engineer, &company);
+        let qa_actor = actor_with("qa-1", "Quinn Quality", Role::QualityInspector, &company);
+        let admin = make_caller(&admin_actor, false, &roots, &names, &resolver);
+        let author = make_caller(&author_actor, false, &roots, &names, &resolver);
+        let peer_eng = make_caller(&peer_eng_actor, false, &roots, &names, &resolver);
+        let qa = make_caller(&qa_actor, false, &roots, &names, &resolver);
+
+        create_workflow(
+            &db,
+            &admin,
+            UpsertEcoWorkflowRequest {
+                company: Some("US01".into()),
+                workflow_id: Some("WF-CHK-SOD".into()),
+                name: "Single Eng Signoff with Checklist".into(),
+                lane: "standard_ccb".into(),
+                mode: None,
+                sla_hours: Some(24),
+                stages: vec![EcoWorkflowStage {
+                    stage_id: "stg-eng".into(),
+                    name: "Engineering Review".into(),
+                    order: 1,
+                    mode: "sequential".into(),
+                    roles: vec!["engineer".into()],
+                    min_approvals: 1,
+                    sla_hours: Some(24),
+                    escalation_role: None,
+                    escalation_user_id: None,
+                }],
+                required_checklist: vec![EcoWorkflowChecklistTemplate {
+                    label: "Verify fastener torque spec".into(),
+                    required: true,
+                    linked_rule_id: None,
+                }],
+                required_artifacts: Vec::new(),
+                block_self_approval: true,
+                is_default: false,
+            },
+        )
+        .expect("create workflow");
+
+        let create_req: CreateEcoRequest = serde_json::from_value(json!({
+            "company": "US01",
+            "eco_id": "ECO-SOD-CHK-1",
+            "part_id": "BRK-400",
+            "from_rev": "A",
+            "to_rev": "B",
+            "title": "Add threadlocker note",
+            "workflow_id": "WF-CHK-SOD",
+        }))
+        .expect("create eco req");
+        create_eco(&db, &author, create_req).expect("author creates ECO");
+
+        let sub = submit_eco(
+            &db,
+            &author,
+            "ECO-SOD-CHK-1",
+            SubmitEcoRequest {
+                company: Some("US01".into()),
+                workflow_id: None,
+                note: None,
+            },
+        )
+        .expect("submit eco");
+        let item_id = sub.data["checklist"][0]["id"]
+            .as_str()
+            .expect("item id")
+            .to_string();
+
+        // Peer engineer signs the CCB stage while the required checklist item is still incomplete.
+        let sgn = signoff_eco(
+            &db,
+            &peer_eng,
+            "ECO-SOD-CHK-1",
+            EcoSignoffRequest {
+                company: Some("US01".into()),
+                stage_id: "stg-eng".into(),
+                stage_name: None,
+                role: Some("engineer".into()),
+                decision: "approved".into(),
+                comment: None,
+                single_owner_override: false,
+            },
+        )
+        .expect("peer engineer signoff");
+        assert_eq!(sgn.data["auto_approved"], false);
+        assert_eq!(sgn.data["eco"]["status"], "in_review");
+
+        // 1. QualityInspector lacks ApproveEco: checklist saves cleanly, ECO stays in_review.
+        let qa_chk = patch_checklist_item(
+            &db,
+            &qa,
+            "ECO-SOD-CHK-1",
+            &item_id,
+            PatchEcoChecklistItemRequest {
+                company: Some("US01".into()),
+                completed: true,
+                label: None,
+                required: None,
+                note: None,
+            },
+        )
+        .expect("QA completes checklist item");
+        assert_eq!(qa_chk.data["item"]["completed"], true);
+        assert_eq!(qa_chk.data["auto_approved"], false);
+        assert_eq!(qa_chk.data["eco"]["status"], "in_review");
+        assert!(qa_chk.data["note"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Reset item to incomplete so we can test ECO author SoD block.
+        patch_checklist_item(
+            &db,
+            &qa,
+            "ECO-SOD-CHK-1",
+            &item_id,
+            PatchEcoChecklistItemRequest {
+                company: Some("US01".into()),
+                completed: false,
+                label: None,
+                required: None,
+                note: None,
+            },
+        )
+        .expect("reset checklist item");
+
+        // 2. ECO author holds ApproveEco but fails separation of duties: ECO stays in_review.
+        let author_chk = patch_checklist_item(
+            &db,
+            &author,
+            "ECO-SOD-CHK-1",
+            &item_id,
+            PatchEcoChecklistItemRequest {
+                company: Some("US01".into()),
+                completed: true,
+                label: None,
+                required: None,
+                note: None,
+            },
+        )
+        .expect("author completes checklist item");
+        assert_eq!(author_chk.data["item"]["completed"], true);
+        assert_eq!(author_chk.data["auto_approved"], false);
+        assert_eq!(author_chk.data["eco"]["status"], "in_review");
+        assert!(
+            author_chk.data["note"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("separation of duties"))
+        );
+
+        let events_before = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("eco".into()),
+                aggregate_id: Some("ECO-SOD-CHK-1".into()),
+                event_type: Some("eco.approved".into()),
+                ..Default::default()
+            })
+            .expect("query approved events");
+        assert!(
+            events_before.is_empty(),
+            "no eco.approved event should exist before authorized approver finishes checklist"
+        );
+
+        // Reset item and let non-author peer engineer (ApproveEco + passes SoD) complete it.
+        patch_checklist_item(
+            &db,
+            &peer_eng,
+            "ECO-SOD-CHK-1",
+            &item_id,
+            PatchEcoChecklistItemRequest {
+                company: Some("US01".into()),
+                completed: false,
+                label: None,
+                required: None,
+                note: None,
+            },
+        )
+        .expect("reset checklist item");
+
+        let peer_chk = patch_checklist_item(
+            &db,
+            &peer_eng,
+            "ECO-SOD-CHK-1",
+            &item_id,
+            PatchEcoChecklistItemRequest {
+                company: Some("US01".into()),
+                completed: true,
+                label: None,
+                required: None,
+                note: None,
+            },
+        )
+        .expect("peer approver completes checklist item");
+        assert_eq!(peer_chk.data["item"]["completed"], true);
+        assert_eq!(peer_chk.data["auto_approved"], true);
+        assert_eq!(peer_chk.data["eco"]["status"], "approved");
+
+        let events_after = db
+            .query(&EventFilter {
+                company: Some(company),
+                aggregate_type: Some("eco".into()),
+                aggregate_id: Some("ECO-SOD-CHK-1".into()),
+                event_type: Some("eco.approved".into()),
+                ..Default::default()
+            })
+            .expect("query approved events after peer completion");
+        assert_eq!(events_after.len(), 1);
+        assert_eq!(events_after[0].payload["approved_by"], "eng-peer");
+    }
 }

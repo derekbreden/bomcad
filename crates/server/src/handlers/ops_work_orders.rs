@@ -84,6 +84,8 @@ impl ApiSchema for CreateWorkOrderBody {
                 ("priority", String::schema(r), false),
                 ("is_rush", bool::schema(r), false),
                 ("auto_release", bool::schema(r), false),
+                ("allow_missing_parts_override", bool::schema(r), false),
+                ("override_reason", String::schema(r), false),
             ])
         })
     }

@@ -189,6 +189,8 @@ pub struct BooksFinancialStatements {
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub basis: AccountingBasis,
+    #[serde(default)]
+    pub balance_sheet_basis: AccountingBasis,
     pub trial_balance: TrialBalance,
     pub income_statement: IncomeStatement,
     pub balance_sheet: BalanceSheet,
@@ -1372,7 +1374,124 @@ pub fn build_schedule_f_report(
     Ok(report)
 }
 
-/// Computes complete financial statements (Trial Balance, true Accrual OR Cash-Basis P&L, Balance
+pub(crate) fn workspace_fiscal_year_start_month(ws: &BooksWorkspace) -> u32 {
+    if let Some(db) = ws.tenant_db()
+        && let Ok(Some(se)) = db.with_reader(|conn| {
+            MasterStore::get::<bomcad_master::CompanyRecord>(conn, ws.company().as_str())
+        })
+    {
+        return u32::from(se.data.fiscal_year_start_month.clamp(1, 12));
+    }
+    u32::from(ws.meta().fiscal_year_start_month.clamp(1, 12))
+}
+
+fn is_cash_basis_excluded_asset(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    if matches!(
+        bomcad_finance::sap_alpha_strip(code.as_str()),
+        accounts::ACCOUNTS_RECEIVABLE | accounts::INTERCOMPANY_RECEIVABLE
+    ) {
+        return true;
+    }
+    catalog
+        .get(code)
+        .is_some_and(|a| a.role == AccountRole::Receivable)
+}
+
+fn is_cash_basis_excluded_liability(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    if matches!(
+        bomcad_finance::sap_alpha_strip(code.as_str()),
+        accounts::ACCOUNTS_PAYABLE
+            | accounts::INTERCOMPANY_PAYABLE
+            | accounts::DEFERRED_REVENUE
+    ) {
+        return true;
+    }
+    catalog
+        .get(code)
+        .is_some_and(|a| matches!(a.role, AccountRole::Payable | AccountRole::DeferredRevenue))
+}
+
+/// Computes a Cash-Basis Balance Sheet as of `as_of`, excluding open accrual receivable,
+/// payable, and deferred-revenue subledgers, tying `current_period_net_income` to Cash-Basis
+/// Net Income for `[fy_start, as_of]`, and rolling prior-year cash earnings into Retained
+/// Earnings (`3100`).
+pub fn compute_cash_basis_balance_sheet(
+    ws: &BooksWorkspace,
+    engine: &bomcad_finance::FinanceEngine,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    as_of: NaiveDate,
+    fiscal_year_start_month: u32,
+) -> ErpResult<BalanceSheet> {
+    let accrual_bs = engine.balance_sheet_with_fy_start(
+        ws.store(),
+        ws.company(),
+        as_of,
+        fiscal_year_start_month,
+    )?;
+    let ccy = accrual_bs.functional_currency;
+
+    let mut assets = accrual_bs.assets;
+    assets.retain(|code, bal| !bal.is_zero() && !is_cash_basis_excluded_asset(catalog, code));
+    let total_assets = norm_zero(assets.values().copied().sum(), ccy);
+
+    let mut liabilities = accrual_bs.liabilities;
+    liabilities
+        .retain(|code, bal| !bal.is_zero() && !is_cash_basis_excluded_liability(catalog, code));
+    let total_liabilities = norm_zero(liabilities.values().copied().sum(), ccy);
+
+    let mut equity_accounts = accrual_bs.equity_accounts;
+    let retained_earnings_code = equity_accounts
+        .keys()
+        .find(|k| bomcad_finance::sap_alpha_strip(k.as_str()) == accounts::RETAINED_EARNINGS)
+        .cloned()
+        .unwrap_or_else(|| AccountCode::from(accounts::RETAINED_EARNINGS));
+    equity_accounts.remove(&retained_earnings_code);
+    let other_posted_equity = norm_zero(equity_accounts.values().copied().sum(), ccy);
+
+    let fy_start = bomcad_finance::fiscal_year_start(as_of, fiscal_year_start_month);
+    let cash_fy_is = compute_cash_basis_income_statement(ws, fy_start, as_of)?;
+    let current_period_net_income = norm_zero(cash_fy_is.net_income, ccy);
+
+    let prior_retained_earnings = norm_zero(
+        total_assets - total_liabilities - other_posted_equity - current_period_net_income,
+        ccy,
+    );
+    if !prior_retained_earnings.is_zero() {
+        equity_accounts.insert(retained_earnings_code, prior_retained_earnings);
+    }
+
+    let posted_equity = norm_zero(equity_accounts.values().copied().sum(), ccy);
+    let total_equity = norm_zero(posted_equity + current_period_net_income, ccy);
+
+    if total_assets != total_liabilities + total_equity {
+        return Err(ErpError::Validation(format!(
+            "cash-basis balance sheet out of balance for '{}' on {as_of}: assets ({total_assets}) != liabilities ({total_liabilities}) + equity ({total_equity})",
+            ws.company()
+        )));
+    }
+
+    Ok(BalanceSheet {
+        company: accrual_bs.company,
+        as_of,
+        functional_currency: ccy,
+        assets,
+        total_assets,
+        liabilities,
+        total_liabilities,
+        equity_accounts,
+        current_period_net_income,
+        total_equity,
+        is_balanced: true,
+    })
+}
+
+/// Computes complete financial statements (Trial Balance, Accrual or Cash-Basis P&L and Balance
 /// Sheet, Multi-Bank Cash Flow, Cash-Basis summary, and Schedule F on `ag_farm`) live from
 /// `bomcad-finance`.
 pub fn financial_statements(
@@ -1389,10 +1508,18 @@ pub fn financial_statements(
     let engine = build_finance_engine(ws)?;
     let catalog = load_accounts_catalog(ws)?;
     let is_ag_farm = is_ag_farm_workspace(ws, &catalog);
-    let tb = engine.trial_balance(ws.store(), ws.company(), to)?;
+    let fy_start_month = workspace_fiscal_year_start_month(ws);
+    let tb = engine.trial_balance_with_fy_start(ws.store(), ws.company(), to, fy_start_month)?;
     let accrual_is = engine.income_statement(ws.store(), ws.company(), from, to)?;
     let cash_is = compute_cash_basis_income_statement(ws, from, to)?;
-    let mut bs = engine.balance_sheet(ws.store(), ws.company(), to)?;
+    let mut bs = match basis {
+        AccountingBasis::Accrual => {
+            engine.balance_sheet_with_fy_start(ws.store(), ws.company(), to, fy_start_month)?
+        }
+        AccountingBasis::Cash => {
+            compute_cash_basis_balance_sheet(ws, &engine, &catalog, to, fy_start_month)?
+        }
+    };
     if is_ag_farm {
         let tips_code = AccountCode::from(accounts::CREW_TIPS_PAYABLE);
         if bs.liabilities.get(&tips_code).is_some_and(Decimal::is_zero) {
@@ -1528,6 +1655,7 @@ pub fn financial_statements(
         from,
         to,
         basis,
+        balance_sheet_basis: basis,
         trial_balance: tb,
         income_statement: is,
         balance_sheet: bs,
@@ -1669,10 +1797,15 @@ fn compute_multi_bank_cash_flow(
     let opening_ids = load_opening_journal_ids(ws)?;
     let entries = engine.load_journal_entries(ws.store(), ws.company())?;
 
-    let end_bs = engine.balance_sheet(ws.store(), ws.company(), to)?;
+    let fy_start_month = workspace_fiscal_year_start_month(ws);
+    let end_bs = engine.balance_sheet_with_fy_start(ws.store(), ws.company(), to, fy_start_month)?;
     let mut beg_bs = match from.pred_opt() {
-        Some(prev) => engine.balance_sheet(ws.store(), ws.company(), prev)?,
-        None => engine.balance_sheet(ws.store(), ws.company(), from)?,
+        Some(prev) => {
+            engine.balance_sheet_with_fy_start(ws.store(), ws.company(), prev, fy_start_month)?
+        }
+        None => {
+            engine.balance_sheet_with_fy_start(ws.store(), ws.company(), from, fy_start_month)?
+        }
     };
     let is = engine.income_statement(ws.store(), ws.company(), from, to)?;
 
@@ -1794,10 +1927,6 @@ fn compute_multi_bank_cash_flow(
             .map(|(_, v)| *v)
             .sum()
     };
-    let posted_equity = |bs: &BalanceSheet| -> Decimal {
-        bs.equity_accounts.values().copied().sum()
-    };
-
     let delta_operating_assets =
         -(operating_non_bank_assets(&end_bs) - operating_non_bank_assets(&beg_bs));
     let delta_operating_liabs = operating_liabs(&end_bs) - operating_liabs(&beg_bs);
@@ -1811,7 +1940,7 @@ fn compute_multi_bank_cash_flow(
 
     // Financing: Operating LOC (2310), Loans Payable (2500), and Equity / Owner's Draws (3000/3300).
     let delta_financing_liabs = financing_liabs(&end_bs) - financing_liabs(&beg_bs);
-    let delta_equity = posted_equity(&end_bs) - posted_equity(&beg_bs);
+    let delta_equity = (end_bs.total_equity - beg_bs.total_equity) - is.net_income;
     let financing_cash_flow = delta_financing_liabs + delta_equity;
 
     let net_change_in_cash = operating_cash_flow + investing_cash_flow + financing_cash_flow;
@@ -2139,6 +2268,7 @@ pub(crate) fn collect_cash_basis_pnl_lines(
         if entry.posting_date < from
             || entry.posting_date > to
             || is_opening_journal(entry, &opening_ids)
+            || bomcad_finance::is_year_end_closing_entry(entry, engine.coa())
         {
             continue;
         }
@@ -2503,7 +2633,10 @@ fn collect_accrual_pnl_lines(
     let entries = engine.load_journal_entries(ws.store(), ws.company())?;
     let mut out = Vec::new();
     for entry in entries {
-        if entry.posting_date < from || entry.posting_date > to {
+        if entry.posting_date < from
+            || entry.posting_date > to
+            || bomcad_finance::is_year_end_closing_entry(&entry, engine.coa())
+        {
             continue;
         }
         for l in entry.lines {
@@ -7088,5 +7221,456 @@ mod tests {
             compute_cash_basis_income_statement(&ws, d(2026, 1, 1), d(2026, 12, 31)).unwrap();
         assert_eq!(cash_pl.total_opex, Decimal::ZERO);
         assert_eq!(cash_pl.net_income, Decimal::ZERO);
+    }
+
+    #[test]
+    fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_accrual_subledgers()
+    {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("MYFARM");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        // 2025 opening capital $50,000, cash grain sale $40,000, cash seed $12,000.
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-MYFARM".into(),
+                date: d(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-2025-SALE".into(),
+                date: d(2025, 6, 15),
+                reference: "CASH-SALE-25".into(),
+                memo: "Cash grain sale".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: Some(dec("40000.00")),
+                        credit: None,
+                        memo: "Deposit".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "4120".into(),
+                        debit: None,
+                        credit: Some(dec("40000.00")),
+                        memo: "Grain sales".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-2025-SEED".into(),
+                date: d(2025, 8, 1),
+                reference: "CASH-SEED-25".into(),
+                memo: "Cash seed purchase".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6260".into(),
+                        debit: Some(dec("12000.00")),
+                        credit: None,
+                        memo: "Seed".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("12000.00")),
+                        memo: "Checking".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Unpaid 2025 AR invoice ($18,000) and unpaid 2025 AP bill ($6,000).
+        create_customer_invoice(
+            &ws,
+            CreateInvoiceV2Request {
+                invoice_id: "INV-2025-DEF".into(),
+                date: d(2025, 12, 20),
+                due_date: Some(d(2026, 1, 20)),
+                customer_id: "C-ELEV".into(),
+                customer_name: "Heartland Elevator".into(),
+                shipment_id: None,
+                estimate_id: None,
+                selected_option_index: None,
+                customer_po: None,
+                revenue_account: None,
+                lines: vec![InvoiceLineV2 {
+                    part_id: "CORN".into(),
+                    description: "Deferred grain contract".into(),
+                    quantity: dec("4000"),
+                    unit_price: dec("4.50"),
+                    is_service: false,
+                    revenue_account: Some("4120".into()),
+                    deduction_expense_account: None,
+                    dimensions: None,
+                    option_label: None,
+                }],
+                dimensions: None,
+                tax_amount: None,
+                tax_note: String::new(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_vendor_bill(
+            &ws,
+            RecordBillV2Request {
+                bill_id: "BILL-2025-FERT".into(),
+                date: d(2025, 12, 22),
+                due_date: Some(d(2026, 1, 22)),
+                vendor_id: "V-COOP".into(),
+                vendor_name: "Valley Co-op".into(),
+                printed_reference: "FERT-25".into(),
+                receipt_id: None,
+                offset_account: None,
+                description: "Fall fertilizer".into(),
+                amount: Some(dec("6000.00")),
+                lines: vec![BillLineInput {
+                    account_code: "6170".into(),
+                    amount: dec("6000.00"),
+                    memo: "Fertilizer".into(),
+                    dimensions: None,
+                }],
+                dimensions: None,
+                final_receipt_match: false,
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let st25_accr =
+            financial_statements(&ws, d(2025, 1, 1), d(2025, 12, 31), AccountingBasis::Accrual)
+                .unwrap();
+        let st25_cash =
+            financial_statements(&ws, d(2025, 1, 1), d(2025, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        assert_eq!(st25_accr.balance_sheet_basis, AccountingBasis::Accrual);
+        assert_eq!(st25_cash.balance_sheet_basis, AccountingBasis::Cash);
+        assert_eq!(st25_accr.balance_sheet.asset("1200"), dec("18000.00"));
+        assert_eq!(st25_accr.balance_sheet.liability("2100"), dec("6000.00"));
+        assert_eq!(st25_accr.balance_sheet.current_period_net_income, dec("40000.00"));
+        assert_eq!(st25_cash.balance_sheet.asset("1200"), Decimal::ZERO);
+        assert_eq!(st25_cash.balance_sheet.liability("2100"), Decimal::ZERO);
+        assert_eq!(st25_cash.balance_sheet.equity(accounts::RETAINED_EARNINGS), Decimal::ZERO);
+        assert_eq!(st25_cash.balance_sheet.current_period_net_income, dec("28000.00"));
+        assert_eq!(st25_cash.balance_sheet.total_assets, dec("78000.00"));
+        assert_eq!(
+            st25_cash.balance_sheet.total_assets,
+            st25_cash.balance_sheet.total_liabilities + st25_cash.balance_sheet.total_equity
+        );
+
+        // 2026: Collect 2025 AR, pay 2025 AP, record 2026 cash activity plus open 2026 AR/AP.
+        record_customer_payment(
+            &ws,
+            RecordCustomerPaymentV2Request {
+                payment_id: "PMT-2026-AR25".into(),
+                invoice_id: "INV-2025-DEF".into(),
+                date: d(2026, 1, 15),
+                amount: dec("18000.00"),
+                deposit_account: "1100".into(),
+                tip_amount: None,
+                tip_account: None,
+                reference: "2025 deferred payment".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        pay_vendor_bill(
+            &ws,
+            PayBillRequest {
+                payment_id: "PAY-2026-AP25".into(),
+                bill_id: "BILL-2025-FERT".into(),
+                vendor_id: Some("V-COOP".into()),
+                date: d(2026, 1, 20),
+                amount: dec("6000.00"),
+                pay_from_account: "1100".into(),
+                reference: "Pay 2025 fertilizer".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-2026-SALE".into(),
+                date: d(2026, 6, 10),
+                reference: "CASH-SALE-26".into(),
+                memo: "2026 cash grain".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: Some(dec("30000.00")),
+                        credit: None,
+                        memo: "Deposit".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "4120".into(),
+                        debit: None,
+                        credit: Some(dec("30000.00")),
+                        memo: "Grain sales".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-2026-FERT".into(),
+                date: d(2026, 10, 1),
+                reference: "CASH-FERT-26".into(),
+                memo: "2026 cash fertilizer".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6170".into(),
+                        debit: Some(dec("5000.00")),
+                        credit: None,
+                        memo: "Fertilizer".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("5000.00")),
+                        memo: "Checking".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        create_customer_invoice(
+            &ws,
+            CreateInvoiceV2Request {
+                invoice_id: "INV-2026-OPEN".into(),
+                date: d(2026, 7, 5),
+                due_date: Some(d(2026, 8, 5)),
+                customer_id: "C-ELEV".into(),
+                customer_name: "Heartland Elevator".into(),
+                shipment_id: None,
+                estimate_id: None,
+                selected_option_index: None,
+                customer_po: None,
+                revenue_account: None,
+                lines: vec![InvoiceLineV2 {
+                    part_id: "CORN".into(),
+                    description: "Open 2026 grain invoice".into(),
+                    quantity: dec("2000"),
+                    unit_price: dec("4.50"),
+                    is_service: false,
+                    revenue_account: Some("4120".into()),
+                    deduction_expense_account: None,
+                    dimensions: None,
+                    option_label: None,
+                }],
+                dimensions: None,
+                tax_amount: None,
+                tax_note: String::new(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        record_vendor_bill(
+            &ws,
+            RecordBillV2Request {
+                bill_id: "BILL-2026-OPEN".into(),
+                date: d(2026, 9, 12),
+                due_date: Some(d(2026, 10, 12)),
+                vendor_id: "V-COOP".into(),
+                vendor_name: "Valley Co-op".into(),
+                printed_reference: "FERT-26".into(),
+                receipt_id: None,
+                offset_account: None,
+                description: "Open 2026 fertilizer bill".into(),
+                amount: Some(dec("4000.00")),
+                lines: vec![BillLineInput {
+                    account_code: "6170".into(),
+                    amount: dec("4000.00"),
+                    memo: "Fertilizer".into(),
+                    dimensions: None,
+                }],
+                dimensions: None,
+                final_receipt_match: false,
+                attachment_id: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let st26_accr =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Accrual)
+                .unwrap();
+        let st26_cash =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+
+        // 2026 Accrual TB rolls 2025 earnings into 3100 and isolates 4120/6170 to 2026.
+        assert!(st26_accr.trial_balance.is_balanced);
+        assert_eq!(
+            -st26_accr.trial_balance.account_debit_minus_credit(accounts::RETAINED_EARNINGS),
+            dec("40000.00")
+        );
+        assert_eq!(
+            -st26_accr.trial_balance.account_debit_minus_credit("4120"),
+            dec("39000.00")
+        );
+        assert_eq!(
+            st26_accr.trial_balance.account_debit_minus_credit("6170"),
+            dec("9000.00")
+        );
+
+        // 2026 Accrual BS separates 2025 Retained Earnings ($40k) from 2026 Net Income ($30k).
+        assert_eq!(st26_accr.balance_sheet_basis, AccountingBasis::Accrual);
+        assert_eq!(st26_accr.balance_sheet.equity(accounts::RETAINED_EARNINGS), dec("40000.00"));
+        assert_eq!(st26_accr.balance_sheet.current_period_net_income, dec("30000.00"));
+        assert_eq!(
+            st26_accr.balance_sheet.current_period_net_income,
+            st26_accr.income_statement.net_income
+        );
+        assert_eq!(st26_accr.balance_sheet.total_assets, dec("124000.00"));
+        assert!(st26_accr.cash_flow.reconciles_to_gl);
+        assert_eq!(st26_accr.cash_flow.beginning_bank_cash, dec("78000.00"));
+        assert_eq!(st26_accr.cash_flow.ending_bank_cash, dec("115000.00"));
+
+        // 2026 Cash BS excludes open AR/AP, rolls 2025 Cash NI ($28k) into 3100, and ties NI ($37k) to Cash P&L.
+        assert_eq!(st26_cash.balance_sheet_basis, AccountingBasis::Cash);
+        assert!(st26_cash.balance_sheet.is_balanced);
+        assert_eq!(st26_cash.balance_sheet.asset("1200"), Decimal::ZERO);
+        assert_eq!(st26_cash.balance_sheet.liability("2100"), Decimal::ZERO);
+        assert_eq!(st26_cash.balance_sheet.equity(accounts::RETAINED_EARNINGS), dec("28000.00"));
+        assert_eq!(st26_cash.balance_sheet.current_period_net_income, dec("37000.00"));
+        assert_eq!(
+            st26_cash.balance_sheet.current_period_net_income,
+            st26_cash.income_statement.net_income
+        );
+        assert_eq!(
+            st26_cash.balance_sheet.current_period_net_income,
+            st26_cash.schedule_f.as_ref().unwrap().net_farm_profit_line_34
+        );
+        assert_eq!(st26_cash.balance_sheet.total_assets, dec("115000.00"));
+        assert_eq!(
+            st26_cash.balance_sheet.total_assets,
+            st26_cash.balance_sheet.total_liabilities + st26_cash.balance_sheet.total_equity
+        );
+
+        // Deferred revenue (2400) is excluded from Cash BS liabilities while staying balanced.
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-2026-DEFER".into(),
+                date: d(2026, 11, 1),
+                reference: "DEF-26".into(),
+                memo: "Customer prepayment".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: Some(dec("1500.00")),
+                        credit: None,
+                        memo: "Prepayment cash".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: accounts::DEFERRED_REVENUE.into(),
+                        debit: None,
+                        credit: Some(dec("1500.00")),
+                        memo: "Deferred revenue".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let st26_cash_def =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        assert_eq!(
+            st26_cash_def
+                .balance_sheet
+                .liability(accounts::DEFERRED_REVENUE),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            st26_cash_def.balance_sheet.total_assets,
+            st26_cash_def.balance_sheet.total_liabilities
+                + st26_cash_def.balance_sheet.total_equity
+        );
     }
 }

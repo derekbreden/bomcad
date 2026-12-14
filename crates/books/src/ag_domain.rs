@@ -3475,12 +3475,18 @@ mod tests {
         assert_eq!(line_2026_21b, dec("75.00"));
 
         let engine = build_finance_engine(&ws).unwrap();
+        let tb_2025 = engine
+            .trial_balance(ws.store(), ws.company(), d(2025, 12, 31))
+            .unwrap();
+        assert!(tb_2025.is_balanced);
+        assert_eq!(tb_2025.account_debit_minus_credit("4150"), dec("-11000.00"));
         let tb = engine
             .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
             .unwrap();
         assert!(tb.is_balanced);
         assert_eq!(tb.account_debit_minus_credit("1350"), dec("10200.00"));
-        assert_eq!(tb.account_debit_minus_credit("4150"), dec("-11000.00"));
+        assert_eq!(tb.account_debit_minus_credit("4150"), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit("3100"), dec("-11000.00"));
 
         // Verify GrainContractKind accepts both canonical IRC § 453 and prior alias spellings.
         assert_eq!(

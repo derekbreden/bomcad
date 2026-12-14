@@ -70,27 +70,56 @@ fn host() -> (Arc<dyn StepConverter>, Option<PathBuf>) {
     }
 }
 
+fn temp_path_prefixes() -> Vec<String> {
+    let mut prefixes: Vec<String> = vec![
+        "/private/var/folders/".to_string(),
+        "/var/folders/".to_string(),
+        "/private/tmp/".to_string(),
+        "/tmp/".to_string(),
+    ];
+    let tmp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+    if !tmp_dir.is_empty() {
+        let trimmed = tmp_dir.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            prefixes.push(format!("{trimmed}/"));
+            if tmp_dir.contains('\\') {
+                prefixes.push(format!("{trimmed}\\"));
+            }
+        }
+        prefixes.push(tmp_dir);
+    }
+    prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    prefixes.dedup();
+    prefixes
+}
+
+fn sanitize_helper_path(path: &Path) -> String {
+    let rendered = path.display().to_string();
+    let prefixes = temp_path_prefixes();
+    if prefixes.iter().any(|p| rendered.starts_with(p.as_str())) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        return "the STEP helper".to_string();
+    }
+    rendered
+}
+
 /// Strips internal temporary staging paths (`/private/tmp/bomcad-...`, `/var/folders/...`,
 /// `std::env::temp_dir()`) from converter error strings so customers never see OS scratch paths.
-pub(crate) fn sanitize_step_error(raw: &str, display_name: Option<&str>) -> String {
+pub fn sanitize_step_error(raw: &str, display_name: Option<&str>) -> String {
     let replacement = display_name
+        .and_then(|s| Path::new(s.trim()).file_name().and_then(|n| n.to_str()))
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.starts_with("bomcad-"))
         .unwrap_or("the STEP file");
 
-    let mut prefixes: Vec<String> = vec![
-        "/private/tmp/".to_string(),
-        "/tmp/".to_string(),
-        "/var/folders/".to_string(),
-        "/private/var/folders/".to_string(),
-    ];
-    let tmp_dir = std::env::temp_dir().to_string_lossy().into_owned();
-    if !tmp_dir.is_empty() {
-        prefixes.push(tmp_dir);
-    }
-
+    let prefixes = temp_path_prefixes();
     let mut out = raw.to_string();
     for prefix in &prefixes {
+        if prefix.is_empty() || replacement.contains(prefix.as_str()) {
+            continue;
+        }
         loop {
             let Some(start) = out.find(prefix.as_str()) else {
                 break;
@@ -121,7 +150,10 @@ impl NodeConverter {
             if path.is_file() {
                 return Ok(path);
             }
-            bail!("BOMCAD_STEP_HELPER names {}, which is not a file", path.display());
+            bail!(
+                "BOMCAD_STEP_HELPER names {}, which is not a file",
+                sanitize_helper_path(&path)
+            );
         }
         let mut starts = Vec::new();
         if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
@@ -139,8 +171,8 @@ impl NodeConverter {
             }
         }
         bail!(
-            "reading STEP needs the helper {HELPER}, which was not found beside or above the bomcad executable \
-             or above the current directory; set BOMCAD_STEP_HELPER to its path"
+            "STEP geometry converter assets were not found on disk; install occt-import-js.js and \
+             occt-import-js.wasm and set BOMCAD_STEP_DIR, or set BOMCAD_STEP_HELPER to {HELPER}"
         )
     }
 }
@@ -151,7 +183,10 @@ impl StepConverter for NodeConverter {
         let helper = Self::helper()?;
         let mut hash = Sha256::new();
         for path in [helper.clone(), helper.with_file_name("convert.cjs")] {
-            hash.update(std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?);
+            hash.update(
+                std::fs::read(&path)
+                    .with_context(|| format!("cannot read {}", sanitize_helper_path(&path)))?,
+            );
         }
         Ok(format!("node {:x}", hash.finalize()))
     }
@@ -168,9 +203,9 @@ impl StepConverter for NodeConverter {
         {
             Ok(output) => output,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
-                "reading STEP needs Node.js: `node` is not on PATH; install Node.js and run `npm install` in the \
-                 directory holding {}",
-                helper.display()
+                "reading STEP needs standalone occt-import-js assets (set BOMCAD_STEP_DIR) or \
+                 Node.js on PATH for {}",
+                sanitize_helper_path(&helper)
             ),
             Err(e) => return Err(e).context("cannot start `node`"),
         };
@@ -281,10 +316,22 @@ fn finish(flat: &[u8], step_bytes_digest: String, options: &LoadOptions) -> Resu
 }
 
 pub fn load(path: &Path, options: &LoadOptions) -> Result<Scene> {
-    let bytes = std::fs::read(path).context("cannot read")?;
+    let clean_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.starts_with("bomcad-"));
+    let bytes = std::fs::read(path).map_err(|e| {
+        anyhow::anyhow!(
+            "{}",
+            sanitize_step_error(&format!("cannot read: {e}"), clean_name)
+        )
+    })?;
     let digest = crate::digest(&bytes);
     drop(bytes);
-    let scene = finish(&flat(path, &digest)?, digest, options)?;
+    let flat_bytes = flat(path, &digest)
+        .map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&format!("{e:#}"), clean_name)))?;
+    let scene = finish(&flat_bytes, digest, options)
+        .map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&format!("{e:#}"), clean_name)))?;
     for solid in &scene.solids {
         crate::check(solid)?;
     }
@@ -296,19 +343,19 @@ pub fn decode(bytes: &[u8], options: &LoadOptions, origin: Option<&Path>) -> Res
     let clean_name = origin
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty());
+        .filter(|n| !n.is_empty() && !n.starts_with("bomcad-"));
     if let Some(path) = origin.filter(|p| std::fs::read(p).is_ok_and(|b| crate::digest(&b) == digest)) {
-        return finish(
-            &flat(path, &digest).map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&e.to_string(), clean_name)))?,
-            digest,
-            options,
-        );
+        let flat_bytes = flat(path, &digest)
+            .map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&format!("{e:#}"), clean_name)))?;
+        return finish(&flat_bytes, digest, options)
+            .map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&format!("{e:#}"), clean_name)));
     }
     let temp = std::env::temp_dir().join(format!("bomcad-{}-{digest}.step", std::process::id()));
     std::fs::write(&temp, bytes)
         .map_err(|e| anyhow::anyhow!("could not stage STEP file for conversion: {e}"))?;
     let flat_res = flat(&temp, &digest)
-        .map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&e.to_string(), clean_name)));
+        .map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&format!("{e:#}"), clean_name)));
     let _ = std::fs::remove_file(&temp);
     finish(&flat_res?, digest, options)
+        .map_err(|e| anyhow::anyhow!("{}", sanitize_step_error(&format!("{e:#}"), clean_name)))
 }

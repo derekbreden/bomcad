@@ -27,6 +27,10 @@ pub const PERMS_PDM_WRITE: &[Permission] = &[
     Permission::ManageQuality,
     Permission::Admin,
 ];
+pub const PERMS_ENGINEERING_WRITE: &[Permission] = &[
+    Permission::EditEngineeringMaster,
+    Permission::Admin,
+];
 pub const PERMS_CAD_WRITE: &[Permission] = &[Permission::WriteDraft];
 pub const PERMS_ADMIN_ONLY: &[Permission] = &[Permission::Admin];
 
@@ -614,6 +618,91 @@ pub fn read_tenant_file_bytes(
     Ok((row, bytes))
 }
 
+/// Scrubs OS temporary staging paths from CAD decode errors while preserving the full cause chain.
+pub fn sanitize_cad_error(raw: &str, display_name: &str, temp_path: Option<&Path>) -> String {
+    let clean_name = Path::new(display_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("bomcad-"))
+        .unwrap_or("CAD model");
+
+    let mut out = raw.to_string();
+
+    if let Some(tp) = temp_path {
+        let mut exact_paths = vec![tp.to_string_lossy().into_owned()];
+        if let Ok(canon) = tp.canonicalize() {
+            let c = canon.to_string_lossy().into_owned();
+            if !exact_paths.contains(&c) {
+                exact_paths.push(c);
+            }
+        }
+        exact_paths.sort_by(|a, b| b.len().cmp(&a.len()));
+        for exact in &exact_paths {
+            if exact.is_empty() {
+                continue;
+            }
+            let leading = format!("{exact}: ");
+            if let Some(stripped) = out.strip_prefix(&leading)
+                && !stripped.trim().is_empty()
+            {
+                out = stripped.to_string();
+            }
+            if out.contains(exact.as_str()) {
+                out = out.replace(exact.as_str(), clean_name);
+            }
+        }
+    }
+
+    let mut prefixes: Vec<String> = vec![
+        "/private/var/folders/".to_string(),
+        "/var/folders/".to_string(),
+        "/private/tmp/".to_string(),
+        "/tmp/".to_string(),
+    ];
+    let tmp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+    if !tmp_dir.is_empty() {
+        let trimmed = tmp_dir.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            prefixes.push(format!("{trimmed}/"));
+            if tmp_dir.contains('\\') {
+                prefixes.push(format!("{trimmed}\\"));
+            }
+        }
+        prefixes.push(tmp_dir);
+    }
+    prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    prefixes.dedup();
+
+    for prefix in &prefixes {
+        if prefix.is_empty() || clean_name.contains(prefix.as_str()) {
+            continue;
+        }
+        loop {
+            let Some(start) = out.find(prefix.as_str()) else {
+                break;
+            };
+            let rest = &out[start..];
+            let end_rel = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '"' | '\'' | ')' | ']' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
+            out.replace_range(start..start + end_rel, clean_name);
+        }
+    }
+
+    let duplicate_prefix = format!("{clean_name}: ");
+    while let Some(stripped) = out.strip_prefix(&duplicate_prefix) {
+        if stripped.trim().is_empty() {
+            break;
+        }
+        out = stripped.to_string();
+    }
+
+    out.trim().to_string()
+}
+
 pub fn load_scene_from_bytes(bytes: &[u8], filename: &str) -> CadServiceResult<Scene> {
     let lower = filename.to_ascii_lowercase();
     let suffix = if lower.ends_with(".gcode.3mf") {
@@ -627,13 +716,14 @@ pub fn load_scene_from_bytes(bytes: &[u8], filename: &str) -> CadServiceResult<S
         .prefix("bomcad-cad-")
         .suffix(suffix)
         .tempfile()
-        .map_err(|e| CadServiceError::Internal(format!("creating temp CAD file: {e}")))?;
+        .map_err(|e| CadServiceError::Internal(format!("creating staging CAD file: {e}")))?;
     tmp.write_all(bytes)
-        .map_err(|e| CadServiceError::Internal(format!("writing temp CAD file: {e}")))?;
+        .map_err(|e| CadServiceError::Internal(format!("writing staging CAD file: {e}")))?;
     tmp.flush()
-        .map_err(|e| CadServiceError::Internal(format!("flushing temp CAD file: {e}")))?;
+        .map_err(|e| CadServiceError::Internal(format!("flushing staging CAD file: {e}")))?;
     bomcad_io::load(tmp.path(), &LoadOptions::default()).map_err(|e| {
-        CadServiceError::Validation(format!("failed decoding CAD model '{filename}': {e}"))
+        let detail = sanitize_cad_error(&format!("{e:#}"), filename, Some(tmp.path()));
+        CadServiceError::Validation(format!("failed decoding CAD model '{filename}': {detail}"))
     })
 }
 
@@ -661,7 +751,9 @@ pub fn resolve_scene(
         )));
     }
     bomcad_io::load(&path, &LoadOptions::default()).map_err(|e| {
-        CadServiceError::Validation(format!("failed loading CAD file for '{label}': {e}"))
+        let file_label = path.file_name().and_then(|n| n.to_str()).unwrap_or(label);
+        let detail = sanitize_cad_error(&format!("{e:#}"), file_label, None);
+        CadServiceError::Validation(format!("failed loading CAD file for '{label}': {detail}"))
     })
 }
 
@@ -721,4 +813,55 @@ pub(crate) fn resolve_default_plant(
         return Ok(PlantId::new(p));
     }
     Ok(bomcad_ledger::inventory_service::default_plant_for_company(db, company)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_cad_error_strips_os_temp_paths_and_preserves_cause() {
+        let raw = "/var/folders/ab/cd/T/bomcad-cad-1234.step: STEP geometry converter assets were not found on disk; set BOMCAD_STEP_DIR (staged at /private/tmp/bomcad-cad-1234.step and /private/var/folders/xy/z/T/bomcad-cad-9.step)";
+        let clean = sanitize_cad_error(
+            raw,
+            "valve_body.step",
+            Some(Path::new("/var/folders/ab/cd/T/bomcad-cad-1234.step")),
+        );
+        assert!(!clean.contains("/var/folders/"), "var/folders leaked: {clean}");
+        assert!(
+            !clean.contains("/private/var/folders/"),
+            "private var/folders leaked: {clean}"
+        );
+        assert!(!clean.contains("/private/tmp/"), "private/tmp leaked: {clean}");
+        assert!(!clean.contains("/tmp/"), "tmp leaked: {clean}");
+        assert!(!clean.contains("bomcad-cad-"), "temp prefix leaked: {clean}");
+        assert!(
+            clean.contains("BOMCAD_STEP_DIR"),
+            "actionable cause missing: {clean}"
+        );
+        assert!(
+            clean.contains("valve_body.step"),
+            "clean filename missing: {clean}"
+        );
+    }
+
+    #[test]
+    fn load_scene_from_bytes_omits_os_temp_paths_on_invalid_cad_files() {
+        for (bytes, filename) in [
+            (b"not a valid step payload".as_slice(), "housing.step"),
+            (b"unsupported format".as_slice(), "drawing.dwg"),
+        ] {
+            let err = load_scene_from_bytes(bytes, filename).expect_err("invalid CAD should fail");
+            let msg = err.to_string();
+            assert!(!msg.contains("/var/folders/"), "var/folders leaked: {msg}");
+            assert!(
+                !msg.contains("/private/var/folders/"),
+                "private var/folders leaked: {msg}"
+            );
+            assert!(!msg.contains("/private/tmp/"), "private/tmp leaked: {msg}");
+            assert!(!msg.contains("/tmp/"), "tmp leaked: {msg}");
+            assert!(!msg.contains("bomcad-cad-"), "temp filename leaked: {msg}");
+            assert!(msg.contains(filename), "filename missing: {msg}");
+        }
+    }
 }

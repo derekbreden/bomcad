@@ -166,6 +166,7 @@ pub fn build_accountant_zip_bytes_extended(
     // 02. Accrual P&L grouped by tax_line_hint (per-line parity with Cash P&L).
     let pl_accrual = build_accrual_pl_csv(
         &catalog,
+        engine.coa(),
         &all_entries,
         from,
         to,
@@ -177,7 +178,7 @@ pub fn build_accountant_zip_bytes_extended(
     ));
 
     // 03. Full Balance Sheet (every non-zero Asset, Contra-Asset, Liability, Equity, Retained Earnings, Net Income).
-    let bs_csv = build_balance_sheet_csv(&catalog, &stmts.balance_sheet)?;
+    let bs_csv = build_balance_sheet_csv(&catalog, &stmts.balance_sheet, stmts.balance_sheet_basis)?;
     ordered_files.push(("03_balance_sheet.csv".into(), bs_csv.into_bytes()));
 
     // 04. Balanced Trial Balance.
@@ -232,7 +233,7 @@ pub fn build_accountant_zip_bytes_extended(
     ordered_files.push(("09_bank_reconciliation.pdf".into(), recon_pdf));
 
     // 10. Round-trip CPA Adjusting Entries CSV Template.
-    let template_csv = "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo\n".to_string();
+    let template_csv = "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period\n".to_string();
     ordered_files.push((
         "10_cpa_adjustments_template.csv".into(),
         template_csv.into_bytes(),
@@ -735,6 +736,7 @@ fn build_cash_basis_pl_csv(
 /// `build_cash_basis_pl_csv` 1:1 (including Form 4797 SE-tax separation).
 fn build_accrual_pl_csv(
     catalog: &BTreeMap<AccountCode, BooksAccount>,
+    coa: &bomcad_finance::ChartOfAccounts,
     entries: &[JournalEntry],
     from: NaiveDate,
     to: NaiveDate,
@@ -744,7 +746,10 @@ fn build_accrual_pl_csv(
     let mut buckets: BTreeMap<(PlSection, String, AccountCode), Decimal> = BTreeMap::new();
 
     for e in entries {
-        if e.posting_date < from || e.posting_date > to {
+        if e.posting_date < from
+            || e.posting_date > to
+            || bomcad_finance::is_year_end_closing_entry(e, coa)
+        {
             continue;
         }
         for l in &e.lines {
@@ -1058,7 +1063,12 @@ fn resolve_tax_line_hint(acct: &BooksAccount, line_hint: Option<&str>, profile: 
 fn build_balance_sheet_csv(
     catalog: &BTreeMap<AccountCode, BooksAccount>,
     bs: &bomcad_finance::BalanceSheet,
+    basis: AccountingBasis,
 ) -> ErpResult<String> {
+    let (basis_label, basis_code) = match basis {
+        AccountingBasis::Cash => ("Cash Basis", "cash"),
+        AccountingBasis::Accrual => ("Accrual Basis", "accrual"),
+    };
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
         "section",
@@ -1139,7 +1149,13 @@ fn build_balance_sheet_csv(
         let name = catalog
             .get(code)
             .map(|a| a.name.as_str())
-            .unwrap_or(code.as_str());
+            .unwrap_or_else(|| {
+                if bomcad_finance::sap_alpha_strip(code.as_str()) == accounts::RETAINED_EARNINGS {
+                    "Retained Earnings"
+                } else {
+                    code.as_str()
+                }
+            });
         wtr.write_record([
             "Equity",
             code.as_str(),
@@ -1153,7 +1169,7 @@ fn build_balance_sheet_csv(
     wtr.write_record([
         "Equity",
         "NET_INCOME",
-        "Current Period Net Income",
+        &format!("Current Period Net Income ({basis_label})"),
         "Equity",
         &fmt_money_2(bs.current_period_net_income),
         "",
@@ -1186,6 +1202,15 @@ fn build_balance_sheet_csv(
         "Summary",
         &fmt_money_2(bs.total_assets - total_l_e),
         "",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    wtr.write_record([
+        "Summary",
+        "BASIS",
+        basis_label,
+        "Summary",
+        "",
+        basis_code,
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
@@ -4457,9 +4482,9 @@ mod tests {
         let pdf_bytes = read_zip_entry(&mut archive, "09_bank_reconciliation.pdf");
         assert!(pdf_bytes.starts_with(b"%PDF-1.7"));
 
-        // Verify 10_cpa_adjustments_template.csv header matches importer!
+        // Verify 10_cpa_adjustments_template.csv header matches importer.
         let tmpl = String::from_utf8(read_zip_entry(&mut archive, "10_cpa_adjustments_template.csv")).unwrap();
-        assert_eq!(tmpl.trim(), "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo");
+        assert_eq!(tmpl.trim(), "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period");
 
         // 7. Round-trip Delbert CPA's year-end adjusting depreciation entry!
         let delbert = ActionSignOff {
@@ -6321,5 +6346,225 @@ mod tests {
         assert_eq!(herd26[11], fmt_money_2(herd_disp_26.total_gain_loss));
         assert_eq!(herd26[13], fmt_money_2(herd_disp_26.section_1231_gain_loss));
         assert_eq!(herd26[14], fmt_money_2(herd_disp_26.section_1245_recapture));
+    }
+
+    #[test]
+    fn multi_year_zip_rolls_retained_earnings_discloses_basis_and_roundtrips_period_13_template() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_master::{BusinessProfile, MasterStore};
+        use bomcad_platform_db::TenantDb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("ZIPMY");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company.clone(),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+        let actor = owner.require_confirmed(&company, "test.post").unwrap();
+        let engine = build_finance_engine(&ws).unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-ZIPMY".into(),
+                date: nd(2025, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 2025 cash revenue $25,000, cash expense $5,000 (2025 Cash NI = $20,000)
+        // plus unpaid 2025 AR invoice $10,000 (2025 Accrual NI = $30,000).
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-25-REV".into(),
+                    company: company.clone(),
+                    posting_date: nd(2025, 6, 1),
+                    document_date: nd(2025, 6, 1),
+                    period: FiscalPeriod::from_date(nd(2025, 6, 1)),
+                    reference: "REV-25".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("25000.00"), Currency::USD, "deposit"),
+                        JournalLine::credit("4120", dec("25000.00"), Currency::USD, "2025 corn"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-25-EXP".into(),
+                    company: company.clone(),
+                    posting_date: nd(2025, 7, 1),
+                    document_date: nd(2025, 7, 1),
+                    period: FiscalPeriod::from_date(nd(2025, 7, 1)),
+                    reference: "EXP-25".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6260", dec("5000.00"), Currency::USD, "2025 seed"),
+                        JournalLine::credit("1100", dec("5000.00"), Currency::USD, "cash"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+        create_customer_invoice(
+            &ws,
+            CreateInvoiceRequest {
+                invoice_id: "INV-25-OPEN".into(),
+                date: nd(2025, 11, 15),
+                due_date: Some(nd(2026, 2, 15)),
+                customer_id: "C-COOP".into(),
+                customer_name: "Prairie Elevator".into(),
+                shipment_id: None,
+                estimate_id: None,
+                revenue_account: Some("4120".into()),
+                lines: vec![InvoiceLineInput {
+                    part_id: "CORN".into(),
+                    description: "Deferred corn".into(),
+                    quantity: dec("2000"),
+                    unit_price: dec("5.00"),
+                    is_service: false,
+                }],
+                tax_amount: None,
+                tax_note: String::new(),
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        // 2026 cash revenue $14,000, cash expense $2,000 -> 2026 NI = $12,000.
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-26-REV".into(),
+                    company: company.clone(),
+                    posting_date: nd(2026, 5, 1),
+                    document_date: nd(2026, 5, 1),
+                    period: FiscalPeriod::from_date(nd(2026, 5, 1)),
+                    reference: "REV-26".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("1100", dec("14000.00"), Currency::USD, "deposit"),
+                        JournalLine::credit("4120", dec("14000.00"), Currency::USD, "2026 corn"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                ws.store(),
+                &actor,
+                JournalEntry {
+                    id: "JE-26-EXP".into(),
+                    company: company.clone(),
+                    posting_date: nd(2026, 8, 1),
+                    document_date: nd(2026, 8, 1),
+                    period: FiscalPeriod::from_date(nd(2026, 8, 1)),
+                    reference: "EXP-26".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit("6260", dec("2000.00"), Currency::USD, "2026 seed"),
+                        JournalLine::credit("1100", dec("2000.00"), Currency::USD, "cash"),
+                    ],
+                    posted_by: actor.id.clone(),
+                },
+            )
+            .unwrap();
+
+        let zip =
+            build_accountant_zip_bytes(&ws, nd(2026, 1, 1), nd(2026, 12, 31), "ag_farm").unwrap();
+        let mut arc = ZipArchive::new(Cursor::new(zip.zip_bytes.as_slice())).unwrap();
+
+        let tb_csv = String::from_utf8(read_zip_entry(&mut arc, "04_trial_balance.csv")).unwrap();
+        assert!(tb_csv.contains("3100,Retained Earnings,Equity,0.00,30000.00,0.00,30000.00"), "{tb_csv}");
+        assert!(tb_csv.contains("4120,Grain & Crop Sales,Revenue,0.00,14000.00,0.00,14000.00"), "{tb_csv}");
+        assert!(tb_csv.contains("6260,Seeds & Plants,Expense,2000.00,0.00,2000.00,0.00"), "{tb_csv}");
+
+        let bs_csv = String::from_utf8(read_zip_entry(&mut arc, "03_balance_sheet.csv")).unwrap();
+        assert!(bs_csv.contains("Equity,3100,Retained Earnings,Equity,30000.00,"), "{bs_csv}");
+        assert!(
+            bs_csv.contains("Equity,NET_INCOME,Current Period Net Income (Accrual Basis),Equity,12000.00,"),
+            "{bs_csv}"
+        );
+        assert!(bs_csv.contains("Summary,BASIS,Accrual Basis,Summary,,accrual"), "{bs_csv}");
+        assert!(bs_csv.contains("BALANCE_CHECK,Balance Check (Assets - L&E),Summary,0.00"), "{bs_csv}");
+
+        // Cash-basis CSV serializer discloses Cash Basis, strips open AR, and rolls 2025 Cash NI ($20k).
+        let catalog = load_accounts_catalog(&ws).unwrap();
+        let cash_stmts =
+            financial_statements(&ws, nd(2026, 1, 1), nd(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        let cash_bs_csv =
+            build_balance_sheet_csv(&catalog, &cash_stmts.balance_sheet, cash_stmts.balance_sheet_basis)
+                .unwrap();
+        assert!(!cash_bs_csv.contains("Asset,1200,"), "{cash_bs_csv}");
+        assert!(cash_bs_csv.contains("Equity,3100,Retained Earnings,Equity,20000.00,"), "{cash_bs_csv}");
+        assert!(
+            cash_bs_csv.contains("Equity,NET_INCOME,Current Period Net Income (Cash Basis),Equity,12000.00,"),
+            "{cash_bs_csv}"
+        );
+        assert!(cash_bs_csv.contains("Summary,BASIS,Cash Basis,Summary,,cash"), "{cash_bs_csv}");
+
+        // 10_cpa_adjustments_template.csv exposes the Period column and roundtrips Period 13 cleanly.
+        let tmpl =
+            String::from_utf8(read_zip_entry(&mut arc, "10_cpa_adjustments_template.csv")).unwrap();
+        assert_eq!(
+            tmpl.trim(),
+            "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period"
+        );
+        let p13_csv = format!(
+            "{tmpl}2026-12-31,AJE-P13-COL,6140,1500.00,,CORN-2026,Year-end depreciation,13\n\
+             2026-12-31,AJE-P13-COL,1590,,1500.00,CORN-2026,Accumulated depreciation,13\n"
+        );
+        let res = import_cpa_adjusting_entries_csv(&ws, &p13_csv, owner).unwrap();
+        assert_eq!(res.posted_count, 1);
+        assert_eq!(res.entry_ids, vec!["CPA-ADJ-AJE-P13-COL".to_string()]);
+        let posted = find_existing_journal(&ws, "CPA-ADJ-AJE-P13-COL")
+            .unwrap()
+            .expect("posted Period-13 journal");
+        assert_eq!(posted.entry.period.year, 2026);
+        assert_eq!(posted.entry.period.period, 13);
     }
 }

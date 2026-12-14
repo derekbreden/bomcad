@@ -10,8 +10,9 @@ use bomcad_ledger::inventory_service::{
     company_currency, list_all_master, resolve_plant_primary_storage_location,
 };
 use bomcad_master::{
-    BomLineRecord, BomRecord, ItemRecord, MasterStore, RoutingRecord, WorkCenterRecord,
-    WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    BomLineRecord, BomRecord, ItemKind, ItemRecord, MasterStore, RoutingRecord, SpecialProcurement,
+    WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
 use chrono::{NaiveDate, Utc};
@@ -577,10 +578,19 @@ fn bom_candidate_rank<'a>(
     )
 }
 
-/// Returns true when a BOM line is effective on `ref_date` and represents a required
-/// physical component (skipping phantom, optional, by-product, and non-positive lines).
-pub fn is_bom_line_effective(line: &BomLineRecord, ref_date: NaiveDate) -> bool {
-    if line.is_phantom || line.is_optional || line.is_by_product || line.qty_per <= Decimal::ZERO {
+const MAX_BOM_EXPLOSION_DEPTH: usize = 16;
+
+/// Leaf component produced by recursively exploding an effective BOM through phantom subassemblies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplodedBomLeaf {
+    pub part_id: PartId,
+    pub qty_required: Decimal,
+    pub unit: Unit,
+    pub operation_seq: Option<u32>,
+}
+
+fn is_bom_line_in_effectivity_window(line: &BomLineRecord, ref_date: NaiveDate) -> bool {
+    if line.is_optional || line.is_by_product || line.qty_per <= Decimal::ZERO {
         return false;
     }
     if line.effective_from.is_some_and(|from| ref_date < from) {
@@ -590,6 +600,12 @@ pub fn is_bom_line_effective(line: &BomLineRecord, ref_date: NaiveDate) -> bool 
         return false;
     }
     true
+}
+
+/// Returns true when a BOM line is effective on `ref_date` and represents a required
+/// physical component (skipping phantom, optional, by-product, and non-positive lines).
+pub fn is_bom_line_effective(line: &BomLineRecord, ref_date: NaiveDate) -> bool {
+    !line.is_phantom && is_bom_line_in_effectivity_window(line, ref_date)
 }
 
 /// Deterministically selects the active BOM for `(company, part_id)` at `plant_id` and `ref_date`.
@@ -660,6 +676,175 @@ pub fn select_effective_bom<'a>(
         .max_by(|a, b| bom_candidate_rank(a, pref_rev).cmp(&bom_candidate_rank(b, pref_rev)))
 }
 
+/// Recursively explodes the effective BOM for `(company, plant_id, parent_part_id)` on `ref_date`,
+/// blowing through phantom subassemblies (`line.is_phantom`, `ItemKind::Phantom`, or plant MRP
+/// `SpecialProcurement::Phantom50`) with a cycle guard and depth bound.
+///
+/// Explicit `order_revision` takes precedence over the parent item's master revision.
+/// Duplicate leaf parts across sibling or phantom branches are aggregated in first-seen order.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_effective_bom_leaves(
+    boms: &[BomRecord],
+    items: &[ItemRecord],
+    company: &CompanyCode,
+    plant_id: Option<&PlantId>,
+    parent_part_id: &PartId,
+    order_revision: Option<&Revision>,
+    bom_id: Option<&str>,
+    ref_date: NaiveDate,
+    parent_qty: Decimal,
+) -> Vec<ExplodedBomLeaf> {
+    if parent_qty <= Decimal::ZERO {
+        return Vec::new();
+    }
+    let items_by_id: BTreeMap<&str, &ItemRecord> =
+        items.iter().map(|item| (item.id.as_str(), item)).collect();
+
+    let mut leaves: Vec<ExplodedBomLeaf> = Vec::new();
+    let mut index_by_part: BTreeMap<PartId, usize> = BTreeMap::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn explode_level(
+        boms: &[BomRecord],
+        items_by_id: &BTreeMap<&str, &ItemRecord>,
+        company: &CompanyCode,
+        plant_id: Option<&PlantId>,
+        parent_part_id: &PartId,
+        explicit_rev: Option<&Revision>,
+        explicit_bom_id: Option<&str>,
+        ref_date: NaiveDate,
+        parent_qty: Decimal,
+        parent_op_seq: Option<u32>,
+        depth: usize,
+        visited: &mut BTreeSet<String>,
+        leaves: &mut Vec<ExplodedBomLeaf>,
+        index_by_part: &mut BTreeMap<PartId, usize>,
+    ) {
+        if depth > MAX_BOM_EXPLOSION_DEPTH || parent_qty <= Decimal::ZERO {
+            return;
+        }
+        let visit_key = parent_part_id.as_str().to_string();
+        if !visited.insert(visit_key.clone()) {
+            return;
+        }
+
+        let item_rev = items_by_id
+            .get(parent_part_id.as_str())
+            .and_then(|item| item.revision.as_ref())
+            .filter(|rev| !rev.as_str().trim().is_empty());
+        let preferred_rev = explicit_rev
+            .filter(|rev| !rev.as_str().trim().is_empty())
+            .or(item_rev);
+
+        let Some(bom) = select_effective_bom(
+            boms,
+            company,
+            plant_id,
+            parent_part_id,
+            preferred_rev,
+            explicit_bom_id,
+            ref_date,
+        ) else {
+            visited.remove(&visit_key);
+            return;
+        };
+
+        let effective_plant = plant_id.unwrap_or(&bom.plant_id);
+        let base_qty = if bom.base_qty > Decimal::ZERO {
+            bom.base_qty
+        } else {
+            Decimal::ONE
+        };
+
+        for line in &bom.lines {
+            if !is_bom_line_in_effectivity_window(line, ref_date) {
+                continue;
+            }
+            let scrap_mult =
+                Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
+            let line_qty = ((line.qty_per / base_qty) * parent_qty * scrap_mult)
+                .round_dp(6)
+                .normalize();
+            if line_qty <= Decimal::ZERO {
+                continue;
+            }
+            let effective_op_seq = line.operation_seq.or(parent_op_seq);
+            let child_item = items_by_id.get(line.component_item_id.as_str()).copied();
+            let child_is_phantom = line.is_phantom
+                || child_item.is_some_and(|item| {
+                    matches!(item.kind, ItemKind::Phantom)
+                        || item
+                            .plant_mrp
+                            .get(effective_plant.as_str())
+                            .is_some_and(|mrp| {
+                                matches!(mrp.special_procurement, SpecialProcurement::Phantom50)
+                            })
+                });
+
+            if child_is_phantom {
+                explode_level(
+                    boms,
+                    items_by_id,
+                    company,
+                    Some(effective_plant),
+                    &line.component_item_id,
+                    None,
+                    None,
+                    ref_date,
+                    line_qty,
+                    effective_op_seq,
+                    depth + 1,
+                    visited,
+                    leaves,
+                    index_by_part,
+                );
+            } else if let Some(&idx) = index_by_part.get(&line.component_item_id) {
+                leaves[idx].qty_required += line_qty;
+                if leaves[idx].operation_seq.is_none() {
+                    leaves[idx].operation_seq = effective_op_seq;
+                }
+            } else {
+                let idx = leaves.len();
+                index_by_part.insert(line.component_item_id.clone(), idx);
+                leaves.push(ExplodedBomLeaf {
+                    part_id: line.component_item_id.clone(),
+                    qty_required: line_qty,
+                    unit: line.unit,
+                    operation_seq: effective_op_seq,
+                });
+            }
+        }
+
+        visited.remove(&visit_key);
+    }
+
+    explode_level(
+        boms,
+        &items_by_id,
+        company,
+        plant_id,
+        parent_part_id,
+        order_revision,
+        bom_id,
+        ref_date,
+        parent_qty,
+        None,
+        0,
+        &mut visited,
+        &mut leaves,
+        &mut index_by_part,
+    );
+
+    leaves
+        .into_iter()
+        .filter_map(|mut leaf| {
+            leaf.qty_required = leaf.qty_required.round_dp(4).normalize();
+            (leaf.qty_required > Decimal::ZERO).then_some(leaf)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_wo_components_from_bom_for_order(
     db: &TenantDb,
@@ -673,22 +858,20 @@ pub fn build_wo_components_from_bom_for_order(
 ) -> OpsServiceResult<Vec<WorkOrderComponentRecord>> {
     let boms = list_all_master::<BomRecord>(db, company)?;
     let items = list_all_master::<ItemRecord>(db, company)?;
-    let preferred_rev = items
-        .iter()
-        .find(|i| &i.id == part_id)
-        .and_then(|i| i.revision.as_ref())
-        .or(order_revision);
-    let Some(bom) = select_effective_bom(
+    let leaves = collect_effective_bom_leaves(
         &boms,
+        &items,
         company,
         plant_id,
         part_id,
-        preferred_rev,
+        order_revision,
         bom_id,
         ref_date,
-    ) else {
+        qty_ordered,
+    );
+    if leaves.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let item_names: BTreeMap<&str, String> = items
         .iter()
         .map(|i| {
@@ -703,35 +886,22 @@ pub fn build_wo_components_from_bom_for_order(
         })
         .collect();
 
-    let base = if bom.base_qty > Decimal::ZERO {
-        bom.base_qty
-    } else {
-        Decimal::ONE
-    };
-    let mut components = Vec::new();
-    for line in &bom.lines {
-        if !is_bom_line_effective(line, ref_date) {
-            continue;
-        }
-        let scrap_mult =
-            Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
-        let req_qty = ((line.qty_per / base) * qty_ordered * scrap_mult).round_dp(4);
-        if req_qty <= Decimal::ZERO {
-            continue;
-        }
-        let description = item_names
-            .get(line.component_item_id.as_str())
-            .cloned()
-            .unwrap_or_else(|| line.component_item_id.as_str().to_string());
-        components.push(WorkOrderComponentRecord {
-            part_id: line.component_item_id.clone(),
-            description,
-            qty_required: req_qty,
-            qty_issued: Decimal::ZERO,
-            unit: line.unit,
-        });
-    }
-    Ok(components)
+    Ok(leaves
+        .into_iter()
+        .map(|leaf| {
+            let description = item_names
+                .get(leaf.part_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| leaf.part_id.as_str().to_string());
+            WorkOrderComponentRecord {
+                part_id: leaf.part_id,
+                description,
+                qty_required: leaf.qty_required,
+                qty_issued: Decimal::ZERO,
+                unit: leaf.unit,
+            }
+        })
+        .collect())
 }
 
 pub fn build_wo_components_from_bom(
@@ -766,65 +936,72 @@ pub fn build_wo_reservations_from_bom_for_order(
 ) -> OpsServiceResult<Vec<ComponentReservation>> {
     let boms = list_all_master::<BomRecord>(db, company)?;
     let items = list_all_master::<ItemRecord>(db, company)?;
-    let preferred_rev = items
-        .iter()
-        .find(|i| &i.id == part_id)
-        .and_then(|i| i.revision.as_ref())
-        .or(order_revision);
-    let Some(bom) = select_effective_bom(
+    let leaves = collect_effective_bom_leaves(
         &boms,
+        &items,
         company,
         plant_id,
         part_id,
-        preferred_rev,
+        order_revision,
         bom_id,
         ref_date,
-    ) else {
+        qty_ordered,
+    );
+    if leaves.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let item_costs: BTreeMap<&str, Decimal> = items
         .iter()
         .map(|i| (i.id.as_str(), i.standard_unit_cost_6dp))
         .collect();
     let ledger = StockLedger::project(db, company).ok();
-    let sloc_plant = plant_id.unwrap_or(&bom.plant_id);
-
-    let base = if bom.base_qty > Decimal::ZERO {
-        bom.base_qty
+    let fallback_bom_plant = if plant_id.is_none() {
+        let item_rev = items
+            .iter()
+            .find(|i| &i.id == part_id)
+            .and_then(|i| i.revision.as_ref())
+            .filter(|r| !r.as_str().trim().is_empty());
+        let preferred_rev = order_revision
+            .filter(|r| !r.as_str().trim().is_empty())
+            .or(item_rev);
+        select_effective_bom(
+            &boms,
+            company,
+            None,
+            part_id,
+            preferred_rev,
+            bom_id,
+            ref_date,
+        )
+        .map(|b| b.plant_id.clone())
     } else {
-        Decimal::ONE
+        None
     };
-    let mut reservations = Vec::new();
-    for line in &bom.lines {
-        if !is_bom_line_effective(line, ref_date) {
-            continue;
-        }
-        let scrap_mult =
-            Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
-        let req_qty = ((line.qty_per / base) * qty_ordered * scrap_mult).round_dp(4);
-        if req_qty <= Decimal::ZERO {
-            continue;
-        }
-        let std_cost = item_costs
-            .get(line.component_item_id.as_str())
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        let storage_location = ledger
-            .as_ref()
-            .map(|l| {
-                resolve_plant_primary_storage_location(l, sloc_plant, Some(&line.component_item_id))
-            })
-            .unwrap_or_else(|| StorageLocation::new("MAIN"));
-        reservations.push(ComponentReservation {
-            part_id: line.component_item_id.clone(),
-            required_qty: Qty::new(req_qty, line.unit),
-            issued_qty: Decimal::ZERO,
-            unit_standard_cost: std_cost,
-            storage_location,
-            backflush: false,
-        });
-    }
-    Ok(reservations)
+    let sloc_plant = plant_id.or(fallback_bom_plant.as_ref());
+
+    Ok(leaves
+        .into_iter()
+        .map(|leaf| {
+            let std_cost = item_costs
+                .get(leaf.part_id.as_str())
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let storage_location = match (ledger.as_ref(), sloc_plant) {
+                (Some(l), Some(pl)) => {
+                    resolve_plant_primary_storage_location(l, pl, Some(&leaf.part_id))
+                }
+                _ => StorageLocation::new("MAIN"),
+            };
+            ComponentReservation {
+                part_id: leaf.part_id,
+                required_qty: Qty::new(leaf.qty_required, leaf.unit),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: std_cost,
+                storage_location,
+                backflush: false,
+            }
+        })
+        .collect())
 }
 
 pub fn build_wo_reservations_from_bom(
@@ -1122,7 +1299,7 @@ mod tests {
     use bomcad_erp_core::Currency;
     use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
     use bomcad_ledger::{LedgerService, MovementRequest};
-    use bomcad_master::{BusinessProfile, CompanyRecord, ItemKind};
+    use bomcad_master::{BusinessProfile, CompanyRecord, PlantMrpSettings};
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
@@ -1388,5 +1565,187 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].part_id, PartId::new("COMP-ACTIVE"));
         assert_eq!(res[0].storage_location, StorageLocation::new("WH-MKE"));
+    }
+
+    #[test]
+    fn collect_effective_bom_leaves_honors_explicit_revision_and_explodes_phantoms() {
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let top = PartId::new("ASM-TOP");
+        let ph_outer = PartId::new("PH-OUTER");
+        let ph_inner = PartId::new("PH-INNER");
+
+        let mut inner_item = make_item(&co, "PH-INNER", ItemKind::Manufactured, Some("A"));
+        inner_item.plant_mrp.insert(
+            "P100".into(),
+            PlantMrpSettings {
+                special_procurement: SpecialProcurement::Phantom50,
+                ..Default::default()
+            },
+        );
+        let items = vec![
+            make_item(&co, "ASM-TOP", ItemKind::Manufactured, Some("B")),
+            make_item(&co, "PH-OUTER", ItemKind::Phantom, Some("A")),
+            inner_item,
+            make_item(&co, "LEAF-BOLT", ItemKind::Purchased, Some("A")),
+            make_item(&co, "LEAF-REV-A", ItemKind::Purchased, Some("A")),
+        ];
+
+        let mut ph_outer_line = make_bom_line("PH-OUTER", 2);
+        ph_outer_line.is_phantom = true;
+        ph_outer_line.operation_seq = Some(20);
+
+        let mut ph_inner_line = make_bom_line("PH-INNER", 3);
+        ph_inner_line.operation_seq = None;
+
+        let mut bolt_under_inner = make_bom_line("LEAF-BOLT", 4);
+        bolt_under_inner.component_scrap_pct = Decimal::from(10);
+        bolt_under_inner.operation_seq = None;
+
+        let mut direct_bolt = make_bom_line("LEAF-BOLT", 1);
+        direct_bolt.operation_seq = Some(10);
+
+        let boms = vec![
+            BomRecord {
+                id: "BOM-TOP-A".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: top.clone(),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: Some(d(2026, 1, 1)),
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![make_bom_line("LEAF-REV-A", 5)],
+            },
+            BomRecord {
+                id: "BOM-TOP-B".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: top.clone(),
+                revision: Revision::new("B"),
+                alt_bom: "01".into(),
+                valid_from: Some(d(2026, 1, 1)),
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![ph_outer_line, direct_bolt],
+            },
+            BomRecord {
+                id: "BOM-PH-OUTER".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: ph_outer,
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![ph_inner_line],
+            },
+            BomRecord {
+                id: "BOM-PH-INNER".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: ph_inner,
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![bolt_under_inner],
+            },
+        ];
+
+        // Explicit Rev A overrides Item Master Rev B when both BOMs are active.
+        let rev_a = Revision::new("A");
+        let leaves_a = collect_effective_bom_leaves(
+            &boms,
+            &items,
+            &co,
+            Some(&p100),
+            &top,
+            Some(&rev_a),
+            None,
+            d(2026, 12, 14),
+            Decimal::from(2),
+        );
+        assert_eq!(leaves_a.len(), 1);
+        assert_eq!(leaves_a[0].part_id, PartId::new("LEAF-REV-A"));
+        assert_eq!(leaves_a[0].qty_required, Decimal::from(10));
+
+        // Omitting explicit revision falls back to Item Master Rev B and blows through both phantoms:
+        // parent_qty=2 -> PH-OUTER=4 -> PH-INNER=12 -> LEAF-BOLT=12*4*1.1=52.8, plus direct 2*1=2 => 54.8.
+        let leaves_b = collect_effective_bom_leaves(
+            &boms,
+            &items,
+            &co,
+            Some(&p100),
+            &top,
+            None,
+            None,
+            d(2026, 12, 14),
+            Decimal::from(2),
+        );
+        assert_eq!(leaves_b.len(), 1);
+        assert_eq!(leaves_b[0].part_id, PartId::new("LEAF-BOLT"));
+        assert_eq!(leaves_b[0].qty_required, Decimal::new(548, 1));
+        assert_eq!(leaves_b[0].operation_seq, Some(20));
+    }
+
+    #[test]
+    fn collect_effective_bom_leaves_guards_against_phantom_cycles() {
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let items = vec![
+            make_item(&co, "PH-A", ItemKind::Phantom, Some("A")),
+            make_item(&co, "PH-B", ItemKind::Phantom, Some("A")),
+            make_item(&co, "LEAF-REAL", ItemKind::Purchased, Some("A")),
+        ];
+        let mut to_b = make_bom_line("PH-B", 1);
+        to_b.is_phantom = true;
+        let mut back_to_a = make_bom_line("PH-A", 1);
+        back_to_a.is_phantom = true;
+
+        let boms = vec![
+            BomRecord {
+                id: "BOM-PH-A".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: PartId::new("PH-A"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![to_b],
+            },
+            BomRecord {
+                id: "BOM-PH-B".into(),
+                company: co.clone(),
+                plant_id: p100.clone(),
+                parent_item_id: PartId::new("PH-B"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![back_to_a, make_bom_line("LEAF-REAL", 3)],
+            },
+        ];
+
+        let leaves = collect_effective_bom_leaves(
+            &boms,
+            &items,
+            &co,
+            Some(&p100),
+            &PartId::new("PH-A"),
+            None,
+            None,
+            d(2026, 12, 14),
+            Decimal::from(2),
+        );
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].part_id, PartId::new("LEAF-REAL"));
+        assert_eq!(leaves[0].qty_required, Decimal::from(6));
     }
 }

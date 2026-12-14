@@ -15,7 +15,8 @@ use crate::workbench::notes::normalize_escalation_department;
 use crate::workbench::{
     SALES_WORKBENCH_WRITER_ID, SalesProposalStageInput, SalesWorkbenchHooks, WorkbenchCaller,
     WorkbenchError, WorkbenchResult, check_permission, deserialize_tri_state_opt_string,
-    ensure_human_actor, load_sales_order_for_company, normalize_opt_text, resolve_company_code,
+    ensure_human_actor, ensure_sales_order_editable, load_sales_order_for_company,
+    normalize_opt_text, resolve_company_code,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -91,6 +92,7 @@ pub fn update_sales_order_blocks(
         &company,
         Some(&stored.data.plant_id),
     )?;
+    ensure_sales_order_editable(&stored.data, "update blocks")?;
 
     let parsed_credit_status: Option<Option<String>> = match req.credit_status {
         None => None,
@@ -518,6 +520,7 @@ pub fn request_pricing_approval(
         &company,
         Some(&stored.data.plant_id),
     )?;
+    ensure_sales_order_editable(&stored.data, "request pricing approval")?;
 
     let target_line = req
         .line_no
@@ -638,4 +641,139 @@ pub fn request_pricing_approval(
             }),
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, Unit};
+    use bomcad_master::{SalesOrderRecord, SalesOrderStatus};
+    use chrono::NaiveDate;
+
+    use super::*;
+    use crate::workbench::{BooksCustomerInvoiceRow, StagedProposalSummary};
+
+    struct NoopHooks;
+
+    impl SalesWorkbenchHooks for NoopHooks {
+        fn stage_proposal(
+            &self,
+            _db: &TenantDb,
+            _actor: &Actor,
+            input: SalesProposalStageInput,
+        ) -> WorkbenchResult<StagedProposalSummary> {
+            Ok(StagedProposalSummary {
+                id: "PROP-TEST-1".to_string(),
+                area: "books".to_string(),
+                kind: input.kind,
+                company: input.company.as_str().to_string(),
+                status: "pending".to_string(),
+                proposal_json: json!({ "id": "PROP-TEST-1" }),
+                verification_json: Value::Null,
+                deep_link_json: Value::Null,
+            })
+        }
+
+        fn list_customer_ar_invoices(
+            &self,
+            _db: &Arc<TenantDb>,
+            _tenant_slug: &str,
+            _tenant_dir: &Path,
+            _company: &CompanyCode,
+            _as_of: NaiveDate,
+        ) -> Vec<BooksCustomerInvoiceRow> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn terminal_orders_reject_block_updates_and_pricing_override_requests() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let admin = Actor::system_admin("admin-1");
+        let caller = WorkbenchCaller {
+            actor: &admin,
+            display_name: "Admin",
+            is_agent: false,
+        };
+        let hooks = NoopHooks;
+
+        for status in [
+            SalesOrderStatus::Cancelled,
+            SalesOrderStatus::Closed,
+            SalesOrderStatus::Shipped,
+            SalesOrderStatus::Invoiced,
+        ] {
+            let so_id = format!("SO-BLK-TERM-{}", status.as_str());
+            let so: SalesOrderRecord = serde_json::from_value(json!({
+                "id": so_id,
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-1",
+                "order_date": "2026-06-10",
+                "requested_date": "2026-06-25",
+                "currency": Currency::USD,
+                "status": status,
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve",
+                    "qty_ordered": "5",
+                    "qty_shipped": "0",
+                    "unit": Unit::Ea,
+                    "unit_price": "100.00"
+                }]
+            }))
+            .expect("sales order");
+            db.with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::create(tx, &so)?;
+                Ok(())
+            })
+            .expect("seed order");
+
+            let blk_err = update_sales_order_blocks(
+                &db,
+                "test-tenant",
+                &caller,
+                &so_id,
+                UpdateSalesOrderBlocksRequest {
+                    company: Some("US01".to_string()),
+                    delivery_block: Some(Some("manual_hold".to_string())),
+                    billing_block: None,
+                    credit_status: None,
+                    reason: None,
+                    department: None,
+                    request_approval: false,
+                },
+                &hooks,
+            )
+            .expect_err("terminal order rejects block update");
+            assert!(
+                matches!(blk_err, WorkbenchError::Validation(ref m) if m.contains(status.as_str())),
+                "unexpected block error for {status:?}: {blk_err:?}"
+            );
+
+            let prc_err = request_pricing_approval(
+                &db,
+                "test-tenant",
+                &caller,
+                &so_id,
+                RequestPricingApprovalRequest {
+                    company: Some("US01".to_string()),
+                    line_no: Some(1),
+                    item_id: None,
+                    approved_margin_pct: Some(Decimal::from(10)),
+                    reason: Some("Override".to_string()),
+                },
+                &hooks,
+            )
+            .expect_err("terminal order rejects pricing override");
+            assert!(
+                matches!(prc_err, WorkbenchError::Validation(ref m) if m.contains(status.as_str())),
+                "unexpected pricing error for {status:?}: {prc_err:?}"
+            );
+        }
+    }
 }

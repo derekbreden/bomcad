@@ -910,11 +910,14 @@ pub fn execute_exception(
                 let doc = if let Some(stored) = master_po {
                     let mut updated = stored.data;
                     updated.expected_date = Some(new_date);
+                    updated.vendor_confirmed_date = None;
+                    updated.vendor_ack_status = Some("unconfirmed".to_string());
                     for line in &mut updated.lines {
                         let open = line.qty_ordered > line.qty_received;
                         let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
                         if open && matches_line {
                             line.vendor_promise_date = Some(new_date);
+                            line.vendor_confirmed_date = None;
                         }
                     }
                     db.with_writer_tx(|tx| {
@@ -923,7 +926,12 @@ pub fn execute_exception(
                     })?;
                     serde_json::to_value(&updated).unwrap_or(Value::Null)
                 } else {
-                    json!({ "id": base_po_id, "expected_date": new_date })
+                    json!({
+                        "id": base_po_id,
+                        "expected_date": new_date,
+                        "vendor_confirmed_date": Value::Null,
+                        "vendor_ack_status": "unconfirmed",
+                    })
                 };
                 ("purchase_order", base_po_id.to_string(), ev_id, doc)
             }
@@ -1577,9 +1585,9 @@ pub fn execute_exception(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use bomcad_erp_core::{Actor, Currency, Unit};
+    use bomcad_erp_core::{Actor, Currency, Unit, VendorId};
     use bomcad_master::{
-        BusinessProfile, CompanyRecord, PlantMrpSettings, PostalAddress,
+        BusinessProfile, CompanyRecord, PlantMrpSettings, PoLineRecord, PostalAddress,
     };
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -1821,5 +1829,106 @@ mod tests {
         assert!(keys.contains(&"P100:shortage:BUCKET-2026-12-14"));
         assert!(keys.contains(&"shortage:BUCKET-2026-06-15"));
         assert!(!keys.contains(&"P200:shortage:BUCKET-2026-12-14"));
+    }
+
+    #[test]
+    fn po_defer_and_reschedule_clear_stale_vendor_confirmed_date_for_mrp_refresh() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        seed_basic_tenant(&db, &co);
+
+        let po_line = |line_no: u32, qty_ord: i64, qty_rec: i64, conf: NaiveDate| PoLineRecord {
+            line_no,
+            item_id: PartId::new("SHAFT-10"),
+            description: "Drive Shaft".into(),
+            unit_cost: Decimal::from(15),
+            unit: Unit::Ea,
+            qty_ordered: Decimal::from(qty_ord),
+            qty_received: Decimal::from(qty_rec),
+            require_mtr_cert: false,
+            item_category: "stock".into(),
+            expense_account: None,
+            cost_center: None,
+            vendor_promise_date: Some(conf),
+            work_order_id: None,
+            wbs_id: None,
+            required_date: None,
+            vendor_confirmed_date: Some(conf),
+        };
+
+        let stale = d(2026, 12, 20);
+        let closed_dt = d(2026, 12, 10);
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PurchaseOrderRecord {
+                    id: "PO-CONF-1".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P100"),
+                    vendor_id: VendorId::new("V-1"),
+                    order_date: d(2026, 12, 1),
+                    expected_date: Some(stale),
+                    currency: Currency::USD,
+                    is_subcontract: false,
+                    parent_wo_id: None,
+                    status: PurchaseOrderStatus::Issued,
+                    lines: vec![po_line(1, 10, 0, stale), po_line(2, 5, 5, closed_dt)],
+                    landed_cost_charges: Vec::new(),
+                    required_date: None,
+                    vendor_confirmed_date: Some(stale),
+                    vendor_ack_status: Some("confirmed".into()),
+                    carrier: None,
+                    tracking_number: None,
+                    expedite_notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed confirmed PO");
+
+        let caller = MrpCaller {
+            actor: Actor::system_admin("planner"),
+            is_agent: false,
+        };
+        let new_dt = d(2027, 1, 5);
+        execute_exception(
+            &db,
+            &caller,
+            ExecuteExceptionRequest {
+                company: Some("US01".into()),
+                exception_code: Some("15".into()),
+                reference_id: "PO-CONF-1".into(),
+                action: "defer".into(),
+                target_date: Some("2027-01-05".into()),
+                reason: Some("Push out excess supply".into()),
+                part_id: None,
+                plant: Some("P100".into()),
+                quantity: None,
+                planning_date: Some("2026-12-14".into()),
+            },
+        )
+        .expect("defer PO");
+
+        let updated = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-CONF-1"))
+            .expect("read PO")
+            .expect("PO exists")
+            .data;
+        assert_eq!(updated.expected_date, Some(new_dt));
+        assert_eq!(updated.vendor_confirmed_date, None);
+        assert_eq!(updated.vendor_ack_status.as_deref(), Some("unconfirmed"));
+        assert_eq!(updated.lines[0].vendor_promise_date, Some(new_dt));
+        assert_eq!(updated.lines[0].vendor_confirmed_date, None);
+        assert_eq!(updated.lines[1].vendor_confirmed_date, Some(closed_dt));
+
+        let hydrated = hydrate_live_tenant_mrp(&db, &co, Some("P100"), d(2026, 12, 14), None)
+            .expect("hydrate after defer");
+        let rcpt = hydrated
+            .mrp_input
+            .scheduled_receipts
+            .iter()
+            .find(|r| r.id == "PO-CONF-1-L1")
+            .expect("rescheduled PO receipt");
+        assert_eq!(rcpt.due_date, new_dt);
     }
 }

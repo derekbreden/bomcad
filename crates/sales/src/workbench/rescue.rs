@@ -30,48 +30,67 @@ use crate::workbench::diagnostics::{
 use crate::workbench::{
     PERMS_ORDER_RESCUE_WRITE, PERMS_RECONFIGURE_WRITE, SALES_WORKBENCH_WRITER_ID, WorkbenchCaller,
     WorkbenchError, WorkbenchMember, WorkbenchResult, append_so_audit_note, check_any_permission,
-    effective_line_plant, ensure_human_actor, ensure_line_config_object, load_customer_for_order,
-    load_sales_order_for_company, normalize_opt_text, parse_optional_date, resolve_company_code,
-    sales_order_total_value,
+    effective_line_plant, ensure_human_actor, ensure_line_config_object,
+    ensure_sales_order_editable, load_customer_for_order, load_sales_order_for_company,
+    normalize_opt_text, parse_optional_date, resolve_company_code, sales_order_total_value,
 };
 use crate::{SalesOrder, SalesOrderLine};
 
 /// Propagates updated master order lines and terminal/shipped status to the event-sourced
 /// `SalesOrder` aggregate whenever the order already exists in `EventStore`.
-fn sync_sales_order_lines_to_event_store(
+pub fn sync_sales_order_lines_to_event_store(
     db: &TenantDb,
     company: &CompanyCode,
     updated: &SalesOrderRecord,
     actor_id: &str,
 ) -> WorkbenchResult<()> {
+    if updated.lines.is_empty() {
+        return Ok(());
+    }
     let Ok(mut so) = SalesOrder::replay_from_store_for_company(db, company, &updated.id) else {
         return Ok(());
     };
     let synced_lines: Vec<SalesOrderLine> = updated
         .lines
         .iter()
-        .map(|l| SalesOrderLine {
-            line_no: l.line_no,
-            part_id: l.item_id.clone(),
-            description: if l.description.trim().is_empty() {
-                l.item_id.as_str().to_string()
-            } else {
-                l.description.clone()
-            },
-            ordered_qty: l.qty_ordered,
-            allocated_qty: Decimal::ZERO,
-            shipped_qty: l.qty_shipped,
-            invoiced_qty: Decimal::ZERO,
-            unit: l.unit,
-            list_unit_price: l.unit_price,
-            discount_pct: Decimal::ZERO,
-            net_unit_price: l.unit_price,
-            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
-            commodity_code: None,
-            wbs_id: l.wbs_id.clone(),
-            source_plant: Some(effective_line_plant(updated, l)),
-            fulfillment_path: None,
-            promised_date: l.requested_date.or(updated.requested_date),
+        .map(|l| {
+            let existing = so.lines.iter().find(|sl| sl.line_no == l.line_no);
+            let same_part = existing.is_some_and(|e| e.part_id == l.item_id);
+            SalesOrderLine {
+                line_no: l.line_no,
+                part_id: l.item_id.clone(),
+                description: if l.description.trim().is_empty() {
+                    l.item_id.as_str().to_string()
+                } else {
+                    l.description.clone()
+                },
+                ordered_qty: l.qty_ordered,
+                allocated_qty: if same_part {
+                    existing.map_or(Decimal::ZERO, |e| e.allocated_qty)
+                } else {
+                    Decimal::ZERO
+                },
+                shipped_qty: existing.map_or(l.qty_shipped, |e| e.shipped_qty.max(l.qty_shipped)),
+                invoiced_qty: existing.map_or(Decimal::ZERO, |e| e.invoiced_qty),
+                unit: l.unit,
+                list_unit_price: l.unit_price,
+                discount_pct: Decimal::ZERO,
+                net_unit_price: l.unit_price,
+                line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+                commodity_code: if same_part {
+                    existing.and_then(|e| e.commodity_code.clone())
+                } else {
+                    None
+                },
+                wbs_id: l.wbs_id.clone(),
+                source_plant: Some(effective_line_plant(updated, l)),
+                fulfillment_path: if same_part {
+                    existing.and_then(|e| e.fulfillment_path)
+                } else {
+                    None
+                },
+                promised_date: l.requested_date.or(updated.requested_date),
+            }
         })
         .collect();
     let new_status = match updated.status {
@@ -93,23 +112,6 @@ fn sync_sales_order_lines_to_event_store(
         db,
         SALES_WORKBENCH_WRITER_ID,
     )?;
-    Ok(())
-}
-
-fn ensure_sales_order_editable(so: &SalesOrderRecord, action: &str) -> WorkbenchResult<()> {
-    if matches!(
-        so.status,
-        SalesOrderStatus::Cancelled
-            | SalesOrderStatus::Closed
-            | SalesOrderStatus::Shipped
-            | SalesOrderStatus::Invoiced
-    ) {
-        return Err(WorkbenchError::Validation(format!(
-            "Cannot {action} on sales order '{}' because its status is '{}'.",
-            so.id,
-            so.status.as_str()
-        )));
-    }
     Ok(())
 }
 
@@ -219,11 +221,7 @@ pub fn split_sales_order_line(
         Some(&stored.data.plant_id),
     )?;
 
-    if stored.data.status == SalesOrderStatus::Cancelled {
-        return Err(WorkbenchError::Validation(
-            "cannot split a line on a cancelled sales order".into(),
-        ));
-    }
+    ensure_sales_order_editable(&stored.data, "split a line")?;
 
     let backorder_requested_date = parse_optional_date(
         req.backorder_requested_date.as_deref(),
@@ -1657,6 +1655,26 @@ mod tests {
             .expect("terminal order");
             db.with_writer_tx(|tx| MasterStore::create(tx, &term_so))
                 .expect("seed terminal order");
+
+            let err_split = split_sales_order_line(
+                &db,
+                &caller,
+                &so_id,
+                SplitSalesOrderLineRequest {
+                    company: Some("US01".to_string()),
+                    line_no: 1,
+                    ship_now_qty: Decimal::from(2),
+                    backorder_requested_date: None,
+                    split_to_new_order: false,
+                    notes: None,
+                },
+                Vec::new(),
+            )
+            .expect_err("terminal order rejects split line");
+            assert!(
+                matches!(err_split, WorkbenchError::Validation(ref m) if m.contains(status.as_str())),
+                "unexpected split error for {status:?}: {err_split:?}"
+            );
 
             let err_swap = swap_sales_order_line_sku(
                 &db,

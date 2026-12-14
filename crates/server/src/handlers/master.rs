@@ -2,7 +2,8 @@ use axum::http::StatusCode;
 use bomcad_erp_core::{AccountCode, AccountType, CompanyCode};
 use bomcad_master::{
     AccountsListParams, ApplyCoaTemplateRequest, BusinessProfile, MasterAccount, MasterEngine,
-    MasterError, MasterListParams, NextSequenceRequest, UpsertAccountInput,
+    MasterError, MasterListParams, MasterWriteAction, NextSequenceRequest, SalesOrderRecord,
+    UpsertAccountInput,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -223,20 +224,25 @@ pub async fn update_entity(
     VersionSpec(version_spec): VersionSpec,
     JsonBody(raw_body): JsonBody<JsonValue>,
 ) -> ApiResult<JsonValue> {
+    MasterEngine::check_released_revision_immutability(
+        &ctx.db, ctx.actor(), &path.kind, &path.id, MasterWriteAction::Update,
+    )
+    .map_err(map_master_err)?;
     let (expected_version, payload) = extract_put_version_and_payload(version_spec, raw_body)?;
     let wip_lookup = |co: &CompanyCode, wo_id: &str| {
         bomcad_ops::service::work_orders::load_live_work_order_wip_snapshot(&ctx.db, co, wo_id)
     };
     let data = MasterEngine::update_entity_with_wip(
-        &ctx.db,
-        ctx.actor(),
-        &path.kind,
-        &path.id,
-        expected_version,
-        payload,
-        Some(&wip_lookup),
+        &ctx.db, ctx.actor(), &path.kind, &path.id, expected_version, payload, Some(&wip_lookup),
     )
     .map_err(map_master_err)?;
+    if path.kind.eq_ignore_ascii_case("sales-orders")
+        && let Ok(so) = serde_json::from_value::<SalesOrderRecord>(data["data"].clone())
+    {
+        let _ = bomcad_sales::workbench::sync_sales_order_lines_to_event_store(
+            &ctx.db, &so.company, &so, &ctx.actor().id,
+        );
+    }
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -246,6 +252,14 @@ pub async fn archive_entity(
     VersionSpec(version_spec): VersionSpec,
     OptionalJsonBody(raw_body): OptionalJsonBody<JsonValue>,
 ) -> ApiResult<JsonValue> {
+    MasterEngine::check_released_revision_immutability(
+        &ctx.db,
+        ctx.actor(),
+        &path.kind,
+        &path.id,
+        MasterWriteAction::Archive,
+    )
+    .map_err(map_master_err)?;
     let expected_version = extract_optional_version(version_spec, &raw_body).ok_or_else(|| {
         ApiError::validation(
             "missing required expected_version for optimistic concurrency archive",

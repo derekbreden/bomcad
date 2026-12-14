@@ -84,7 +84,7 @@ pub fn submit_eco(
 ) -> EcmServiceResult<EcmOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_write(lc, &company, None, Permission::EditEngineeringMaster)?;
 
     let mut eco = find_company_eco(db, &company, eco_id)?;
     let current_lower = eco.status.to_ascii_lowercase();

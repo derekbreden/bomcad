@@ -683,7 +683,7 @@ pub fn upsert_fit_rule(
 ) -> CadServiceResult<CadOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_write(lc, &company, None, Permission::EditEngineeringMaster)?;
 
     let part_id = req.part_id.trim();
     let name = req.name.trim();
@@ -745,7 +745,7 @@ pub fn delete_fit_rule(
 ) -> CadServiceResult<CadOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_write(lc, &company, None, Permission::EditEngineeringMaster)?;
 
     let rules = db.list_cad_fit_rules(&company, None)?;
     if !rules.iter().any(|r| r.rule_id == rule_id) {
@@ -975,4 +975,154 @@ pub fn list_fit_runs(
         "company": company.as_str(),
         "runs": runs,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use bomcad_erp_core::{Actor, CompanyCode, ErpError, Role};
+    use bomcad_master::MasterStore;
+
+    use super::*;
+    use crate::service::CadHostRoots;
+
+    fn make_roots() -> CadHostRoots {
+        CadHostRoots {
+            tenant_dir: PathBuf::from("/tmp/bomcad-cad-geom-test"),
+            tenants_dir: PathBuf::from("/tmp/bomcad-cad-geom-test"),
+            workspace_root: None,
+        }
+    }
+
+    fn make_caller<'a>(
+        actor: &'a Actor,
+        is_agent: bool,
+        roots: &'a CadHostRoots,
+        names: &'a BTreeMap<String, String>,
+        resolver: &'a dyn Fn(&str) -> Option<(String, String)>,
+    ) -> CadCaller<'a> {
+        CadCaller {
+            tenant: "test-co",
+            user_id: actor.id.as_str(),
+            display_name: actor.display_name.as_str(),
+            actor,
+            is_agent,
+            host_roots: roots,
+            resolve_user: resolver,
+            member_names: names,
+        }
+    }
+
+    fn is_forbidden(err: &CadServiceError) -> bool {
+        matches!(
+            err,
+            CadServiceError::Forbidden(_) | CadServiceError::Erp(ErpError::Unauthorized { .. })
+        )
+    }
+
+    #[test]
+    fn fit_rule_mutations_require_engineering_master_permission() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let company = CompanyCode::new("US01");
+        let roots = make_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+
+        let make_req = |rule_id: Option<&str>| UpsertFitRuleRequest {
+            company: Some("US01".into()),
+            rule_id: rule_id.map(ToOwned::to_owned),
+            part_id: "ASM-100".into(),
+            name: "Housing clearance".into(),
+            solid_a: "Housing".into(),
+            solid_b: "Cover".into(),
+            min_clearance_mm: 1.5,
+            max_clearance_mm: Some(5.0),
+            gate_eco: true,
+        };
+
+        let eng_actor = Actor {
+            id: "eng-1".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        let created = upsert_fit_rule(&db, &eng, make_req(Some("RULE-ENG-1")))
+            .expect("engineer should upsert fit rule");
+        assert_eq!(created.data["rule"]["rule_id"], "RULE-ENG-1");
+
+        // Agent token is rejected even with engineer role attached.
+        let eng_agent = make_caller(&eng_actor, true, &roots, &names, &resolver);
+        let err = upsert_fit_rule(&db, &eng_agent, make_req(Some("RULE-AGENT")))
+            .expect_err("agent must not upsert fit rule");
+        assert!(is_forbidden(&err), "unexpected error: {err:?}");
+        let err = delete_fit_rule(
+            &db,
+            &eng_agent,
+            "RULE-ENG-1",
+            &CompanyOnlyQuery {
+                company: Some("US01".into()),
+            },
+        )
+        .expect_err("agent must not delete fit rule");
+        assert!(is_forbidden(&err), "unexpected error: {err:?}");
+
+        for denied_role in [
+            Role::SalesRep,
+            Role::Accountant,
+            Role::WarehouseOperator,
+            Role::Buyer,
+            Role::Planner,
+            Role::ShopFloorOperator,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ] {
+            let actor = Actor {
+                id: format!("user-{denied_role:?}"),
+                display_name: format!("User {denied_role:?}"),
+                roles: vec![denied_role],
+                allowed_companies: vec![company.clone()],
+                allowed_plants: vec![],
+            };
+            let caller = make_caller(&actor, denied_role == Role::Agent, &roots, &names, &resolver);
+            let up_err = upsert_fit_rule(&db, &caller, make_req(Some("RULE-DENIED")))
+                .expect_err("non-engineering role must not upsert fit rule");
+            assert!(
+                is_forbidden(&up_err),
+                "role {denied_role:?} upsert error={up_err:?}"
+            );
+            let del_err = delete_fit_rule(
+                &db,
+                &caller,
+                "RULE-ENG-1",
+                &CompanyOnlyQuery {
+                    company: Some("US01".into()),
+                },
+            )
+            .expect_err("non-engineering role must not delete fit rule");
+            assert!(
+                is_forbidden(&del_err),
+                "role {denied_role:?} delete error={del_err:?}"
+            );
+        }
+
+        let admin_actor = Actor::system_admin("admin-1");
+        let admin = make_caller(&admin_actor, false, &roots, &names, &resolver);
+        let deleted = delete_fit_rule(
+            &db,
+            &admin,
+            "RULE-ENG-1",
+            &CompanyOnlyQuery {
+                company: Some("US01".into()),
+            },
+        )
+        .expect("admin should delete fit rule");
+        assert_eq!(deleted.data["deleted"], true);
+    }
 }

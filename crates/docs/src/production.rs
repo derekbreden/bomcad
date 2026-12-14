@@ -15,7 +15,7 @@ use bomcad_master::{
     WarehouseBinRecord, WorkCenterRecord, WorkOrderComponentRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
-use bomcad_ops::service::hydration::{is_bom_line_effective, select_effective_bom};
+use bomcad_ops::service::hydration::collect_effective_bom_leaves;
 use bomcad_ops::{
     OpsEngine, Routing, RoutingId, RoutingOperation, WorkCenterId, WorkOrder, WorkOrderId,
     WorkOrderStatus,
@@ -323,23 +323,12 @@ pub fn render_traveler(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_effective_bom_for_pick_list(
+fn load_company_boms_for_pick_list(
     db: &TenantDb,
     company: &CompanyCode,
-    plant_id: &PlantId,
-    parent_part_id: &PartId,
-    preferred_revision: Option<&Revision>,
-    bom_id: Option<&str>,
-    ref_date: NaiveDate,
-) -> DocsResult<Option<BomRecord>> {
-    let bom_opt = db.with_reader(|conn| {
-        if let Some(bid) = bom_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(found) = MasterStore::get::<BomRecord>(conn, bid)?
-            && found.data.company == *company
-        {
-            return Ok(Some(found.data));
-        }
+    explicit_bom_id: Option<&str>,
+) -> DocsResult<Vec<BomRecord>> {
+    let boms = db.with_reader(|conn| {
         let mut boms = Vec::new();
         let mut offset = 0usize;
         let limit = 1_000usize;
@@ -361,18 +350,16 @@ fn load_effective_bom_for_pick_list(
                 break;
             }
         }
-        Ok(select_effective_bom(
-            &boms,
-            company,
-            Some(plant_id),
-            parent_part_id,
-            preferred_revision,
-            bom_id,
-            ref_date,
-        )
-        .cloned())
+        if let Some(bid) = explicit_bom_id.map(str::trim).filter(|s| !s.is_empty())
+            && !boms.iter().any(|b| b.id == bid)
+            && let Some(found) = MasterStore::get::<BomRecord>(conn, bid)?
+            && found.data.company == *company
+        {
+            boms.push(found.data);
+        }
+        Ok(boms)
     })?;
-    Ok(bom_opt)
+    Ok(boms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,7 +375,7 @@ fn hydrate_wo_pick_components(
     start_date: NaiveDate,
     existing_components: &[WorkOrderComponentRecord],
 ) -> DocsResult<Vec<WorkOrderComponentRecord>> {
-    let items_by_id: BTreeMap<PartId, ItemRecord> = db
+    let items: Vec<ItemRecord> = db
         .with_reader(|conn| {
             let page = MasterStore::list::<ItemRecord>(
                 conn,
@@ -399,13 +386,11 @@ fn hydrate_wo_pick_components(
                     ..Default::default()
                 },
             )?;
-            Ok(page
-                .items
-                .into_iter()
-                .map(|s| (s.data.id.clone(), s.data))
-                .collect())
+            Ok(page.items.into_iter().map(|s| s.data).collect())
         })
         .unwrap_or_default();
+    let items_by_id: BTreeMap<&str, &ItemRecord> =
+        items.iter().map(|item| (item.id.as_str(), item)).collect();
 
     if !existing_components.is_empty() {
         return Ok(existing_components
@@ -413,7 +398,7 @@ fn hydrate_wo_pick_components(
             .map(|c| {
                 let mut cloned = c.clone();
                 if cloned.description.trim().is_empty()
-                    && let Some(item) = items_by_id.get(&cloned.part_id)
+                    && let Some(item) = items_by_id.get(cloned.part_id.as_str())
                 {
                     cloned.description = item.name.clone();
                 }
@@ -422,23 +407,21 @@ fn hydrate_wo_pick_components(
             .collect());
     }
 
-    let preferred_revision = items_by_id
-        .get(parent_part_id)
-        .and_then(|item| item.revision.as_ref())
-        .or(order_revision);
-    let bom_opt = load_effective_bom_for_pick_list(
-        db,
+    let boms = load_company_boms_for_pick_list(db, company, bom_id)?;
+    let leaves = collect_effective_bom_leaves(
+        &boms,
+        &items,
         company,
-        plant_id,
+        Some(plant_id),
         parent_part_id,
-        preferred_revision,
+        order_revision,
         bom_id,
         start_date,
-    )?;
-
-    let Some(bom) = bom_opt else {
+        qty_ordered,
+    );
+    if leaves.is_empty() {
         return Ok(Vec::new());
-    };
+    }
 
     let mut issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
     if let Ok(stock_events) = db.query(&EventFilter {
@@ -456,39 +439,27 @@ fn hydrate_wo_pick_components(
         }
     }
 
-    let base_qty = if bom.base_qty > Decimal::ZERO {
-        bom.base_qty
-    } else {
-        Decimal::ONE
-    };
-    let mut components = Vec::new();
-    for line in &bom.lines {
-        if !is_bom_line_effective(line, start_date) {
-            continue;
-        }
-        let scrap_factor =
-            Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
-        let qty_req = ((line.qty_per / base_qty) * qty_ordered * scrap_factor).round_dp(4);
-        if qty_req <= Decimal::ZERO {
-            continue;
-        }
-        let qty_issued = issued_by_part
-            .get(&line.component_item_id)
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        let description = items_by_id
-            .get(&line.component_item_id)
-            .map(|i| i.name.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| line.component_item_id.as_str().to_string());
-        components.push(WorkOrderComponentRecord {
-            part_id: line.component_item_id.clone(),
-            description,
-            qty_required: qty_req,
-            qty_issued,
-            unit: line.unit,
-        });
-    }
+    let components = leaves
+        .into_iter()
+        .map(|leaf| {
+            let qty_issued = issued_by_part
+                .get(&leaf.part_id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let description = items_by_id
+                .get(leaf.part_id.as_str())
+                .map(|i| i.name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| leaf.part_id.as_str().to_string());
+            WorkOrderComponentRecord {
+                part_id: leaf.part_id,
+                description,
+                qty_required: leaf.qty_required,
+                qty_issued,
+                unit: leaf.unit,
+            }
+        })
+        .collect();
     Ok(components)
 }
 
@@ -634,7 +605,7 @@ fn render_hydrated_work_order_pick_list_pdf(
         part_id.as_str()
     );
 
-    let component_revs: BTreeMap<PartId, String> = db
+    let all_items: Vec<ItemRecord> = db
         .with_reader(|conn| {
             let page = MasterStore::list::<ItemRecord>(
                 conn,
@@ -645,46 +616,40 @@ fn render_hydrated_work_order_pick_list_pdf(
                     ..Default::default()
                 },
             )?;
-            let mut map = BTreeMap::new();
-            for snap in page.items {
-                if let Some(ref rev) = snap.data.revision
-                    && !rev.as_str().trim().is_empty()
-                {
-                    map.insert(snap.data.id, rev.as_str().trim().to_string());
-                }
-            }
-            Ok(map)
+            Ok(page.items.into_iter().map(|s| s.data).collect())
         })
         .unwrap_or_default();
+    let component_revs: BTreeMap<PartId, String> = all_items
+        .iter()
+        .filter_map(|item| {
+            let rev = item.revision.as_ref()?.as_str().trim();
+            (!rev.is_empty()).then(|| (item.id.clone(), rev.to_string()))
+        })
+        .collect();
 
-    let preferred_rev = parent_item
-        .as_ref()
-        .and_then(|i| i.revision.as_ref())
-        .or(Some(&revision));
-    let component_op_seqs: BTreeMap<PartId, u32> = load_effective_bom_for_pick_list(
-        db,
-        company,
-        &plant_id,
-        &part_id,
-        preferred_rev,
-        bom_id.as_deref(),
-        start_date,
-    )
-    .ok()
-    .flatten()
-    .map(|bom| {
-        let mut map = BTreeMap::new();
-        for line in &bom.lines {
-            if !is_bom_line_effective(line, start_date) {
-                continue;
-            }
-            if let Some(seq) = line.operation_seq {
-                map.entry(line.component_item_id.clone()).or_insert(seq);
-            }
-        }
-        map
-    })
-    .unwrap_or_default();
+    let component_op_seqs: BTreeMap<PartId, u32> =
+        load_company_boms_for_pick_list(db, company, bom_id.as_deref())
+            .ok()
+            .map(|boms| {
+                let mut map = BTreeMap::new();
+                for leaf in collect_effective_bom_leaves(
+                    &boms,
+                    &all_items,
+                    company,
+                    Some(&plant_id),
+                    &part_id,
+                    Some(&revision),
+                    bom_id.as_deref(),
+                    start_date,
+                    qty_ordered,
+                ) {
+                    if let Some(seq) = leaf.operation_seq {
+                        map.entry(leaf.part_id).or_insert(seq);
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
 
     let mut plant_bins: Vec<WarehouseBinRecord> = db
         .with_reader(|conn| {
@@ -1208,7 +1173,7 @@ pub fn render_pick_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bomcad_master::{BomLineRecord, ItemKind};
+    use bomcad_master::{BomLineRecord, ItemKind, PlantMrpSettings, SpecialProcurement};
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
@@ -1367,5 +1332,142 @@ mod tests {
         assert_eq!(p200_comps.len(), 1);
         assert_eq!(p200_comps[0].part_id, PartId::new("COMP-P200"));
         assert_eq!(p200_comps[0].qty_required, Decimal::from(6));
+    }
+
+    #[test]
+    fn pick_list_explodes_phantom_subassemblies_and_honors_explicit_revision() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let parent = PartId::new("ASM-PH-PICK");
+
+        let mk_item = |id: &str, name: &str, kind: ItemKind, rev: Option<&str>| ItemRecord {
+            id: PartId::new(id),
+            company: co.clone(),
+            sku: id.into(),
+            name: name.into(),
+            description: String::new(),
+            kind,
+            base_unit: Unit::Ea,
+            uom_conversions: Vec::new(),
+            standard_unit_cost_6dp: Decimal::from(10),
+            default_sell_price: Decimal::from(20),
+            revenue_account: None,
+            cogs_account: None,
+            inventory_account: None,
+            service_tax_category: None,
+            cad_part_id: None,
+            cad_file: None,
+            cad_digest: None,
+            min_remaining_shelf_life_days: None,
+            total_shelf_life_days: None,
+            valuation_method: None,
+            plant_mrp: BTreeMap::new(),
+            revision: rev.map(Revision::new),
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &mk_item("ASM-PH-PICK", "Top Assembly", ItemKind::Manufactured, Some("B")))?;
+            let mut ph_item = mk_item("PH-KIT", "Phantom Fastener Kit", ItemKind::Manufactured, Some("A"));
+            ph_item.plant_mrp.insert(
+                "P100".into(),
+                PlantMrpSettings {
+                    special_procurement: SpecialProcurement::Phantom50,
+                    ..Default::default()
+                },
+            );
+            MasterStore::create(tx, &ph_item)?;
+            MasterStore::create(tx, &mk_item("LEAF-SCREW", "M4 Screw", ItemKind::Purchased, Some("A")))?;
+            MasterStore::create(tx, &mk_item("LEAF-OLD-REV", "Legacy Bracket", ItemKind::Purchased, Some("A")))?;
+
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-PH-PICK-A".into(),
+                    company: co.clone(),
+                    plant_id: p100.clone(),
+                    parent_item_id: parent.clone(),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 1, 1)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("LEAF-OLD-REV", 2)],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-PH-PICK-B".into(),
+                    company: co.clone(),
+                    plant_id: p100.clone(),
+                    parent_item_id: parent.clone(),
+                    revision: Revision::new("B"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 1, 1)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("PH-KIT", 3)],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-PH-KIT".into(),
+                    company: co.clone(),
+                    plant_id: p100.clone(),
+                    parent_item_id: PartId::new("PH-KIT"),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: None,
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("LEAF-SCREW", 4)],
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed phantom pick BOMs");
+
+        // Explicit Rev A selects Rev A BOM ahead of Item Master Rev B.
+        let rev_a = hydrate_wo_pick_components(
+            &db,
+            &co,
+            "WO-PH-A",
+            &p100,
+            &parent,
+            Some(&Revision::new("A")),
+            None,
+            Decimal::from(2),
+            d(2026, 12, 14),
+            &[],
+        )
+        .expect("rev A pick list");
+        assert_eq!(rev_a.len(), 1);
+        assert_eq!(rev_a[0].part_id, PartId::new("LEAF-OLD-REV"));
+        assert_eq!(rev_a[0].qty_required, Decimal::from(4));
+
+        // Rev B blows through Phantom50 PH-KIT into LEAF-SCREW (2 * 3 * 4 = 24).
+        let rev_b = hydrate_wo_pick_components(
+            &db,
+            &co,
+            "WO-PH-B",
+            &p100,
+            &parent,
+            Some(&Revision::new("B")),
+            None,
+            Decimal::from(2),
+            d(2026, 12, 14),
+            &[],
+        )
+        .expect("rev B phantom pick list");
+        assert_eq!(rev_b.len(), 1);
+        assert_eq!(rev_b[0].part_id, PartId::new("LEAF-SCREW"));
+        assert_eq!(rev_b[0].description, "M4 Screw");
+        assert_eq!(rev_b[0].qty_required, Decimal::from(24));
     }
 }

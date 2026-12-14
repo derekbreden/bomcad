@@ -1007,6 +1007,7 @@ async fn end_to_end_work_orders_procurement_and_sales_orders() {
     assert_eq!(st, StatusCode::CREATED, "{est_conv}");
     let est_so_id = est_conv["data"]["sales_order"]["id"].as_str().unwrap();
 
+    let future_req_date = (chrono::Utc::now().date_naive() + chrono::Duration::days(30)).to_string();
     let (st, _, so_resched) = send_json(
         &router,
         json_req(
@@ -1014,7 +1015,7 @@ async fn end_to_end_work_orders_procurement_and_sales_orders() {
             &format!("/api/tenants/ops-exec-co/sales/orders/{est_so_id}/reschedule"),
             Some(&owner_auth),
             None,
-            Some(json!({ "requested_date": "2026-07-15", "reason": "Site readiness" })),
+            Some(json!({ "requested_date": future_req_date, "reason": "Site readiness" })),
         ),
     )
     .await;

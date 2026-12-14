@@ -886,11 +886,16 @@ fn evaluate_order_with_snapshot(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let (dept, target_route) = if is_engineering_block_text(block) {
+            ("Engineering", "eng.eco")
+        } else {
+            ("Finance", "ops.review")
+        };
         push_blocker(
             &mut blockers,
             "CUSTOMER_DELIVERY_BLOCK",
             "error",
-            "Sales",
+            dept,
             "Delivery block on customer account".to_string(),
             format!(
                 "Customer {} has an account-wide delivery block: \"{}\".",
@@ -899,10 +904,11 @@ fn evaluate_order_with_snapshot(
                     .unwrap_or(order.customer_id.as_str()),
                 format_block_reason_label(block)
             ),
-            "Review the customer account with Sales and lift the account delivery block."
-                .to_string(),
+            format!(
+                "Review the customer account with {dept} and lift the account delivery block."
+            ),
             None,
-            Some("ops.sales"),
+            Some(target_route),
             Some(order.customer_id.as_str().to_string()),
         );
     }
@@ -1825,6 +1831,8 @@ mod tests {
             .iter()
             .find(|b| b.code == "CUSTOMER_DELIVERY_BLOCK")
             .expect("CUSTOMER_DELIVERY_BLOCK");
+        assert_eq!(cust_del.department, "Finance");
+        assert_eq!(cust_del.target_route.as_deref(), Some("ops.review"));
         assert_eq!(
             cust_del.detail,
             "Customer Northstar Heavy Equipment has an account-wide delivery block: \"Credit Hold\"."
@@ -1850,5 +1858,41 @@ mod tests {
             cust_bill.detail,
             "Customer Northstar Heavy Equipment has an account-wide billing block: \"Pricing Hold\"."
         );
+    }
+
+    #[test]
+    fn customer_delivery_block_routes_engineering_vs_finance() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        for (cid, blk, expected_dept, expected_route) in [
+            ("CUST-ENG-BLK", "eco_drawing_spec_hold", "Engineering", "eng.eco"),
+            ("CUST-FIN-BLK", "manual_account_hold", "Finance", "ops.review"),
+        ] {
+            let customer: CustomerRecord = serde_json::from_value(json!({
+                "id": cid, "company": "US01", "code": cid, "name": cid, "delivery_block": blk
+            }))
+            .expect("customer");
+            let order: SalesOrderRecord = serde_json::from_value(json!({
+                "id": format!("SO-{cid}"), "company": "US01", "plant_id": "US-01",
+                "customer_id": cid, "order_date": "2026-06-10", "requested_date": "2026-06-25",
+                "currency": Currency::USD, "status": SalesOrderStatus::Confirmed,
+                "lines": [{"line_no": 1, "item_id": "PART-01", "description": "Valve", "qty_ordered": "1", "unit": Unit::Ea, "unit_price": "100.00"}]
+            }))
+            .expect("order");
+            db.with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::create(tx, &customer)?;
+                MasterStore::create(tx, &order)?;
+                Ok(())
+            })
+            .expect("seed");
+            let diag = evaluate_sales_order_diagnostics(&db, "US01", &order).expect("diag");
+            let b = diag
+                .blockers
+                .iter()
+                .find(|b| b.code == "CUSTOMER_DELIVERY_BLOCK")
+                .expect("CUSTOMER_DELIVERY_BLOCK");
+            assert_eq!(b.department, expected_dept);
+            assert_eq!(b.target_route.as_deref(), Some(expected_route));
+        }
     }
 }

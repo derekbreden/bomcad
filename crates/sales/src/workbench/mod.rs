@@ -75,6 +75,7 @@ pub use rescue::{
     ReconfigureSalesOrderLineRequest, SplitLineOutcome, SplitSalesOrderLineRequest,
     SwapSalesOrderLineSkuRequest, SwapSkuOutcome, override_sales_order_line_plant,
     reconfigure_sales_order_line, split_sales_order_line, swap_sales_order_line_sku,
+    sync_sales_order_lines_to_event_store,
 };
 
 pub const SALES_WORKBENCH_WRITER_ID: &str = "sales-workbench";
@@ -100,9 +101,9 @@ pub const PERMS_RECONFIGURE_WRITE: &[Permission] = &[
 ];
 
 pub const PERMS_PRICE_LIST_WRITE: &[Permission] = &[
-    Permission::WriteSales,
     Permission::ManageFinanceMaster,
-    Permission::ManageMasterData,
+    Permission::PostJournal,
+    Permission::Admin,
 ];
 
 /// Error returned by sales workbench and configurator service operations.
@@ -523,6 +524,20 @@ pub(crate) fn is_open_sales_order_status(status: SalesOrderStatus) -> bool {
     )
 }
 
+pub(crate) fn ensure_sales_order_editable(
+    so: &SalesOrderRecord,
+    action: &str,
+) -> WorkbenchResult<()> {
+    if !is_open_sales_order_status(so.status) {
+        return Err(WorkbenchError::Validation(format!(
+            "Cannot {action} on sales order '{}' because its status is '{}'.",
+            so.id,
+            so.status.as_str()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn sales_order_open_value(order: &SalesOrderRecord) -> Decimal {
     order
         .lines
@@ -725,5 +740,82 @@ pub(crate) fn infer_wc_kind(name: &str) -> WorkCenterKind {
         WorkCenterKind::TestBench
     } else {
         WorkCenterKind::Assembly
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn price_list_write_requires_finance_or_admin_while_lookup_stays_open_for_sales_rep() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let sales_rep = Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        };
+        let accountant = Actor {
+            id: "carlos".to_string(),
+            display_name: "Carlos Accountant".to_string(),
+            roles: vec![Role::Accountant],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        };
+        let req = UpsertPriceListRequest {
+            company: Some("US01".to_string()),
+            id: "PL-2026".to_string(),
+            name: "Standard 2026".to_string(),
+            currency: Some("USD".to_string()),
+            valid_from: None,
+            valid_to: None,
+            entries: json!([{
+                "part_id": "PART-01",
+                "base_unit_price": "200.00",
+                "max_discount_pct": "15"
+            }]),
+            discount_rules: Vec::new(),
+        };
+
+        let rep_caller = WorkbenchCaller {
+            actor: &sales_rep,
+            display_name: "Shari Sales",
+            is_agent: false,
+        };
+        let err = upsert_price_list(&db, &rep_caller, req.clone())
+            .expect_err("sales rep cannot modify price lists");
+        assert!(matches!(err, WorkbenchError::Forbidden(_)), "{err:?}");
+
+        let acct_caller = WorkbenchCaller {
+            actor: &accountant,
+            display_name: "Carlos Accountant",
+            is_agent: false,
+        };
+        let ok = upsert_price_list(&db, &acct_caller, req).expect("accountant can upsert list");
+        assert_eq!(ok.payload["price_list"]["id"], "PL-2026");
+
+        let lists = list_price_lists(&db, &rep_caller, Some("US01"))
+            .expect("sales rep can list price lists");
+        assert_eq!(lists["count"], 1);
+
+        let lookup = lookup_price(
+            &db,
+            &rep_caller,
+            PriceLookupRequest {
+                company: Some("US01".to_string()),
+                customer_id: None,
+                part_id: "PART-01".to_string(),
+                qty: Decimal::ONE,
+                proposed_unit_price: Some(Decimal::from(150)),
+                price_list_id: Some("PL-2026".to_string()),
+                as_of: None,
+            },
+        )
+        .expect("sales rep can perform price lookup");
+        assert_eq!(lookup["below_margin_floor"], true);
     }
 }

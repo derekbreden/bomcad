@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_erp_core::{CompanyCode, ErpResult, EventEnvelope, EventFilter, EventStore, Permission};
-use bomcad_ledger::inventory_service::{enforce_read, enforce_write, resolve_company_code};
+use bomcad_erp_core::{CompanyCode, ErpResult, EventEnvelope, EventFilter, EventStore};
+use bomcad_ledger::inventory_service::{enforce_read, resolve_company_code};
 use bomcad_platform_db::{DrawingBalloonRow, TenantDb, TenantFileRow};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -303,9 +303,8 @@ pub fn upsert_balloon(
     file_id: &str,
     req: UpsertDrawingBalloonRequest,
 ) -> CadServiceResult<CadOutcome> {
-    let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_pdm_write(caller, &company)?;
 
     let _ = load_tenant_file_row(db, &company, file_id)?;
     let label = req.label.trim();
@@ -371,9 +370,8 @@ pub fn delete_balloon(
     balloon_id: &str,
     query: &CompanyOnlyQuery,
 ) -> CadServiceResult<CadOutcome> {
-    let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+    enforce_pdm_write(caller, &company)?;
 
     let _ = load_tenant_file_row(db, &company, file_id)?;
     let existing = db.list_drawing_balloons(&company, file_id)?;
@@ -1006,4 +1004,178 @@ pub fn compare_drawings(
         "linked_eco_ids": linked_eco_ids.into_iter().collect::<Vec<_>>(),
         "summary": summary,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use bomcad_erp_core::{Actor, Role};
+    use bomcad_master::MasterStore;
+
+    use super::*;
+    use crate::service::CadHostRoots;
+
+    fn make_roots() -> CadHostRoots {
+        CadHostRoots {
+            tenant_dir: PathBuf::from("/tmp/bomcad-cad-redlines-test"),
+            tenants_dir: PathBuf::from("/tmp/bomcad-cad-redlines-test"),
+            workspace_root: None,
+        }
+    }
+
+    fn make_caller<'a>(
+        actor: &'a Actor,
+        is_agent: bool,
+        roots: &'a CadHostRoots,
+        names: &'a BTreeMap<String, String>,
+        resolver: &'a dyn Fn(&str) -> Option<(String, String)>,
+    ) -> CadCaller<'a> {
+        CadCaller {
+            tenant: "test-co",
+            user_id: actor.id.as_str(),
+            display_name: actor.display_name.as_str(),
+            actor,
+            is_agent,
+            host_roots: roots,
+            resolve_user: resolver,
+            member_names: names,
+        }
+    }
+
+    #[test]
+    fn drawing_balloon_mutations_require_engineering_or_quality_permission() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let company = CompanyCode::new("US01");
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-DWG-1".into(),
+            company: company.clone(),
+            filename: "DWG-100.pdf".into(),
+            mime_type: "application/pdf".into(),
+            sha256: "sha-dwg-1".into(),
+            size_bytes: 128,
+            storage_rel_path: "files/FILE-DWG-1".into(),
+            linked_entity_kind: Some("item".into()),
+            linked_entity_id: Some("BRK-100".into()),
+            uploaded_by: "eng-1".into(),
+            created_at: "2026-06-01T00:00:00Z".into(),
+            doc_number: Some("DWG-100".into()),
+            revision: Some("A".into()),
+            pdm_state: "in_work".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        })
+        .expect("insert drawing file");
+
+        let roots = make_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+
+        let make_req = |id: &str| UpsertDrawingBalloonRequest {
+            company: Some("US01".into()),
+            id: Some(id.into()),
+            plan_id: None,
+            characteristic_id: None,
+            balloon_no: Some(1),
+            page: 1,
+            x_pct: 42.0,
+            y_pct: 35.0,
+            label: "Ø12.00 ±0.05".into(),
+        };
+
+        let eng_actor = Actor {
+            id: "eng-1".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        upsert_balloon(&db, &eng, "FILE-DWG-1", make_req("BLN-ENG-1"))
+            .expect("engineer should upsert drawing balloon");
+
+        let qa_actor = Actor {
+            id: "qa-1".into(),
+            display_name: "Quinn Quality".into(),
+            roles: vec![Role::QualityInspector],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let qa = make_caller(&qa_actor, false, &roots, &names, &resolver);
+        upsert_balloon(&db, &qa, "FILE-DWG-1", make_req("BLN-QA-1"))
+            .expect("quality inspector should upsert drawing balloon");
+
+        for denied_role in [
+            Role::SalesRep,
+            Role::Accountant,
+            Role::WarehouseOperator,
+            Role::Buyer,
+            Role::Planner,
+            Role::ShopFloorOperator,
+            Role::Auditor,
+            Role::Agent,
+        ] {
+            let actor = Actor {
+                id: format!("user-{denied_role:?}"),
+                display_name: format!("User {denied_role:?}"),
+                roles: vec![denied_role],
+                allowed_companies: vec![company.clone()],
+                allowed_plants: vec![],
+            };
+            let caller = make_caller(&actor, denied_role == Role::Agent, &roots, &names, &resolver);
+            let up_err = upsert_balloon(&db, &caller, "FILE-DWG-1", make_req("BLN-DENIED"))
+                .expect_err("unauthorized role must not upsert drawing balloon");
+            assert!(
+                matches!(up_err, CadServiceError::Forbidden(_)),
+                "role {denied_role:?} upsert error={up_err:?}"
+            );
+            let del_err = delete_balloon(
+                &db,
+                &caller,
+                "FILE-DWG-1",
+                "BLN-ENG-1",
+                &CompanyOnlyQuery {
+                    company: Some("US01".into()),
+                },
+            )
+            .expect_err("unauthorized role must not delete drawing balloon");
+            assert!(
+                matches!(del_err, CadServiceError::Forbidden(_)),
+                "role {denied_role:?} delete error={del_err:?}"
+            );
+        }
+
+        // Agent token with engineer role is still blocked.
+        let eng_agent = make_caller(&eng_actor, true, &roots, &names, &resolver);
+        assert!(matches!(
+            upsert_balloon(&db, &eng_agent, "FILE-DWG-1", make_req("BLN-AGENT")),
+            Err(CadServiceError::Forbidden(_))
+        ));
+
+        delete_balloon(
+            &db,
+            &qa,
+            "FILE-DWG-1",
+            "BLN-QA-1",
+            &CompanyOnlyQuery {
+                company: Some("US01".into()),
+            },
+        )
+        .expect("quality inspector should delete drawing balloon");
+        delete_balloon(
+            &db,
+            &eng,
+            "FILE-DWG-1",
+            "BLN-ENG-1",
+            &CompanyOnlyQuery {
+                company: Some("US01".into()),
+            },
+        )
+        .expect("engineer should delete drawing balloon");
+    }
 }

@@ -550,6 +550,33 @@ pub fn award_quote(
         )));
     }
 
+    let deposit_plan: Option<(Decimal, Decimal)> = if let Some(pct_flex) = req.deposit_pct {
+        let pct = pct_flex.parse("deposit_pct")?;
+        if pct < Decimal::ZERO || pct > Decimal::from(100) {
+            return Err(SalesOrdersError::Validation(
+                "deposit_pct must be between 0 and 100".into(),
+            ));
+        }
+        if pct > Decimal::ZERO && order_total > Decimal::ZERO {
+            let dep_amt = (order_total * pct / Decimal::from(100)).round_dp(2);
+            if dep_amt > Decimal::ZERO {
+                if !caller.actor.has_permission(Permission::PostJournal) {
+                    return Err(SalesOrdersError::Forbidden(
+                        "Recording a customer cash deposit GL entry requires Finance PostJournal permission. Award the quote with zero deposit and ask Finance to record the deposit."
+                            .into(),
+                    ));
+                }
+                Some((pct, dep_amt))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let so_seq = db.next_sequence(&format!("SO-{}", company.as_str()))?;
     let so_id = format!("SO-{}-{so_seq:04}", today.format("%Y"));
 
@@ -757,58 +784,50 @@ pub fn award_quote(
     }
 
     let mut deposit_json = Value::Null;
-    if let Some(pct_flex) = req.deposit_pct {
-        let pct = pct_flex.parse("deposit_pct")?;
-        if pct < Decimal::ZERO || pct > Decimal::from(100) {
-            return Err(SalesOrdersError::Validation(
-                "deposit_pct must be between 0 and 100".into(),
-            ));
-        }
-        if pct > Decimal::ZERO && order_total > Decimal::ZERO {
-            let dep_amt = (order_total * pct / Decimal::from(100)).round_dp(2);
-            if dep_amt > Decimal::ZERO {
-                let dep_seq = db.next_sequence(&format!("DEP-{}", company.as_str()))?;
-                let dep_id = format!("DEP-{}-{dep_seq:04}", today.format("%Y"));
-                let je = JournalEntry {
-                    id: format!("JE-{dep_id}"),
-                    company: company.clone(),
-                    posting_date: today,
-                    document_date: today,
-                    period: FiscalPeriod::from_date(today),
-                    reference: format!("QUOTE-AWARD:{}:{}", quote.id, so_id),
-                    source_event_id: None,
-                    reverses_entry_id: None,
-                    posted_by: caller.actor.id.clone(),
-                    lines: vec![
-                        JournalLine::debit(
-                            "1100",
-                            dep_amt,
-                            currency,
-                            format!("Customer deposit ({pct}%) on quote {} / SO {}", quote.id, so_id),
-                        ),
-                        JournalLine::credit(
-                            "2400",
-                            dep_amt,
-                            currency,
-                            format!("Unearned customer deposit ({pct}%) on SO {}", so_id),
-                        ),
-                    ],
-                };
-                append_journal_entries_to_db(
-                    db,
-                    &caller.actor.id,
-                    "sales-award",
-                    Some(&plant),
-                    std::slice::from_ref(&je),
-                )?;
-                deposit_json = json!({
-                    "deposit_id": dep_id,
-                    "amount": dep_amt.to_string(),
-                    "account": "2400",
-                    "journal_entry": je,
-                });
-            }
-        }
+    if let Some((pct, dep_amt)) = deposit_plan {
+        let dep_seq = db.next_sequence(&format!("DEP-{}", company.as_str()))?;
+        let dep_id = format!("DEP-{}-{dep_seq:04}", today.format("%Y"));
+        let je = JournalEntry {
+            id: format!("JE-{dep_id}"),
+            company: company.clone(),
+            posting_date: today,
+            document_date: today,
+            period: FiscalPeriod::from_date(today),
+            reference: format!("QUOTE-AWARD:{}:{}", quote.id, so_id),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: caller.actor.id.clone(),
+            lines: vec![
+                JournalLine::debit(
+                    "1100",
+                    dep_amt,
+                    currency,
+                    format!(
+                        "Customer deposit ({pct}%) on quote {} / SO {}",
+                        quote.id, so_id
+                    ),
+                ),
+                JournalLine::credit(
+                    "2400",
+                    dep_amt,
+                    currency,
+                    format!("Unearned customer deposit ({pct}%) on SO {}", so_id),
+                ),
+            ],
+        };
+        append_journal_entries_to_db(
+            db,
+            &caller.actor.id,
+            "sales-award",
+            Some(&plant),
+            std::slice::from_ref(&je),
+        )?;
+        deposit_json = json!({
+            "deposit_id": dep_id,
+            "amount": dep_amt.to_string(),
+            "account": "2400",
+            "journal_entry": je,
+        });
     }
 
     quote.status = QuoteStatus::Converted;
@@ -989,4 +1008,169 @@ pub fn render_quote_pdf_bytes(
         .collect();
     let filename = format!("{}.pdf", safe_stem.trim_matches('-'));
     Ok((bytes, filename))
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::{Actor, CompanyCode, EventFilter, Role};
+    use bomcad_master::{ItemKind, PlantRecord};
+
+    use super::*;
+
+    fn seed_quote_fixture(quote_id: &str) -> TenantDb {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Milwaukee Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "US-STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-DEP-1",
+            "company": "US01",
+            "code": "CDEP1",
+            "name": "Apex Fabrication"
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-DEP-1",
+            "company": "US01",
+            "sku": "PART-DEP-1",
+            "name": "Precision Manifold",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "120.00",
+            "default_sell_price": "400.00"
+        }))
+        .expect("item");
+        let quote: QuoteEstimateRecord = serde_json::from_value(json!({
+            "id": quote_id,
+            "company": "US01",
+            "customer_id": "CUST-DEP-1",
+            "quote_date": "2026-06-01",
+            "title": "Manifold Lot",
+            "status": QuoteStatus::Sent,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-DEP-1",
+                "description": "Precision Manifold",
+                "qty": "5",
+                "unit": Unit::Ea,
+                "unit_price": "400.00",
+                "line_total": "2000.00"
+            }]
+        }))
+        .expect("quote");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &quote)?;
+            Ok(())
+        })
+        .expect("seed quote fixture");
+        db
+    }
+
+    #[test]
+    fn award_quote_deposit_gl_requires_post_journal_permission() {
+        let db = seed_quote_fixture("QT-DEP-SOD-1");
+        let sales_rep = Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        };
+        let accountant = Actor {
+            id: "carlos".to_string(),
+            display_name: "Carlos Accountant".to_string(),
+            roles: vec![Role::Accountant],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        };
+
+        let err = award_quote(
+            &db,
+            SalesOrdersCaller {
+                actor: &sales_rep,
+                is_agent: false,
+            },
+            "QT-DEP-SOD-1",
+            AwardSalesQuoteRequest {
+                company: Some("US01".to_string()),
+                plant: Some("P100".to_string()),
+                selected_qty: FlexDec::Int(5),
+                customer_po: Some("PO-100".to_string()),
+                create_work_order: false,
+                deposit_pct: Some(FlexDec::Int(25)),
+                part_id: None,
+            },
+        )
+        .expect_err("sales rep cannot post cash deposit GL entry");
+        assert!(
+            matches!(err, SalesOrdersError::Forbidden(ref msg) if msg.contains("PostJournal")),
+            "unexpected error: {err:?}"
+        );
+
+        // No sales order or journal events were written before the permission check failed.
+        let events = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("US01")),
+                ..Default::default()
+            })
+            .expect("query events");
+        assert!(events.is_empty(), "expected no side-effect events: {events:?}");
+
+        // SalesRep succeeds when awarding with zero deposit.
+        let rep_ok = award_quote(
+            &db,
+            SalesOrdersCaller {
+                actor: &sales_rep,
+                is_agent: false,
+            },
+            "QT-DEP-SOD-1",
+            AwardSalesQuoteRequest {
+                company: Some("US01".to_string()),
+                plant: Some("P100".to_string()),
+                selected_qty: FlexDec::Int(5),
+                customer_po: Some("PO-100".to_string()),
+                create_work_order: false,
+                deposit_pct: Some(FlexDec::Int(0)),
+                part_id: None,
+            },
+        )
+        .expect("sales rep can award quote with zero deposit");
+        assert_eq!(rep_ok.data["deposit"], Value::Null);
+
+        // Accountant with PostJournal can award a quote and post the cash deposit JE.
+        let db2 = seed_quote_fixture("QT-DEP-SOD-2");
+        let acct_ok = award_quote(
+            &db2,
+            SalesOrdersCaller {
+                actor: &accountant,
+                is_agent: false,
+            },
+            "QT-DEP-SOD-2",
+            AwardSalesQuoteRequest {
+                company: Some("US01".to_string()),
+                plant: Some("P100".to_string()),
+                selected_qty: FlexDec::Int(5),
+                customer_po: Some("PO-200".to_string()),
+                create_work_order: false,
+                deposit_pct: Some(FlexDec::Int(25)),
+                part_id: None,
+            },
+        )
+        .expect("accountant can award quote with deposit");
+        let dep_amount = acct_ok.data["deposit"]["amount"]
+            .as_str()
+            .and_then(|s| s.parse::<Decimal>().ok());
+        assert_eq!(dep_amount, Some(Decimal::from(500)));
+        assert_eq!(acct_ok.data["deposit"]["account"], "2400");
+    }
 }

@@ -26,18 +26,15 @@ use crate::costing::compute_job_costing_sheet_with_quote;
 use crate::engine::{CreateWorkOrderInput, OpsEngine};
 use crate::routing::RoutingId;
 use crate::service::hydration::{
-    build_wo_components_from_bom, build_wo_reservations_from_bom, check_item_mmsta_block_db,
-    ensure_wo_in_ops_with_release, hydrate_ops_engine, is_non_stock_po_line_category,
-    map_ops_wo_status_to_master, resolve_real_routing_for_wo, resolve_wo_priority_and_rush,
+    build_wo_components_from_bom_for_order, build_wo_reservations_from_bom_for_order,
+    check_item_mmsta_block_db, ensure_wo_in_ops_with_release, hydrate_ops_engine,
+    is_non_stock_po_line_category, map_ops_wo_status_to_master, resolve_real_routing_for_wo,
+    resolve_wo_priority_and_rush,
 };
 use crate::service::{
     OpsCaller, OpsOutcome, OpsServiceError, OpsServiceResult, PERMS_WO_PLAN_OR_RELEASE,
 };
 use crate::work_order::{WorkOrder, WorkOrderId, WorkOrderStatus as OpsWorkOrderStatus};
-
-fn default_rev_a() -> String {
-    "A".to_string()
-}
 
 fn default_true() -> bool {
     true
@@ -67,8 +64,8 @@ pub struct CreateWorkOrderBody {
     pub plant_id: Option<String>,
     #[serde(alias = "part_id")]
     pub item_id: String,
-    #[serde(default = "default_rev_a")]
-    pub revision: String,
+    #[serde(default)]
+    pub revision: Option<String>,
     pub qty_ordered: FlexDec,
     #[serde(default)]
     pub start_date: Option<String>,
@@ -86,8 +83,12 @@ pub struct CreateWorkOrderBody {
     pub cad_commit: Option<String>,
     #[serde(default)]
     pub quoted_total: Option<FlexDec>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "release_immediately")]
     pub auto_release: bool,
+    #[serde(default)]
+    pub allow_missing_parts_override: bool,
+    #[serde(default)]
+    pub override_reason: Option<String>,
     #[serde(default)]
     pub priority: Option<String>,
     #[serde(default)]
@@ -342,6 +343,9 @@ pub fn create_work_order(
         None => default_plant_for_company(db, &company)?,
     };
     enforce_write_any(lcaller, &company, Some(&plant), PERMS_WO_PLAN_OR_RELEASE)?;
+    if req.auto_release {
+        enforce_write(lcaller, &company, Some(&plant), Permission::ReleaseProduction)?;
+    }
 
     let item_str = req.item_id.trim();
     if item_str.is_empty() {
@@ -366,20 +370,29 @@ pub fn create_work_order(
         ));
     }
 
-    let wo_id_str = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(explicit) => explicit.to_string(),
-        None => {
-            let seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
-            format!("WO-{}-{seq:04}", start_date.format("%Y"))
-        }
-    };
-    let wo_id = WorkOrderId::new(&wo_id_str);
     let part_id = PartId::new(item_str);
-    let revision = Revision::new(if req.revision.trim().is_empty() {
-        "A"
-    } else {
-        req.revision.trim()
-    });
+    let item_record = db.with_reader(|conn| {
+        Ok(MasterStore::get::<ItemRecord>(conn, part_id.as_str())?.map(|i| i.data))
+    })?;
+    let explicit_revision = req
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Revision::new);
+    let item_revision = item_record
+        .as_ref()
+        .and_then(|i| i.revision.as_ref())
+        .filter(|r| !r.as_str().trim().is_empty())
+        .cloned();
+    let revision = explicit_revision
+        .clone()
+        .or(item_revision)
+        .unwrap_or_else(|| Revision::new("A"));
+    let item_std_cost = item_record
+        .as_ref()
+        .map(|i| i.standard_unit_cost_6dp)
+        .filter(|c| *c > Decimal::ZERO);
     let currency = company_currency(db, &company)?;
     let quoted_total = match req.quoted_total {
         Some(v) => Some(v.parse("quoted_total")?),
@@ -387,6 +400,97 @@ pub fn create_work_order(
     };
 
     let mut ops = hydrate_ops_engine(db, &company, "ops-wo")?;
+    let bom_rev_pref = explicit_revision.as_ref();
+    let wo_components = build_wo_components_from_bom_for_order(
+        db,
+        &company,
+        Some(&plant),
+        &part_id,
+        bom_rev_pref,
+        req.bom_id.as_deref(),
+        qty_ordered,
+        start_date,
+    )?;
+    let reservations = build_wo_reservations_from_bom_for_order(
+        db,
+        &company,
+        Some(&plant),
+        &part_id,
+        bom_rev_pref,
+        req.bom_id.as_deref(),
+        qty_ordered,
+        start_date,
+    )?;
+
+    let (wo_priority, wo_is_rush) =
+        resolve_wo_priority_and_rush(req.priority.as_deref(), req.is_rush, "normal", false);
+    let wbs_id = req.wbs_id.clone().map(WbsId::new);
+    let explicit_wo_id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if req.auto_release && !wo_components.is_empty() && !req.allow_missing_parts_override {
+        let candidate = WorkOrderRecord {
+            id: explicit_wo_id.clone().unwrap_or_default(),
+            company: company.clone(),
+            plant_id: plant.clone(),
+            item_id: part_id.clone(),
+            revision: revision.clone(),
+            qty_ordered,
+            qty_completed: Decimal::ZERO,
+            qty_scrapped: Decimal::ZERO,
+            qty_remake: Decimal::ZERO,
+            sales_order_id: req.sales_order_id.clone(),
+            wbs_id: wbs_id.clone(),
+            bom_id: req.bom_id.clone(),
+            routing_id: req.routing_id.clone(),
+            start_date,
+            due_date,
+            status: MasterWorkOrderStatus::Planned,
+            cad_commit: req.cad_commit.clone(),
+            quoted_total,
+            actual_material_cost: Decimal::ZERO,
+            actual_labor_cost: Decimal::ZERO,
+            actual_overhead_cost: Decimal::ZERO,
+            actual_outside_cost: Decimal::ZERO,
+            actual_scrap_cost: Decimal::ZERO,
+            priority: wo_priority.clone(),
+            is_rush: wo_is_rush,
+            components: wo_components.clone(),
+        };
+        let availability = evaluate_work_order_availability(db, &company, &candidate, Some(&ops))?;
+        if availability.missing_count > 0 {
+            let order_label = match explicit_wo_id.as_deref() {
+                Some(id) => format!("'{id}'"),
+                None => format!("for item '{}'", part_id.as_str()),
+            };
+            return Err(OpsServiceError::Unprocessable {
+                code: "MISSING_PARTS",
+                message: format!(
+                    "Cannot release work order {}: {} component(s) are short of available stock. Create as Planned (auto_release: false) or confirm missing-parts override to release anyway.",
+                    order_label, availability.missing_count
+                ),
+                details: Some(json!({
+                    "all_available": false,
+                    "missing_count": availability.missing_count,
+                    "missing_parts": availability.missing_parts,
+                    "components": availability.components,
+                })),
+            });
+        }
+    }
+
+    let wo_id_str = match explicit_wo_id {
+        Some(explicit) => explicit,
+        None => {
+            let seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
+            format!("WO-{}-{seq:04}", start_date.format("%Y"))
+        }
+    };
+    let wo_id = WorkOrderId::new(&wo_id_str);
     let routing_id = resolve_real_routing_for_wo(
         db,
         &mut ops,
@@ -397,13 +501,6 @@ pub fn create_work_order(
         req.routing_id.as_deref(),
         None,
     )?;
-    let reservations =
-        build_wo_reservations_from_bom(db, &company, &part_id, req.bom_id.as_deref(), qty_ordered)?;
-    let item_std_cost = db.with_reader(|conn| {
-        Ok(MasterStore::get::<ItemRecord>(conn, part_id.as_str())?
-            .map(|i| i.data.standard_unit_cost_6dp)
-            .filter(|c| *c > Decimal::ZERO))
-    })?;
 
     let created = ops.create_work_order(
         db,
@@ -416,7 +513,7 @@ pub fn create_work_order(
             revision: revision.clone(),
             planned_qty: Qty::new(qty_ordered, Unit::Ea),
             routing_id: routing_id.clone(),
-            wbs_id: req.wbs_id.clone().map(WbsId::new),
+            wbs_id: wbs_id.clone(),
             currency,
             functional_currency: currency,
             fx_rate: Decimal::ONE,
@@ -441,10 +538,12 @@ pub fn create_work_order(
         let _ = ops.link_quoted_revenue(db, caller.actor, &order.id, qt, None, None);
     }
 
-    let (wo_priority, wo_is_rush) =
-        resolve_wo_priority_and_rush(req.priority.as_deref(), req.is_rush, "normal", false);
-    let wo_components =
-        build_wo_components_from_bom(db, &company, &part_id, req.bom_id.as_deref(), qty_ordered)?;
+    let override_reason = req
+        .override_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let master_rec = WorkOrderRecord {
         id: wo_id_str.clone(),
@@ -457,7 +556,7 @@ pub fn create_work_order(
         qty_scrapped: Decimal::ZERO,
         qty_remake: Decimal::ZERO,
         sales_order_id: req.sales_order_id,
-        wbs_id: req.wbs_id.map(WbsId::new),
+        wbs_id,
         bom_id: req.bom_id,
         routing_id: Some(routing_id.as_str().to_string()),
         start_date,
@@ -494,6 +593,8 @@ pub fn create_work_order(
             "work_order_id": wo_id_str,
             "priority": master_rec.priority,
             "is_rush": master_rec.is_rush,
+            "missing_parts_override": req.auto_release && req.allow_missing_parts_override,
+            "override_reason": override_reason,
             "actor": caller.actor.id,
         }),
     ))
@@ -928,7 +1029,16 @@ pub fn evaluate_work_order_availability(
             })
             .collect()
     } else {
-        build_wo_components_from_bom(db, company, &wo.item_id, wo.bom_id.as_deref(), wo.qty_ordered)?
+        build_wo_components_from_bom_for_order(
+            db,
+            company,
+            Some(&wo.plant_id),
+            &wo.item_id,
+            Some(&wo.revision),
+            wo.bom_id.as_deref(),
+            wo.qty_ordered,
+            wo.start_date,
+        )?
     };
 
     let ledger = StockLedger::project(db, company)?;
@@ -1372,4 +1482,289 @@ pub fn load_live_work_order_wip_snapshot(
         issued_by_part,
         has_wip_cost,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, Currency, StorageLocation};
+    use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
+    use bomcad_ledger::{LedgerService, MovementRequest};
+    use bomcad_master::{
+        BomLineRecord, BomRecord, BusinessProfile, CompanyRecord, PlantRecord, PostalAddress,
+    };
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn line(part: &str, qty: i64, is_phantom: bool) -> BomLineRecord {
+        BomLineRecord {
+            component_item_id: PartId::new(part),
+            qty_per: Decimal::from(qty),
+            unit: Unit::Ea,
+            component_scrap_pct: Decimal::ZERO,
+            is_phantom,
+            operation_seq: Some(10),
+            is_optional: false,
+            effective_from: None,
+            effective_to: None,
+            alt_group: None,
+            usage_probability_pct: None,
+            is_co_product: false,
+            is_by_product: false,
+        }
+    }
+
+    fn item(co: &CompanyCode, id: &str, kind: ItemKind, rev: Option<&str>) -> ItemRecord {
+        ItemRecord {
+            id: PartId::new(id),
+            company: co.clone(),
+            sku: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            kind,
+            base_unit: Unit::Ea,
+            uom_conversions: Vec::new(),
+            standard_unit_cost_6dp: Decimal::from(10),
+            default_sell_price: Decimal::from(25),
+            revenue_account: None,
+            cogs_account: None,
+            inventory_account: None,
+            service_tax_category: None,
+            cad_part_id: None,
+            cad_file: None,
+            cad_digest: None,
+            min_remaining_shelf_life_days: None,
+            total_shelf_life_days: None,
+            valuation_method: None,
+            plant_mrp: BTreeMap::new(),
+            revision: rev.map(Revision::new),
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
+        }
+    }
+
+    fn seed_wo_tenant(db: &TenantDb, co: &CompanyCode) {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Ops Test Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            for pid in ["P100", "P200"] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: co.clone(),
+                        name: pid.into(),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "STD".into(),
+                    },
+                )?;
+            }
+            for rec in [
+                item(co, "ASM-MAIN", ItemKind::Manufactured, Some("B")),
+                item(co, "PH-SUB", ItemKind::Phantom, Some("A")),
+                item(co, "LEAF-A", ItemKind::Purchased, Some("A")),
+                item(co, "LEAF-B", ItemKind::Purchased, Some("A")),
+                item(co, "LEAF-P200", ItemKind::Purchased, Some("A")),
+            ] {
+                MasterStore::create(tx, &rec)?;
+            }
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-MAIN-P100-A".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P100"),
+                    parent_item_id: PartId::new("ASM-MAIN"),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 1, 1)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("LEAF-A", 2, false)],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-MAIN-P100-B".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P100"),
+                    parent_item_id: PartId::new("ASM-MAIN"),
+                    revision: Revision::new("B"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 1, 1)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("PH-SUB", 2, true)],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-PH-SUB-P100".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P100"),
+                    parent_item_id: PartId::new("PH-SUB"),
+                    revision: Revision::new("A"),
+                    alt_bom: "01".into(),
+                    valid_from: None,
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("LEAF-B", 3, false)],
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &BomRecord {
+                    id: "BOM-MAIN-P200-B".into(),
+                    company: co.clone(),
+                    plant_id: PlantId::new("P200"),
+                    parent_item_id: PartId::new("ASM-MAIN"),
+                    revision: Revision::new("B"),
+                    alt_bom: "01".into(),
+                    valid_from: Some(d(2026, 1, 1)),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines: vec![line("LEAF-P200", 4, false)],
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed work order tenant");
+    }
+
+    #[test]
+    fn create_work_order_explodes_plant_revision_phantoms_and_checks_missing_parts() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        seed_wo_tenant(&db, &co);
+        let admin = Actor::system_admin("planner");
+        let caller = OpsCaller {
+            actor: &admin,
+            is_agent: false,
+        };
+
+        // Auto-release without stock fails with MISSING_PARTS and writes no work order.
+        let blocked_req: CreateWorkOrderBody = serde_json::from_value(json!({
+            "id": "WO-BLOCKED",
+            "company": "US01",
+            "plant_id": "P100",
+            "item_id": "ASM-MAIN",
+            "qty_ordered": "3",
+            "start_date": "2026-12-14",
+            "due_date": "2026-12-20",
+            "auto_release": true
+        }))
+        .expect("deserialize request");
+        let err = create_work_order(&db, caller, blocked_req)
+            .expect_err("shortage must block auto_release");
+        match err {
+            OpsServiceError::Unprocessable { code, details, .. } => {
+                assert_eq!(code, "MISSING_PARTS");
+                let det = details.expect("shortage details");
+                assert_eq!(det["missing_count"], 1);
+                assert_eq!(det["missing_parts"][0]["part_id"], "LEAF-B");
+                assert_eq!(det["missing_parts"][0]["qty_required"], "18");
+            }
+            other => panic!("expected MISSING_PARTS unprocessable error, got {other:?}"),
+        }
+        let persisted = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-BLOCKED"))
+            .expect("read master");
+        assert!(persisted.is_none());
+
+        // Explicit Rev A overrides Item Master Rev B and creates Planned without stock.
+        let rev_a_req: CreateWorkOrderBody = serde_json::from_value(json!({
+            "id": "WO-REV-A",
+            "company": "US01",
+            "plant_id": "P100",
+            "item_id": "ASM-MAIN",
+            "revision": "A",
+            "qty_ordered": "4",
+            "start_date": "2026-12-14",
+            "due_date": "2026-12-20",
+            "auto_release": false
+        }))
+        .expect("deserialize rev A request");
+        let rev_a_out = create_work_order(&db, caller, rev_a_req).expect("create rev A WO");
+        assert_eq!(rev_a_out.data["record"]["status"], "planned");
+        assert_eq!(rev_a_out.data["record"]["revision"], "A");
+        assert_eq!(rev_a_out.data["record"]["components"][0]["part_id"], "LEAF-A");
+        assert_eq!(rev_a_out.data["record"]["components"][0]["qty_required"], "8");
+
+        // Explicit override permits auto_release on P200 plant BOM despite zero stock.
+        let override_req: CreateWorkOrderBody = serde_json::from_value(json!({
+            "id": "WO-P200-OVR",
+            "company": "US01",
+            "plant_id": "P200",
+            "item_id": "ASM-MAIN",
+            "qty_ordered": "2",
+            "start_date": "2026-12-14",
+            "due_date": "2026-12-20",
+            "auto_release": true,
+            "allow_missing_parts_override": true
+        }))
+        .expect("deserialize override request");
+        let ovr_out = create_work_order(&db, caller, override_req).expect("override auto_release");
+        assert_eq!(ovr_out.data["record"]["status"], "released");
+        assert_eq!(ovr_out.data["record"]["components"][0]["part_id"], "LEAF-P200");
+        assert_eq!(ovr_out.data["record"]["components"][0]["qty_required"], "8");
+
+        // Receiving LEAF-B stock allows immediate auto_release on P100 Rev B phantom BOM.
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("ledger policy");
+        let receipt = MovementRequest::goods_receipt_po(
+            co.clone(),
+            PlantId::new("P100"),
+            StorageLocation::new("WH-MKE"),
+            PartId::new("LEAF-B"),
+            Qty::new(Decimal::from(25), Unit::Ea),
+            Decimal::from(10),
+            d(2026, 12, 14),
+            "PO-LEAF-B",
+        );
+        LedgerService::post_movement(&db, &admin, &policy, receipt).expect("seed LEAF-B stock");
+
+        let ok_req: CreateWorkOrderBody = serde_json::from_value(json!({
+            "id": "WO-BLOCKED",
+            "company": "US01",
+            "plant_id": "P100",
+            "item_id": "ASM-MAIN",
+            "qty_ordered": "3",
+            "start_date": "2026-12-14",
+            "due_date": "2026-12-20",
+            "auto_release": true
+        }))
+        .expect("deserialize stocked request");
+        let ok_out = create_work_order(&db, caller, ok_req).expect("auto_release with stock");
+        assert_eq!(ok_out.data["record"]["status"], "released");
+        assert_eq!(ok_out.data["record"]["components"][0]["part_id"], "LEAF-B");
+        assert_eq!(ok_out.data["record"]["components"][0]["qty_required"], "18");
+    }
 }

@@ -12,7 +12,8 @@ use crate::schema::has_master_schema;
 use crate::store::MasterStore;
 use crate::types::{
     BomRecord, CustomerRecord, EntityKind, ItemRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    RoutingRecord, SalesOrderLineRecord, SalesOrderRecord, WorkOrderRecord, WorkOrderStatus,
+    RoutingRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, WorkOrderRecord,
+    WorkOrderStatus,
 };
 
 /// Live shop-floor WIP state projected from the operations engine for master-data integrity checks.
@@ -491,7 +492,7 @@ fn is_draft_revision_label(rev: &str) -> bool {
         || upper.ends_with("_WIP")
 }
 
-fn is_bom_or_routing_released(
+pub(crate) fn is_bom_or_routing_released(
     db: &TenantDb,
     company: &CompanyCode,
     part_id: &str,
@@ -916,10 +917,52 @@ pub(crate) fn validate_work_order_wip_archive(
     Ok(())
 }
 
+pub(crate) fn is_sales_order_terminal(status: SalesOrderStatus) -> bool {
+    matches!(
+        status,
+        SalesOrderStatus::Shipped
+            | SalesOrderStatus::Invoiced
+            | SalesOrderStatus::Closed
+            | SalesOrderStatus::Cancelled
+    )
+}
+
+pub(crate) fn validate_sales_order_archive(cur: &SalesOrderRecord) -> MasterResult<()> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if matches!(
+        cur.status,
+        SalesOrderStatus::PartiallyShipped
+            | SalesOrderStatus::Shipped
+            | SalesOrderStatus::Invoiced
+    ) {
+        reasons.push("shipped_or_invoiced_status");
+    }
+    if cur.lines.iter().any(|l| l.qty_shipped > Decimal::ZERO) {
+        reasons.push("shipped_quantities_posted");
+    }
+    if !reasons.is_empty() {
+        return Err(MasterError::Conflict {
+            message: format!(
+                "Sales order '{}' cannot be archived because it has shipped or invoiced activity ({}).",
+                cur.id,
+                reasons.join(", ")
+            ),
+            details: json!({
+                "entity_kind": "sales_order",
+                "id": cur.id,
+                "status": cur.status.as_str(),
+                "reasons": reasons,
+            }),
+        });
+    }
+    Ok(())
+}
+
 fn validate_sales_order_shipped_lines(
     cur: &SalesOrderRecord,
     incoming: &SalesOrderRecord,
 ) -> MasterResult<()> {
+    let existing_line_nos: BTreeSet<u32> = cur.lines.iter().map(|line| line.line_no).collect();
     let incoming_by_line: BTreeMap<u32, &SalesOrderLineRecord> = incoming
         .lines
         .iter()
@@ -927,6 +970,25 @@ fn validate_sales_order_shipped_lines(
         .collect();
     for existing_line in &cur.lines {
         if existing_line.qty_shipped <= Decimal::ZERO {
+            if let Some(updated_line) = incoming_by_line.get(&existing_line.line_no)
+                && updated_line.qty_shipped != existing_line.qty_shipped
+            {
+                return Err(MasterError::Conflict {
+                    message: format!(
+                        "Sales order '{}' line {} shipped quantity ({}) cannot be modified directly; post shipments through fulfillment.",
+                        cur.id,
+                        existing_line.line_no,
+                        updated_line.qty_shipped.normalize(),
+                    ),
+                    details: json!({
+                        "entity_kind": "sales_order",
+                        "id": cur.id,
+                        "line_no": existing_line.line_no,
+                        "existing_qty_shipped": existing_line.qty_shipped.normalize().to_string(),
+                        "requested_qty_shipped": updated_line.qty_shipped.normalize().to_string(),
+                    }),
+                });
+            }
             continue;
         }
         let Some(updated_line) = incoming_by_line.get(&existing_line.line_no) else {
@@ -983,6 +1045,64 @@ fn validate_sales_order_shipped_lines(
                     "item_id": existing_line.item_id.as_str(),
                     "qty_ordered": updated_line.qty_ordered.normalize().to_string(),
                     "qty_shipped": existing_line.qty_shipped.normalize().to_string(),
+                }),
+            });
+        }
+        if updated_line.qty_shipped != existing_line.qty_shipped {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Sales order '{}' line {} shipped quantity ({}) cannot be changed to {}; post shipments through fulfillment.",
+                    cur.id,
+                    existing_line.line_no,
+                    existing_line.qty_shipped.normalize(),
+                    updated_line.qty_shipped.normalize(),
+                ),
+                details: json!({
+                    "entity_kind": "sales_order",
+                    "id": cur.id,
+                    "line_no": existing_line.line_no,
+                    "existing_qty_shipped": existing_line.qty_shipped.normalize().to_string(),
+                    "requested_qty_shipped": updated_line.qty_shipped.normalize().to_string(),
+                }),
+            });
+        }
+        if updated_line.unit_price != existing_line.unit_price {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Sales order '{}' line {} unit_price ({}) cannot be changed to {} after {} units have already shipped.",
+                    cur.id,
+                    existing_line.line_no,
+                    existing_line.unit_price.normalize(),
+                    updated_line.unit_price.normalize(),
+                    existing_line.qty_shipped.normalize(),
+                ),
+                details: json!({
+                    "entity_kind": "sales_order",
+                    "id": cur.id,
+                    "line_no": existing_line.line_no,
+                    "existing_unit_price": existing_line.unit_price.normalize().to_string(),
+                    "requested_unit_price": updated_line.unit_price.normalize().to_string(),
+                    "qty_shipped": existing_line.qty_shipped.normalize().to_string(),
+                }),
+            });
+        }
+    }
+    for incoming_line in &incoming.lines {
+        if !existing_line_nos.contains(&incoming_line.line_no)
+            && incoming_line.qty_shipped != Decimal::ZERO
+        {
+            return Err(MasterError::Conflict {
+                message: format!(
+                    "Sales order '{}' new line {} cannot be created with non-zero qty_shipped ({}).",
+                    cur.id,
+                    incoming_line.line_no,
+                    incoming_line.qty_shipped.normalize(),
+                ),
+                details: json!({
+                    "entity_kind": "sales_order",
+                    "id": cur.id,
+                    "line_no": incoming_line.line_no,
+                    "requested_qty_shipped": incoming_line.qty_shipped.normalize().to_string(),
                 }),
             });
         }
@@ -1147,33 +1267,47 @@ pub(crate) fn validate_master_update_governance(
             }
         }
         EntityKind::SalesOrder => {
-            if let Ok(incoming) = serde_json::from_value::<SalesOrderRecord>(payload.clone())
-                && let Some(existing) = db.with_reader(|conn| {
-                    if !has_master_schema(conn)? {
-                        return Ok(None);
-                    }
-                    MasterStore::get::<SalesOrderRecord>(conn, path_id)
-                })?
-            {
+            if let Some(existing) = db.with_reader(|conn| {
+                if !has_master_schema(conn)? {
+                    return Ok(None);
+                }
+                MasterStore::get::<SalesOrderRecord>(conn, path_id)
+            })? {
                 let cur = &existing.data;
                 authorize_any_for_company(
                     actor,
                     &cur.company,
                     permissions_for_master_kind(kind, MasterWriteAction::Update),
                 )?;
-                if !has_finance_or_admin_control(actor)
-                    && (norm_opt_control(&incoming.credit_status)
-                        != norm_opt_control(&cur.credit_status)
-                        || norm_opt_control(&incoming.delivery_block)
-                            != norm_opt_control(&cur.delivery_block)
-                        || norm_opt_control(&incoming.billing_block)
-                            != norm_opt_control(&cur.billing_block))
-                {
-                    return Err(MasterError::Forbidden(
-                        "Finance or Admin permission is required to modify sales order credit_status, delivery_block, or billing_block. Request a governed block release instead.".into(),
-                    ));
+                if is_sales_order_terminal(cur.status) {
+                    return Err(MasterError::Conflict {
+                        message: format!(
+                            "Sales order '{}' is in terminal status '{}' and cannot be modified.",
+                            cur.id,
+                            cur.status.as_str()
+                        ),
+                        details: json!({
+                            "entity_kind": "sales_order",
+                            "id": cur.id,
+                            "status": cur.status.as_str(),
+                        }),
+                    });
                 }
-                validate_sales_order_shipped_lines(cur, &incoming)?;
+                if let Ok(incoming) = serde_json::from_value::<SalesOrderRecord>(payload.clone()) {
+                    if !has_finance_or_admin_control(actor)
+                        && (norm_opt_control(&incoming.credit_status)
+                            != norm_opt_control(&cur.credit_status)
+                            || norm_opt_control(&incoming.delivery_block)
+                                != norm_opt_control(&cur.delivery_block)
+                            || norm_opt_control(&incoming.billing_block)
+                                != norm_opt_control(&cur.billing_block))
+                    {
+                        return Err(MasterError::Forbidden(
+                            "Finance or Admin permission is required to modify sales order credit_status, delivery_block, or billing_block. Request a governed block release instead.".into(),
+                        ));
+                    }
+                    validate_sales_order_shipped_lines(cur, &incoming)?;
+                }
             }
         }
         EntityKind::PurchaseOrder if !has_procurement_po_issue_control(actor) => {
@@ -1331,6 +1465,57 @@ mod tests {
                 matches!(err, MasterError::Conflict { ref message, .. } if message.contains("below the already-shipped quantity")),
                 "unexpected error: {err:?}"
             );
+
+            // Altering qty_shipped on a shipped line is rejected.
+            let mut tampered_shipped = so.clone();
+            tampered_shipped.lines[0].qty_shipped = Decimal::ZERO;
+            let err = MasterEngine::update_entity(
+                &db,
+                actor,
+                "sales-orders",
+                &so.id,
+                1,
+                serde_json::to_value(&tampered_shipped).unwrap(),
+            )
+            .expect_err("changing qty_shipped fails");
+            assert!(
+                matches!(err, MasterError::Conflict { ref message, .. } if message.contains("shipped quantity")),
+                "unexpected error: {err:?}"
+            );
+
+            // Fabricating qty_shipped on an unshipped line is rejected.
+            let mut forged_shipped = so.clone();
+            forged_shipped.lines[1].qty_shipped = Decimal::from(2);
+            let err = MasterEngine::update_entity(
+                &db,
+                actor,
+                "sales-orders",
+                &so.id,
+                1,
+                serde_json::to_value(&forged_shipped).unwrap(),
+            )
+            .expect_err("fabricating qty_shipped on unshipped line fails");
+            assert!(
+                matches!(err, MasterError::Conflict { ref message, .. } if message.contains("shipped quantity")),
+                "unexpected error: {err:?}"
+            );
+
+            // Changing unit_price on a shipped line is rejected.
+            let mut repriced = so.clone();
+            repriced.lines[0].unit_price = Decimal::from(199);
+            let err = MasterEngine::update_entity(
+                &db,
+                actor,
+                "sales-orders",
+                &so.id,
+                1,
+                serde_json::to_value(&repriced).unwrap(),
+            )
+            .expect_err("changing unit_price on shipped line fails");
+            assert!(
+                matches!(err, MasterError::Conflict { ref message, .. } if message.contains("unit_price")),
+                "unexpected error: {err:?}"
+            );
         }
 
         // Non-finance user still receives Forbidden when altering delivery_block.
@@ -1347,11 +1532,12 @@ mod tests {
         .expect_err("sales rep cannot alter delivery_block");
         assert!(matches!(err, MasterError::Forbidden(_)), "{err:?}");
 
-        // Valid update preserving shipped line invariants succeeds.
+        // Valid update preserving shipped line invariants (while repricing unshipped line 2) succeeds.
         let mut valid = so.clone();
         valid.customer_po = Some("PO-UPDATED-77".to_string());
         valid.lines[0].qty_ordered = Decimal::from(4);
         valid.lines[1].item_id = PartId::from("PART-C");
+        valid.lines[1].unit_price = Decimal::from(45);
         let updated = MasterEngine::update_entity(
             &db,
             &sales_rep,
@@ -1364,5 +1550,62 @@ mod tests {
         assert_eq!(updated["data"]["customer_po"], "PO-UPDATED-77");
         assert_eq!(updated["data"]["lines"][0]["qty_ordered"], "4");
         assert_eq!(updated["data"]["lines"][1]["item_id"], "PART-C");
+        assert_eq!(updated["data"]["lines"][1]["unit_price"], "45");
+    }
+
+    #[test]
+    fn sales_order_update_rejects_terminal_statuses_even_for_admin() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let admin = Actor::system_admin("admin-user");
+        for status in [
+            SalesOrderStatus::Shipped,
+            SalesOrderStatus::Invoiced,
+            SalesOrderStatus::Closed,
+            SalesOrderStatus::Cancelled,
+        ] {
+            let so_id = format!("SO-GOV-TERM-{}", status.as_str());
+            let so: SalesOrderRecord = serde_json::from_value(json!({
+                "id": so_id,
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-01",
+                "order_date": "2026-06-01",
+                "requested_date": "2026-06-15",
+                "currency": Currency::USD,
+                "status": status,
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve Assembly",
+                    "qty_ordered": "10",
+                    "qty_shipped": "0",
+                    "unit": Unit::Ea,
+                    "unit_price": "250.00"
+                }]
+            }))
+            .expect("sales order");
+            db.with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::create(tx, &so)?;
+                Ok(())
+            })
+            .expect("seed terminal order");
+
+            let mut edited = so.clone();
+            edited.customer_po = Some("PO-LATE".to_string());
+            let err = MasterEngine::update_entity(
+                &db,
+                &admin,
+                "sales-orders",
+                &so.id,
+                1,
+                serde_json::to_value(&edited).unwrap(),
+            )
+            .expect_err("terminal order update fails");
+            assert!(
+                matches!(err, MasterError::Conflict { ref message, .. } if message.contains(status.as_str())),
+                "unexpected error for {status:?}: {err:?}"
+            );
+        }
     }
 }

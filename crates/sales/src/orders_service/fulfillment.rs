@@ -568,17 +568,33 @@ pub fn reschedule_order(
         Some(&stored.data.plant_id),
         PERMS_RESCHEDULE_SALES,
     )?;
+    crate::workbench::ensure_sales_order_editable(&stored.data, "reschedule")?;
 
     let new_date = parse_date_opt(
         req.requested_date.as_deref().or(req.due_date.as_deref()),
         "requested_date",
     )?
     .ok_or_else(|| SalesOrdersError::Validation("requested_date or due_date is required".into()))?;
+    if new_date < stored.data.order_date {
+        return Err(SalesOrdersError::Validation(format!(
+            "requested_date ({new_date}) cannot precede order_date ({}) on sales order '{}'",
+            stored.data.order_date, stored.data.id
+        )));
+    }
 
     let mut updated = stored.data;
     updated.requested_date = Some(new_date);
+    let new_date_str = new_date.to_string();
     for l in &mut updated.lines {
         l.requested_date = Some(new_date);
+        if let Some(Value::Object(cfg)) = l.configuration_json.as_mut()
+            && cfg.contains_key("backorder_requested_date")
+        {
+            cfg.insert(
+                "backorder_requested_date".to_string(),
+                Value::String(new_date_str.clone()),
+            );
+        }
     }
     db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
 
@@ -636,12 +652,14 @@ pub fn cancel_order(
         Some(&stored.data.plant_id),
         PERMS_WRITE_OR_CANCEL_SALES,
     )?;
+    crate::workbench::ensure_sales_order_editable(&stored.data, "cancel")?;
 
-    if stored
-        .data
-        .lines
-        .iter()
-        .any(|l| l.qty_shipped > Decimal::ZERO)
+    if stored.data.status == MasterSalesOrderStatus::PartiallyShipped
+        || stored
+            .data
+            .lines
+            .iter()
+            .any(|l| l.qty_shipped > Decimal::ZERO)
     {
         return Err(SalesOrdersError::Validation(format!(
             "sales order '{so_id}' already has shipped quantities and cannot be cancelled"
@@ -677,4 +695,205 @@ pub fn cancel_order(
         json!({ "sales_order": updated }),
         event,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, Role, Unit};
+
+    use super::*;
+
+    fn seed_order(db: &TenantDb, id: &str, status: MasterSalesOrderStatus, qty_shipped: &str, backorder_date: Option<&str>) {
+        let cfg = backorder_date.map(|d| {
+            json!({
+                "is_backorder_split": true,
+                "backorder_requested_date": d
+            })
+        });
+        let so: SalesOrderRecord = serde_json::from_value(json!({
+            "id": id,
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-FUL-1",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": status,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-A",
+                "description": "Valve Assembly",
+                "qty_ordered": "10",
+                "qty_shipped": qty_shipped,
+                "unit": Unit::Ea,
+                "unit_price": "150.00",
+                "requested_date": backorder_date.unwrap_or("2026-06-25"),
+                "configuration_json": cfg
+            }]
+        }))
+        .expect("sales order");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &so)?;
+            Ok(())
+        })
+        .expect("seed order");
+    }
+
+    #[test]
+    fn reschedule_guards_terminal_and_order_date_and_updates_backorder_requested_date() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let rep = Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        };
+        let caller = SalesOrdersCaller {
+            actor: &rep,
+            is_agent: false,
+        };
+
+        for status in [
+            MasterSalesOrderStatus::Cancelled,
+            MasterSalesOrderStatus::Closed,
+            MasterSalesOrderStatus::Shipped,
+            MasterSalesOrderStatus::Invoiced,
+        ] {
+            let so_id = format!("SO-RESCHED-TERM-{}", status.as_str());
+            seed_order(&db, &so_id, status, "0", None);
+            let err = reschedule_order(
+                &db,
+                caller,
+                &so_id,
+                RescheduleSalesOrderRequest {
+                    company: Some("US01".to_string()),
+                    requested_date: Some("2026-07-10".to_string()),
+                    due_date: None,
+                    reason: None,
+                },
+            )
+            .expect_err("terminal order cannot be rescheduled");
+            assert!(
+                matches!(err, SalesOrdersError::Validation(ref m) if m.contains(status.as_str())),
+                "unexpected error for {status:?}: {err:?}"
+            );
+        }
+
+        // Reject requested_date earlier than order_date.
+        seed_order(
+            &db,
+            "SO-SPLIT-DATE",
+            MasterSalesOrderStatus::Confirmed,
+            "0",
+            Some("2026-06-01"),
+        );
+        let err = reschedule_order(
+            &db,
+            caller,
+            "SO-SPLIT-DATE",
+            RescheduleSalesOrderRequest {
+                company: Some("US01".to_string()),
+                requested_date: Some("2026-06-05".to_string()),
+                due_date: None,
+                reason: None,
+            },
+        )
+        .expect_err("date before order_date fails");
+        assert!(
+            matches!(err, SalesOrdersError::Validation(ref m) if m.contains("cannot precede order_date")),
+            "unexpected error: {err:?}"
+        );
+
+        // Rescheduling updates line.requested_date and configuration_json.backorder_requested_date.
+        let ok = reschedule_order(
+            &db,
+            caller,
+            "SO-SPLIT-DATE",
+            RescheduleSalesOrderRequest {
+                company: Some("US01".to_string()),
+                requested_date: Some("2026-07-15".to_string()),
+                due_date: None,
+                reason: Some("Aligned with customer delivery window".to_string()),
+            },
+        )
+        .expect("reschedule succeeds");
+        assert_eq!(
+            ok.data["sales_order"]["lines"][0]["requested_date"],
+            "2026-07-15"
+        );
+        assert_eq!(
+            ok.data["sales_order"]["lines"][0]["configuration_json"]["backorder_requested_date"],
+            "2026-07-15"
+        );
+
+        let stored = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-SPLIT-DATE"))
+            .expect("read")
+            .expect("order");
+        let diag = evaluate_sales_order_diagnostics(&db, "US01", &stored.data).expect("diag");
+        assert!(
+            !diag
+                .blockers
+                .iter()
+                .any(|b| b.code == "INVALID_REQUESTED_DATE"),
+            "rescheduling should clear stale backorder_requested_date blocker: {:?}",
+            diag.blockers
+        );
+    }
+
+    #[test]
+    fn cancel_order_rejects_terminal_and_shipped_orders_but_allows_open_unshipped() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let rep = Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        };
+        let caller = SalesOrdersCaller {
+            actor: &rep,
+            is_agent: false,
+        };
+
+        for (status, shipped) in [
+            (MasterSalesOrderStatus::PartiallyShipped, "0"),
+            (MasterSalesOrderStatus::Shipped, "10"),
+            (MasterSalesOrderStatus::Invoiced, "10"),
+            (MasterSalesOrderStatus::Closed, "0"),
+            (MasterSalesOrderStatus::Cancelled, "0"),
+        ] {
+            let so_id = format!("SO-CANCEL-GUARD-{}", status.as_str());
+            seed_order(&db, &so_id, status, shipped, None);
+            let err = cancel_order(
+                &db,
+                caller,
+                &so_id,
+                CancelSalesOrderRequest {
+                    company: Some("US01".to_string()),
+                    reason: Some("Customer request".to_string()),
+                },
+            )
+            .expect_err("non-cancellable order rejected");
+            assert!(
+                matches!(err, SalesOrdersError::Validation(_)),
+                "unexpected error for {status:?}: {err:?}"
+            );
+        }
+
+        seed_order(&db, "SO-CANCEL-OPEN", MasterSalesOrderStatus::Confirmed, "0", None);
+        let ok = cancel_order(
+            &db,
+            caller,
+            "SO-CANCEL-OPEN",
+            CancelSalesOrderRequest {
+                company: Some("US01".to_string()),
+                reason: Some("Deferred".to_string()),
+            },
+        )
+        .expect("unshipped confirmed order cancels");
+        assert_eq!(ok.data["sales_order"]["status"], "cancelled");
+    }
 }

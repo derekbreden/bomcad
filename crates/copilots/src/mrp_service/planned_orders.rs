@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, Revision, StorageLocation, Unit,
-    VendorId, WbsId,
+    CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, Revision,
+    StorageLocation, Unit, VendorId, WbsId,
 };
 use bomcad_master::{
     BomRecord, ItemKind, MasterStore, PlannedOrderKind as MasterPlannedOrderKind,
@@ -138,6 +138,40 @@ pub(crate) struct ConvertedOrderOutcome {
     pub converted_id: String,
     pub planned_order: PlannedOrderRecord,
     pub document: Value,
+}
+
+pub const PERMS_PLAN_ORDER_EDIT: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::ManageMasterData,
+    Permission::Admin,
+];
+
+const PERMS_CONVERT_TO_PR: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::ApprovePo,
+    Permission::ManageProcurementMaster,
+    Permission::ManageMasterData,
+    Permission::Admin,
+];
+
+const PERMS_CONVERT_TO_STO: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::ManageProcurementMaster,
+    Permission::ManageMasterData,
+    Permission::Admin,
+];
+
+pub const PERMS_CONVERT_ANY: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::ReleaseProduction,
+    Permission::ApprovePo,
+    Permission::ManageProcurementMaster,
+    Permission::ManageMasterData,
+    Permission::Admin,
+];
+
+fn has_any_human_perm(caller: &MrpCaller, perms: &[Permission]) -> bool {
+    !caller.is_agent && perms.iter().any(|perm| caller.actor.has_permission(*perm))
 }
 
 fn map_master_err(err: bomcad_master::MasterError) -> MrpError {
@@ -592,7 +626,7 @@ pub(crate) fn convert_single_planned_order(
     let (converted_kind, converted_id, created_doc): (&'static str, String, Value) =
         match target_norm.as_str() {
             "pr" | "purchase_requisition" => {
-                enforce_tenant_write(caller, company, Some(&plant_id), Permission::WriteDraft)?;
+                enforce_tenant_write_any(caller, company, Some(&plant_id), PERMS_CONVERT_TO_PR)?;
                 let seq = db.next_sequence("PR")?;
                 let pr_id = format!("PR-{seq:06}");
                 let pr_rec = PurchaseRequisitionRecord {
@@ -782,7 +816,7 @@ pub(crate) fn convert_single_planned_order(
                 )
             }
             "sto" | "stock_transfer_order" | "transfer" => {
-                enforce_tenant_write(caller, company, Some(&plant_id), Permission::WriteDraft)?;
+                enforce_tenant_write_any(caller, company, Some(&plant_id), PERMS_CONVERT_TO_STO)?;
                 let supplying_plant = req
                     .source_plant
                     .as_deref()
@@ -918,38 +952,6 @@ pub(crate) fn convert_single_planned_order(
                     qty,
                     start_date,
                 );
-                let wo_rec = WorkOrderRecord {
-                    id: wo_id.clone(),
-                    company: company.clone(),
-                    plant_id: plant_id.clone(),
-                    item_id: part_id.clone(),
-                    revision: revision.clone(),
-                    qty_ordered: qty,
-                    qty_completed: Decimal::ZERO,
-                    qty_scrapped: Decimal::ZERO,
-                    qty_remake: Decimal::ZERO,
-                    sales_order_id: seg_so_id.clone(),
-                    wbs_id: seg_wbs_id.clone(),
-                    bom_id: matched_bom.map(|b| b.id.clone()),
-                    routing_id: Some(routing_id_str.clone()),
-                    start_date,
-                    due_date,
-                    status: MasterWorkOrderStatus::Released,
-                    cad_commit: None,
-                    quoted_total: None,
-                    actual_material_cost: Decimal::ZERO,
-                    actual_labor_cost: Decimal::ZERO,
-                    actual_overhead_cost: Decimal::ZERO,
-                    actual_outside_cost: Decimal::ZERO,
-                    actual_scrap_cost: Decimal::ZERO,
-                    priority: "normal".to_string(),
-                    is_rush: false,
-                    components: wo_components,
-                };
-                db.with_writer_tx(|tx| {
-                    MasterStore::create(tx, &wo_rec)?;
-                    Ok(())
-                })?;
 
                 let plant_cal = hydrated
                     .mrp_input
@@ -959,6 +961,7 @@ pub(crate) fn convert_single_planned_order(
                     .unwrap_or_else(|| hydrated.mrp_input.calendar.clone());
 
                 let mut ops = OpsEngine::new("mrp-convert");
+                let _ = ops.replay_orders_from_store(db, Some(company));
                 let mut registered_wcs: BTreeSet<String> = BTreeSet::new();
                 for wc in &hydrated.master_wcs {
                     let cal = hydrated
@@ -1063,10 +1066,10 @@ pub(crate) fn convert_single_planned_order(
                         company: company.clone(),
                         plant: plant_id.clone(),
                         part_id: part_id.clone(),
-                        revision,
+                        revision: revision.clone(),
                         planned_qty: Qty::new(qty, unit),
                         routing_id,
-                        wbs_id: seg_wbs_id,
+                        wbs_id: seg_wbs_id.clone(),
                         currency: hydrated.currency,
                         functional_currency: hydrated.currency,
                         fx_rate: Decimal::ONE,
@@ -1077,12 +1080,51 @@ pub(crate) fn convert_single_planned_order(
                         reservations,
                     },
                 )?;
-                let _ = ops.release_work_order(
+                let release_res = ops.release_work_order(
                     db,
                     &caller.actor,
                     &wo_outcome.order.id,
                     planning_date,
                 );
+                let wo_status = if release_res.is_ok() {
+                    MasterWorkOrderStatus::Released
+                } else {
+                    MasterWorkOrderStatus::Planned
+                };
+
+                let wo_rec = WorkOrderRecord {
+                    id: wo_id.clone(),
+                    company: company.clone(),
+                    plant_id: plant_id.clone(),
+                    item_id: part_id.clone(),
+                    revision,
+                    qty_ordered: qty,
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: seg_so_id.clone(),
+                    wbs_id: seg_wbs_id,
+                    bom_id: matched_bom.map(|b| b.id.clone()),
+                    routing_id: Some(routing_id_str),
+                    start_date,
+                    due_date,
+                    status: wo_status,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".to_string(),
+                    is_rush: false,
+                    components: wo_components,
+                };
+                db.with_writer_tx(|tx| {
+                    MasterStore::create(tx, &wo_rec)?;
+                    Ok(())
+                })?;
+                release_res?;
 
                 (
                     "work_order",
@@ -1150,7 +1192,7 @@ pub fn convert_planned_order(
     planned_order_id: &str,
     req: ConvertPlannedOrderRequest,
 ) -> MrpResult<MrpOutcome> {
-    if caller.is_agent || !caller.actor.has_permission(Permission::WriteDraft) {
+    if !has_any_human_perm(caller, PERMS_CONVERT_ANY) {
         return Err(MrpError::Forbidden(
             "Converting planned orders requires a human user with planning or procurement permissions".into(),
         ));
@@ -1190,12 +1232,73 @@ pub fn convert_planned_order(
     })
 }
 
+fn hydrate_live_planned_order_record(
+    db: &TenantDb,
+    company: &CompanyCode,
+    plant: Option<&str>,
+    planning_date: NaiveDate,
+    planned_order_id: &str,
+) -> MrpResult<PlannedOrderRecord> {
+    let hydrated = hydrate_live_tenant_mrp(db, company, plant, planning_date, None)?;
+    let live_out = run_mrp_v2(&hydrated.mrp_input)?;
+    let plo = live_out
+        .planned_orders
+        .iter()
+        .find(|p| p.id == planned_order_id)
+        .ok_or_else(|| {
+            MrpError::NotFound(format!(
+                "planned order '{planned_order_id}' not found in MasterStore or live MRP output"
+            ))
+        })?;
+    let is_sub = live_out
+        .subcontract_orders
+        .iter()
+        .any(|s| s.planned_order_id == plo.id);
+    Ok(PlannedOrderRecord {
+        id: plo.id.clone(),
+        company: company.clone(),
+        plant_id: plo.plant.clone(),
+        part_id: plo.part_id.clone(),
+        segment: live_out.order_segments.get(&plo.id).map(|s| s.to_string()),
+        kind: match plo.kind {
+            PlannedOrderKind::Make => MasterPlannedOrderKind::Make,
+            PlannedOrderKind::Transfer { .. } => MasterPlannedOrderKind::Transfer,
+            PlannedOrderKind::Buy => {
+                if is_sub {
+                    MasterPlannedOrderKind::Subcontract
+                } else {
+                    MasterPlannedOrderKind::Buy
+                }
+            }
+        },
+        qty: plo.qty,
+        start_date: plo.start_date,
+        due_date: plo.due_date,
+        firmed: true,
+        root_pegging_ref: live_out
+            .pegging_for_order(&plo.id)
+            .first()
+            .map(|l| l.root_demand_id.clone()),
+        source_plant: match &plo.kind {
+            PlannedOrderKind::Transfer { source_plant } => Some(source_plant.clone()),
+            _ => None,
+        },
+        status: PlannedOrderStatus::Firmed,
+        converted_ref: None,
+    })
+}
+
 pub fn firm_planned_order(
     db: &TenantDb,
     caller: &MrpCaller,
     planned_order_id: &str,
     req: FirmPlannedOrderRequest,
 ) -> MrpResult<MrpOutcome> {
+    if !has_any_human_perm(caller, PERMS_PLAN_ORDER_EDIT) {
+        return Err(MrpError::Forbidden(
+            "Firming planned orders requires a human user with planning permissions".into(),
+        ));
+    }
     let company = resolve_company_code(db, &caller.actor, req.company.as_deref())?;
     let planning_date = parse_planning_date(req.planning_date.as_deref())?;
 
@@ -1216,61 +1319,20 @@ pub fn firm_planned_order(
     let mut record = if let Some(ref stored) = existing {
         stored.data.clone()
     } else {
-        let hydrated =
-            hydrate_live_tenant_mrp(db, &company, req.plant.as_deref(), planning_date, None)?;
-        let live_out = run_mrp_v2(&hydrated.mrp_input)?;
-        let plo = live_out
-            .planned_orders
-            .iter()
-            .find(|p| p.id == planned_order_id)
-            .ok_or_else(|| {
-                MrpError::NotFound(format!(
-                    "planned order '{planned_order_id}' not found in MasterStore or live MRP output"
-                ))
-            })?;
-        let is_sub = live_out
-            .subcontract_orders
-            .iter()
-            .any(|s| s.planned_order_id == plo.id);
-        PlannedOrderRecord {
-            id: plo.id.clone(),
-            company: company.clone(),
-            plant_id: plo.plant.clone(),
-            part_id: plo.part_id.clone(),
-            segment: live_out.order_segments.get(&plo.id).map(|s| s.to_string()),
-            kind: match plo.kind {
-                PlannedOrderKind::Make => MasterPlannedOrderKind::Make,
-                PlannedOrderKind::Transfer { .. } => MasterPlannedOrderKind::Transfer,
-                PlannedOrderKind::Buy => {
-                    if is_sub {
-                        MasterPlannedOrderKind::Subcontract
-                    } else {
-                        MasterPlannedOrderKind::Buy
-                    }
-                }
-            },
-            qty: plo.qty,
-            start_date: plo.start_date,
-            due_date: plo.due_date,
-            firmed: true,
-            root_pegging_ref: live_out
-                .pegging_for_order(&plo.id)
-                .first()
-                .map(|l| l.root_demand_id.clone()),
-            source_plant: match &plo.kind {
-                PlannedOrderKind::Transfer { source_plant } => Some(source_plant.clone()),
-                _ => None,
-            },
-            status: PlannedOrderStatus::Firmed,
-            converted_ref: None,
-        }
+        hydrate_live_planned_order_record(
+            db,
+            &company,
+            req.plant.as_deref(),
+            planning_date,
+            planned_order_id,
+        )?
     };
 
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         caller,
         &company,
         Some(&record.plant_id),
-        Permission::WriteDraft,
+        PERMS_PLAN_ORDER_EDIT,
     )?;
 
     if let Some(s) = parse_opt_date(req.start_date.as_deref(), "start_date")? {
@@ -1327,6 +1389,11 @@ pub fn unfirm_planned_order(
     planned_order_id: &str,
     req: FirmPlannedOrderRequest,
 ) -> MrpResult<MrpOutcome> {
+    if !has_any_human_perm(caller, PERMS_PLAN_ORDER_EDIT) {
+        return Err(MrpError::Forbidden(
+            "Unfirming planned orders requires a human user with planning permissions".into(),
+        ));
+    }
     let company = resolve_company_code(db, &caller.actor, req.company.as_deref())?;
 
     let stored = db
@@ -1346,11 +1413,11 @@ pub fn unfirm_planned_order(
             "planned order '{planned_order_id}' has already been converted"
         )));
     }
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         caller,
         &company,
         Some(&stored.data.plant_id),
-        Permission::WriteDraft,
+        PERMS_PLAN_ORDER_EDIT,
     )?;
 
     let mut updated = stored.data;
@@ -1391,6 +1458,11 @@ pub fn split_planned_order(
     planned_order_id: &str,
     req: SplitPlannedOrderRequest,
 ) -> MrpResult<MrpOutcome> {
+    if !has_any_human_perm(caller, PERMS_PLAN_ORDER_EDIT) {
+        return Err(MrpError::Forbidden(
+            "Splitting planned orders requires a human user with planning permissions".into(),
+        ));
+    }
     let company = resolve_company_code(db, &caller.actor, req.company.as_deref())?;
     let planning_date = parse_planning_date(req.planning_date.as_deref())?;
     let split_qty = parse_decimal_input(&req.split_qty, "split_qty")?;
@@ -1417,61 +1489,20 @@ pub fn split_planned_order(
     let base_rec = if let Some(ref stored) = existing {
         stored.data.clone()
     } else {
-        let hydrated =
-            hydrate_live_tenant_mrp(db, &company, req.plant.as_deref(), planning_date, None)?;
-        let live_out = run_mrp_v2(&hydrated.mrp_input)?;
-        let plo = live_out
-            .planned_orders
-            .iter()
-            .find(|p| p.id == planned_order_id)
-            .ok_or_else(|| {
-                MrpError::NotFound(format!(
-                    "planned order '{planned_order_id}' not found in MasterStore or live MRP output"
-                ))
-            })?;
-        let is_sub = live_out
-            .subcontract_orders
-            .iter()
-            .any(|s| s.planned_order_id == plo.id);
-        PlannedOrderRecord {
-            id: plo.id.clone(),
-            company: company.clone(),
-            plant_id: plo.plant.clone(),
-            part_id: plo.part_id.clone(),
-            segment: live_out.order_segments.get(&plo.id).map(|s| s.to_string()),
-            kind: match plo.kind {
-                PlannedOrderKind::Make => MasterPlannedOrderKind::Make,
-                PlannedOrderKind::Transfer { .. } => MasterPlannedOrderKind::Transfer,
-                PlannedOrderKind::Buy => {
-                    if is_sub {
-                        MasterPlannedOrderKind::Subcontract
-                    } else {
-                        MasterPlannedOrderKind::Buy
-                    }
-                }
-            },
-            qty: plo.qty,
-            start_date: plo.start_date,
-            due_date: plo.due_date,
-            firmed: true,
-            root_pegging_ref: live_out
-                .pegging_for_order(&plo.id)
-                .first()
-                .map(|l| l.root_demand_id.clone()),
-            source_plant: match &plo.kind {
-                PlannedOrderKind::Transfer { source_plant } => Some(source_plant.clone()),
-                _ => None,
-            },
-            status: PlannedOrderStatus::Firmed,
-            converted_ref: None,
-        }
+        hydrate_live_planned_order_record(
+            db,
+            &company,
+            req.plant.as_deref(),
+            planning_date,
+            planned_order_id,
+        )?
     };
 
-    enforce_tenant_write(
+    enforce_tenant_write_any(
         caller,
         &company,
         Some(&base_rec.plant_id),
-        Permission::WriteDraft,
+        PERMS_PLAN_ORDER_EDIT,
     )?;
 
     if split_qty >= base_rec.qty {
@@ -1549,7 +1580,7 @@ pub fn batch_convert_planned_orders(
     caller: &MrpCaller,
     req: BatchConvertPlannedOrdersRequest,
 ) -> MrpResult<MrpOutcome> {
-    if caller.is_agent || !caller.actor.has_permission(Permission::WriteDraft) {
+    if !has_any_human_perm(caller, PERMS_CONVERT_ANY) {
         return Err(MrpError::Forbidden(
             "Converting planned orders requires a human user with planning or procurement permissions".into(),
         ));
@@ -1655,4 +1686,194 @@ pub fn batch_convert_planned_orders(
         }),
         events,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, Role};
+    use bomcad_master::{CompanyRecord, ItemRecord, ListQuery, PlantRecord};
+    use bomcad_ops::WorkOrderStatus as OpsWorkOrderStatus;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    fn caller_for(role: Role, is_agent: bool) -> MrpCaller {
+        MrpCaller {
+            actor: Actor {
+                id: format!("user-{role:?}"),
+                display_name: format!("User {role:?}"),
+                roles: vec![role],
+                allowed_companies: vec![],
+                allowed_plants: vec![],
+            },
+            is_agent,
+        }
+    }
+
+    fn conv_req(target: &str) -> ConvertPlannedOrderRequest {
+        ConvertPlannedOrderRequest {
+            company: Some("US01".into()),
+            target: Some(target.into()),
+            planning_date: Some("2026-12-14".into()),
+            ..Default::default()
+        }
+    }
+
+    fn seed_planned_orders_tenant(db: &TenantDb) {
+        let co_rec: CompanyRecord = serde_json::from_value(json!({
+            "company_code": "US01",
+            "legal_name": "MRP RBAC Co",
+            "business_profile": "enterprise_mfg",
+            "base_currency": "USD"
+        }))
+        .expect("company");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &co_rec)?;
+            for pid in ["P100", "P200"] {
+                let pl: PlantRecord = serde_json::from_value(json!({
+                    "plant_id": pid, "company": "US01", "name": pid,
+                    "country_iso2": "US", "timezone": "America/Chicago", "calendar_code": "STD"
+                }))
+                .expect("plant");
+                MasterStore::create(tx, &pl)?;
+            }
+            for (id, kind) in [("ASM-1", "manufactured"), ("BUY-1", "purchased")] {
+                let it: ItemRecord = serde_json::from_value(json!({
+                    "id": id, "company": "US01", "sku": id, "name": id, "kind": kind,
+                    "base_unit": "ea", "standard_unit_cost_6dp": "20", "default_sell_price": "50",
+                    "revision": "A"
+                }))
+                .expect("item");
+                MasterStore::create(tx, &it)?;
+            }
+            Ok(())
+        })
+        .expect("seed planned orders tenant");
+    }
+
+    fn seed_plo(
+        db: &TenantDb,
+        id: &str,
+        part: &str,
+        kind: MasterPlannedOrderKind,
+        start: NaiveDate,
+        due: NaiveDate,
+    ) {
+        let rec = PlannedOrderRecord {
+            id: id.into(),
+            company: CompanyCode::new("US01"),
+            plant_id: PlantId::new("P100"),
+            part_id: PartId::new(part),
+            segment: None,
+            kind,
+            qty: Decimal::from(10),
+            start_date: start,
+            due_date: due,
+            firmed: false,
+            root_pegging_ref: None,
+            source_plant: (kind == MasterPlannedOrderKind::Transfer).then(|| PlantId::new("P200")),
+            status: PlannedOrderStatus::Planned,
+            converted_ref: None,
+        };
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &rec)?;
+            Ok(())
+        })
+        .expect("seed planned order");
+    }
+
+    #[test]
+    fn planned_order_mutations_enforce_planning_and_procurement_rbac() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        seed_planned_orders_tenant(&db);
+        seed_plo(&db, "PLO-BUY-1", "BUY-1", MasterPlannedOrderKind::Buy, d(2026, 12, 14), d(2026, 12, 21));
+        seed_plo(&db, "PLO-STO-1", "BUY-1", MasterPlannedOrderKind::Transfer, d(2026, 12, 14), d(2026, 12, 21));
+
+        let sales = caller_for(Role::SalesRep, false);
+        let buyer = caller_for(Role::Buyer, false);
+        let planner = caller_for(Role::Planner, false);
+        let agent = caller_for(Role::Agent, true);
+
+        for blocked in [&sales, &buyer, &agent] {
+            assert!(matches!(
+                firm_planned_order(&db, blocked, "PLO-BUY-1", FirmPlannedOrderRequest::default()),
+                Err(MrpError::Forbidden(_))
+            ));
+            assert!(matches!(
+                unfirm_planned_order(&db, blocked, "PLO-BUY-1", FirmPlannedOrderRequest::default()),
+                Err(MrpError::Forbidden(_))
+            ));
+            let split_req: SplitPlannedOrderRequest = serde_json::from_value(json!({
+                "company": "US01", "planning_date": "2026-12-14", "split_qty": "4"
+            }))
+            .expect("split req");
+            assert!(matches!(
+                split_planned_order(&db, blocked, "PLO-BUY-1", split_req),
+                Err(MrpError::Forbidden(_))
+            ));
+        }
+
+        // SalesRep is rejected across PR, STO, and batch-convert.
+        assert!(matches!(convert_planned_order(&db, &sales, "PLO-BUY-1", conv_req("pr")), Err(MrpError::Forbidden(_))));
+        assert!(matches!(convert_planned_order(&db, &sales, "PLO-STO-1", conv_req("sto")), Err(MrpError::Forbidden(_))));
+        let batch_req: BatchConvertPlannedOrdersRequest = serde_json::from_value(json!({
+            "company": "US01", "planning_date": "2026-12-14",
+            "conversions": [{ "planned_order_id": "PLO-BUY-1", "target": "pr" }]
+        }))
+        .expect("batch req");
+        assert!(matches!(batch_convert_planned_orders(&db, &sales, batch_req), Err(MrpError::Forbidden(_))));
+
+        // Planner can firm, unfirm, and convert STO; Buyer can convert PR.
+        let firm_req = FirmPlannedOrderRequest {
+            company: Some("US01".into()),
+            planning_date: Some("2026-12-14".into()),
+            ..Default::default()
+        };
+        firm_planned_order(&db, &planner, "PLO-BUY-1", firm_req).expect("planner firm");
+        unfirm_planned_order(&db, &planner, "PLO-BUY-1", FirmPlannedOrderRequest {
+            company: Some("US01".into()),
+            ..Default::default()
+        })
+        .expect("planner unfirm");
+        convert_planned_order(&db, &buyer, "PLO-BUY-1", conv_req("pr")).expect("buyer convert PR");
+        convert_planned_order(&db, &planner, "PLO-STO-1", conv_req("sto")).expect("planner convert STO");
+    }
+
+    #[test]
+    fn convert_make_order_persists_released_only_after_ops_engine_succeeds() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        seed_planned_orders_tenant(&db);
+        let planner = caller_for(Role::Planner, false);
+
+        // Invalid date span causes OpsEngine::create_work_order to fail; MasterStore stays empty.
+        seed_plo(&db, "PLO-BAD-DATES", "ASM-1", MasterPlannedOrderKind::Make, d(2026, 12, 22), d(2026, 12, 14));
+        let err = convert_planned_order(&db, &planner, "PLO-BAD-DATES", conv_req("wo"))
+            .expect_err("invalid date span should fail WO conversion");
+        assert!(matches!(err, MrpError::Validation(_)), "got {err:?}");
+        let master_wos = db
+            .with_reader(|conn| MasterStore::list::<WorkOrderRecord>(conn, &ListQuery::default()))
+            .expect("list work orders");
+        assert!(master_wos.items.is_empty());
+
+        // Valid Make planned order creates and releases in both EventStore and MasterStore.
+        seed_plo(&db, "PLO-GOOD-MAKE", "ASM-1", MasterPlannedOrderKind::Make, d(2026, 12, 14), d(2026, 12, 21));
+        let out = convert_planned_order(&db, &planner, "PLO-GOOD-MAKE", conv_req("wo"))
+            .expect("convert Make PLO to WO");
+        let wo_id = out.data["converted_id"].as_str().expect("wo id");
+        let stored_wo = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, wo_id))
+            .expect("read master WO")
+            .expect("master WO exists")
+            .data;
+        assert_eq!(stored_wo.status, MasterWorkOrderStatus::Released);
+
+        let mut ops = OpsEngine::new("verify");
+        ops.replay_orders_from_store(&db, Some(&co)).expect("replay ops");
+        let ops_wo = ops.work_order(&WorkOrderId::new(wo_id)).expect("ops WO replayed");
+        assert_eq!(ops_wo.status, OpsWorkOrderStatus::Released);
+    }
 }
