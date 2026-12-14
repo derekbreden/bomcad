@@ -2626,7 +2626,9 @@ export function PlanningApsView() {
   };
 
   const filteredSortedMd07Rows = useMemo<Md07CockpitRow[]>(() => {
-    const base = liveMd07Cockpit?.rows ?? [];
+    const base = (liveMd07Cockpit?.rows ?? []).filter(
+      (r) => r.actionPriority !== "healthy" || Object.keys(r.exceptionGroupCounts).length > 0,
+    );
     const needle = partFilter.trim().toLowerCase();
     const filtered = needle
       ? base.filter((r) => {
@@ -3052,9 +3054,6 @@ export function PlanningApsView() {
                   <span key="warn" style={{ color: "var(--warn-ink)" }}>
                     {liveMd07Cockpit.warningCount} warning
                   </span>
-                ) : null,
-                liveMd07Cockpit.healthyCount > 0 ? (
-                  <span key="cov">{liveMd07Cockpit.healthyCount} covered</span>
                 ) : null,
                 liveMd07Cockpit.totalConvertibleWo > 0 || liveMd07Cockpit.totalConvertiblePr > 0 ? (
                   <span key="conv">

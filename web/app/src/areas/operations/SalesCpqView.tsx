@@ -1859,6 +1859,43 @@ export function SalesCpqView() {
     retry: false,
   });
 
+  const stockLedgerQuery = useQuery({
+    queryKey: ["ledger-stock", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const unrestrictedAvailByPlantPart = useMemo(() => {
+    const map = new Map<string, number>();
+    const raw = stockLedgerQuery.data;
+    if (!raw || !Array.isArray(raw.positions)) return map;
+    for (const pos of raw.positions as Array<Record<string, unknown>>) {
+      const pid = String(pos.part_id ?? "").trim();
+      const plant = String(pos.plant ?? pos.plant_id ?? "").trim();
+      if (!pid) continue;
+      const bucketRaw = pos.bucket;
+      const bucketStr =
+        typeof bucketRaw === "string"
+          ? bucketRaw.toLowerCase()
+          : bucketRaw && typeof bucketRaw === "object"
+            ? String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted").toLowerCase()
+            : "unrestricted";
+      if (bucketStr !== "unrestricted") continue;
+      const oh = parseDecimal(String(pos.on_hand ?? "0"));
+      const res = parseDecimal(String(pos.reserved ?? "0"));
+      const av =
+        pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, oh - res);
+      if (plant) {
+        const k = `${plant}::${pid}`;
+        map.set(k, (map.get(k) ?? 0) + Math.max(0, av));
+      }
+      const anyKey = `*::${pid}`;
+      map.set(anyKey, (map.get(anyKey) ?? 0) + Math.max(0, av));
+    }
+    return map;
+  }, [stockLedgerQuery.data]);
+
   const scheduledWoSupplyForLine = (
     itemId: string,
     plantId: string | undefined,
@@ -2205,12 +2242,45 @@ export function SalesCpqView() {
     const cust = customerMap.get(ord.customer_id);
     const closed = isOrderClosedStatus(ord.status);
     const rowReadiness = readinessByOrder[ord.id];
-    const errorCount = rowReadiness
+    let netShortLines = 0;
+    let totalNetShortQty = 0;
+    if (!closed && stockLedgerQuery.data && Array.isArray(ord.lines)) {
+      for (const line of ord.lines) {
+        const orderedQty = parseDecimal(line.qty_ordered);
+        const shippedQty = parseDecimal(line.qty_shipped ?? "0");
+        const openQty = Math.max(0, orderedQty - shippedQty);
+        if (openQty <= 0) continue;
+        const linePlant =
+          (line.configuration_json &&
+          typeof line.configuration_json.fulfillment_plant_id === "string"
+            ? line.configuration_json.fulfillment_plant_id
+            : "") || ord.plant_id;
+        const availAtPlant =
+          unrestrictedAvailByPlantPart.get(`${linePlant}::${line.item_id}`) ??
+          unrestrictedAvailByPlantPart.get(`*::${line.item_id}`) ??
+          0;
+        const woQty = scheduledWoSupplyForLine(
+          line.item_id,
+          linePlant,
+          line.requested_date || ord.requested_date || undefined,
+        ).qty;
+        const netShort = Math.max(0, openQty - availAtPlant - woQty);
+        if (netShort > 0) {
+          netShortLines += 1;
+          totalNetShortQty += netShort;
+        }
+      }
+    }
+    const baseErrorCount = rowReadiness
       ? rowReadiness.error_count
       : !closed && orderHasHeaderBlock(ord, cust)
         ? 1
         : 0;
-    const warningCount = rowReadiness?.warning_count ?? 0;
+    const topCodeUpper = (rowReadiness?.top_blocker_code ?? "").toUpperCase();
+    const extraStockBlockers =
+      netShortLines > 0 && topCodeUpper !== "STOCK_SHORTAGE" ? netShortLines : 0;
+    const errorCount = baseErrorCount + extraStockBlockers;
+    const warningCount = Math.max(0, (rowReadiness?.warning_count ?? 0) - extraStockBlockers);
     const blocked = !closed && (rowReadiness ? !rowReadiness.can_ship || errorCount > 0 : errorCount > 0);
     const statusLower = (ord.status ?? "confirmed").toLowerCase();
     const hasOpenEscalation =
@@ -2252,6 +2322,7 @@ export function SalesCpqView() {
       dateInvalid,
       topBlockerDept,
       sortBucket,
+      totalNetShortQty,
     };
   };
 
@@ -5333,6 +5404,23 @@ export function SalesCpqView() {
                       const statusMeta = humanOrderStatus(ord.status);
                       const cls = classifyOrderRow(entry);
                       const topBlocker = cls.rowReadiness?.top_blocker_title;
+                      const shortTopBlocker = topBlocker
+                        ? topBlocker.toLowerCase().includes("shipping address is missing")
+                          ? "No ship-to"
+                          : topBlocker.toLowerCase().includes("billing address is missing")
+                            ? "No bill-to"
+                            : topBlocker
+                        : "";
+                      const blockerSubline = [
+                        shortTopBlocker,
+                        cls.totalNetShortQty > 0 &&
+                        !shortTopBlocker.toLowerCase().includes("short") &&
+                        !shortTopBlocker.toLowerCase().includes("stock")
+                          ? `Short ${cls.totalNetShortQty} ea`
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
                       const rowBlockerTip = topBlocker
                         ? `${cls.rowReadiness?.top_blocker_department ? `${cls.rowReadiness.top_blocker_department}: ` : ""}${topBlocker}`
                         : "Order has active blockers — click row to inspect and resolve.";
@@ -5426,14 +5514,13 @@ export function SalesCpqView() {
                                 >
                                   <span className="dot" />
                                   <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                    Blocked ({cls.errorCount})
-                                    {cls.topBlockerDept ? ` · ${cls.topBlockerDept}` : ""}
+                                    {cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
                                   </span>
                                 </span>
-                                {topBlocker && (
+                                {blockerSubline && (
                                   <div
                                     className="cell-muted"
-                                    title={topBlocker}
+                                    title={blockerSubline}
                                     style={{
                                       fontSize: "11px",
                                       lineHeight: 1.25,
@@ -5443,7 +5530,7 @@ export function SalesCpqView() {
                                       whiteSpace: "nowrap",
                                     }}
                                   >
-                                    {topBlocker}
+                                    {blockerSubline}
                                   </div>
                                 )}
                               </div>

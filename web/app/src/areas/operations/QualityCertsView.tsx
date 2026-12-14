@@ -2024,7 +2024,7 @@ export function QualityCertsView() {
                   }}
                 >
                   <Plus size={13} />
-                  <span>Log NCR</span>
+                  <span>Log non-conformance</span>
                 </button>
               )}
             </div>
