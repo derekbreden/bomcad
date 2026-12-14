@@ -2748,6 +2748,401 @@ export const bomcadApi = {
       { method: "PATCH", body: payload },
     ),
 
+  // Cross-department escalation hub
+  listHubEscalations: (
+    tenant: string,
+    query?: Record<string, string | number | boolean | undefined>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/escalations`,
+      { query },
+    ),
+
+  createHubEscalation: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/escalations`,
+      { method: "POST", body: payload },
+    ),
+
+  getHubEscalation: (tenant: string, escalationId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/escalations/${encodeURIComponent(escalationId)}`,
+    ),
+
+  patchHubEscalation: (
+    tenant: string,
+    escalationId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/escalations/${encodeURIComponent(escalationId)}`,
+      { method: "PATCH", body: payload },
+    ),
+
+  addHubEscalationComment: (
+    tenant: string,
+    escalationId: string,
+    payload: { body: string; parent_comment_id?: string | null; internal_only?: boolean },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/escalations/${encodeURIComponent(escalationId)}/comments`,
+      { method: "POST", body: payload },
+    ),
+
+  addHubEscalationAttachment: (
+    tenant: string,
+    escalationId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/escalations/${encodeURIComponent(escalationId)}/attachments`,
+      { method: "POST", body: payload },
+    ),
+
+  resolveHubEscalation: (
+    tenant: string,
+    escalationId: string,
+    payload: { resolution_note: string; status?: "resolved" | "closed" },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/escalations/${encodeURIComponent(escalationId)}/resolve`,
+      { method: "POST", body: payload },
+    ),
+
+  // Sales order rescue workarounds and in-place variant reconfigure
+  splitSalesOrderLine: (
+    tenant: string,
+    orderId: string,
+    payload: {
+      line_no: number;
+      ship_now_qty: string | number;
+      backorder_requested_date?: string;
+      split_to_new_order?: boolean;
+      notes?: string;
+    },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/split-line`,
+      { method: "POST", body: payload },
+    ),
+
+  swapSalesOrderLineSku: (
+    tenant: string,
+    orderId: string,
+    lineNo: number,
+    payload: {
+      substitute_item_id: string;
+      unit_price?: string;
+      description?: string;
+      reason?: string;
+    },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/lines/${lineNo}/swap-sku`,
+      { method: "POST", body: payload },
+    ),
+
+  overrideSalesOrderLinePlant: (
+    tenant: string,
+    orderId: string,
+    lineNo: number,
+    payload: { fulfillment_plant_id: string; reason?: string },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/lines/${lineNo}/plant`,
+      { method: "PATCH", body: payload },
+    ),
+
+  reconfigureSalesOrderLine: (
+    tenant: string,
+    orderId: string,
+    lineNo: number,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(orderId)}/lines/${lineNo}/reconfigure`,
+      { method: "POST", body: payload },
+    ),
+
+  // CRM opportunities, forecast, activities, ship-to locations, blanket orders, quote revisions, and RMAs
+  listCrmOpportunities: (tenant: string, query?: Record<string, string | undefined>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/opportunities`,
+      { query },
+    ),
+
+  createCrmOpportunity: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/opportunities`,
+      { method: "POST", body: payload },
+    ),
+
+  patchCrmOpportunity: (tenant: string, oppId: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/opportunities/${encodeURIComponent(oppId)}`,
+      { method: "PATCH", body: payload },
+    ),
+
+  getCrmForecast: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/forecast`,
+    ),
+
+  listCustomerActivities: (tenant: string, customerId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/activities`,
+    ),
+
+  createCustomerActivity: (
+    tenant: string,
+    customerId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/activities`,
+      { method: "POST", body: payload },
+    ),
+
+  patchCrmActivity: (tenant: string, activityId: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/activities/${encodeURIComponent(activityId)}`,
+      { method: "PATCH", body: payload },
+    ),
+
+  listCrmFollowUps: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/follow-ups`,
+    ),
+
+  getCustomerOwner: (tenant: string, customerId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/owner`,
+    ),
+
+  patchCustomerOwner: (
+    tenant: string,
+    customerId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/owner`,
+      { method: "PATCH", body: payload },
+    ),
+
+  listCustomerShipTo: (tenant: string, customerId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/ship-to`,
+    ),
+
+  createCustomerShipTo: (
+    tenant: string,
+    customerId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/ship-to`,
+      { method: "POST", body: payload },
+    ),
+
+  updateCustomerShipTo: (
+    tenant: string,
+    customerId: string,
+    locId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/ship-to/${encodeURIComponent(locId)}`,
+      { method: "PUT", body: payload },
+    ),
+
+  deleteCustomerShipTo: (tenant: string, customerId: string, locId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/ship-to/${encodeURIComponent(locId)}`,
+      { method: "DELETE" },
+    ),
+
+  listBlanketOrders: (tenant: string, query?: Record<string, string | undefined>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/blanket-orders`,
+      { query },
+    ),
+
+  createBlanketOrder: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/blanket-orders`,
+      { method: "POST", body: payload },
+    ),
+
+  releaseBlanketOrder: (
+    tenant: string,
+    blanketId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/blanket-orders/${encodeURIComponent(blanketId)}/releases`,
+      { method: "POST", body: payload },
+    ),
+
+  listQuoteRevisions: (tenant: string, quoteId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/revisions`,
+    ),
+
+  reviseQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/revise`,
+      { method: "POST", body: payload ?? {} },
+    ),
+
+  sendQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/send`,
+      { method: "POST", body: payload ?? {} },
+    ),
+
+  acceptQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/accept`,
+      { method: "POST", body: payload ?? {} },
+    ),
+
+  expireQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/expire`,
+      { method: "POST", body: payload ?? {} },
+    ),
+
+  listCrmRmas: (tenant: string, query?: Record<string, string | undefined>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/rmas`,
+      { query },
+    ),
+
+  createCrmRma: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/rmas`,
+      { method: "POST", body: payload },
+    ),
+
+  receiveCrmRma: (tenant: string, rmaId: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/rmas/${encodeURIComponent(rmaId)}/receive`,
+      { method: "POST", body: payload },
+    ),
+
+  issueCrmRmaCreditMemo: (tenant: string, rmaId: string, payload?: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/rmas/${encodeURIComponent(rmaId)}/credit-memo`,
+      { method: "POST", body: payload ?? {} },
+    ),
+
+  // 2D drawing redlining, comparison, and special-order ECO impact
+  listFileRedlines: (tenant: string, fileId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/redlines`,
+    ),
+
+  createFileRedline: (tenant: string, fileId: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/redlines`,
+      { method: "POST", body: payload },
+    ),
+
+  patchFileRedline: (
+    tenant: string,
+    fileId: string,
+    redlineId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/redlines/${encodeURIComponent(redlineId)}`,
+      { method: "PATCH", body: payload },
+    ),
+
+  deleteFileRedline: (tenant: string, fileId: string, redlineId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(fileId)}/redlines/${encodeURIComponent(redlineId)}`,
+      { method: "DELETE" },
+    ),
+
+  compareDrawings: (tenant: string, beforeFileId: string, afterFileId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/cad/drawings/compare`,
+      { query: { before_file_id: beforeFileId, after_file_id: afterFileId } },
+    ),
+
+  linkEcoToSalesOrder: (tenant: string, ecoId: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/link-sales-order`,
+      { method: "POST", body: payload },
+    ),
+
+  getEcoSpecialOrderImpact: (tenant: string, ecoId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/special-order-impact`,
+    ),
+
+  // Non-stock procurement, one-time vendor requests, buyer queue, and multi-plant visibility
+  createNonStockRequisition: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/requisitions/non-stock`,
+      { method: "POST", body: payload },
+    ),
+
+  listOneTimeVendorRequests: (tenant: string, query?: Record<string, string | undefined>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/one-time-vendor-requests`,
+      { query },
+    ),
+
+  createOneTimeVendorRequest: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/one-time-vendor-requests`,
+      { method: "POST", body: payload },
+    ),
+
+  approveOneTimeVendorRequest: (
+    tenant: string,
+    otvId: string,
+    payload?: Record<string, unknown>,
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/one-time-vendor-requests/${encodeURIComponent(otvId)}/approve`,
+      { method: "POST", body: payload ?? {} },
+    ),
+
+  rejectOneTimeVendorRequest: (
+    tenant: string,
+    otvId: string,
+    payload: { reason?: string },
+  ) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/one-time-vendor-requests/${encodeURIComponent(otvId)}/reject`,
+      { method: "POST", body: payload },
+    ),
+
+  getBuyerQueue: (tenant: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/buyer-queue`,
+    ),
+
+  getNonStockTrace: (tenant: string, prId: string) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/procure/non-stock/${encodeURIComponent(prId)}/trace`,
+    ),
+
+  getMultiPlantStock: (tenant: string, query?: Record<string, string | undefined>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/multi-plant-stock`,
+      { query },
+    ),
+
+  expediteTransfer: (tenant: string, payload: Record<string, unknown>) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/transfers/expedite`,
+      { method: "POST", body: payload },
+    ),
+
   // Offline Queue Flush Sender (C7: preserves default `books.receipts.ingest` & routes `"visit_proof"` to `books.service.visits.attach_photo`)
   deliverOfflineMutation: async (item: OfflineQueuedMutation): Promise<void> => {
     await apiRequest(item.endpoint, {

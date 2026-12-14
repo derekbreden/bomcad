@@ -1788,8 +1788,8 @@ export function QualityCertsView() {
           onClick={() => setSubtab("ncrs")}
         >
           <AlertOctagon size={13} />
-          <span>NCRs &amp; MRB</span>
-          <span className="subtab-count">{openNcrCount}</span>
+          <span>Non-conformances</span>
+          {openNcrCount > 0 && <span className="tab-count num">{openNcrCount}</span>}
         </button>
         <button
           type="button"
@@ -1800,8 +1800,8 @@ export function QualityCertsView() {
           onClick={() => setSubtab("capas")}
         >
           <ShieldCheck size={13} />
-          <span>CAPAs / 8D</span>
-          <span className="subtab-count">{openCapaCount}</span>
+          <span>Corrective actions (8D)</span>
+          {openCapaCount > 0 && <span className="tab-count num">{openCapaCount}</span>}
         </button>
         <button
           type="button"
@@ -1812,8 +1812,8 @@ export function QualityCertsView() {
           onClick={() => setSubtab("certs")}
         >
           <FileCheck2 size={13} />
-          <span>WO CoCs &amp; FAI</span>
-          <span className="subtab-count">{certRows.length}</span>
+          <span>Certificates &amp; FAI</span>
+          {certRows.length > 0 && <span className="tab-count num">{certRows.length}</span>}
         </button>
         <button
           type="button"
@@ -1824,8 +1824,10 @@ export function QualityCertsView() {
           onClick={() => setSubtab("plans_gauges")}
         >
           <Gauge size={13} />
-          <span>Inspection Plans &amp; Gauges</span>
-          <span className="subtab-count">{livePlans.length + gaugeRows.length}</span>
+          <span>Inspection plans</span>
+          {livePlans.length + gaugeRows.length > 0 && (
+            <span className="tab-count num">{livePlans.length + gaugeRows.length}</span>
+          )}
         </button>
       </div>
 
@@ -1841,27 +1843,60 @@ export function QualityCertsView() {
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 1: NCRs & MRB                                                     */}
-      {/* ===================================================================== */}
       {subtab === "ncrs" && (
-        <div className="card" data-testid="quality-ncr-card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <AlertOctagon size={14} />
-              <span>Non-Conformance Reports &amp; MRB ({liveNcrs.length})</span>
-            </h2>
-            <span className={`badge ${openNcrCount > 0 ? "badge-red" : "badge-green"}`}>
-              {openNcrCount} Open
-            </span>
-          </div>
+        <div data-testid="quality-ncr-card">
           {!isLiveServerConnected ? (
-            <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-              Connect to a live Bomcad workspace to log NCRs, quarantine stock (SAP 322 / GL 1340), and record MRB dispositions.
+            <div
+              style={{
+                padding: "48px 16px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                textAlign: "center",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: "var(--text-md)", fontWeight: 550, color: "var(--ink-primary)" }}>
+                No open non-conformances.
+              </div>
+              <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
+                Connect to a live workspace to log non-conformances, quarantine affected stock, and record MRB dispositions.
+              </div>
             </div>
           ) : liveNcrs.length === 0 ? (
-            <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-              Zero open non-conformance reports.
+            <div
+              style={{
+                padding: "48px 16px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                textAlign: "center",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: "var(--text-md)", fontWeight: 550, color: "var(--ink-primary)" }}>
+                No open non-conformances.
+              </div>
+              <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
+                Log an NCR when parts fail inspection to quarantine stock, hold the work order, and route to MRB review.
+              </div>
+              {canManageQuality && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ marginTop: 6 }}
+                  onClick={() => {
+                    if (!ncrWoId && liveWorkOrders[0]) {
+                      setNcrWoId(liveWorkOrders[0].id);
+                      setNcrPartId(liveWorkOrders[0].item_id);
+                    }
+                    setNcrDrawerOpen(true);
+                  }}
+                >
+                  <AlertOctagon size={13} />
+                  <span>Log NCR</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="table-wrap">
@@ -2054,30 +2089,60 @@ export function QualityCertsView() {
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 2: CAPAs / 8D                                                     */}
-      {/* ===================================================================== */}
       {subtab === "capas" && (
-        <div className="card" data-testid="quality-capa-card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <ShieldCheck size={14} />
-              <span>Corrective &amp; Preventive Actions / 8D Register ({liveCapas.length})</span>
-            </h2>
-            <span className={`badge ${openCapaCount > 0 ? "badge-amber" : "badge-green"}`}>
-              {openCapaCount} Open
-            </span>
-          </div>
+        <div data-testid="quality-capa-card">
           {!isLiveServerConnected ? (
-            <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-              Connect to a live Bomcad workspace to manage 8D CAPA investigations, linked ECOs, and effectiveness verification.
+            <div
+              style={{
+                padding: "48px 16px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                textAlign: "center",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: "var(--text-md)", fontWeight: 550, color: "var(--ink-primary)" }}>
+                No open corrective actions.
+              </div>
+              <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
+                Connect to a live workspace to manage 8D investigations, linked ECOs, and effectiveness verification.
+              </div>
             </div>
           ) : liveCapas.length === 0 ? (
-            <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-              No CAPA investigations logged yet. Click <strong>New CAPA</strong> above to track 8D root cause, containment, preventive actions, and Engineering ECO links.
+            <div
+              style={{
+                padding: "48px 16px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                textAlign: "center",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: "var(--text-md)", fontWeight: 550, color: "var(--ink-primary)" }}>
+                No open corrective actions.
+              </div>
+              <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
+                Track 8D root cause, containment, preventive actions, and engineering change links.
+              </div>
+              {canManageQuality && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ marginTop: 6 }}
+                  onClick={() => {
+                    if (!capaNcrId && liveNcrs[0]) setCapaNcrId(liveNcrs[0].ncr_id || liveNcrs[0].id || "");
+                    setCapaDrawerOpen(true);
+                  }}
+                >
+                  <Plus size={13} />
+                  <span>New CAPA</span>
+                </button>
+              )}
             </div>
           ) : (
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {liveCapas.map((capa) => {
                 const capaId = capa.capa_id || capa.id || "";
                 const statusLower = String(capa.status ?? "open").toLowerCase();

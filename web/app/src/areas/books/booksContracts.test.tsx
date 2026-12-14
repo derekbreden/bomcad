@@ -11,7 +11,12 @@ import { MoneyInView } from "./MoneyInView";
 import { AssetsLoansTaxView } from "./AssetsLoansTaxView";
 import { ReportsCpaView } from "./ReportsCpaView";
 import { emitNavHints } from "../../lib/navHints";
-import { ACCOUNT_ROLE_OPTIONS } from "./components/booksExportUtils";
+import {
+  ACCOUNT_ROLE_OPTIONS,
+  cleanCheckbookMemo,
+  cleanCheckbookText,
+  formatCheckbookRef,
+} from "./components/booksExportUtils";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
 import { AgDomainQuickPanel, CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
@@ -730,8 +735,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("pnl-total-fx")).toHaveTextContent("$750.00");
     expect(screen.getByTestId("pnl-net-income")).toHaveTextContent("$38,250.00");
 
-    // CPA .zip download passes tenant profile (`profile=ag_farm`)
-    fireEvent.click(screen.getByRole("button", { name: /Download CPA \.zip/i }));
+    // CPA package download passes tenant profile (`profile=ag_farm`)
+    fireEvent.click(screen.getByRole("button", { name: /Send to CPA/i }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/exports/accountant/download"))).toBe(true);
     });
@@ -903,6 +908,22 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
           },
         });
       }
+      if (url.pathname.endsWith("/overview")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            books: {
+              checking_balance: "12500.00",
+              ar_open_total: "0.00",
+              ap_open_total: "0.00",
+              credit_card_balance: "0.00",
+              ytd_net_income: "4200.00",
+              open_invoices_count: 0,
+              open_bills_count: 0,
+            },
+          },
+        });
+      }
       if (url.pathname.endsWith("/backup")) {
         return new Response(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]), {
           status: 200,
@@ -974,6 +995,22 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
       requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
 
+      if (url.pathname.endsWith("/overview")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            books: {
+              checking_balance: "12500.00",
+              ar_open_total: "0.00",
+              ap_open_total: "0.00",
+              credit_card_balance: "0.00",
+              ytd_net_income: "4200.00",
+              open_invoices_count: 0,
+              open_bills_count: 0,
+            },
+          },
+        });
+      }
       if (url.pathname.endsWith("/backup")) {
         return new Response(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]), {
           status: 200,
@@ -1008,8 +1045,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
 
-    // Download Backup button
-    fireEvent.click(screen.getByTestId("books-overview-backup-btn"));
+    // Back up button appears once books have transactions
+    fireEvent.click(await screen.findByTestId("books-overview-backup-btn"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/tenants/callahan-farm/backup"))).toBe(true);
     });
@@ -1453,7 +1490,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("checkbook-register-table")).toHaveTextContent("Grain Elevator Deposit");
     });
 
-    // Inline Void calls books.checks.void for check entry
+    // Overflow Void calls books.checks.void for check entry
+    fireEvent.click(screen.getByRole("button", { name: /Actions for Frontier Co-op/i }));
     fireEvent.click(screen.getByTestId("checkbook-void-btn-JE-CHK-10"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.void"))).toBe(true);
@@ -2727,10 +2765,66 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const ovView = renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
     expect(ovView.container.querySelector(".view-subtitle")).toBeNull();
     const emptyCard = await screen.findByTestId("books-overview-empty");
-    expect(emptyCard).toHaveTextContent(/Write first check/i);
+    expect(emptyCard).toHaveTextContent(/Setup guide/i);
+    expect(emptyCard).toHaveTextContent(/Add farm tax details/i);
     expect(emptyCard).toHaveTextContent(/Enter opening balances/i);
     expect(emptyCard).toHaveTextContent(/Import PcMars or QuickBooks/i);
+    expect(emptyCard).toHaveTextContent(/Write your first check or deposit/i);
+    expect(emptyCard).toHaveTextContent(/Open checkbook/i);
     expect(emptyCard).not.toHaveTextContent(/Create First Invoice/i);
+    expect(emptyCard).not.toHaveTextContent(/\$0\.00 balanced/i);
+    expect(screen.queryByTestId("books-overview-backup-btn")).not.toBeInTheDocument();
+    expect(ovView.container.querySelectorAll(".btn-primary")).toHaveLength(1);
+    expect(screen.getByTestId("books-overview-zero-kpis")).toHaveTextContent("$0.00");
     ovView.unmount();
+
+    // 6. Checkbook text and reference display helpers hide internal IDs and keep real payment refs
+    expect(cleanCheckbookText("Principal repayment — LOAN-CRO-JD5100 (LPAY-CRO-001)")).toBe(
+      "Principal repayment",
+    );
+    expect(cleanCheckbookText("1099-PATR cash patronage — Heartland Ag Co-op (PATR-CRO-001)")).toBe(
+      "1099-PATR cash patronage — Heartland Ag Co-op",
+    );
+    expect(
+      cleanCheckbookText("Net elevator settlement GTKT-CRO-001 (Grand Traverse Grain Elevator)"),
+    ).toBe("Net elevator settlement (Grand Traverse Grain Elevator)");
+    expect(cleanCheckbookText("Fuel purchase FUEL-CRO-001 (undyed_off_road_diesel, 420 gal)")).toBe(
+      "Fuel purchase (off-road diesel, 420 gal)",
+    );
+    expect(cleanCheckbookText("Payment to Heartland Ag Co-op — Bill BILL-CRO-2000")).toBe(
+      "Payment to Heartland Ag Co-op",
+    );
+    expect(formatCheckbookRef("CHK-1418")).toBe("CHK-1418");
+    expect(formatCheckbookRef("1042")).toBe("1042");
+    expect(formatCheckbookRef("ACH-GLHARVEST-901")).toBe("ACH-901");
+    expect(formatCheckbookRef("LOAN-PAY:LPAY-CRO-001")).toBe("—");
+    expect(formatCheckbookRef("PATR:PATR-CRO-001")).toBe("—");
+    expect(formatCheckbookRef("GRAIN-TKT:GTKT-CRO-001")).toBe("—");
+    expect(formatCheckbookRef("FUEL:FUEL-CRO-001")).toBe("—");
+    expect(formatCheckbookRef("OPEN:CRO-2026-OPEN")).toBe("—");
+    expect(
+      cleanCheckbookMemo(
+        "AP Payment PAY-BILL-CRO-2000 settling V-COOP::BILL-CRO-2000",
+        "Payment to Heartland Ag Co-op",
+      ),
+    ).toBeUndefined();
+    expect(
+      cleanCheckbookMemo(
+        "AR Receipt settling INV-CRO-1001",
+        "Payment from Great Lakes Harvest Market",
+      ),
+    ).toBeUndefined();
+    expect(
+      cleanCheckbookMemo(
+        "Opening farm checking, orchard land, tractor equipment, breeding herd",
+        "Opening farm checking, orchard land, tractor equipment, breeding herd",
+      ),
+    ).toBeUndefined();
+    expect(
+      cleanCheckbookMemo(
+        "Fresh-pressed sweet cider sales (240 gal @ $9.50/gal)",
+        "Farmstand sweet cider cash deposit",
+      ),
+    ).toBe("Fresh-pressed sweet cider sales (240 gal @ $9.50/gal)");
   });
 });

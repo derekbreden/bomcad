@@ -340,18 +340,21 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveOps("ridgeway-cnc", "cnc_job_shop", <PlanningApsView />);
 
-    // MD07 Exceptions is the default subtab and maps plant_id, action_priority, planned_orders_count
-    expect(screen.getByRole("tab", { name: /MD07 Exceptions/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("heading", { name: /^Planning$/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^Exceptions/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Supply & demand$/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^Capacity$/i })).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByText("PRT-SHAFT-90")).toBeInTheDocument();
     });
     const row = screen.getByText("PRT-SHAFT-90").closest("tr")!;
     expect(row.textContent).toContain("RW-01");
-    expect(row.textContent).toMatch(/CRITICAL/i);
-    expect(row.textContent).toContain("3");
+    expect(row.textContent).toMatch(/Critical/i);
+    expect(row.textContent).toContain("3 orders · 36 ea");
+    expect(row.textContent).toContain("Shortage · 2");
+    expect(row.textContent).not.toContain("G7 Shortage");
 
-    // What-If simulator sends real non-empty `deltas[]`
-    fireEvent.click(screen.getByRole("tab", { name: /^What-If$/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /^What-if$/i }));
     fireEvent.click(await screen.findByTestId("run-whatif-btn"));
 
     await waitFor(() => {
@@ -605,13 +608,14 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />);
 
-    // Default view mode is Control Table (COHV)
+    expect(screen.getByRole("tab", { name: /^Work Orders/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Cards$/i })).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId("wo-cohv-table")).toBeInTheDocument();
       expect(screen.getByTestId("wo-table-row-WO-501")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("wo-table-row-WO-501")).not.toHaveClass("selected");
 
-    // Switch to Shop Cards to exercise C8 ClockAction controls
     fireEvent.click(screen.getByTestId("wo-view-cards-btn"));
 
     await waitFor(() => {
@@ -1120,6 +1124,19 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       if (url.pathname.endsWith("/mes/executions")) {
         return jsonResp({ ok: true, data: { executions: [] } });
       }
+      if (url.pathname.endsWith("/costing")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            quoted_revenue: "1200.00",
+            actual_material_cost: "0.00",
+            actual_total_labor_cost: "0.00",
+            actual_machine_overhead_cost: "0.00",
+            actual_gross_margin_pct: "100.00",
+            qty_completed: "0",
+          },
+        });
+      }
       return jsonResp({ ok: true, data: {} });
     });
 
@@ -1133,6 +1150,12 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.queryByTestId("new-work-order-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("wo-release-btn-WO-PLAN-1")).not.toBeInTheDocument();
     expect(screen.getByTestId("wo-clock-in-btn-WO-REL-2")).toBeInTheDocument();
+    await waitFor(() => {
+      const costingCard = screen.getByTestId("mes-job-costing-card");
+      expect(costingCard.textContent).toContain("Job costing");
+      expect(costingCard.textContent).toContain("Gross margin: — (Not started)");
+      expect(costingCard.textContent).not.toContain("100%");
+    });
     unmount();
 
     // Planner only (can_release_production = true, can_post_stock = false)
@@ -1389,7 +1412,10 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       capabilities: { can_manage_quality: true },
     });
 
-    // 1. Live server defaults to NCRs & MRB and hides offline WO-8824 demo alarm
+    expect(screen.getByRole("tab", { name: /^Non-conformances/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Corrective actions \(8D\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^Certificates & FAI$/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^Inspection plans$/i })).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId("ncr-row-NCR-2026-001")).toBeInTheDocument();
     });

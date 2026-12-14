@@ -15,6 +15,102 @@ export function humanizeKnownTokens(text: string): string {
     .replace(/\blpg_off_road\b/gi, "off-road LPG");
 }
 
+const COMPOUND_KEY_RE = /\b[A-Z][A-Z0-9_-]*::[A-Z0-9_-]*/g;
+const INTERNAL_DOC_ID_SRC =
+  "(?:PAY-)?(?:LPAY|LOAN|GTKT|GDEP|FUEL|BILL|INV|PATR|PAY|OPEN|JE|AP|AR|RCP|CTR|CSL|BIN)(?:-[A-Z0-9]+){2,}";
+
+const PAREN_INTERNAL_ID_RE = new RegExp(`\\s*\\(\\s*${INTERNAL_DOC_ID_SRC}\\s*\\)`, "g");
+const DASH_INTERNAL_ID_RE = new RegExp(
+  `(?:\\s+[—–-]\\s*|\\s*[—–]\\s*)(?:(?:Bill|Invoice|Ticket|Loan|Payment|Entry)\\s+)?\\b${INTERNAL_DOC_ID_SRC}\\b`,
+  "gi",
+);
+const LABELED_INTERNAL_ID_RE = new RegExp(
+  `\\b(?:Bill|Invoice|Ticket|Loan)\\s+${INTERNAL_DOC_ID_SRC}\\b`,
+  "gi",
+);
+const BARE_INTERNAL_ID_RE = new RegExp(`\\b${INTERNAL_DOC_ID_SRC}\\b`, "g");
+
+/**
+ * Strips internal system document IDs from checkbook descriptions and memos
+ * for display while keeping human terms like 1099-PATR and co-op names intact.
+ */
+export function cleanCheckbookText(text: string): string {
+  const humanized = humanizeKnownTokens(text);
+  const cleaned = humanized
+    .replace(COMPOUND_KEY_RE, "")
+    .replace(PAREN_INTERNAL_ID_RE, "")
+    .replace(DASH_INTERNAL_ID_RE, "")
+    .replace(LABELED_INTERNAL_ID_RE, "")
+    .replace(BARE_INTERNAL_ID_RE, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.)])/g, "$1")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s*[—–-]\s*$/, "")
+    .trim();
+  return cleaned || humanized.trim();
+}
+
+const BOILERPLATE_SETTLEMENT_RE =
+  /^(?:AP\s+Payment|AR\s+Receipt)(?:\s+settling)?$/i;
+
+/**
+ * Cleans a line memo for the checkbook second line, suppressing boilerplate
+ * settlement stubs and memos that merely repeat the primary description.
+ */
+export function cleanCheckbookMemo(
+  rawMemo: string | null | undefined,
+  displayDesc: string,
+): string | undefined {
+  if (!rawMemo || !rawMemo.trim()) return undefined;
+  const cleaned = cleanCheckbookText(rawMemo).replace(/\s+settling$/i, "").trim();
+  if (!cleaned || BOILERPLATE_SETTLEMENT_RE.test(cleaned)) return undefined;
+  const memoLower = cleaned.toLowerCase();
+  const descLower = displayDesc.trim().toLowerCase();
+  if (!descLower) return cleaned;
+  if (memoLower === descLower) return undefined;
+  const prefixLen = Math.min(32, descLower.length, memoLower.length);
+  if (
+    prefixLen >= 20 &&
+    (memoLower.startsWith(descLower.slice(0, prefixLen)) ||
+      descLower.startsWith(memoLower.slice(0, prefixLen)))
+  ) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+/**
+ * Formats a checkbook reference cell to show only real check, ACH, wire, or card
+ * numbers. Internal system references display as an em dash.
+ */
+export function formatCheckbookRef(rawRef: string | null | undefined): string {
+  if (!rawRef) return "—";
+  const ref = rawRef.trim();
+  if (!ref || ref.includes(":")) return "—";
+
+  if (/^#?\d{2,10}$/.test(ref)) {
+    return ref;
+  }
+
+  const chkMatch = /^(?:CHK|CHECK)[\s#-]*(\d{2,10})$/i.exec(ref);
+  if (chkMatch) {
+    return `CHK-${chkMatch[1]}`;
+  }
+
+  const achLongMatch = /^ACH-[A-Z0-9]+-(\d{2,8})$/i.exec(ref);
+  if (achLongMatch) {
+    return `ACH-${achLongMatch[1]}`;
+  }
+
+  const paymentRefMatch = /^(ACH|WIRE|EFT|CARD|DEBIT)[\s#-]*(\d{2,8})$/i.exec(ref);
+  if (paymentRefMatch) {
+    return `${paymentRefMatch[1].toUpperCase()}-${paymentRefMatch[2]}`;
+  }
+
+  return "—";
+}
+
 /**
  * Returns the backend-humanized description when available, falling back cleanly
  * to `entry.description` or a readable fallback label.

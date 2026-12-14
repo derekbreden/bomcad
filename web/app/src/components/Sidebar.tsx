@@ -176,7 +176,7 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
       return { text: String(pendingReviewCount), tone: "warn" };
     }
     if (destId === "ops.quality" && cocBlockedCount > 0) {
-      return { text: String(cocBlockedCount), tone: "alert" };
+      return { text: String(cocBlockedCount) };
     }
     if (destId === "books.money-in" && offlineQueuedCount > 0) {
       return { text: `${offlineQueuedCount} q`, tone: "warn" };
@@ -349,7 +349,7 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
                 title="Show Engineering, Planning, Inventory, and Work Orders"
               >
                 <Eye size={13} />
-                <span>Show Engineering &amp; Operations</span>
+                <span>More modules</span>
               </button>
             ) : (
               <button

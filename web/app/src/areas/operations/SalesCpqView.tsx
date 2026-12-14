@@ -65,6 +65,7 @@ import type {
   SalesOrderBlocker,
   SalesOrderDiagnosticsResponse,
   SalesOrderLineAvailability,
+  SalesOrderLineRecord,
   SalesOrderNoteRecord,
   SalesPriceLookupResponse,
   StatusTone,
@@ -298,6 +299,57 @@ interface ParsedCharacteristicDef {
   max?: number;
   step?: number;
   defaultValue: string | number | boolean;
+}
+
+interface ConfiguratorComponentAtpView {
+  recommended_plant_id?: string | null;
+  earliest_ship_date?: string;
+  all_components_available?: boolean;
+  total_lead_time_days?: number;
+  shop_lead_time_days?: number;
+  routing_hours?: string;
+  custom_lead_time_delta_days?: number;
+  per_plant_summary?: Array<{
+    plant_id: string;
+    plant_name: string;
+    all_components_in_stock: boolean;
+    missing_components_count: number;
+    bottleneck_lead_time_days: number;
+    total_lead_time_days: number;
+    estimated_ship_date: string;
+  }>;
+  per_component?: Array<{
+    part_id: string;
+    description: string;
+    required_qty: string;
+    best_plant_id?: string | null;
+    total_available: string;
+    shortage_qty: string;
+    item_lead_time_days: number;
+    component_ready: boolean;
+    stock_by_plant?: Array<{ plant_id: string; unrestricted: string; available: string }>;
+  }>;
+}
+
+interface QuoteRevisionEntry {
+  quote_id: string;
+  revision_number: number;
+  title: string;
+  quote_date: string;
+  valid_until?: string | null;
+  lifecycle_status: string;
+  grand_total: string;
+  parent_quote_id?: string | null;
+  superseded_by_quote_id?: string | null;
+  sent_at?: string | null;
+  accepted_at?: string | null;
+  expired_at?: string | null;
+}
+
+interface OrderRescueModalState {
+  mode: "split" | "swap" | "plant" | "reconfigure";
+  order: ExtendedSalesOrderRecord;
+  line: SalesOrderLineRecord;
 }
 
 // ============================================================================
@@ -1453,6 +1505,25 @@ export function SalesCpqView() {
   const [focusCustomerId, setFocusCustomerId] = useState<string | null>(null);
   const [focusedQuoteId, setFocusedQuoteId] = useState<string | null>(null);
 
+  // Order-rescue workarounds and in-place line reconfigure modal state
+  const [rescueModal, setRescueModal] = useState<OrderRescueModalState | null>(null);
+  const [rescueShipNowQty, setRescueShipNowQty] = useState("1");
+  const [rescueBackorderDate, setRescueBackorderDate] = useState(() => addDaysIso(todayIsoDate(), 14));
+  const [rescueSplitNewOrder, setRescueSplitNewOrder] = useState(false);
+  const [rescueSwapItemId, setRescueSwapItemId] = useState("");
+  const [rescueSwapPrice, setRescueSwapPrice] = useState("");
+  const [rescueSwapDesc, setRescueSwapDesc] = useState("");
+  const [rescuePlantId, setRescuePlantId] = useState("");
+  const [rescueReason, setRescueReason] = useState("");
+  const [rescueFamilyId, setRescueFamilyId] = useState("");
+  const [rescueSelections, setRescueSelections] = useState<Record<string, string | number | boolean>>({});
+  const [rescueReconfigQty, setRescueReconfigQty] = useState("");
+  const [submittingRescue, setSubmittingRescue] = useState(false);
+
+  // Quote revision lifecycle state
+  const [quoteLifecycleBusyId, setQuoteLifecycleBusyId] = useState<string | null>(null);
+  const [quoteRevisionsModalId, setQuoteRevisionsModalId] = useState<string | null>(null);
+
   // --------------------------------------------------------------------------
   // Tab 2: Quotes state (Standard Multi-Line OR CNC Quantity-Break)
   // --------------------------------------------------------------------------
@@ -1642,7 +1713,9 @@ export function SalesCpqView() {
         !priceListsOpen &&
         !customFamilyOpen &&
         !ecoRequestTarget &&
-        !awardQuoteTarget
+        !awardQuoteTarget &&
+        !rescueModal &&
+        !quoteRevisionsModalId
       ) {
         setOrderDrawerOpen(false);
       }
@@ -1661,6 +1734,8 @@ export function SalesCpqView() {
     customFamilyOpen,
     ecoRequestTarget,
     awardQuoteTarget,
+    rescueModal,
+    quoteRevisionsModalId,
   ]);
 
   // --------------------------------------------------------------------------
@@ -1685,12 +1760,19 @@ export function SalesCpqView() {
   });
 
   const openEscalationsBadgeQuery = useQuery({
-    queryKey: ["sales-escalations", activeTenant, activeCompany, "All", "open"],
-    queryFn: () =>
-      bomcadApi.getSalesEscalations(activeTenant, {
+    queryKey: ["hub-escalations-summary", activeTenant, activeCompany],
+    queryFn: async () => {
+      const res = await bomcadApi.listHubEscalations(activeTenant, {
         company: activeCompany,
-        status: "unresolved",
-      }),
+      });
+      const list = Array.isArray(res.escalations)
+        ? (res.escalations as Array<Record<string, unknown>>)
+        : [];
+      const openCount = list.filter(
+        (t) => t.status !== "resolved" && t.status !== "closed",
+      ).length;
+      return { open_count: openCount };
+    },
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -1751,7 +1833,20 @@ export function SalesCpqView() {
   const configuratorFamiliesQuery = useQuery({
     queryKey: ["configurator-families", activeTenant],
     queryFn: () => bomcadApi.getConfiguratorFamilies(activeTenant, activeCompany),
-    enabled: liveAuthenticated && subtab === "configurator",
+    enabled: liveAuthenticated && (subtab === "configurator" || rescueModal?.mode === "reconfigure"),
+    retry: false,
+  });
+
+  const quoteRevisionsQuery = useQuery({
+    queryKey: ["quote-revisions", activeTenant, quoteRevisionsModalId],
+    queryFn: async () =>
+      (await bomcadApi.listQuoteRevisions(activeTenant, quoteRevisionsModalId!)) as unknown as {
+        base_quote_id?: string;
+        latest_revision_id?: string | null;
+        active_revision_id?: string | null;
+        revisions: QuoteRevisionEntry[];
+      },
+    enabled: liveAuthenticated && Boolean(quoteRevisionsModalId),
     retry: false,
   });
 
@@ -2104,8 +2199,12 @@ export function SalesCpqView() {
           title: "Order Summary",
           items: [
             { label: "Customer", value: custName },
-            { label: "Order Date", value: order.order_date, mono: true },
-            { label: "Requested Ship", value: order.requested_date ?? "Not set", mono: true },
+            { label: "Order Date", value: formatShortDate(order.order_date), mono: true },
+            {
+              label: "Requested Ship",
+              value: order.requested_date ? formatShortDate(order.requested_date) : "Not set",
+              mono: true,
+            },
             { label: "Plant", value: order.plant_id, mono: true },
             { label: "Line Items", value: `${(order.lines ?? []).length}`, mono: true },
             { label: "Order Total", value: formatMoney(total, order.currency), mono: true },
@@ -2121,16 +2220,12 @@ export function SalesCpqView() {
                 ? "On Credit Hold"
                 : order.credit_status === "released"
                   ? "Finance Released"
-                  : errorBlockers.length > 0
-                    ? "Not blocking (see issues)"
-                    : "In Good Standing",
+                  : "Good standing",
               tone: hasCreditBlocker
                 ? "red"
                 : order.credit_status === "released"
                   ? "green"
-                  : errorBlockers.length > 0
-                    ? "neutral"
-                    : "teal",
+                  : "teal",
             },
             {
               label: "Delivery Block",
@@ -2842,6 +2937,186 @@ export function SalesCpqView() {
       reportApiError(`Release MTO work order for ${order.id} line ${line.line_no}`, err);
     } finally {
       setReleasingMtoLineKey(null);
+    }
+  };
+
+  const openOrderRescue = (
+    mode: OrderRescueModalState["mode"],
+    order: ExtendedSalesOrderRecord,
+    line: SalesOrderLineRecord,
+  ) => {
+    setRescueModal({ mode, order, line });
+    setRescueReason("");
+    const ordered = Math.max(1, parseDecimal(line.qty_ordered));
+    const shipped = Math.max(0, parseDecimal(line.qty_shipped ?? "0"));
+    const openQty = Math.max(1, ordered - shipped);
+    setRescueShipNowQty(String(Math.max(1, Math.floor(openQty / 2) || 1)));
+    setRescueBackorderDate(addDaysIso(line.requested_date || order.requested_date || todayIsoDate(), 14));
+    setRescueSplitNewOrder(false);
+    setRescueSwapItemId("");
+    setRescueSwapPrice(line.unit_price || "");
+    setRescueSwapDesc("");
+    const linePlantOverride =
+      line.configuration_json && typeof line.configuration_json.fulfillment_plant_id === "string"
+        ? line.configuration_json.fulfillment_plant_id
+        : "";
+    setRescuePlantId(linePlantOverride || order.plant_id || livePlants[0]?.data?.plant_id || "MAIN");
+    setRescueReconfigQty(line.qty_ordered);
+
+    if (mode === "reconfigure") {
+      const cfg = (line.configuration_json ?? {}) as Record<string, unknown>;
+      const explicitFam =
+        typeof cfg.family_id === "string"
+          ? cfg.family_id
+          : typeof cfg.family_code === "string"
+            ? cfg.family_code
+            : "";
+      const matchedFam =
+        configuratorFamilies.find((f) => f.family_id.toUpperCase() === explicitFam.toUpperCase()) ??
+        configuratorFamilies.find((f) => {
+          const sku = (line.configured_sku || line.item_id || "").toUpperCase();
+          return sku.startsWith(`${f.family_id.toUpperCase()}-`) || sku === f.family_id.toUpperCase();
+        }) ??
+        configuratorFamilies[0];
+      const famCode = explicitFam || matchedFam?.family_id || "";
+      setRescueFamilyId(famCode);
+      const baseDefaults = matchedFam ? buildInitialSelections(matchedFam) : {};
+      const existingSel =
+        (cfg.selections && typeof cfg.selections === "object"
+          ? (cfg.selections as Record<string, unknown>)
+          : cfg.options && typeof cfg.options === "object"
+            ? (cfg.options as Record<string, unknown>)
+            : cfg) ?? {};
+      const merged: Record<string, string | number | boolean> = { ...baseDefaults };
+      for (const [k, v] of Object.entries(existingSel)) {
+        if (k in baseDefaults) {
+          if (typeof baseDefaults[k] === "boolean") merged[k] = Boolean(v);
+          else if (typeof baseDefaults[k] === "number") merged[k] = Number(v) || 0;
+          else merged[k] = unwrapCharValue(v);
+        }
+      }
+      setRescueSelections(merged);
+    }
+  };
+
+  const handleSubmitOrderRescue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rescueModal || !isLiveServerConnected) return;
+    const { mode, order, line } = rescueModal;
+    setSubmittingRescue(true);
+    try {
+      if (mode === "split") {
+        const res = await bomcadApi.splitSalesOrderLine(activeTenant, order.id, {
+          line_no: line.line_no,
+          ship_now_qty: rescueShipNowQty,
+          backorder_requested_date: rescueBackorderDate || undefined,
+          split_to_new_order: rescueSplitNewOrder,
+          notes: rescueReason.trim() || undefined,
+        });
+        const childObj = (res.backorder_sales_order ?? res.child_order ?? null) as Record<string, unknown> | null;
+        const childId = typeof childObj?.id === "string" ? childObj.id : "";
+        pushToast({
+          tone: "ok",
+          title: childId ? `Split line ${line.line_no} into backorder ${childId}` : `Split line ${line.line_no} on ${order.id}`,
+          detail: `Ship-now quantity set to ${rescueShipNowQty}.`,
+        });
+      } else if (mode === "swap") {
+        if (!rescueSwapItemId.trim()) {
+          pushToast({ tone: "error", title: "Select or enter a substitute item ID." });
+          return;
+        }
+        await bomcadApi.swapSalesOrderLineSku(activeTenant, order.id, line.line_no, {
+          substitute_item_id: rescueSwapItemId.trim(),
+          unit_price: rescueSwapPrice.trim() ? parseDecimal(rescueSwapPrice).toFixed(2) : undefined,
+          description: rescueSwapDesc.trim() || undefined,
+          reason: rescueReason.trim() || undefined,
+        });
+        pushToast({
+          tone: "ok",
+          title: `Swapped line ${line.line_no} to ${rescueSwapItemId.trim()}`,
+          detail: "Order diagnostics refreshed.",
+        });
+      } else if (mode === "plant") {
+        if (!rescuePlantId.trim()) {
+          pushToast({ tone: "error", title: "Select a fulfillment plant." });
+          return;
+        }
+        const res = await bomcadApi.overrideSalesOrderLinePlant(activeTenant, order.id, line.line_no, {
+          fulfillment_plant_id: rescuePlantId.trim(),
+          reason: rescueReason.trim() || undefined,
+        });
+        const atp = (res.plant_atp ?? null) as Record<string, unknown> | null;
+        const availStr = atp?.available != null ? ` (${String(atp.available)} avail)` : "";
+        pushToast({
+          tone: "ok",
+          title: `Line ${line.line_no} routed to plant ${rescuePlantId.trim()}${availStr}`,
+          detail: "Live diagnostics updated for new plant stock.",
+        });
+      } else if (mode === "reconfigure") {
+        await bomcadApi.reconfigureSalesOrderLine(activeTenant, order.id, line.line_no, {
+          company: activeCompany,
+          family_id: rescueFamilyId.trim() || undefined,
+          selections: rescueSelections,
+          qty: rescueReconfigQty.trim() || undefined,
+          plant_id: rescuePlantId.trim() || undefined,
+          reason: rescueReason.trim() || undefined,
+        });
+        pushToast({
+          tone: "ok",
+          title: `Reconfigured line ${line.line_no} on ${order.id}`,
+          detail: "Solver, 3D fit checks, and diagnostics refreshed.",
+        });
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["sales-order-diagnostics", activeTenant, order.id] }),
+      ]);
+      setRescueModal(null);
+    } catch (err) {
+      reportApiError(`Order rescue (${mode}) on ${order.id} line ${line.line_no}`, err);
+    } finally {
+      setSubmittingRescue(false);
+    }
+  };
+
+  const handleQuoteLifecycleAction = async (
+    quoteId: string,
+    action: "revise" | "send" | "accept" | "expire",
+    recipientEmail?: string,
+  ) => {
+    setQuoteLifecycleBusyId(quoteId);
+    try {
+      if (action === "revise") {
+        const res = await bomcadApi.reviseQuote(activeTenant, quoteId, { company: activeCompany });
+        const revObj = (res.quote ?? res.revised_quote ?? {}) as Record<string, unknown>;
+        const revId = typeof revObj.id === "string" ? revObj.id : typeof res.quote_id === "string" ? res.quote_id : "";
+        pushToast({
+          tone: "ok",
+          title: revId ? `Created revision ${revId}` : `Revised quote ${quoteId}`,
+          detail: "Prior quote marked superseded.",
+        });
+      } else if (action === "send") {
+        await bomcadApi.sendQuote(activeTenant, quoteId, {
+          company: activeCompany,
+          recipient_email: recipientEmail || undefined,
+        });
+        pushToast({ tone: "ok", title: `Marked quote ${quoteId} as sent` });
+      } else if (action === "accept") {
+        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany });
+        pushToast({ tone: "ok", title: `Quote ${quoteId} accepted` });
+      } else {
+        await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany });
+        pushToast({ tone: "ok", title: `Quote ${quoteId} marked expired` });
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["quote-revisions", activeTenant] }),
+      ]);
+    } catch (err) {
+      reportApiError(`Quote ${action} (${quoteId})`, err);
+    } finally {
+      setQuoteLifecycleBusyId(null);
     }
   };
 
@@ -3620,6 +3895,44 @@ export function SalesCpqView() {
       setConfigResult(null);
     }
   }, [configuratorFamilies, selectedFamilyId]);
+
+  useEffect(() => {
+    if (rescueModal?.mode !== "reconfigure" || configuratorFamilies.length === 0) return;
+    const cfg = (rescueModal.line.configuration_json ?? {}) as Record<string, unknown>;
+    const explicitFam =
+      typeof cfg.family_id === "string"
+        ? cfg.family_id
+        : typeof cfg.family_code === "string"
+          ? cfg.family_code
+          : rescueFamilyId;
+    const matched =
+      configuratorFamilies.find((f) => f.family_id.toUpperCase() === explicitFam.toUpperCase()) ??
+      configuratorFamilies.find((f) => {
+        const sku = (rescueModal.line.configured_sku || rescueModal.line.item_id || "").toUpperCase();
+        return sku.startsWith(`${f.family_id.toUpperCase()}-`) || sku === f.family_id.toUpperCase();
+      }) ??
+      configuratorFamilies[0];
+    if (!matched) return;
+    if (!rescueFamilyId) setRescueFamilyId(matched.family_id);
+    if (Object.keys(rescueSelections).length === 0) {
+      const defaults = buildInitialSelections(matched);
+      const existingSel =
+        (cfg.selections && typeof cfg.selections === "object"
+          ? (cfg.selections as Record<string, unknown>)
+          : cfg.options && typeof cfg.options === "object"
+            ? (cfg.options as Record<string, unknown>)
+            : cfg) ?? {};
+      const merged: Record<string, string | number | boolean> = { ...defaults };
+      for (const [k, v] of Object.entries(existingSel)) {
+        if (k in defaults) {
+          if (typeof defaults[k] === "boolean") merged[k] = Boolean(v);
+          else if (typeof defaults[k] === "number") merged[k] = Number(v) || 0;
+          else merged[k] = unwrapCharValue(v);
+        }
+      }
+      setRescueSelections(merged);
+    }
+  }, [rescueModal, configuratorFamilies, rescueFamilyId, rescueSelections]);
 
   const activeFamily = useMemo(
     () => configuratorFamilies.find((f) => f.family_id === selectedFamilyId) ?? null,
@@ -4426,7 +4739,7 @@ export function SalesCpqView() {
           data-testid="sales-orders-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
-          {/* Calm Filter Bar (Zero 4-KPI-Box Row Pushing Table Below the Fold!) */}
+          {/* Filter bar */}
           <div className="filter-bar">
             <div className="chip-group" role="group" aria-label="Filter orders">
               {(
@@ -4446,7 +4759,9 @@ export function SalesCpqView() {
                   onClick={() => setOrdersFilter(key)}
                 >
                   <span>{label}</span>
-                  <span className="num cell-muted">{count}</span>
+                  {(key === "all" || count > 0) && (
+                    <span className="num cell-muted">{count}</span>
+                  )}
                 </button>
               ))}
             </div>
@@ -4471,14 +4786,14 @@ export function SalesCpqView() {
                   onChange={(e) => setOrdersPlantFilter(e.target.value)}
                 >
                   <option value="all">Plant: All</option>
-                  {livePlants.map((p) => {
-                    const pid = p.data.plant_id || p.id;
-                    return (
+                  {[...livePlants]
+                    .map((p) => p.data.plant_id || p.id)
+                    .sort((a, b) => a.localeCompare(b))
+                    .map((pid) => (
                       <option key={pid} value={pid}>
                         Plant: {pid}
                       </option>
-                    );
-                  })}
+                    ))}
                 </select>
               )}
             </div>
@@ -4538,13 +4853,13 @@ export function SalesCpqView() {
                   style={{ width: "100%", tableLayout: "fixed" }}
                 >
                   <colgroup>
-                    <col style={{ width: 104 }} />
+                    <col style={{ width: 108 }} />
                     <col />
-                    <col style={{ width: 118 }} />
+                    <col style={{ width: 132 }} />
                     <col style={{ width: 60 }} />
-                    <col style={{ width: 78 }} />
-                    <col style={{ width: 208 }} />
-                    <col style={{ width: 102 }} />
+                    <col style={{ width: 80 }} />
+                    <col style={{ width: 148 }} />
+                    <col style={{ width: 112 }} />
                     <col style={{ width: 106 }} />
                   </colgroup>
                   <thead>
@@ -4571,13 +4886,15 @@ export function SalesCpqView() {
                       const rowBlockerTip = topBlocker
                         ? `${cls.rowReadiness?.top_blocker_department ? `${cls.rowReadiness.top_blocker_department}: ` : ""}${topBlocker}`
                         : "Order has active blockers — click row to inspect and resolve.";
-                      const shortBlockerText = topBlocker
-                        ? topBlocker.length > 26
-                          ? `${topBlocker.slice(0, 25)}…`
-                          : topBlocker
-                        : cls.errorCount > 1
-                          ? `${cls.errorCount} blockers`
-                          : "Hold";
+                      const rowReviewTip = cls.dateInvalid
+                        ? `Requested ship (${formatShortDate(ord.requested_date)}) precedes order date (${formatShortDate(ord.order_date)})`
+                        : topBlocker
+                          ? rowBlockerTip
+                          : cls.statusLower === "partially_shipped"
+                            ? "Order is partially shipped"
+                            : cls.statusLower === "draft"
+                              ? "Draft order pending review"
+                              : "Order has open warnings or escalations to review";
 
                       return (
                         <tr
@@ -4586,7 +4903,15 @@ export function SalesCpqView() {
                           data-testid={`so-row-${ord.id}`}
                           onClick={() => openOrderDrawer(ord)}
                         >
-                          <td className="mono nowrap" style={{ fontSize: "12.5px" }}>
+                          <td
+                            className="mono nowrap"
+                            title={ord.id}
+                            style={{
+                              fontSize: "12.5px",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
                             {ord.id}
                           </td>
                           <td
@@ -4603,75 +4928,117 @@ export function SalesCpqView() {
                           </td>
                           <td
                             className="mono cell-muted nowrap"
-                            style={{ fontSize: "12px" }}
+                            style={{
+                              fontSize: "12px",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
                             title={ord.customer_po || undefined}
                           >
                             {ord.customer_po || "—"}
                           </td>
-                          <td className="mono cell-muted nowrap" style={{ fontSize: "12px" }}>
+                          <td
+                            className="mono cell-muted nowrap"
+                            style={{
+                              fontSize: "12px",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
                             {ord.plant_id}
                           </td>
                           <td
                             className="date-cell cell-secondary"
                             title={
                               cls.dateInvalid
-                                ? `Requested ship (${ord.requested_date}) precedes order date (${ord.order_date})`
+                                ? `Requested ship (${formatShortDate(ord.requested_date)}) precedes order date (${formatShortDate(ord.order_date)})`
                                 : ord.requested_date || undefined
                             }
                             style={cls.dateInvalid ? { color: "var(--warn-ink)", fontWeight: 550 } : undefined}
                           >
                             {formatShortDate(ord.requested_date)}
                           </td>
-                          <td>
+                          <td
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              paddingRight: 12,
+                            }}
+                          >
                             {cls.blocked ? (
                               <span
                                 className="status-signal err"
                                 data-testid={`so-row-blocker-badge-${ord.id}`}
                                 title={rowBlockerTip}
+                                style={{ maxWidth: "100%", overflow: "hidden" }}
                               >
                                 <span className="dot" />
-                                <span>Blocked · {shortBlockerText}</span>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  Blocked
+                                </span>
                               </span>
                             ) : cls.needsReview ? (
-                              <span className="status-signal warn" title={rowBlockerTip}>
+                              <span
+                                className="status-signal warn"
+                                title={rowReviewTip}
+                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              >
                                 <span className="dot" />
-                                <span>
-                                  {cls.dateInvalid
-                                    ? "Date mismatch"
-                                    : cls.statusLower === "partially_shipped"
-                                      ? "Partially shipped"
-                                      : cls.statusLower === "draft"
-                                        ? "Draft · Review"
-                                        : "Pending review"}
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  Needs review
                                 </span>
                               </span>
                             ) : cls.ready ? (
                               <span
                                 className="status-signal ok"
                                 data-testid={`so-row-ready-badge-${ord.id}`}
+                                style={{ maxWidth: "100%", overflow: "hidden" }}
                               >
                                 <span className="dot" />
-                                <span>Ready to ship</span>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  Ready to ship
+                                </span>
                               </span>
                             ) : cls.statusLower === "draft" ? (
-                              <span className="status-signal neutral">
+                              <span
+                                className="status-signal neutral"
+                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              >
                                 <span className="dot hollow" />
-                                <span>Draft</span>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  Draft
+                                </span>
                               </span>
                             ) : cls.statusLower === "cancelled" ? (
-                              <span className="status-signal neutral">
+                              <span
+                                className="status-signal neutral"
+                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              >
                                 <span className="dot hollow" />
-                                <span>Cancelled</span>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  Cancelled
+                                </span>
                               </span>
                             ) : cls.closed ? (
-                              <span className="status-signal neutral">
+                              <span
+                                className="status-signal neutral"
+                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              >
                                 <Check size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-                                <span>{statusMeta.label}</span>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {statusMeta.label}
+                                </span>
                               </span>
                             ) : (
-                              <span className="status-signal neutral">
+                              <span
+                                className="status-signal neutral"
+                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              >
                                 <span className="dot" />
-                                <span>{statusMeta.label}</span>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {statusMeta.label}
+                                </span>
                               </span>
                             )}
                           </td>
@@ -4697,7 +5064,8 @@ export function SalesCpqView() {
                                           onClick: () => openOrderDrawer(ord),
                                         }
                                       : {
-                                          label: downloadingAckId === ord.id ? "PDF…" : "Ack PDF",
+                                          label: downloadingAckId === ord.id ? "PDF…" : "PDF",
+                                          title: "Download Acknowledgement PDF",
                                           disabled: downloadingAckId === ord.id,
                                           onClick: () => void handleDownloadOrderAckPdf(ord),
                                         }
@@ -4708,7 +5076,7 @@ export function SalesCpqView() {
                                   onClick: () => openOrderDrawer(ord),
                                 },
                                 {
-                                  label: "Order Ack PDF",
+                                  label: "Acknowledgement PDF",
                                   disabled: downloadingAckId === ord.id,
                                   onClick: () => void handleDownloadOrderAckPdf(ord),
                                 },
@@ -4790,7 +5158,10 @@ export function SalesCpqView() {
                 </span>
                 <span>
                   {livePlants.length > 0
-                    ? `Plants ${livePlants.map((p) => p.data.plant_id || p.id).join(", ")}`
+                    ? `Plants ${livePlants
+                        .map((p) => p.data.plant_id || p.id)
+                        .sort((a, b) => a.localeCompare(b))
+                        .join(", ")}`
                     : activeCompany}
                 </span>
               </div>
@@ -4805,10 +5176,16 @@ export function SalesCpqView() {
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
             const blockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
-            const detailErrCount =
-              activeDiagnostics?.error_count ??
-              readinessByOrder[activeSelectedOrder.id]?.error_count ??
-              blockers.filter((b) => b.severity === "error").length;
+            const detailErrCount = activeDiagnostics
+              ? activeDiagnostics.blockers
+                ? blockers.filter((b) => b.severity === "error").length
+                : (activeDiagnostics.error_count ?? 0)
+              : (readinessByOrder[activeSelectedOrder.id]?.error_count ?? 0);
+            const detailWarnCount = activeDiagnostics
+              ? activeDiagnostics.blockers
+                ? blockers.filter((b) => b.severity !== "error").length
+                : (activeDiagnostics.warning_count ?? 0)
+              : (readinessByOrder[activeSelectedOrder.id]?.warning_count ?? 0);
             const shipBlocked = !shipClosed && detailErrCount > 0;
             const dateMismatch = Boolean(
               activeSelectedOrder.order_date &&
@@ -4853,7 +5230,7 @@ export function SalesCpqView() {
               hasCreditBlocker || Boolean(effectiveDeliveryBlock) || Boolean(effectiveBillingBlock);
 
             const shipTooltip = shipBlocked
-              ? `Shipment blocked by ${detailErrCount} active issue${detailErrCount === 1 ? "" : "s"}: ${
+              ? `Shipment blocked by ${detailErrCount} active blocker${detailErrCount === 1 ? "" : "s"}: ${
                   blockers
                     .filter((b) => b.severity === "error")
                     .map((b) => b.title)
@@ -4862,6 +5239,157 @@ export function SalesCpqView() {
                   "Clear holds below before shipping."
                 }`
               : "Post outbound shipment and deduct stock";
+
+            const openEditSelectedOrder = () => {
+              setEditingOrderEntry({
+                id: selectedSoEntry.id,
+                version: selectedSoEntry.version,
+                data: activeSelectedOrder,
+              });
+              setSoPrefill(null);
+              setSoModalOpen(true);
+            };
+
+            const primaryErrorBlocker = blockers.find((b) => b.severity === "error");
+            const primaryBlockerCode = primaryErrorBlocker?.code.toUpperCase() ?? "";
+
+            const resolvePrimaryNextStep = (): {
+              kind: "edit" | "edit_only" | "blocks" | "reschedule" | "atp" | "eco" | "reconfigure";
+              label: string;
+              testId: string;
+              onClick: () => void;
+            } | null => {
+              if (shipClosed || !shipBlocked) return null;
+              if (primaryBlockerCode === "MISSING_SHIP_TO" && caps.can_write_sales) {
+                return {
+                  kind: "edit",
+                  label: "Add ship-to",
+                  testId: "so-action-next-step",
+                  onClick: openEditSelectedOrder,
+                };
+              }
+              if (primaryBlockerCode === "MISSING_BILL_TO" && caps.can_write_sales) {
+                return {
+                  kind: "edit",
+                  label: "Add bill-to",
+                  testId: "so-action-next-step",
+                  onClick: openEditSelectedOrder,
+                };
+              }
+              if (
+                [
+                  "CREDIT_BLOCKED",
+                  "CUSTOMER_CREDIT_HOLD",
+                  "CREDIT_LIMIT_EXCEEDED",
+                  "ORDER_DELIVERY_BLOCK",
+                  "ORDER_BILLING_BLOCK",
+                  "CUSTOMER_DELIVERY_BLOCK",
+                  "CUSTOMER_BILLING_BLOCK",
+                ].includes(primaryBlockerCode) ||
+                (!primaryBlockerCode && hasHoldOrCreditIssue)
+              ) {
+                return {
+                  kind: "blocks",
+                  label: caps.can_manage_credit_and_blocks
+                    ? "Manage holds"
+                    : "Request Finance Release",
+                  testId: "so-action-blocks",
+                  onClick: () => openBlocksDrawerFor(activeSelectedOrder),
+                };
+              }
+              if (primaryBlockerCode === "INVALID_REQUESTED_DATE" && caps.can_write_sales) {
+                return {
+                  kind: "reschedule",
+                  label: "Reschedule ship date",
+                  testId: "so-action-next-step",
+                  onClick: () => openRescheduleDrawerFor(activeSelectedOrder),
+                };
+              }
+              if (
+                primaryBlockerCode === "STOCK_SHORTAGE" ||
+                primaryBlockerCode === "STOCK_PARTIAL_SHORTAGE"
+              ) {
+                const matchedLine = (activeSelectedOrder.lines ?? []).find(
+                  (l) => l.item_id === primaryErrorBlocker?.target_id,
+                );
+                const matchedAvail = activeDiagnostics?.line_availability?.find(
+                  (a) => a.item_id === (matchedLine?.item_id ?? primaryErrorBlocker?.target_id),
+                );
+                return {
+                  kind: "atp",
+                  label: "Check ATP",
+                  testId: "so-action-next-step",
+                  onClick: () => {
+                    setAtpInitial({
+                      partId:
+                        matchedLine?.item_id ||
+                        primaryErrorBlocker?.target_id ||
+                        activeSelectedOrder.lines?.[0]?.item_id ||
+                        "",
+                      description: matchedLine?.description,
+                      requestedPlant: activeSelectedOrder.plant_id,
+                      qtyRequested: matchedAvail?.qty_open || matchedLine?.qty_ordered || "1",
+                      requestedDate:
+                        matchedLine?.requested_date || activeSelectedOrder.requested_date,
+                      salesOrderId: activeSelectedOrder.id,
+                    });
+                    setAtpModalOpen(true);
+                  },
+                };
+              }
+              if (
+                primaryBlockerCode === "ENGINEERING_ECO_HOLD" ||
+                primaryErrorBlocker?.target_route === "eng.eco"
+              ) {
+                return {
+                  kind: "eco",
+                  label: "Open ECO",
+                  testId: "so-action-next-step",
+                  onClick: () => {
+                    if (primaryErrorBlocker?.target_id) {
+                      emitNavHints({ "bomcad.eco.focusEcoId": primaryErrorBlocker.target_id });
+                    }
+                    navigate("eng.eco");
+                  },
+                };
+              }
+              if (
+                primaryBlockerCode === "CONFIGURED_VARIANT_CLASH" &&
+                !caps.is_agent &&
+                (caps.can_write_sales || caps.can_configure_quote || caps.is_admin)
+              ) {
+                const clashLine =
+                  (activeSelectedOrder.lines ?? []).find(
+                    (l) =>
+                      l.configured_sku === primaryErrorBlocker?.target_id ||
+                      l.item_id === primaryErrorBlocker?.target_id ||
+                      Boolean(l.is_configured_mto || l.configuration_json),
+                  ) ?? activeSelectedOrder.lines?.[0];
+                if (clashLine) {
+                  return {
+                    kind: "reconfigure",
+                    label: "Reconfigure variant",
+                    testId: "so-action-next-step",
+                    onClick: () => openOrderRescue("reconfigure", activeSelectedOrder, clashLine),
+                  };
+                }
+              }
+              if (caps.can_write_sales) {
+                return {
+                  kind: "edit_only",
+                  label: "Edit order",
+                  testId: "so-action-edit",
+                  onClick: openEditSelectedOrder,
+                };
+              }
+              return null;
+            };
+
+            const primaryNextStep = resolvePrimaryNextStep();
+            const blockedSummaryLabel =
+              detailWarnCount > 0
+                ? `${detailErrCount} blocker${detailErrCount === 1 ? "" : "s"} · ${detailWarnCount} warning${detailWarnCount === 1 ? "" : "s"}`
+                : `${detailErrCount} blocker${detailErrCount === 1 ? "" : "s"}`;
 
             return (
               <>
@@ -4874,16 +5402,20 @@ export function SalesCpqView() {
                   role="dialog"
                   aria-label={`Sales Order ${activeSelectedOrder.id}`}
                   data-testid="sales-order-detail-panel"
-                  style={{ width: "min(560px, calc(100vw - 40px))" }}
+                  style={{ width: "min(604px, calc(100vw - 40px))" }}
                 >
                   <div className="drawer-head">
                     <div style={{ minWidth: 0 }}>
-                      <div className="drawer-kicker">
-                        <span className="mono">{activeSelectedOrder.id}</span>
+                      <div className="drawer-kicker mono" style={{ gap: 6 }}>
+                        <span>{activeSelectedOrder.id}</span>
                         {activeSelectedOrder.customer_po && (
-                          <span>PO {activeSelectedOrder.customer_po}</span>
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>PO {activeSelectedOrder.customer_po}</span>
+                          </>
                         )}
-                        <span className="mono">Plant {activeSelectedOrder.plant_id}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>Plant {activeSelectedOrder.plant_id}</span>
                       </div>
                       <h2 className="drawer-title">{custName}</h2>
                       <div
@@ -4901,14 +5433,27 @@ export function SalesCpqView() {
                         {shipBlocked ? (
                           <span className="status-signal err">
                             <span className="dot" />
+                            <span>{blockedSummaryLabel}</span>
+                          </span>
+                        ) : !shipClosed && activeDiagnostics?.can_ship && detailWarnCount > 0 ? (
+                          <span className="status-signal warn">
+                            <span className="dot" />
                             <span>
-                              Blocked ({detailErrCount} issue{detailErrCount === 1 ? "" : "s"})
+                              Ready to ship · {detailWarnCount} warning
+                              {detailWarnCount === 1 ? "" : "s"}
                             </span>
                           </span>
                         ) : !shipClosed && activeDiagnostics?.can_ship ? (
                           <span className="status-signal ok">
                             <span className="dot" />
                             <span>Ready to ship</span>
+                          </span>
+                        ) : !shipClosed && detailWarnCount > 0 ? (
+                          <span className="status-signal warn">
+                            <span className="dot" />
+                            <span>
+                              {detailWarnCount} warning{detailWarnCount === 1 ? "" : "s"}
+                            </span>
                           </span>
                         ) : (
                           <span className="status-signal neutral">
@@ -4931,33 +5476,74 @@ export function SalesCpqView() {
                   </div>
 
                   <div className="drawer-body">
-                    {/* Drawer Action Strip — Capability-Gated + Order Ack PDF */}
+                    {/* Drawer action strip */}
                     <div className="drawer-actions-row">
-                      {caps.can_post_stock && !shipClosed && (
+                      {!shipClosed && !shipBlocked && caps.can_post_stock && (
                         <button
                           type="button"
-                          className={`btn${!shipBlocked ? " btn-primary" : ""}`}
+                          className="btn btn-primary"
                           data-testid="so-action-ship"
-                          disabled={shipBlocked}
                           title={shipTooltip}
                           onClick={() => openShipDrawerFor(activeSelectedOrder)}
                         >
                           <Truck size={13} />
-                          <span>{shipBlocked ? `Blocked (${detailErrCount})` : "Ship Order"}</span>
+                          <span>Ship order</span>
                         </button>
                       )}
 
-                      {!caps.can_manage_credit_and_blocks && !shipClosed && hasHoldOrCreditIssue && (
+                      {!shipClosed && shipBlocked && primaryNextStep && (
                         <button
                           type="button"
                           className="btn btn-primary"
-                          data-testid="so-action-blocks"
-                          onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                          data-testid={primaryNextStep.testId}
+                          onClick={primaryNextStep.onClick}
                         >
-                          <Send size={13} />
-                          <span>Request Finance Release</span>
+                          {primaryNextStep.kind === "blocks" ? (
+                            caps.can_manage_credit_and_blocks ? (
+                              <Unlock size={13} />
+                            ) : (
+                              <Send size={13} />
+                            )
+                          ) : primaryNextStep.kind === "edit" ||
+                            primaryNextStep.kind === "edit_only" ? (
+                            <Edit3 size={13} />
+                          ) : (
+                            <ArrowRight size={13} />
+                          )}
+                          <span>{primaryNextStep.label}</span>
                         </button>
                       )}
+
+                      {!shipClosed && shipBlocked && !primaryNextStep && (
+                        <span
+                          className="status-signal err"
+                          title={shipTooltip}
+                          style={{
+                            padding: "5px 10px",
+                            borderRadius: "var(--radius-md)",
+                            border: "1px solid var(--line-default)",
+                            background: "var(--bg-subtle)",
+                          }}
+                        >
+                          <span className="dot" />
+                          <span>Shipment blocked</span>
+                        </span>
+                      )}
+
+                      {!caps.can_manage_credit_and_blocks &&
+                        !shipClosed &&
+                        hasHoldOrCreditIssue &&
+                        primaryNextStep?.kind !== "blocks" && (
+                          <button
+                            type="button"
+                            className={shipBlocked && primaryNextStep ? "btn" : "btn btn-primary"}
+                            data-testid="so-action-blocks"
+                            onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                          >
+                            <Send size={13} />
+                            <span>Request Finance Release</span>
+                          </button>
+                        )}
 
                       <button
                         type="button"
@@ -4970,41 +5556,37 @@ export function SalesCpqView() {
                         <span>
                           {downloadingAckId === activeSelectedOrder.id
                             ? "Downloading…"
-                            : "Order Ack PDF"}
+                            : "Acknowledgement PDF"}
                         </span>
                       </button>
 
-                      {caps.can_write_sales && !shipClosed && (
-                        <button
-                          type="button"
-                          className="btn"
-                          data-testid="so-action-edit"
-                          onClick={() => {
-                            setEditingOrderEntry({
-                              id: selectedSoEntry.id,
-                              version: selectedSoEntry.version,
-                              data: activeSelectedOrder,
-                            });
-                            setSoPrefill(null);
-                            setSoModalOpen(true);
-                          }}
-                        >
-                          <Edit3 size={13} />
-                          <span>Edit</span>
-                        </button>
-                      )}
+                      {caps.can_write_sales &&
+                        !shipClosed &&
+                        primaryNextStep?.kind !== "edit_only" && (
+                          <button
+                            type="button"
+                            className="btn"
+                            data-testid="so-action-edit"
+                            onClick={openEditSelectedOrder}
+                          >
+                            <Edit3 size={13} />
+                            <span>Edit</span>
+                          </button>
+                        )}
 
-                      {caps.can_manage_credit_and_blocks && !shipClosed && (
-                        <button
-                          type="button"
-                          className="btn"
-                          data-testid="so-action-blocks"
-                          onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
-                        >
-                          <Unlock size={13} />
-                          <span>Manage Holds</span>
-                        </button>
-                      )}
+                      {caps.can_manage_credit_and_blocks &&
+                        !shipClosed &&
+                        primaryNextStep?.kind !== "blocks" && (
+                          <button
+                            type="button"
+                            className="btn"
+                            data-testid="so-action-blocks"
+                            onClick={() => openBlocksDrawerFor(activeSelectedOrder)}
+                          >
+                            <Unlock size={13} />
+                            <span>Manage Holds</span>
+                          </button>
+                        )}
 
                       <RowActionMenu
                         overflow={[
@@ -5154,9 +5736,9 @@ export function SalesCpqView() {
                           <span className="issue-tag">Schedule Check</span>
                         </div>
                         <div className="issue-desc">
-                          Requested ship ({activeSelectedOrder.requested_date}) is earlier than
-                          order date ({activeSelectedOrder.order_date}). Confirm delivery date with
-                          the customer.
+                          Requested ship ({formatShortDate(activeSelectedOrder.requested_date)}) is
+                          earlier than order date ({formatShortDate(activeSelectedOrder.order_date)}
+                          ). Confirm delivery date with the customer.
                         </div>
                         {caps.can_write_sales && !shipClosed && (
                           <div className="issue-acts">
@@ -5226,6 +5808,35 @@ export function SalesCpqView() {
                                     label: string;
                                     run: () => void;
                                   } | null => {
+                                    if (code === "CONFIGURED_VARIANT_CLASH") {
+                                      const clashLine =
+                                        (activeSelectedOrder.lines ?? []).find(
+                                          (l) =>
+                                            l.configured_sku === blocker.target_id ||
+                                            l.item_id === blocker.target_id ||
+                                            Boolean(l.is_configured_mto || l.configuration_json),
+                                        ) ?? activeSelectedOrder.lines?.[0];
+                                      if (
+                                        clashLine &&
+                                        !caps.is_agent &&
+                                        (caps.can_write_sales || caps.can_configure_quote || caps.is_admin) &&
+                                        !shipClosed
+                                      ) {
+                                        return {
+                                          label: "Reconfigure variant →",
+                                          run: () =>
+                                            openOrderRescue("reconfigure", activeSelectedOrder, clashLine),
+                                        };
+                                      }
+                                    }
+                                    if (code === "INVALID_REQUESTED_DATE") {
+                                      if (!caps.is_agent && caps.can_write_sales && !shipClosed) {
+                                        return {
+                                          label: "Reschedule ship date →",
+                                          run: () => openRescheduleDrawerFor(activeSelectedOrder),
+                                        };
+                                      }
+                                    }
                                     if (
                                       code === "ENGINEERING_ECO_HOLD" ||
                                       blocker.target_route === "eng.eco"
@@ -5404,8 +6015,8 @@ export function SalesCpqView() {
                                         {blocker.suggested_action
                                           ? ` ${blocker.suggested_action}`
                                           : ""}
-                                        {blocker.owner_name
-                                          ? ` (Owner: ${blocker.owner_name}${blocker.owner_contact ? `, ${blocker.owner_contact}` : ""})`
+                                        {blocker.owner_name && blocker.owner_contact
+                                          ? ` (${blocker.owner_name}, ${blocker.owner_contact})`
                                           : ""}
                                       </div>
                                       <div className="issue-acts">
@@ -5441,7 +6052,6 @@ export function SalesCpqView() {
                                           <button
                                             type="button"
                                             className="btn-link"
-                                            style={{ color: "var(--ink-secondary)" }}
                                             data-testid={`so-blocker-escalate-${blocker.code}`}
                                             onClick={() =>
                                               handlePrefillEscalationFromBlocker(blocker)
@@ -5479,7 +6089,9 @@ export function SalesCpqView() {
                               <th className="r">Qty</th>
                               <th>Stock</th>
                               <th className="r">Ext</th>
-                              <th className="r" style={{ width: 68 }} />
+                              <th className="r" style={{ width: 82 }}>
+                                Action
+                              </th>
                             </tr>
                           </thead>
                           <tbody>
@@ -5516,6 +6128,10 @@ export function SalesCpqView() {
                                     >
                                       {line.item_id}
                                       {isConfiguredMto && " · 3D MTO"}
+                                      {line.configuration_json &&
+                                        typeof line.configuration_json.fulfillment_plant_id === "string" &&
+                                        line.configuration_json.fulfillment_plant_id !== activeSelectedOrder.plant_id &&
+                                        ` · ${line.configuration_json.fulfillment_plant_id}`}
                                     </div>
                                     <div
                                       className="cell-muted"
@@ -5575,14 +6191,61 @@ export function SalesCpqView() {
                                           setAtpModalOpen(true);
                                         },
                                       }}
-                                      overflow={
-                                        isConfiguredMto && canReleaseMto
+                                      overflow={[
+                                        ...(!shipClosed &&
+                                        isLiveServerConnected &&
+                                        !caps.is_agent &&
+                                        (caps.can_write_sales ||
+                                          caps.can_manage_finance_master ||
+                                          caps.is_admin)
+                                          ? [
+                                              {
+                                                label: "Split Line",
+                                                testId: `so-line-split-${line.line_no}`,
+                                                onClick: () =>
+                                                  openOrderRescue("split", activeSelectedOrder, line),
+                                              },
+                                              {
+                                                label: "Swap SKU",
+                                                testId: `so-line-swap-${line.line_no}`,
+                                                onClick: () =>
+                                                  openOrderRescue("swap", activeSelectedOrder, line),
+                                              },
+                                              {
+                                                label: "Change Plant",
+                                                testId: `so-line-plant-${line.line_no}`,
+                                                onClick: () =>
+                                                  openOrderRescue("plant", activeSelectedOrder, line),
+                                              },
+                                            ]
+                                          : []),
+                                        ...(!shipClosed &&
+                                        isLiveServerConnected &&
+                                        !caps.is_agent &&
+                                        (caps.can_write_sales ||
+                                          caps.can_configure_quote ||
+                                          caps.is_admin)
+                                          ? [
+                                              {
+                                                label: "Reconfigure Variant",
+                                                testId: `so-line-reconfigure-${line.line_no}`,
+                                                onClick: () =>
+                                                  openOrderRescue(
+                                                    "reconfigure",
+                                                    activeSelectedOrder,
+                                                    line,
+                                                  ),
+                                              },
+                                            ]
+                                          : []),
+                                        ...(isConfiguredMto && canReleaseMto
                                           ? [
                                               {
                                                 label: isReleasingMto
                                                   ? "Releasing…"
                                                   : "Release MTO Work Order",
                                                 disabled: shipClosed || isReleasingMto,
+                                                dividerBefore: true,
                                                 testId: `so-line-release-mto-${line.line_no}`,
                                                 onClick: () =>
                                                   void handleReleaseMtoWorkOrder(
@@ -5591,8 +6254,8 @@ export function SalesCpqView() {
                                                   ),
                                               },
                                             ]
-                                          : []
-                                      }
+                                          : []),
+                                      ]}
                                       menuLabel={`Actions for line ${line.line_no}`}
                                     />
                                   </td>
@@ -5606,18 +6269,26 @@ export function SalesCpqView() {
 
                     <hr className="drawer-divider" />
 
-                    {/* Delivery, Credit & 4-Party Partners (Consistent with Blockers!) */}
+                    {/* Delivery, credit, and partners */}
                     <div data-testid="so-partners-addresses-card">
                       <h3 className="drawer-section-title">Delivery, Credit &amp; Partners</h3>
                       <div className="kv-list">
                         <span className="kv-k">Order Date</span>
-                        <span className="kv-v num">{activeSelectedOrder.order_date}</span>
+                        <span
+                          className="kv-v num"
+                          title={activeSelectedOrder.order_date || undefined}
+                        >
+                          {formatShortDate(activeSelectedOrder.order_date)}
+                        </span>
                         <span className="kv-k">Requested Ship</span>
                         <span
                           className="kv-v num"
+                          title={activeSelectedOrder.requested_date || undefined}
                           style={dateMismatch ? { color: "var(--warn-ink)" } : undefined}
                         >
-                          {activeSelectedOrder.requested_date ?? "Not set"}
+                          {activeSelectedOrder.requested_date
+                            ? formatShortDate(activeSelectedOrder.requested_date)
+                            : "Not set"}
                         </span>
                         <span className="kv-k">Plant</span>
                         <span className="kv-v mono">{activeSelectedOrder.plant_id}</span>
@@ -5640,9 +6311,7 @@ export function SalesCpqView() {
                             ? "Blocked — Credit hold / limit"
                             : activeSelectedOrder.credit_status === "released"
                               ? "Finance released"
-                              : shipBlocked
-                                ? "No credit hold (see open issues)"
-                                : "In good standing"}
+                              : "Good standing"}
                         </span>
                         {activeDiagnostics?.customer?.credit_limit && (
                           <>
@@ -7066,6 +7735,74 @@ export function SalesCpqView() {
                                   })();
                                 },
                               }}
+                              overflow={
+                                q.source === "sales_quote" && isLiveServerConnected
+                                  ? [
+                                      ...(!caps.is_agent &&
+                                      (caps.can_write_sales ||
+                                        caps.can_configure_quote ||
+                                        caps.is_admin)
+                                        ? [
+                                            {
+                                              label: "Revise",
+                                              disabled: quoteLifecycleBusyId === q.id,
+                                              testId: `quote-revise-${q.id}`,
+                                              onClick: () =>
+                                                void handleQuoteLifecycleAction(q.id, "revise"),
+                                            },
+                                          ]
+                                        : []),
+                                      ...(!caps.is_agent && (caps.can_write_sales || caps.is_admin)
+                                        ? [
+                                            {
+                                              label: "Send",
+                                              disabled:
+                                                quoteLifecycleBusyId === q.id ||
+                                                q.status.toLowerCase() !== "draft",
+                                              testId: `quote-send-${q.id}`,
+                                              onClick: () =>
+                                                void handleQuoteLifecycleAction(
+                                                  q.id,
+                                                  "send",
+                                                  customerMap.get(q.customerId)?.email,
+                                                ),
+                                            },
+                                            {
+                                              label: "Accept",
+                                              disabled:
+                                                quoteLifecycleBusyId === q.id ||
+                                                alreadyConverted ||
+                                                ["accepted", "approved", "expired", "superseded"].includes(
+                                                  q.status.toLowerCase(),
+                                                ),
+                                              testId: `quote-accept-${q.id}`,
+                                              onClick: () =>
+                                                void handleQuoteLifecycleAction(q.id, "accept"),
+                                            },
+                                            {
+                                              label: "Expire",
+                                              tone: "danger" as const,
+                                              disabled:
+                                                quoteLifecycleBusyId === q.id ||
+                                                alreadyConverted ||
+                                                ["accepted", "approved", "expired", "superseded"].includes(
+                                                  q.status.toLowerCase(),
+                                                ),
+                                              testId: `quote-expire-${q.id}`,
+                                              onClick: () =>
+                                                void handleQuoteLifecycleAction(q.id, "expire"),
+                                            },
+                                          ]
+                                        : []),
+                                      {
+                                        label: "Revision History",
+                                        dividerBefore: true,
+                                        testId: `quote-revisions-${q.id}`,
+                                        onClick: () => setQuoteRevisionsModalId(q.id),
+                                      },
+                                    ]
+                                  : []
+                              }
                               menuLabel={`Actions for quote ${q.id}`}
                             />
                           </td>
@@ -7770,9 +8507,147 @@ export function SalesCpqView() {
                         : Array.isArray(routingObj?.ops)
                           ? (routingObj!.ops as Array<Record<string, unknown>>)
                           : [];
+                      const componentAtp = (
+                        configResult.component_atp && typeof configResult.component_atp === "object"
+                          ? configResult.component_atp
+                          : null
+                      ) as ConfiguratorComponentAtpView | null;
 
                       return (
                         <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+                          {/* Live Multi-Plant Component ATP */}
+                          {componentAtp && (
+                            <div className="card" data-testid="configurator-component-atp-card">
+                              <div className="card-header">
+                                <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                                  <Truck size={13} />
+                                  <span>Multi-Plant Component ATP &amp; Promise</span>
+                                </h3>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                  {componentAtp.recommended_plant_id && (
+                                    <span className="badge badge-teal mono" data-testid="configurator-atp-plant">
+                                      Recommended: {componentAtp.recommended_plant_id}
+                                    </span>
+                                  )}
+                                  {componentAtp.earliest_ship_date && (
+                                    <span className="badge badge-neutral mono" data-testid="configurator-atp-ship-date">
+                                      Earliest Ship: {componentAtp.earliest_ship_date}
+                                    </span>
+                                  )}
+                                  {componentAtp.total_lead_time_days != null && (
+                                    <span className="badge badge-neutral mono">
+                                      {componentAtp.total_lead_time_days}d lead
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`status-signal ${
+                                      componentAtp.all_components_available ? "ok" : "warn"
+                                    }`}
+                                  >
+                                    <span className="dot" />
+                                    <span>
+                                      {componentAtp.all_components_available
+                                        ? "All components in stock"
+                                        : "Component lead time applies"}
+                                    </span>
+                                  </span>
+                                </div>
+                              </div>
+
+                              {(componentAtp.per_plant_summary ?? []).length > 0 && (
+                                <div
+                                  className="card-body"
+                                  style={{
+                                    display: "flex",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                    borderBottom: "1px solid var(--border-hairline)",
+                                  }}
+                                >
+                                  {(componentAtp.per_plant_summary ?? []).map((ps) => {
+                                    const isRec = ps.plant_id === componentAtp.recommended_plant_id;
+                                    return (
+                                      <div
+                                        key={ps.plant_id}
+                                        style={{
+                                          padding: "6px 10px",
+                                          borderRadius: "var(--radius-sm)",
+                                          border: isRec
+                                            ? "1px solid var(--accent)"
+                                            : "1px solid var(--border-hairline)",
+                                          background: "var(--bg-panel)",
+                                          fontSize: "var(--text-xs)",
+                                        }}
+                                      >
+                                        <div style={{ fontWeight: 650 }}>
+                                          <span className="mono">{ps.plant_id}</span>
+                                          {ps.plant_name && ps.plant_name !== ps.plant_id
+                                            ? ` · ${ps.plant_name}`
+                                            : ""}
+                                        </div>
+                                        <div className="cell-muted" style={{ marginTop: 2 }}>
+                                          {ps.all_components_in_stock
+                                            ? "All parts in stock"
+                                            : `${ps.missing_components_count} short`}
+                                          {" · "}Ship {ps.estimated_ship_date} ({ps.total_lead_time_days}d)
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              {(componentAtp.per_component ?? []).length > 0 && (
+                                <div className="table-wrap">
+                                  <table className="data-table">
+                                    <thead>
+                                      <tr>
+                                        <th>Component</th>
+                                        <th className="align-right">Required</th>
+                                        <th className="align-right">Available</th>
+                                        <th className="align-right">Shortage</th>
+                                        <th>Best Plant</th>
+                                        <th className="align-right">Item Lead</th>
+                                        <th>Status</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {(componentAtp.per_component ?? []).map((comp) => (
+                                        <tr key={comp.part_id} style={{ cursor: "default" }}>
+                                          <td>
+                                            <div className="mono" style={{ fontWeight: 600 }}>
+                                              {comp.part_id}
+                                            </div>
+                                            <div className="cell-muted" style={{ fontSize: "11px" }}>
+                                              {comp.description}
+                                            </div>
+                                          </td>
+                                          <td className="r mono num">{comp.required_qty}</td>
+                                          <td className="r mono num">{comp.total_available}</td>
+                                          <td className="r mono num">{comp.shortage_qty}</td>
+                                          <td className="mono">{comp.best_plant_id || "—"}</td>
+                                          <td className="r mono num">{comp.item_lead_time_days}d</td>
+                                          <td>
+                                            <span
+                                              className={`status-signal ${
+                                                comp.component_ready ? "ok" : "warn"
+                                              }`}
+                                            >
+                                              <span className="dot" />
+                                              <span>
+                                                {comp.component_ready ? "In Stock" : "Short"}
+                                              </span>
+                                            </span>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
                           {/* 3D Fit Checks Table */}
                           {(configResult.fit_results ?? []).length > 0 && (
                             <div className="card">
@@ -9584,6 +10459,375 @@ export function SalesCpqView() {
             </div>
           )}
         </form>
+      </DrawerModal>
+
+      {/* Sales Order Line Rescue & In-Place Reconfigure Modal */}
+      <DrawerModal
+        open={Boolean(rescueModal)}
+        onClose={() => setRescueModal(null)}
+        variant="modal"
+        width="md"
+        testId="so-line-rescue-modal"
+        title={
+          rescueModal
+            ? rescueModal.mode === "split"
+              ? `Split Line ${rescueModal.line.line_no} — ${rescueModal.order.id}`
+              : rescueModal.mode === "swap"
+                ? `Swap SKU on Line ${rescueModal.line.line_no} — ${rescueModal.order.id}`
+                : rescueModal.mode === "plant"
+                  ? `Change Plant on Line ${rescueModal.line.line_no} — ${rescueModal.order.id}`
+                  : `Reconfigure Variant on Line ${rescueModal.line.line_no} — ${rescueModal.order.id}`
+            : "Order Rescue"
+        }
+        subtitle={
+          rescueModal
+            ? `${rescueModal.line.item_id} · ${rescueModal.line.description}`
+            : undefined
+        }
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setRescueModal(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="so-line-rescue-form"
+              className="btn btn-primary"
+              data-testid="so-line-rescue-submit-btn"
+              disabled={submittingRescue}
+            >
+              <Check size={13} />
+              <span>
+                {submittingRescue
+                  ? "Applying…"
+                  : rescueModal?.mode === "split"
+                    ? "Split Line"
+                    : rescueModal?.mode === "swap"
+                      ? "Swap SKU"
+                      : rescueModal?.mode === "plant"
+                        ? "Update Plant"
+                        : "Apply Reconfiguration"}
+              </span>
+            </button>
+          </div>
+        }
+      >
+        {rescueModal && (
+          <form
+            id="so-line-rescue-form"
+            onSubmit={(e) => void handleSubmitOrderRescue(e)}
+            style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          >
+            {rescueModal.mode === "split" && (
+              <>
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="rescue-ship-now">Ship-Now Quantity</label>
+                    <input
+                      id="rescue-ship-now"
+                      data-testid="rescue-ship-now-input"
+                      type="number"
+                      min={1}
+                      step="any"
+                      className="input mono num"
+                      value={rescueShipNowQty}
+                      onChange={(e) => setRescueShipNowQty(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="rescue-bo-date">Backorder Requested Date</label>
+                    <input
+                      id="rescue-bo-date"
+                      data-testid="rescue-bo-date-input"
+                      type="date"
+                      className="input mono"
+                      value={rescueBackorderDate}
+                      onChange={(e) => setRescueBackorderDate(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)" }}>
+                  <input
+                    type="checkbox"
+                    data-testid="rescue-split-new-order"
+                    checked={rescueSplitNewOrder}
+                    onChange={(e) => setRescueSplitNewOrder(e.target.checked)}
+                  />
+                  <span>Create child backorder sales order ({rescueModal.order.id}-BO)</span>
+                </label>
+              </>
+            )}
+
+            {rescueModal.mode === "swap" && (
+              <>
+                <div className="field">
+                  <label htmlFor="rescue-swap-item">Substitute Item / SKU</label>
+                  <select
+                    id="rescue-swap-item"
+                    data-testid="rescue-swap-item-select"
+                    className="select"
+                    value={rescueSwapItemId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setRescueSwapItemId(nextId);
+                      const found = liveItems.find((it) => it.id === nextId);
+                      if (found) {
+                        setRescueSwapDesc(found.data.name || "");
+                        if (found.data.standard_unit_cost_6dp && !rescueSwapPrice) {
+                          setRescueSwapPrice(parseDecimal(found.data.standard_unit_cost_6dp).toFixed(2));
+                        }
+                      }
+                    }}
+                  >
+                    <option value="">Select substitute item…</option>
+                    {liveItems
+                      .filter((it) => it.id !== rescueModal.line.item_id)
+                      .map((it) => (
+                        <option key={it.id} value={it.id}>
+                          {it.data.sku || it.id} — {it.data.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="rescue-swap-price">Unit Price (optional)</label>
+                    <input
+                      id="rescue-swap-price"
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      className="input mono num"
+                      value={rescueSwapPrice}
+                      onChange={(e) => setRescueSwapPrice(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="rescue-swap-desc">Description Override (optional)</label>
+                    <input
+                      id="rescue-swap-desc"
+                      className="input"
+                      value={rescueSwapDesc}
+                      onChange={(e) => setRescueSwapDesc(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            {rescueModal.mode === "plant" && (
+              <div className="field">
+                <label htmlFor="rescue-plant">Fulfillment Plant</label>
+                <select
+                  id="rescue-plant"
+                  data-testid="rescue-plant-select"
+                  className="select"
+                  value={rescuePlantId}
+                  onChange={(e) => setRescuePlantId(e.target.value)}
+                >
+                  {livePlants.map((p) => {
+                    const pid = p.data.plant_id || p.id;
+                    return (
+                      <option key={pid} value={pid}>
+                        {p.data.name ? `${p.data.name} (${pid})` : pid}
+                      </option>
+                    );
+                  })}
+                  {rescuePlantId && !livePlants.some((p) => (p.data.plant_id || p.id) === rescuePlantId) && (
+                    <option value={rescuePlantId}>{rescuePlantId}</option>
+                  )}
+                </select>
+              </div>
+            )}
+
+            {rescueModal.mode === "reconfigure" && (() => {
+              const targetFamily = configuratorFamilies.find(
+                (f) => f.family_id.toUpperCase() === rescueFamilyId.toUpperCase(),
+              );
+              const parsedChars = targetFamily
+                ? (targetFamily.characteristics ?? []).map(parseCharacteristicDef)
+                : [];
+              return (
+                <>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="rescue-family">Product Family</label>
+                      <select
+                        id="rescue-family"
+                        data-testid="rescue-reconfig-family-select"
+                        className="select"
+                        value={rescueFamilyId}
+                        onChange={(e) => {
+                          const nextFam = e.target.value;
+                          setRescueFamilyId(nextFam);
+                          const famObj = configuratorFamilies.find((f) => f.family_id === nextFam);
+                          if (famObj) setRescueSelections(buildInitialSelections(famObj));
+                        }}
+                      >
+                        <option value="">Select family…</option>
+                        {configuratorFamilies.map((f) => (
+                          <option key={f.family_id} value={f.family_id}>
+                            {f.family_id} — {f.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="rescue-reconfig-qty">Quantity</label>
+                      <input
+                        id="rescue-reconfig-qty"
+                        type="number"
+                        min={1}
+                        className="input mono num"
+                        value={rescueReconfigQty}
+                        onChange={(e) => setRescueReconfigQty(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  {configuratorFamiliesQuery.isLoading ? (
+                    <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                      Loading configurable options…
+                    </div>
+                  ) : parsedChars.length > 0 ? (
+                    <div className="form-grid">
+                      {parsedChars.map((ch) => {
+                        const val = rescueSelections[ch.name] ?? ch.defaultValue;
+                        return (
+                          <div className="field" key={ch.name}>
+                            <label htmlFor={`rcfg-${ch.name}`}>
+                              {ch.label}
+                              {ch.unit ? ` (${ch.unit})` : ""}
+                            </label>
+                            {ch.kind === "enum" ? (
+                              <select
+                                id={`rcfg-${ch.name}`}
+                                data-testid={`rcfg-opt-${ch.name}`}
+                                className="select"
+                                value={String(val)}
+                                onChange={(e) =>
+                                  setRescueSelections((prev) => ({ ...prev, [ch.name]: e.target.value }))
+                                }
+                              >
+                                {ch.enumOptions.map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : ch.kind === "bool" ? (
+                              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, paddingTop: 6 }}>
+                                <input
+                                  id={`rcfg-${ch.name}`}
+                                  type="checkbox"
+                                  checked={Boolean(val)}
+                                  onChange={(e) =>
+                                    setRescueSelections((prev) => ({ ...prev, [ch.name]: e.target.checked }))
+                                  }
+                                />
+                                <span>{Boolean(val) ? "Included" : "Not included"}</span>
+                              </label>
+                            ) : (
+                              <input
+                                id={`rcfg-${ch.name}`}
+                                type="number"
+                                min={ch.min}
+                                max={ch.max}
+                                step={ch.step ?? 1}
+                                className="input mono num"
+                                value={String(val)}
+                                onChange={(e) =>
+                                  setRescueSelections((prev) => ({
+                                    ...prev,
+                                    [ch.name]:
+                                      ch.kind === "int_range"
+                                        ? Number.parseInt(e.target.value, 10) || ch.min || 0
+                                        : Number.parseFloat(e.target.value) || ch.min || 0,
+                                  }))
+                                }
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                      Select a product family above to edit variant selections in place.
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+
+            <div className="field">
+              <label htmlFor="rescue-reason">Reason / Audit Note</label>
+              <input
+                id="rescue-reason"
+                className="input"
+                value={rescueReason}
+                onChange={(e) => setRescueReason(e.target.value)}
+                placeholder="Document customer approval or stock rescue reason"
+              />
+            </div>
+          </form>
+        )}
+      </DrawerModal>
+
+      {/* Quote Revision History Modal */}
+      <DrawerModal
+        open={Boolean(quoteRevisionsModalId)}
+        onClose={() => setQuoteRevisionsModalId(null)}
+        variant="modal"
+        width="lg"
+        testId="quote-revisions-modal"
+        title={`Quote Revision History — ${quoteRevisionsQuery.data?.base_quote_id ?? quoteRevisionsModalId ?? ""}`}
+        subtitle="Chronological revision lineage and lifecycle transitions."
+      >
+        {quoteRevisionsQuery.isLoading ? (
+          <div className="cell-muted" style={{ fontSize: "var(--text-sm)" }}>
+            Loading revision history…
+          </div>
+        ) : (quoteRevisionsQuery.data?.revisions ?? []).length === 0 ? (
+          <div className="cell-muted" style={{ fontSize: "var(--text-sm)" }}>
+            No revision history recorded for this quote yet.
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Quote #</th>
+                  <th>Rev</th>
+                  <th>Date</th>
+                  <th>Valid Until</th>
+                  <th className="align-right">Total</th>
+                  <th>Status</th>
+                  <th>Superseded By</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(quoteRevisionsQuery.data?.revisions ?? []).map((rev) => (
+                  <tr key={rev.quote_id} style={{ cursor: "default" }}>
+                    <td className="mono" style={{ fontWeight: 700 }}>{rev.quote_id}</td>
+                    <td className="mono">R{rev.revision_number}</td>
+                    <td className="mono date-cell">{rev.quote_date}</td>
+                    <td className="mono date-cell">{rev.valid_until || "—"}</td>
+                    <td className="r num money">{formatMoney(rev.grand_total)}</td>
+                    <td>
+                      <span className="status-signal neutral">
+                        <span className="dot" />
+                        <span>{formatStatusLabel(rev.lifecycle_status)}</span>
+                      </span>
+                    </td>
+                    <td className="mono cell-muted">{rev.superseded_by_quote_id || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </DrawerModal>
     </>
   );

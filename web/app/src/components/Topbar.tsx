@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  ChevronDown,
   Moon,
   PanelLeft,
   PanelRight,
+  Rows3,
   Search,
   Sun,
   Terminal,
@@ -131,18 +131,22 @@ export function Topbar({ isColdStartGate = false }: TopbarProps) {
       </div>
 
       <div className="topbar-right">
-        {/* Subtle Density Trigger (toggles Comfortable / Dense without segmented pill clutter) */}
+        {/* Quiet Ghost Density Toggle (no boxed topbar pill) */}
         {!isColdStartGate && (
           <button
             type="button"
-            className="density-trigger"
+            className="icon-btn"
             data-testid="density-toggle-btn"
             aria-label={`Display density: ${density}`}
-            title="Switch between Comfortable and Dense row spacing"
+            title={
+              density === "comfortable"
+                ? "Density: Comfortable (click for Dense)"
+                : "Density: Dense (click for Comfortable)"
+            }
             onClick={() => setDensity(density === "comfortable" ? "dense" : "comfortable")}
+            style={{ color: density === "dense" ? "var(--accent-ink)" : undefined }}
           >
-            <span>{density === "comfortable" ? "Comfortable" : "Dense"}</span>
-            <ChevronDown size={12} />
+            <Rows3 size={15} />
           </button>
         )}
 

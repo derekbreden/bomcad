@@ -7,7 +7,6 @@ import {
   Box,
   CheckCircle2,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   Crosshair,
   Eye,
@@ -18,7 +17,6 @@ import {
   ListTree,
   Maximize2,
   MousePointerClick,
-  PanelLeft,
   Plus,
   RotateCw,
   ShieldAlert,
@@ -290,6 +288,46 @@ function formatFeatureName(feature: string | BomcadViewerFeatureRef): string {
   return "";
 }
 
+function cleanSolidDisplayName(raw: string, activePartId?: string): string {
+  let cleaned = raw.trim();
+  if (!cleaned) return raw;
+  if (activePartId) {
+    const escaped = activePartId.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (escaped) {
+      const stripped = cleaned.replace(new RegExp(`^${escaped}[_\\s-]+`, "i"), "");
+      if (stripped.trim().length > 0) {
+        cleaned = stripped;
+      }
+    }
+  }
+  const prefixStripped = cleaned.replace(/^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+_/, "");
+  if (prefixStripped.trim().length > 0) {
+    cleaned = prefixStripped;
+  }
+  const spaced = cleaned.replace(/_+/g, " ").replace(/\s+/g, " ").trim();
+  return spaced || raw;
+}
+
+function formatSolidsForTree(
+  solids: string[],
+  activePartId?: string,
+): Array<{ raw: string; label: string }> {
+  const baseLabels = solids.map((raw) => cleanSolidDisplayName(raw, activePartId));
+  const totals = new Map<string, number>();
+  for (const label of baseLabels) {
+    totals.set(label, (totals.get(label) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return solids.map((raw, idx) => {
+    const base = baseLabels[idx];
+    const total = totals.get(base) ?? 1;
+    if (total <= 1) return { raw, label: base };
+    const next = (seen.get(base) ?? 0) + 1;
+    seen.set(base, next);
+    return { raw, label: `${base} (${next})` };
+  });
+}
+
 function formatPickKindLabel(kind?: string): string {
   switch ((kind ?? "").toLowerCase()) {
     case "plane":
@@ -382,62 +420,35 @@ function buildBoxFaces(
 }
 
 /**
- * Monochrome neutral-slate isometric CAD thumbnail (zero rainbow).
+ * Right-handed axis triad (X × Y = Z): Z up, X down-right, Y up-right.
  */
-function PartThumbMono({ category }: { category: StagePart["category"] }) {
-  if (category === "Purchased") {
-    return (
-      <svg viewBox="0 0 36 36" width={24} height={24} aria-hidden="true" style={{ flexShrink: 0 }}>
-        <ellipse cx="18" cy="22" rx="10" ry="5.5" fill="#94A3B8" stroke="#475569" strokeWidth="1.1" />
-        <path d="M8,15 v7 a10,5.5 0 0,0 20,0 v-7 z" fill="#CBD5E1" stroke="#475569" strokeWidth="1.1" />
-        <ellipse cx="18" cy="15" rx="10" ry="5.5" fill="#E2E8F0" stroke="#475569" strokeWidth="1.1" />
-        <ellipse cx="18" cy="15" rx="4.5" ry="2.4" fill="#64748B" stroke="#475569" strokeWidth="1" />
-      </svg>
-    );
-  }
-  if (category === "Assembly") {
-    return (
-      <svg viewBox="0 0 36 36" width={24} height={24} aria-hidden="true" style={{ flexShrink: 0 }}>
-        <polygon points="6,23 18,29 30,22 18,16" fill="#CBD5E1" stroke="#475569" strokeWidth="1.1" />
-        <polygon points="10,16 18,20 26,16 18,12" fill="#E2E8F0" stroke="#475569" strokeWidth="1.1" />
-        <polygon points="10,16 18,20 18,26 10,22" fill="#94A3B8" stroke="#475569" strokeWidth="1.1" />
-        <polygon points="18,20 26,16 26,22 18,26" fill="#64748B" stroke="#475569" strokeWidth="1.1" />
-        <polygon points="14,9 24,14 27,12 17,7" fill="#94A3B8" stroke="#334155" strokeWidth="1" />
-      </svg>
-    );
-  }
-  return (
-    <svg viewBox="0 0 36 36" width={24} height={24} aria-hidden="true" style={{ flexShrink: 0 }}>
-      <polygon points="7,24 19,30 29,24 17,18" fill="#CBD5E1" stroke="#475569" strokeWidth="1.1" />
-      <polygon points="11,10 17,13 17,24 11,21" fill="#64748B" stroke="#334155" strokeWidth="1.1" />
-      <polygon points="17,13 21,11 21,22 17,24" fill="#94A3B8" stroke="#334155" strokeWidth="1.1" />
-      <polygon points="11,10 15,8 21,11 17,13" fill="#E2E8F0" stroke="#334155" strokeWidth="1" />
-    </svg>
-  );
-}
+function RightHandedAxisTriad({ theme }: { theme: "light" | "dark" }) {
+  const zColor = theme === "dark" ? "#60A5FA" : "#3B82F6";
+  const xColor = theme === "dark" ? "#F87171" : "#EF4444";
+  const yColor = theme === "dark" ? "#4ADE80" : "#16A34A";
 
-/**
- * Strictly right-handed axis triad (X × Y = Z): Z up, X down-right, Y up-right.
- */
-function RightHandedAxisTriad() {
   return (
     <svg
       className="axis-triad"
-      viewBox="0 0 48 48"
+      viewBox="0 0 52 52"
+      width={52}
+      height={52}
       fill="none"
       aria-label="Right-handed XYZ orientation triad"
       data-testid="studio-axis-triad"
+      style={{ width: 52, height: 52, opacity: 0.94 }}
     >
-      <path d="M16 32 L16 12" stroke="#3B82F6" strokeWidth="1.6" strokeLinecap="round" />
-      <path d="M16 32 L34 38" stroke="#EF4444" strokeWidth="1.6" strokeLinecap="round" />
-      <path d="M16 32 L31 23" stroke="#16A34A" strokeWidth="1.6" strokeLinecap="round" />
-      <text x="13" y="9" fill="#3B82F6" fontSize="8.5" fontWeight="600" fontFamily="-apple-system,sans-serif">
+      <path d="M16 36 L16 13" stroke={zColor} strokeWidth="1.8" strokeLinecap="round" />
+      <path d="M16 36 L37 43" stroke={xColor} strokeWidth="1.8" strokeLinecap="round" />
+      <path d="M16 36 L33 25.5" stroke={yColor} strokeWidth="1.8" strokeLinecap="round" />
+      <circle cx="16" cy="36" r="1.8" fill="var(--ink-muted)" />
+      <text x="12.5" y="10" fill={zColor} fontSize="10" fontWeight="650" fontFamily="-apple-system,sans-serif">
         Z
       </text>
-      <text x="36" y="41" fill="#EF4444" fontSize="8.5" fontWeight="600" fontFamily="-apple-system,sans-serif">
+      <text x="40" y="46.5" fill={xColor} fontSize="10" fontWeight="650" fontFamily="-apple-system,sans-serif">
         X
       </text>
-      <text x="33" y="23" fill="#16A34A" fontSize="8.5" fontWeight="600" fontFamily="-apple-system,sans-serif">
+      <text x="35.5" y="25.5" fill={yColor} fontSize="10" fontWeight="650" fontFamily="-apple-system,sans-serif">
         Y
       </text>
     </svg>
@@ -1778,6 +1789,17 @@ export function PartsStageView() {
   );
   const activeDimsMm = selectedSolidDims ?? loadedModelDims ?? selectedPart?.obbMm ?? null;
   const loadedSolids = viewerMeta?.solids ?? [];
+  const treeSolids = useMemo(
+    () => formatSolidsForTree(loadedSolids, selectedPart?.id),
+    [loadedSolids, selectedPart?.id],
+  );
+  const selectedSolidDisplayName = useMemo(() => {
+    if (!selectedWebglSolid) return null;
+    return (
+      treeSolids.find((s) => s.raw === selectedWebglSolid)?.label ??
+      cleanSolidDisplayName(selectedWebglSolid, selectedPart?.id)
+    );
+  }, [selectedPart?.id, selectedWebglSolid, treeSolids]);
   const floatingInspectorOpen = Boolean(selectedWebglSolid || lastPick);
 
   const activeLinkedFile = useMemo(
@@ -2340,43 +2362,163 @@ export function PartsStageView() {
 
   return (
     <div className="studio-workspace" data-testid="parts-3d-studio">
-      {/* Single Compact 44px Studio Header Bar */}
-      <header className="studio-bar">
-        <div className="studio-bar-left">
-          <button
-            type="button"
-            className="icon-btn"
-            title={railCollapsed ? "Show part tree" : "Hide part tree"}
-            aria-label="Toggle part rail"
-            data-testid="studio-toggle-rail-btn"
-            onClick={() => setRailCollapsed((v) => !v)}
+      {/* Two-row studio header: part identity and actions on top, view tabs below */}
+      <header
+        className="studio-bar"
+        style={{
+          height: "auto",
+          padding: 0,
+          flexDirection: "column",
+          alignItems: "stretch",
+          gap: 0,
+        }}
+      >
+        <div
+          style={{
+            minHeight: 44,
+            padding: "6px 16px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 16,
+          }}
+        >
+          <div className="studio-bar-left" style={{ flex: 1, minWidth: 0, gap: 10 }}>
+            <button
+              type="button"
+              className="icon-btn"
+              title={railCollapsed ? "Show part tree" : "Hide part tree"}
+              aria-label="Toggle part rail"
+              aria-pressed={!railCollapsed}
+              data-testid="studio-toggle-rail-btn"
+              onClick={() => setRailCollapsed((v) => !v)}
+            >
+              <ListTree size={15} />
+            </button>
+
+            <h1 className="studio-part-title" style={{ margin: 0, flexShrink: 0 }} title="Parts & 3D">
+              {selectedPart ? selectedPart.id : "Parts & 3D"}
+            </h1>
+
+            {selectedPart && (
+              <>
+                <span
+                  className="studio-part-caption"
+                  title={selectedPart.name}
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  {selectedPart.name}
+                  {selectedPart.revision ? ` · Rev ${selectedPart.revision}` : ""}
+                </span>
+                <span className={`status-signal ${selectedPartSignal.cls}`} style={{ flexShrink: 0 }}>
+                  <span className="dot" />
+                  <span>{selectedPartSignal.label}</span>
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="studio-bar-right">
+            {(!isLiveServerConnected || canEditEng) && (
+              <label
+                className="btn"
+                style={{ cursor: uploadingCad ? "wait" : "pointer" }}
+                title="Upload 3D CAD (.step, .stp, .stl, .glb, .3mf, .mesh) or 2D PDF"
+              >
+                <Upload size={13} />
+                <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
+                <input
+                  type="file"
+                  data-testid="cad-file-upload-input"
+                  accept=".mesh,.glb,.stl,.step,.stp,.3mf,.pdf"
+                  hidden
+                  disabled={uploadingCad}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    void handleUploadCadFile(f);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+            )}
+            {canEditEng && (
+              <button
+                type="button"
+                className="btn"
+                data-testid="studio-new-part-btn"
+                onClick={() => setNewPartOpen(true)}
+              >
+                <Plus size={13} />
+                <span>New Part</span>
+              </button>
+            )}
+            <RowActionMenu
+              menuLabel="More studio actions"
+              overflow={[
+                ...(canEditEng
+                  ? [
+                      {
+                        label: "Sync local CAD folder",
+                        onClick: () => setSyncModalOpen(true),
+                        testId: "open-sync-folder-modal-btn",
+                      },
+                    ]
+                  : []),
+                {
+                  label: "Cost in CNC & 3D Print",
+                  onClick: () => handleHandoff("eng.cnc"),
+                },
+                {
+                  label: "Open Materials & BOM",
+                  onClick: () => handleHandoff("eng.materials"),
+                },
+                {
+                  label: "Open Fit & Checks",
+                  onClick: () => handleHandoff("eng.fit"),
+                },
+                {
+                  label: "Start ECO for part",
+                  onClick: () => handleHandoff("eng.eco"),
+                },
+                {
+                  label: viewportMode === "schematic" ? "Switch to 3D WebGL" : "Switch to schematic view",
+                  dividerBefore: true,
+                  onClick: () => setViewportMode((m) => (m === "webgl" ? "schematic" : "webgl")),
+                },
+                {
+                  label: showBilletObb ? "Hide billet envelope" : "Show billet envelope",
+                  onClick: () => setShowBilletObb((v) => !v),
+                },
+                {
+                  label: showStockOverlay ? "Hide stock callouts" : "Show stock callouts",
+                  onClick: () => setShowStockOverlay((v) => !v),
+                },
+              ]}
+            />
+          </div>
+        </div>
+
+        <div
+          style={{
+            height: 36,
+            padding: "0 16px",
+            borderTop: "1px solid var(--line-subtle)",
+            display: "flex",
+            alignItems: "center",
+          }}
+        >
+          <div
+            className="studio-tabs-inline"
+            role="tablist"
+            aria-label="Parts & 3D views"
+            style={{ height: 36, marginLeft: 0, gap: 20 }}
           >
-            <PanelLeft size={15} />
-          </button>
-
-          <h1 className="studio-part-title" style={{ margin: 0 }} title="Parts & 3D">
-            {selectedPart ? selectedPart.id : "Parts & 3D"}
-          </h1>
-
-          {selectedPart && (
-            <>
-              <span className="studio-part-caption">
-                {selectedPart.name}
-                {selectedPart.revision ? ` · Rev ${selectedPart.revision}` : ""}
-              </span>
-              <span className={`status-signal ${selectedPartSignal.cls}`}>
-                <span className="dot" />
-                <span>{selectedPartSignal.label}</span>
-              </span>
-            </>
-          )}
-
-          <div className="studio-tabs-inline" role="tablist" aria-label="Parts & 3D views">
             <button
               type="button"
               role="tab"
               aria-selected={studioSubView === "3d"}
               className={`studio-tab${studioSubView === "3d" ? " active" : ""}`}
+              style={{ height: 36 }}
               data-testid="studio-tab-3d"
               onClick={() => setStudioSubView("3d")}
             >
@@ -2387,6 +2529,7 @@ export function PartsStageView() {
               role="tab"
               aria-selected={studioSubView === "bom"}
               className={`studio-tab${studioSubView === "bom" ? " active" : ""}`}
+              style={{ height: 36 }}
               data-testid="studio-tab-bom"
               onClick={() => setStudioSubView("bom")}
             >
@@ -2400,6 +2543,7 @@ export function PartsStageView() {
               role="tab"
               aria-selected={studioSubView === "vault"}
               className={`studio-tab${studioSubView === "vault" ? " active" : ""}`}
+              style={{ height: 36 }}
               data-testid="studio-tab-vault"
               onClick={() => setStudioSubView("vault")}
             >
@@ -2413,94 +2557,16 @@ export function PartsStageView() {
               role="tab"
               aria-selected={studioSubView === "fit"}
               className={`studio-tab${studioSubView === "fit" ? " active" : ""}`}
+              style={{ height: 36 }}
               data-testid="studio-tab-fit"
               onClick={() => setStudioSubView("fit")}
             >
-              <span>Fit</span>
+              <span>Fit Checks</span>
               {selectedPartFitRuns.length > 0 && (
                 <span className="tab-count">{selectedPartFitRuns.length}</span>
               )}
             </button>
           </div>
-        </div>
-
-        <div className="studio-bar-right">
-          {(!isLiveServerConnected || canEditEng) && (
-            <label
-              className="btn"
-              style={{ cursor: uploadingCad ? "wait" : "pointer" }}
-              title="Upload 3D CAD (.step, .stp, .stl, .glb, .3mf, .mesh) or 2D PDF"
-            >
-              <Upload size={13} />
-              <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
-              <input
-                type="file"
-                data-testid="cad-file-upload-input"
-                accept=".mesh,.glb,.stl,.step,.stp,.3mf,.pdf"
-                hidden
-                disabled={uploadingCad}
-                onChange={(e) => {
-                  const f = e.target.files?.[0] ?? null;
-                  void handleUploadCadFile(f);
-                  e.currentTarget.value = "";
-                }}
-              />
-            </label>
-          )}
-          {canEditEng && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="studio-new-part-btn"
-              onClick={() => setNewPartOpen(true)}
-            >
-              <Plus size={13} />
-              <span>New Part</span>
-            </button>
-          )}
-          <RowActionMenu
-            menuLabel="More studio actions"
-            overflow={[
-              ...(canEditEng
-                ? [
-                    {
-                      label: "Sync local CAD folder",
-                      onClick: () => setSyncModalOpen(true),
-                      testId: "open-sync-folder-modal-btn",
-                    },
-                  ]
-                : []),
-              {
-                label: "Cost in CNC & 3D Print",
-                onClick: () => handleHandoff("eng.cnc"),
-              },
-              {
-                label: "Open Materials & BOM",
-                onClick: () => handleHandoff("eng.materials"),
-              },
-              {
-                label: "Open Fit & Checks",
-                onClick: () => handleHandoff("eng.fit"),
-              },
-              {
-                label: "Start ECO for part",
-                onClick: () => handleHandoff("eng.eco"),
-              },
-              {
-                label: viewportMode === "schematic" ? "Switch to 3D WebGL" : "Switch to schematic view",
-                dividerBefore: true,
-                onClick: () => setViewportMode((m) => (m === "webgl" ? "schematic" : "webgl")),
-              },
-              {
-                label: showBilletObb ? "Hide billet envelope" : "Show billet envelope",
-                onClick: () => setShowBilletObb((v) => !v),
-              },
-              {
-                label: showStockOverlay ? "Hide stock callouts" : "Show stock callouts",
-                onClick: () => setShowStockOverlay((v) => !v),
-              },
-            ]}
-          />
         </div>
       </header>
 
@@ -2520,15 +2586,6 @@ export function PartsStageView() {
               value={partSearch}
               onChange={(e) => setPartSearch(e.target.value)}
             />
-            <button
-              type="button"
-              className="icon-btn"
-              title="Collapse part tree"
-              aria-label="Collapse part tree"
-              onClick={() => setRailCollapsed(true)}
-            >
-              <ChevronLeft size={14} />
-            </button>
           </div>
           <div className="part-rail-list">
             {isLiveServerConnected && itemsQuery.isLoading ? (
@@ -2543,18 +2600,20 @@ export function PartsStageView() {
               filteredRailParts.map((part) => {
                 const isActive = selectedPart?.id === part.id;
                 const isAssemblyFocused = isActive && !selectedWebglSolid;
-                const showSolids = isActive && loadedSolids.length > 0;
+                const showSolids = isActive && treeSolids.length > 0;
                 return (
                   <React.Fragment key={part.id}>
                     <button
                       type="button"
                       className={`rail-part${isAssemblyFocused ? " active-only" : ""}`}
+                      style={{ alignItems: "flex-start" }}
                       data-testid={`rail-part-${part.id}`}
                       onClick={() => selectPart(part)}
                     >
                       <span
                         style={{
                           width: 12,
+                          marginTop: 3,
                           display: "inline-flex",
                           alignItems: "center",
                           justifyContent: "center",
@@ -2564,38 +2623,76 @@ export function PartsStageView() {
                       >
                         {showSolids ? <ChevronDown size={11} /> : isActive ? <ChevronRight size={11} /> : null}
                       </span>
-                      <PartThumbMono category={part.category} />
+                      {part.category === "Assembly" ? (
+                        <Layers
+                          size={14}
+                          aria-hidden="true"
+                          style={{
+                            flexShrink: 0,
+                            marginTop: 2,
+                            color: isActive ? "var(--accent-ink)" : "var(--ink-muted)",
+                          }}
+                        />
+                      ) : (
+                        <Box
+                          size={14}
+                          aria-hidden="true"
+                          style={{
+                            flexShrink: 0,
+                            marginTop: 2,
+                            color: isActive ? "var(--accent-ink)" : "var(--ink-muted)",
+                          }}
+                        />
+                      )}
                       <span className="rail-part-meta">
                         <div className="rail-part-top">
                           <span className="rail-part-code mono">{part.id}</span>
                           <span className="rail-part-rev mono">{formatRevDisplay(part.revision)}</span>
                         </div>
-                        <div className="rail-part-sub">{part.name}</div>
+                        <div
+                          className="rail-part-sub"
+                          title={part.name}
+                          style={{
+                            whiteSpace: "normal",
+                            display: "-webkit-box",
+                            WebkitLineClamp: 2,
+                            WebkitBoxOrient: "vertical",
+                            overflow: "hidden",
+                            lineHeight: 1.35,
+                            marginTop: 1,
+                          }}
+                        >
+                          {part.name}
+                        </div>
                       </span>
                     </button>
 
                     {showSolids && (
                       <div className="solids-tree" data-testid="studio-solids-tree">
-                        {loadedSolids.map((solidName, sIdx) => {
-                          const isSolidSelected = selectedWebglSolid === solidName;
-                          const swatchColor = LIVE_PALETTE[sIdx % LIVE_PALETTE.length];
+                        {treeSolids.map((solid, sIdx) => {
+                          const isSolidSelected = selectedWebglSolid === solid.raw;
                           return (
                             <button
-                              key={solidName}
+                              key={`${solid.raw}-${sIdx}`}
                               type="button"
                               className={`solid-row${isSolidSelected ? " selected" : ""}`}
-                              data-testid={`studio-solid-row-${solidName}`}
+                              title={solid.raw}
+                              data-testid={`studio-solid-row-${solid.raw}`}
                               onClick={() => {
-                                setSelectedWebglSolid(isSolidSelected ? null : solidName);
+                                setSelectedWebglSolid(isSolidSelected ? null : solid.raw);
                                 if (isSolidSelected) {
                                   setSelectedSolidBounds(null);
                                   setLastPick(null);
                                 }
                               }}
                             >
-                              <span
-                                className="solid-swatch"
-                                style={{ background: swatchColor }}
+                              <Box
+                                size={12}
+                                aria-hidden="true"
+                                style={{
+                                  flexShrink: 0,
+                                  color: isSolidSelected ? "var(--select-ink)" : "var(--ink-muted)",
+                                }}
                               />
                               <span
                                 style={{
@@ -2604,7 +2701,7 @@ export function PartsStageView() {
                                   whiteSpace: "nowrap",
                                 }}
                               >
-                                {solidName}
+                                {solid.label}
                               </span>
                             </button>
                           );
@@ -2663,6 +2760,16 @@ export function PartsStageView() {
                     type="button"
                     className={`pill-mini-btn${studioUnit === "in" ? " active" : ""}`}
                     data-testid="studio-unit-in-btn"
+                    style={
+                      studioUnit === "in"
+                        ? {
+                            background: "var(--bg-elevated)",
+                            color: "var(--ink-primary)",
+                            border: "1px solid var(--line-control)",
+                            boxShadow: "var(--shadow-btn)",
+                          }
+                        : { border: "1px solid transparent" }
+                    }
                     onClick={() => setUnitDisplay("in")}
                   >
                     in
@@ -2671,6 +2778,16 @@ export function PartsStageView() {
                     type="button"
                     className={`pill-mini-btn${studioUnit === "mm" ? " active" : ""}`}
                     data-testid="studio-unit-mm-btn"
+                    style={
+                      studioUnit === "mm"
+                        ? {
+                            background: "var(--bg-elevated)",
+                            color: "var(--ink-primary)",
+                            border: "1px solid var(--line-control)",
+                            boxShadow: "var(--shadow-btn)",
+                          }
+                        : { border: "1px solid transparent" }
+                    }
                     onClick={() => setUnitDisplay("mm")}
                   >
                     mm
@@ -2796,8 +2913,8 @@ export function PartsStageView() {
                 schematicSvgStage
               )}
 
-              {/* Bottom-Left Strictly Right-Handed Axis Triad (X × Y = Z) */}
-              <RightHandedAxisTriad />
+              {/* Bottom-left right-handed axis triad (X × Y = Z) */}
+              <RightHandedAxisTriad theme={theme} />
 
               {/* Bottom Center Floating 3D Tool Dock */}
               <div
@@ -2870,7 +2987,7 @@ export function PartsStageView() {
                 )}
               </div>
 
-              {/* Floating Selection-Only Inspector Card (0px model shift!) */}
+              {/* Floating selection inspector */}
               {floatingInspectorOpen && (
                 <aside
                   className="floating-inspector"
@@ -2880,8 +2997,12 @@ export function PartsStageView() {
                 >
                   <div className="drawer-head">
                     <div style={{ minWidth: 0 }}>
-                      <h2 className="drawer-title" style={{ fontSize: 15 }}>
-                        {selectedWebglSolid || pickMeasurements?.kindLabel || selectedPart?.name || "Selection"}
+                      <h2
+                        className="drawer-title"
+                        style={{ fontSize: 15 }}
+                        title={selectedWebglSolid ?? undefined}
+                      >
+                        {selectedSolidDisplayName || pickMeasurements?.kindLabel || selectedPart?.name || "Selection"}
                       </h2>
                       <div className="drawer-kicker" style={{ marginTop: 2, marginBottom: 0 }}>
                         <span className="mono">{selectedPart?.id || "—"}</span>

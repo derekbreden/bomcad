@@ -3,12 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   AlertTriangle,
-  ArrowDownLeft,
-  ArrowLeftRight,
-  BookOpen,
   Check,
-  ClipboardCheck,
-  FilePenLine,
   Landmark,
   Lock,
   LogIn,
@@ -39,9 +34,11 @@ import {
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { ImportStatementOptionsRequest, JournalEntryView } from "../../types/domain";
 import {
+  cleanCheckbookMemo,
+  cleanCheckbookText,
   exportRowsToCsv,
+  formatCheckbookRef,
   getHumanEntryDescription,
-  humanizeKnownTokens,
   printLedgerTable,
   type JournalEntryWithHumanDesc,
 } from "./components/booksExportUtils";
@@ -368,6 +365,7 @@ export function BankingReconView() {
     "all" | "uncleared" | "splits" | "payments" | "deposits"
   >("all");
   const [showQuickEntry, setShowQuickEntry] = useState(true);
+  const [showDateFilter, setShowDateFilter] = useState(false);
   const [regSearch, setRegSearch] = useState("");
   const [regFrom, setRegFrom] = useState("");
   const [regTo, setRegTo] = useState("");
@@ -1690,8 +1688,8 @@ export function BankingReconView() {
 
   const columns = useMemo<ColumnDef<BankFeedLine, unknown>[]>(
     () => [
-      { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="mono date-cell">{row.original.date}</span> },
-      { accessorKey: "account", header: "Bank / Card / LOC", cell: ({ row }) => <span className="mono">{row.original.account}</span> },
+      { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="date-cell num">{row.original.date}</span> },
+      { accessorKey: "account", header: "Bank / Card / LOC", cell: ({ row }) => <span className="num">{row.original.account}</span> },
       {
         accessorKey: "payee",
         header: "Payee & Memo",
@@ -1883,6 +1881,33 @@ export function BankingReconView() {
     });
   }, [registerModel.entries, regFilterChip, registerAccountCode, isLiabilityRegister, matchedJournalIds, liveAuthenticated]);
 
+  const quickEntryCategoryOptions = useMemo(() => {
+    const base =
+      allCoaAccounts.length > 0
+        ? allCoaAccounts
+            .filter((a) => a.code !== registerAccountCode)
+            .map((a) => ({ code: a.code, name: a.name }))
+        : [
+            { code: "6280", name: "Farm Supplies" },
+            { code: "6300", name: "Operating Expenses" },
+            { code: "6190", name: "Gasoline, Fuel & Oil" },
+            { code: "4120", name: "Grain & Crop Sales" },
+            { code: "4000", name: "Sales Revenue" },
+          ];
+    if (qeCategory && !base.some((o) => o.code === qeCategory)) {
+      return [{ code: qeCategory, name: `Account ${qeCategory}` }, ...base];
+    }
+    return base;
+  }, [allCoaAccounts, registerAccountCode, qeCategory]);
+
+  const hasVisibleOpeningRow = useMemo(
+    () =>
+      filteredRegisterEntries.some(
+        (e) => /^OPEN[:-]/i.test(e.reference || "") || /^OPEN[:-]/i.test(e.id || ""),
+      ),
+    [filteredRegisterEntries],
+  );
+
   const accountChecks = useMemo(
     () =>
       allChecks.filter(
@@ -1917,19 +1942,19 @@ export function BankingReconView() {
         <div className="page-header-left" style={{ flexWrap: "nowrap", gap: 10 }}>
           <h1 className="page-title">Checkbook</h1>
           <select
-            className="select mono"
-            style={{ width: "auto", minWidth: 185, maxWidth: 235, fontWeight: 550, height: 30, padding: "3px 8px" }}
+            className="select"
+            style={{ width: "auto", minWidth: 185, maxWidth: 240, fontWeight: 550, height: 30, padding: "3px 26px 3px 9px" }}
             aria-label="Bank or card account selector"
             data-testid="banking-account-select"
             value={activeTab === "feed" ? activeAccountCode : registerAccountCode}
             onChange={(e) => setSelectedAccount(e.target.value)}
           >
             {!isLiveServerConnected && activeTab === "feed" && (
-              <option value="ALL">All Feed Accounts (Preview)</option>
+              <option value="ALL">All feed accounts (preview)</option>
             )}
             {reconcilableAccounts.map((acct) => (
               <option key={acct.code} value={acct.code}>
-                {acct.code} — {acct.name}
+                {acct.name} ({acct.code})
               </option>
             ))}
           </select>
@@ -1953,8 +1978,7 @@ export function BankingReconView() {
                 onClick={() => setRecordDepositOpen(true)}
                 data-testid="checkbook-record-deposit-btn"
               >
-                <ArrowDownLeft size={13} />
-                <span>Deposit</span>
+                Deposit
               </button>
               <button
                 type="button"
@@ -1962,8 +1986,7 @@ export function BankingReconView() {
                 onClick={() => setTransferOpen(true)}
                 data-testid="checkbook-transfer-btn"
               >
-                <ArrowLeftRight size={13} />
-                <span>Transfer</span>
+                Transfer
               </button>
               <button
                 type="button"
@@ -1971,8 +1994,7 @@ export function BankingReconView() {
                 onClick={() => setWriteCheckOpen(true)}
                 data-testid="checkbook-write-check-btn"
               >
-                <FilePenLine size={13} />
-                <span>+ Write Check</span>
+                Write check
               </button>
             </>
           )}
@@ -2004,20 +2026,20 @@ export function BankingReconView() {
               ...(caps.can_post_journal
                 ? [
                     {
-                      label: "Opening Balances",
+                      label: "Opening balances",
                       onClick: () => setOpeningBalOpen(true),
                       testId: "checkbook-opening-balances-btn",
                     },
                   ]
                 : []),
               {
-                label: "Export Register CSV",
+                label: "Export register CSV",
                 onClick: handleExportRegisterCsv,
                 disabled: registerModel.entries.length === 0,
                 testId: "checkbook-export-csv-btn",
               },
               {
-                label: "Print Register",
+                label: "Print register",
                 onClick: handlePrintRegister,
                 disabled: registerModel.entries.length === 0,
                 testId: "checkbook-print-btn",
@@ -2025,20 +2047,20 @@ export function BankingReconView() {
               ...(liveAuthenticated
                 ? [
                     {
-                      label: `Payee Rules (${payeeRules.length})`,
+                      label: `Payee rules (${payeeRules.length})`,
                       onClick: () => setRulesDrawerOpen(true),
                       dividerBefore: true,
                       testId: "banking-rules-btn",
                     },
                     {
-                      label: "Reconcile / Lock Statement",
+                      label: "Reconcile statement",
                       onClick: () => setReconcileDrawerOpen(true),
                       testId: "banking-reconcile-lock-btn",
                     },
                     ...(plaidConfigured
                       ? [
                           {
-                            label: syncingPlaid ? "Syncing Bank…" : "Bank Sync (Plaid)",
+                            label: syncingPlaid ? "Syncing bank…" : "Sync bank feed",
                             onClick: () => void handleSyncPlaidFeed(),
                             disabled: syncingPlaid,
                             testId: "banking-plaid-sync-btn",
@@ -2052,7 +2074,6 @@ export function BankingReconView() {
         </div>
       </div>
 
-      {/* Hairline Subtabs: Checkbook Register | Reconcile | Bank Feed | Checks & Batch Print */}
       <div className="subtabs" role="tablist" aria-label="Checkbook and Bank sections">
         <button
           type="button"
@@ -2062,8 +2083,7 @@ export function BankingReconView() {
           onClick={() => setActiveTab("register")}
           data-testid="tab-checkbook-register"
         >
-          <BookOpen size={13} />
-          <span>Checkbook Register</span>
+          Register
         </button>
         <button
           type="button"
@@ -2073,8 +2093,7 @@ export function BankingReconView() {
           onClick={() => setActiveTab("paper")}
           data-testid="tab-paper-reconcile"
         >
-          <ClipboardCheck size={13} />
-          <span>Paper Statement Reconcile</span>
+          Reconcile
         </button>
         <button
           type="button"
@@ -2084,10 +2103,9 @@ export function BankingReconView() {
           onClick={() => setActiveTab("feed")}
           data-testid="tab-bank-feed-recon"
         >
-          <Landmark size={13} />
-          <span>Bank Feed &amp; Recon</span>
+          <span>Bank feed</span>
           {unmatchedCount > 0 && (
-            <span className="badge badge-orange mono" style={{ marginLeft: 4 }}>
+            <span className="badge badge-orange num" style={{ marginLeft: 2 }}>
               {unmatchedCount}
             </span>
           )}
@@ -2100,10 +2118,9 @@ export function BankingReconView() {
           onClick={() => setActiveTab("checks")}
           data-testid="tab-checks-batch-print"
         >
-          <Printer size={13} />
-          <span>Checks &amp; Batch Print</span>
+          <span>Checks</span>
           {unprintedChecks.length > 0 && (
-            <span className="badge badge-neutral mono" style={{ marginLeft: 4 }}>
+            <span className="badge badge-neutral num" style={{ marginLeft: 2 }}>
               {unprintedChecks.length}
             </span>
           )}
@@ -2157,9 +2174,8 @@ export function BankingReconView() {
             </div>
           )}
 
-          {/* Mercury Filter Bar */}
           <div className="filter-bar">
-            <div className="chip-group" role="group" aria-label="Register filter">
+            <div className="segmented" role="group" aria-label="Register filter">
               {(
                 [
                   ["all", "All"],
@@ -2172,54 +2188,42 @@ export function BankingReconView() {
                 <button
                   key={key}
                   type="button"
-                  className={`filter-chip${regFilterChip === key ? " active" : ""}`}
+                  className={regFilterChip === key ? "active" : ""}
                   onClick={() => setRegFilterChip(key)}
                 >
                   {label}
                 </button>
               ))}
-              {caps.can_post_journal && (
-                <button
-                  type="button"
-                  className={`filter-chip${showQuickEntry ? " active" : ""}`}
-                  onClick={() => setShowQuickEntry((v) => !v)}
-                  data-testid="checkbook-toggle-quick-entry"
-                >
-                  {showQuickEntry ? "− Quick entry" : "+ Quick entry"}
-                </button>
-              )}
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <div className="table-search">
+              <div className="table-search" style={{ width: 176 }}>
                 <Search size={13} style={{ flexShrink: 0 }} />
                 <input
                   type="search"
-                  placeholder="Search payee, check #, memo…"
+                  placeholder="Search register…"
                   value={regSearch}
                   onChange={(e) => setRegSearch(e.target.value)}
                   data-testid="checkbook-search-input"
                   aria-label="Search checkbook register"
                 />
               </div>
-              <input
-                type="date"
-                className="input mono"
-                style={{ width: 128, height: 28, fontSize: 12 }}
-                value={regFrom}
-                onChange={(e) => setRegFrom(e.target.value)}
-                aria-label="Register start date"
-                data-testid="checkbook-from-date"
-              />
-              <input
-                type="date"
-                className="input mono"
-                style={{ width: 128, height: 28, fontSize: 12 }}
-                value={regTo}
-                onChange={(e) => setRegTo(e.target.value)}
-                aria-label="Register end date"
-                data-testid="checkbook-to-date"
-              />
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{
+                  minHeight: 28,
+                  padding: "3px 8px",
+                  fontSize: 12,
+                  color: regFrom || regTo || showDateFilter ? "var(--ink-primary)" : "var(--ink-muted)",
+                }}
+                onClick={() => setShowDateFilter((v) => !v)}
+                aria-expanded={showDateFilter || Boolean(regFrom || regTo)}
+              >
+                {regFrom || regTo
+                  ? `${regFrom ? formatShortDate(regFrom) : "Start"} – ${regTo ? formatShortDate(regTo) : "End"}`
+                  : "Date range"}
+              </button>
               <label
                 style={{
                   display: "inline-flex",
@@ -2237,406 +2241,540 @@ export function BankingReconView() {
                   onChange={(e) => setRegIncludeReversed(e.target.checked)}
                   data-testid="checkbook-include-reversed"
                 />
-                <span>Reversed</span>
+                <span>Show reversed</span>
               </label>
               {(regSearch || regFrom || regTo || regFilterChip !== "all") && (
                 <button
                   type="button"
                   className="btn btn-ghost"
+                  style={{ minHeight: 28, padding: "3px 8px", fontSize: 12 }}
                   onClick={() => {
                     setRegSearch("");
                     setRegFrom("");
                     setRegTo("");
+                    setShowDateFilter(false);
                     setRegFilterChip("all");
                   }}
                 >
                   Reset
                 </button>
               )}
-            </div>
-          </div>
-
-          <datalist id="checkbook-qe-coa">
-            {allCoaAccounts
-              .filter((a) => a.code !== registerAccountCode)
-              .map((a) => (
-                <option key={a.code} value={a.code}>
-                  {a.code} — {a.name}
-                </option>
-              ))}
-          </datalist>
-
-          <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-            <div className="table-wrap" data-testid="checkbook-register-table">
-              <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
-                <colgroup>
-                  <col style={{ width: 98 }} />
-                  <col style={{ width: 88 }} />
-                  <col />
-                  <col style={{ width: 136 }} />
-                  <col style={{ width: 96 }} />
-                  <col style={{ width: 96 }} />
-                  <col style={{ width: 84 }} />
-                  <col style={{ width: 86 }} />
-                </colgroup>
-                <thead>
-                  <tr>
-                    <th>Date</th>
-                    <th>Ref #</th>
-                    <th>Payee &amp; Memo</th>
-                    <th>Category</th>
-                    <th className="align-right">Amount</th>
-                    <th className="align-right">Balance</th>
-                    <th>Status</th>
-                    <th className="align-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {/* Compact Inline Keyboard Quick-Entry Row */}
-                  {showQuickEntry && (
-                    <tr
-                      style={{ background: "var(--bg-subtle)" }}
-                      data-testid="checkbook-quick-entry-row"
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          void handleQuickEntrySubmit();
-                        }
-                      }}
-                    >
-                      <td className="date-cell" style={{ padding: "5px 6px" }}>
-                        <input
-                          type="date"
-                          className="input mono"
-                          style={{ width: "100%", padding: "3px 4px", fontSize: 11.5 }}
-                          value={qeDate}
-                          onChange={(e) => setQeDate(e.target.value)}
-                          aria-label="Quick entry date"
-                          disabled={!caps.can_post_journal}
-                        />
-                      </td>
-                      <td style={{ padding: "5px 6px" }}>
-                        <input
-                          className="input mono"
-                          style={{ width: "100%", padding: "3px 5px", fontSize: 11.5 }}
-                          placeholder="Ref #"
-                          value={qeRef}
-                          onChange={(e) => setQeRef(e.target.value)}
-                          aria-label="Quick entry check number"
-                          disabled={!caps.can_post_journal}
-                        />
-                      </td>
-                      <td style={{ padding: "5px 6px" }}>
-                        <input
-                          className="input"
-                          style={{ width: "100%", padding: "3px 6px", fontSize: 12 }}
-                          placeholder="Quick entry: Payee or description…"
-                          value={qePayee}
-                          onChange={(e) => setQePayee(e.target.value)}
-                          aria-label="Quick entry payee"
-                          data-testid="quick-entry-payee"
-                          disabled={!caps.can_post_journal}
-                        />
-                      </td>
-                      <td style={{ padding: "5px 6px" }}>
-                        <div style={{ display: "flex", gap: 4 }}>
-                          <input
-                            list="checkbook-qe-coa"
-                            className="input mono"
-                            style={{ width: 64, flexShrink: 0, padding: "3px 5px", fontSize: 11.5 }}
-                            placeholder="Acct"
-                            value={qeCategory}
-                            onChange={(e) => setQeCategory(e.target.value)}
-                            aria-label="Quick entry category"
-                            data-testid="quick-entry-category"
-                            disabled={!caps.can_post_journal}
-                          />
-                          <input
-                            className="input"
-                            style={{ flex: 1, minWidth: 0, padding: "3px 5px", fontSize: 11.5 }}
-                            placeholder="Enterprise"
-                            value={qeEnterprise}
-                            onChange={(e) => setQeEnterprise(e.target.value)}
-                            aria-label="Quick entry enterprise"
-                            disabled={!caps.can_post_journal}
-                          />
-                        </div>
-                      </td>
-                      <td className="align-right" style={{ padding: "5px 6px" }}>
-                        <div style={{ display: "flex", gap: 4 }}>
-                          <input
-                            className="input mono num"
-                            style={{ width: "50%", padding: "3px 4px", fontSize: 11.5, textAlign: "right" }}
-                            placeholder={isLiabilityRegister ? "Chg" : "Pay"}
-                            value={qePayment}
-                            onChange={(e) => {
-                              setQePayment(e.target.value);
-                              if (e.target.value) setQeDeposit("");
-                            }}
-                            aria-label={isLiabilityRegister ? "Quick entry charge" : "Quick entry payment"}
-                            data-testid="quick-entry-payment"
-                            disabled={!caps.can_post_journal}
-                          />
-                          <input
-                            className="input mono num"
-                            style={{ width: "50%", padding: "3px 4px", fontSize: 11.5, textAlign: "right" }}
-                            placeholder={isLiabilityRegister ? "Pay" : "Dep"}
-                            value={qeDeposit}
-                            onChange={(e) => {
-                              setQeDeposit(e.target.value);
-                              if (e.target.value) setQePayment("");
-                            }}
-                            aria-label={isLiabilityRegister ? "Quick entry payment" : "Quick entry deposit"}
-                            data-testid="quick-entry-deposit"
-                            disabled={!caps.can_post_journal}
-                          />
-                        </div>
-                      </td>
-                      <td
-                        className="align-right"
-                        style={{ padding: "5px 6px", fontSize: 11, color: "var(--ink-muted)" }}
-                      >
-                        Enter ↵
-                      </td>
-                      <td style={{ padding: "5px 6px", color: "var(--ink-faint)", fontSize: 11 }}>—</td>
-                      <td className="align-right" style={{ padding: "5px 6px" }}>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          style={{ height: 24, padding: "0 10px", fontSize: 11.5 }}
-                          disabled={qePosting || !caps.can_post_journal}
-                          onClick={() => void handleQuickEntrySubmit()}
-                          data-testid="quick-entry-submit-btn"
-                        >
-                          {qePosting ? "…" : "Post"}
-                        </button>
-                      </td>
-                    </tr>
-                  )}
-
-                  {liveAuthenticated && registerQuery.isLoading && registerModel.entries.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
-                        Loading checkbook register for {registerAccountCode}…
-                      </td>
-                    </tr>
-                  ) : filteredRegisterEntries.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 24 }}>
-                        No transactions found in {registerAccountCode}
-                        {regSearch || regFrom || regTo || regFilterChip !== "all"
-                          ? " matching your current filters."
-                          : "."}
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredRegisterEntries.map((entry, idx) => {
-                      const delta = normalizeZero(parseDecimal(entry.account_delta ?? "0"));
-                      const offsetLines = entry.lines.filter(
-                        (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
-                      );
-                      const primaryOffset =
-                        offsetLines.length === 1
-                          ? `${offsetLines[0].account} ${offsetLines[0].account_name}`
-                          : offsetLines.length > 1
-                            ? `Split (${offsetLines.length})`
-                            : "—";
-                      const offsetCodesSub =
-                        offsetLines.length > 1
-                          ? offsetLines.map((l) => l.account).slice(0, 4).join(", ")
-                          : null;
-                      const isSelected = selectedRegisterId === entry.id;
-                      const matchedCheckId = checkIdByJournalId.get(entry.id);
-                      const isCheckEntry = Boolean(matchedCheckId);
-                      const humanDesc = getHumanEntryDescription(entry);
-                      const distinctMemoRaw = offsetLines
-                        .map((l) => l.memo?.trim() ?? "")
-                        .find((m) => m && m.toLowerCase() !== humanDesc.toLowerCase());
-                      const distinctMemo = distinctMemoRaw
-                        ? humanizeKnownTokens(distinctMemoRaw)
-                        : undefined;
-                      const refDisplay = entry.reference || entry.id;
-                      const cleared = isEntryCleared(entry, idx);
-                      const isInflow = isLiabilityRegister ? delta < 0 : delta > 0;
-
-                      return (
-                        <tr
-                          key={entry.id}
-                          className={isSelected ? "selected" : undefined}
-                          style={{
-                            cursor: "pointer",
-                            opacity: entry.is_reversed ? 0.58 : 1,
-                          }}
-                          onClick={() => inspectRegisterEntry(entry)}
-                        >
-                          <td className="mono date-cell" title={entry.date}>
-                            {formatShortDate(entry.date)}
-                          </td>
-                          <td className="mono" title={refDisplay}>
-                            <div
-                              style={{
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {refDisplay}
-                            </div>
-                            {entry.is_reversed && (
-                              <span className="badge badge-orange" style={{ marginTop: 2, fontSize: 10 }}>
-                                Reversed
-                              </span>
-                            )}
-                            {entry.reverses_entry_id && !entry.is_reversed && (
-                              <span className="badge badge-amber" style={{ marginTop: 2, fontSize: 10 }}>
-                                Reversal
-                              </span>
-                            )}
-                          </td>
-                          <td title={distinctMemo ? `${humanDesc} — ${distinctMemo}` : humanDesc}>
-                            <div className="payee-cell">
-                              <span className="payee-name">{humanDesc}</span>
-                              {distinctMemo && <span className="payee-memo">{distinctMemo}</span>}
-                            </div>
-                          </td>
-                          <td title={offsetCodesSub ? `${primaryOffset} (${offsetCodesSub})` : primaryOffset}>
-                            <div
-                              style={{
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                color: "var(--ink-secondary)",
-                              }}
-                            >
-                              {primaryOffset}
-                            </div>
-                            {offsetCodesSub && (
-                              <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                                {offsetCodesSub}
-                              </div>
-                            )}
-                          </td>
-                          <td
-                            className={`align-right money ${isInflow ? "money-pos" : ""}`}
-                            style={{ fontWeight: 520 }}
-                          >
-                            {formatSignedMoney(delta)}
-                          </td>
-                          <td className="align-right money" style={{ fontWeight: 580 }}>
-                            {entry.running_balance !== undefined
-                              ? formatMoney(entry.running_balance)
-                              : "—"}
-                          </td>
-                          <td>
-                            {entry.is_reversed ? (
-                              <span className="ledger-cleared">Void</span>
-                            ) : cleared ? (
-                              <span className="ledger-cleared" title="Cleared">
-                                <Check size={12} />
-                              </span>
-                            ) : (
-                              <span className="ledger-pending">
-                                <span className="dot" />
-                                Uncleared
-                              </span>
-                            )}
-                          </td>
-                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                            {!entry.is_reversed && !entry.reverses_entry_id ? (
-                              isCheckEntry && matchedCheckId ? (
-                                <RowActionMenu
-                                  menuLabel={`Actions for ${humanDesc}`}
-                                  primary={{
-                                    label: printingCheckId === matchedCheckId ? "…" : "Print",
-                                    disabled: printingCheckId === matchedCheckId,
-                                    onClick: () =>
-                                      void handlePrintSingleCheck(matchedCheckId, batchCheckStock),
-                                    testId: `checkbook-print-check-${entry.id}`,
-                                  }}
-                                  secondary={{
-                                    label: voidingEntryId === entry.id ? "…" : "Void",
-                                    tone: "danger",
-                                    disabled: voidingEntryId === entry.id || !caps.can_post_journal,
-                                    onClick: () => void handleVoidOrReverseEntry(entry),
-                                    testId: `checkbook-void-btn-${entry.id}`,
-                                  }}
-                                  overflow={[
-                                    {
-                                      label: "Print Check (Pre-Printed)",
-                                      onClick: () =>
-                                        void handlePrintSingleCheck(matchedCheckId, "preprinted"),
-                                      testId: `checkbook-print-preprinted-${entry.id}`,
-                                    },
-                                    {
-                                      label: "Print Check (Blank Stock)",
-                                      onClick: () =>
-                                        void handlePrintSingleCheck(matchedCheckId, "blank"),
-                                      testId: `checkbook-print-blank-${entry.id}`,
-                                    },
-                                    {
-                                      label: "Split / Inspect Lines",
-                                      dividerBefore: true,
-                                      onClick: () => inspectRegisterEntry(entry),
-                                    },
-                                  ]}
-                                />
-                              ) : (
-                                <RowActionMenu
-                                  menuLabel={`Actions for ${humanDesc}`}
-                                  primary={{
-                                    label: voidingEntryId === entry.id ? "…" : "Rev.",
-                                    disabled: voidingEntryId === entry.id || !caps.can_post_journal,
-                                    onClick: () => void handleVoidOrReverseEntry(entry),
-                                    testId: `checkbook-void-btn-${entry.id}`,
-                                  }}
-                                  overflow={[
-                                    {
-                                      label: "Split / Inspect Lines",
-                                      onClick: () => inspectRegisterEntry(entry),
-                                    },
-                                  ]}
-                                />
-                              )
-                            ) : (
-                              <span style={{ color: "var(--ink-faint)", fontSize: 11 }}>—</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="table-footer" style={{ padding: "8px 12px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                <span data-testid="checkbook-tx-count">
-                  {filteredRegisterEntries.length}
-                  {registerModel.total > registerModel.entries.length
-                    ? ` of ${registerModel.total}`
-                    : ""}{" "}
-                  transactions
-                </span>
-                <span>·</span>
-                <span data-testid="checkbook-opening-balance">
-                  Opening balance <strong className="mono">{formatMoney(registerModel.opening)}</strong>
-                </span>
-              </div>
-              {liveAuthenticated && registerModel.entries.length < registerModel.total && (
+              {caps.can_post_journal && (
                 <button
                   type="button"
-                  className="btn"
-                  disabled={loadingMoreReg}
-                  onClick={() => void handleLoadMoreRegister()}
-                  data-testid="checkbook-load-more-btn"
+                  className="btn btn-ghost"
+                  style={{
+                    minHeight: 28,
+                    padding: "3px 8px",
+                    fontSize: 12,
+                    color: showQuickEntry ? "var(--ink-secondary)" : "var(--accent-ink)",
+                    fontWeight: 500,
+                  }}
+                  onClick={() => setShowQuickEntry((v) => !v)}
+                  data-testid="checkbook-toggle-quick-entry"
                 >
-                  {loadingMoreReg
-                    ? "Loading more…"
-                    : `Load More (${registerModel.total - registerModel.entries.length} remaining)`}
+                  {showQuickEntry ? "Hide quick entry" : "+ Quick entry"}
                 </button>
               )}
             </div>
+          </div>
+
+          {(showDateFilter || regFrom || regTo) && (
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 12,
+                  color: "var(--ink-muted)",
+                }}
+              >
+                <span>From</span>
+                <input
+                  type="date"
+                  className="input num"
+                  style={{ width: 132, height: 28, fontSize: 12 }}
+                  value={regFrom}
+                  onChange={(e) => setRegFrom(e.target.value)}
+                  aria-label="Register start date"
+                  data-testid="checkbook-from-date"
+                />
+              </label>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 12,
+                  color: "var(--ink-muted)",
+                }}
+              >
+                <span>To</span>
+                <input
+                  type="date"
+                  className="input num"
+                  style={{ width: 132, height: 28, fontSize: 12 }}
+                  value={regTo}
+                  onChange={(e) => setRegTo(e.target.value)}
+                  aria-label="Register end date"
+                  data-testid="checkbook-to-date"
+                />
+              </label>
+            </div>
+          )}
+
+          {showQuickEntry && (
+            <div
+              data-testid="checkbook-quick-entry-row"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "6px 8px",
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--line-default)",
+                borderRadius: "var(--radius-md)",
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleQuickEntrySubmit();
+                }
+              }}
+            >
+              <input
+                type="date"
+                className="input num"
+                style={{ width: 128, flexShrink: 0, height: 28, padding: "2px 6px", fontSize: 12 }}
+                value={qeDate}
+                onChange={(e) => setQeDate(e.target.value)}
+                aria-label="Quick entry date"
+                disabled={!caps.can_post_journal}
+              />
+              <input
+                className="input num"
+                style={{ width: 70, flexShrink: 0, height: 28, padding: "2px 7px", fontSize: 12 }}
+                placeholder="Check #"
+                value={qeRef}
+                onChange={(e) => setQeRef(e.target.value)}
+                aria-label="Quick entry check number"
+                disabled={!caps.can_post_journal}
+              />
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 160, height: 28, padding: "2px 8px", fontSize: 12.5 }}
+                placeholder="Payee or description…"
+                value={qePayee}
+                onChange={(e) => setQePayee(e.target.value)}
+                aria-label="Quick entry payee"
+                data-testid="quick-entry-payee"
+                disabled={!caps.can_post_journal}
+              />
+              <select
+                className="select"
+                style={{
+                  width: 164,
+                  flexShrink: 0,
+                  height: 28,
+                  padding: "2px 24px 2px 7px",
+                  fontSize: 12,
+                }}
+                value={qeCategory}
+                onChange={(e) => setQeCategory(e.target.value)}
+                aria-label="Quick entry category"
+                data-testid="quick-entry-category"
+                disabled={!caps.can_post_journal}
+              >
+                {quickEntryCategoryOptions.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                className="input"
+                style={{ width: 96, flexShrink: 0, height: 28, padding: "2px 7px", fontSize: 12 }}
+                placeholder="Enterprise"
+                value={qeEnterprise}
+                onChange={(e) => setQeEnterprise(e.target.value)}
+                aria-label="Quick entry enterprise"
+                disabled={!caps.can_post_journal}
+              />
+              <input
+                className="input num"
+                style={{
+                  width: 80,
+                  flexShrink: 0,
+                  height: 28,
+                  padding: "2px 7px",
+                  fontSize: 12,
+                  textAlign: "right",
+                }}
+                placeholder={isLiabilityRegister ? "Charge" : "Payment"}
+                value={qePayment}
+                onChange={(e) => {
+                  setQePayment(e.target.value);
+                  if (e.target.value) setQeDeposit("");
+                }}
+                aria-label={isLiabilityRegister ? "Quick entry charge" : "Quick entry payment"}
+                data-testid="quick-entry-payment"
+                disabled={!caps.can_post_journal}
+              />
+              <input
+                className="input num"
+                style={{
+                  width: 80,
+                  flexShrink: 0,
+                  height: 28,
+                  padding: "2px 7px",
+                  fontSize: 12,
+                  textAlign: "right",
+                }}
+                placeholder={isLiabilityRegister ? "Payment" : "Deposit"}
+                value={qeDeposit}
+                onChange={(e) => {
+                  setQeDeposit(e.target.value);
+                  if (e.target.value) setQePayment("");
+                }}
+                aria-label={isLiabilityRegister ? "Quick entry payment" : "Quick entry deposit"}
+                data-testid="quick-entry-deposit"
+                disabled={!caps.can_post_journal}
+              />
+              <button
+                type="button"
+                className="btn"
+                style={{ height: 28, minHeight: 28, padding: "0 11px", fontSize: 12, flexShrink: 0 }}
+                disabled={qePosting || !caps.can_post_journal}
+                onClick={() => void handleQuickEntrySubmit()}
+                title="Post entry (Enter)"
+                data-testid="quick-entry-submit-btn"
+              >
+                {qePosting ? "…" : "Post"}
+              </button>
+            </div>
+          )}
+
+          <div className="table-wrap" data-testid="checkbook-register-table">
+            <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+              <colgroup>
+                <col style={{ width: 74 }} />
+                <col style={{ width: 96 }} />
+                <col />
+                <col style={{ width: 154 }} />
+                <col style={{ width: 114 }} />
+                <col style={{ width: 114 }} />
+                <col style={{ width: 38 }} />
+                <col style={{ width: 38 }} />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Ref</th>
+                  <th>Payee &amp; Memo</th>
+                  <th>Category</th>
+                  <th className="align-right">Amount</th>
+                  <th className="align-right">Balance</th>
+                  <th
+                    style={{ textAlign: "center", paddingLeft: 4, paddingRight: 4 }}
+                    title="Cleared"
+                    aria-label="Cleared status"
+                  >
+                    <Check size={12} style={{ color: "var(--ink-faint)", verticalAlign: "middle" }} />
+                  </th>
+                  <th className="align-right" aria-label="Row actions" />
+                </tr>
+              </thead>
+              <tbody>
+                {liveAuthenticated && registerQuery.isLoading && registerModel.entries.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
+                      Loading checkbook register for {registerAccountCode}…
+                    </td>
+                  </tr>
+                ) : filteredRegisterEntries.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 24 }}>
+                      No transactions found in {registerAccountCode}
+                      {regSearch || regFrom || regTo || regFilterChip !== "all"
+                        ? " matching your current filters."
+                        : "."}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRegisterEntries.map((entry, idx) => {
+                    const delta = normalizeZero(parseDecimal(entry.account_delta ?? "0"));
+                    const offsetLines = entry.lines.filter(
+                      (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
+                    );
+                    const primaryOffset =
+                      offsetLines.length === 1
+                        ? offsetLines[0].account_name || `Account ${offsetLines[0].account}`
+                        : offsetLines.length > 1
+                          ? `Split (${offsetLines.length})`
+                          : "—";
+                    const offsetTooltip =
+                      offsetLines.length === 1
+                        ? `${offsetLines[0].account_name} (${offsetLines[0].account})`
+                        : offsetLines.length > 1
+                          ? offsetLines.map((l) => `${l.account_name} (${l.account})`).join(", ")
+                          : undefined;
+                    const splitSummaryNames =
+                      offsetLines.length > 1
+                        ? offsetLines
+                            .map((l) => l.account_name || `Account ${l.account}`)
+                            .slice(0, 4)
+                            .join(", ")
+                        : null;
+                    const isSelected = selectedRegisterId === entry.id;
+                    const matchedCheckId = checkIdByJournalId.get(entry.id);
+                    const isCheckEntry = Boolean(matchedCheckId);
+                    const humanDesc = getHumanEntryDescription(entry);
+                    const displayDesc = cleanCheckbookText(humanDesc);
+                    const distinctMemoRaw = offsetLines
+                      .map((l) => l.memo?.trim() ?? "")
+                      .find((m) => m && m.toLowerCase() !== humanDesc.toLowerCase());
+                    const displayMemo = cleanCheckbookMemo(distinctMemoRaw, displayDesc);
+                    const displayRef = formatCheckbookRef(entry.reference);
+                    const cleared = isEntryCleared(entry, idx);
+                    const isInflow = isLiabilityRegister ? delta < 0 : delta > 0;
+
+                    return (
+                      <tr
+                        key={entry.id}
+                        className={isSelected ? "selected" : undefined}
+                        style={{
+                          cursor: "pointer",
+                          opacity: entry.is_reversed ? 0.58 : 1,
+                        }}
+                        onClick={() => inspectRegisterEntry(entry)}
+                      >
+                        <td
+                          className="date-cell num"
+                          style={{ color: "var(--ink-secondary)" }}
+                          title={entry.date}
+                        >
+                          {formatShortDate(entry.date)}
+                        </td>
+                        <td
+                          className="num"
+                          style={{
+                            color: displayRef === "—" ? "var(--ink-faint)" : "var(--ink-secondary)",
+                            fontSize: "var(--fs-sm)",
+                          }}
+                          title={entry.reference || entry.id}
+                        >
+                          <div
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {displayRef}
+                          </div>
+                          {entry.is_reversed && (
+                            <span className="badge badge-orange" style={{ marginTop: 2, fontSize: 10 }}>
+                              Reversed
+                            </span>
+                          )}
+                          {entry.reverses_entry_id && !entry.is_reversed && (
+                            <span className="badge badge-amber" style={{ marginTop: 2, fontSize: 10 }}>
+                              Reversal
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          style={{ minWidth: 0 }}
+                          title={displayMemo ? `${humanDesc} — ${displayMemo}` : humanDesc}
+                        >
+                          <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
+                            <span
+                              className="cell-focal"
+                              style={{
+                                display: "block",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {displayDesc}
+                            </span>
+                            {displayMemo && (
+                              <span
+                                style={{
+                                  display: "block",
+                                  fontSize: "var(--fs-xs)",
+                                  color: "var(--ink-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {displayMemo}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td style={{ minWidth: 0 }} title={offsetTooltip}>
+                          <div
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            {primaryOffset}
+                          </div>
+                          {splitSummaryNames && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: "var(--ink-muted)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {splitSummaryNames}
+                            </div>
+                          )}
+                        </td>
+                        <td
+                          className={`align-right money num ${isInflow ? "money-pos" : ""}`}
+                          style={{
+                            whiteSpace: "nowrap",
+                            fontWeight: 500,
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          {formatSignedMoney(delta)}
+                        </td>
+                        <td
+                          className="align-right money num"
+                          style={{
+                            whiteSpace: "nowrap",
+                            fontWeight: 400,
+                            color: "var(--ink-secondary)",
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          {entry.running_balance !== undefined
+                            ? formatMoney(entry.running_balance)
+                            : "—"}
+                        </td>
+                        <td style={{ textAlign: "center", paddingLeft: 4, paddingRight: 4 }}>
+                          {entry.is_reversed ? (
+                            <span style={{ fontSize: 11, color: "var(--ink-faint)" }}>Void</span>
+                          ) : cleared ? (
+                            <span className="ledger-cleared" title="Cleared">
+                              <Check size={13} />
+                            </span>
+                          ) : null}
+                        </td>
+                        <td
+                          className="align-right"
+                          style={{ paddingLeft: 2, paddingRight: 6 }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {!entry.is_reversed && !entry.reverses_entry_id ? (
+                            <RowActionMenu
+                              menuLabel={`Actions for ${displayDesc}`}
+                              overflow={
+                                isCheckEntry && matchedCheckId
+                                  ? [
+                                      {
+                                        label: "Print check (pre-printed)",
+                                        disabled: printingCheckId === matchedCheckId,
+                                        onClick: () =>
+                                          void handlePrintSingleCheck(matchedCheckId, "preprinted"),
+                                        testId: `checkbook-print-preprinted-${entry.id}`,
+                                      },
+                                      {
+                                        label: "Print check (blank stock)",
+                                        disabled: printingCheckId === matchedCheckId,
+                                        onClick: () =>
+                                          void handlePrintSingleCheck(matchedCheckId, "blank"),
+                                        testId: `checkbook-print-blank-${entry.id}`,
+                                      },
+                                      {
+                                        label: "Inspect lines",
+                                        dividerBefore: true,
+                                        onClick: () => inspectRegisterEntry(entry),
+                                      },
+                                      {
+                                        label: voidingEntryId === entry.id ? "Voiding…" : "Void check",
+                                        tone: "danger",
+                                        dividerBefore: true,
+                                        disabled: voidingEntryId === entry.id || !caps.can_post_journal,
+                                        onClick: () => void handleVoidOrReverseEntry(entry),
+                                        testId: `checkbook-void-btn-${entry.id}`,
+                                      },
+                                    ]
+                                  : [
+                                      {
+                                        label: "Inspect lines",
+                                        onClick: () => inspectRegisterEntry(entry),
+                                      },
+                                      {
+                                        label: voidingEntryId === entry.id ? "Reversing…" : "Reverse entry",
+                                        tone: "danger",
+                                        dividerBefore: true,
+                                        disabled: voidingEntryId === entry.id || !caps.can_post_journal,
+                                        onClick: () => void handleVoidOrReverseEntry(entry),
+                                        testId: `checkbook-void-btn-${entry.id}`,
+                                      },
+                                    ]
+                              }
+                            />
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="table-footer" style={{ padding: "8px 2px 2px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <span className="num" data-testid="checkbook-tx-count">
+                {filteredRegisterEntries.length}
+                {registerModel.total > registerModel.entries.length
+                  ? ` of ${registerModel.total}`
+                  : ""}{" "}
+                transactions
+              </span>
+              {!hasVisibleOpeningRow && (
+                <>
+                  <span>·</span>
+                  <span data-testid="checkbook-opening-balance">
+                    Starting balance{" "}
+                    <strong
+                      className="money num"
+                      style={{ fontWeight: 550, color: "var(--ink-secondary)" }}
+                    >
+                      {formatMoney(registerModel.opening)}
+                    </strong>
+                  </span>
+                </>
+              )}
+            </div>
+            {liveAuthenticated && registerModel.entries.length < registerModel.total && (
+              <button
+                type="button"
+                className="btn"
+                disabled={loadingMoreReg}
+                onClick={() => void handleLoadMoreRegister()}
+                data-testid="checkbook-load-more-btn"
+              >
+                {loadingMoreReg
+                  ? "Loading more…"
+                  : `Load more (${registerModel.total - registerModel.entries.length} remaining)`}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -2784,10 +2922,10 @@ export function BankingReconView() {
                               }}
                             />
                           </td>
-                          <td className="mono date-cell" title={chk.date}>
+                          <td className="date-cell num" title={chk.date}>
                             {formatShortDate(chk.date)}
                           </td>
-                          <td className="mono" style={{ fontWeight: 550 }}>
+                          <td className="num" style={{ fontWeight: 550 }}>
                             {chk.check_number}
                           </td>
                           <td>
@@ -2798,7 +2936,7 @@ export function BankingReconView() {
                               )}
                             </div>
                           </td>
-                          <td className="mono">{chk.bank_account_code}</td>
+                          <td className="num">{chk.bank_account_code}</td>
                           <td className="align-right money">{formatMoney(chk.amount)}</td>
                           <td>
                             <span
@@ -2958,7 +3096,7 @@ export function BankingReconView() {
                     {undepositedReceipts.length} in GL 1120
                   </span>
                 )}
-                <span className="badge badge-neutral mono">
+                <span className="badge badge-neutral num">
                   {unmatchedCount} unmatched
                 </span>
               </div>

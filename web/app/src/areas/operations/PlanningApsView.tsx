@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ColumnDef } from "@tanstack/react-table";
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
   ArrowRightLeft,
+  ArrowUp,
   Ban,
   CheckCircle2,
   Database,
@@ -14,11 +15,12 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
   Split,
+  Truck,
   Wrench,
 } from "lucide-react";
-import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { MrpShortageAnalyzerModal } from "./MrpShortageAnalyzerModal";
@@ -172,16 +174,85 @@ interface WhatIfResultState {
   recommendation: string;
 }
 
-const SAP_EXC_GROUP_LABELS: Record<number, string> = {
-  1: "G1 Fence",
-  2: "G2 PastDue",
-  3: "G3 RcptLate",
-  4: "G4 Expedite",
-  5: "G5 Defer",
-  6: "G6 Cancel",
-  7: "G7 Shortage",
-  8: "G8 Safety",
+interface Md04OtherPlantRow {
+  part_id: string;
+  plant_id: string;
+  plant_name: string;
+  unrestricted_qty: string;
+  quarantined_qty: string;
+  reserved_qty: string;
+  in_transit_in_qty: string;
+  net_available_qty: string;
+  active_plant_id: string;
+  active_plant_shortage_qty: string;
+  can_cover_shortage: boolean;
+  recommended_expedite_qty: string;
+}
+
+interface Md04InboundTransferRow {
+  sto_id: string;
+  transfer_id: string;
+  part_id: string;
+  supplying_plant: string;
+  from_plant_id: string;
+  receiving_plant: string;
+  to_plant_id: string;
+  qty_ordered: string;
+  qty_in_transit: string;
+  qty_received: string;
+  open_qty: string;
+  due_date?: string | null;
+  status: string;
+  priority: string;
+  notes?: string | null;
+}
+
+const EXCEPTION_GROUP_LABELS: Record<number, string> = {
+  1: "Time fence",
+  2: "Past due",
+  3: "Late receipt",
+  4: "Expedite",
+  5: "Defer",
+  6: "Cancel",
+  7: "Shortage",
+  8: "Safety",
 };
+
+type Md07SortKey =
+  | "actionPriority"
+  | "plantId"
+  | "partId"
+  | "mrpController"
+  | "onHand"
+  | "daysOfSupply"
+  | "plannedOrdersCount";
+
+type Md04SortKey =
+  | "date"
+  | "plant"
+  | "partId"
+  | "mrpElement"
+  | "docRef"
+  | "deltaQty"
+  | "projectedAvail";
+
+const PRIORITY_SORT_RANK: Record<Md07CockpitRow["actionPriority"], number> = {
+  critical: 0,
+  warning: 1,
+  healthy: 2,
+};
+
+function formatSupplyDays(d1: string | null, d2: string | null): string {
+  if (d1 === null && d2 === null) return "—";
+  const s1 = d1 !== null ? `${d1}d` : "—";
+  const s2 = d2 !== null ? `${d2}d` : "—";
+  return `${s1} / ${s2}`;
+}
+
+function formatPlannedOrders(count: number, totalQty: number): string {
+  if (count <= 0 && totalQty <= 0) return "—";
+  return `${count} ${count === 1 ? "order" : "orders"} · ${totalQty} ea`;
+}
 
 function addDaysIso(isoDate: string, days: number): string {
   const base = isoDate && /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? new Date(`${isoDate}T00:00:00Z`) : new Date();
@@ -1013,7 +1084,13 @@ export function PlanningApsView() {
     !isLiveServerConnected || caps.can_create_draft_po || caps.can_manage_procurement;
   const canCreateReq =
     !isLiveServerConnected || caps.can_create_requisition || caps.can_edit_planning_params;
+  const canExpediteTransfer =
+    !isLiveServerConnected ||
+    caps.can_edit_planning_params ||
+    caps.can_post_stock ||
+    caps.can_manage_procurement;
   const [omduStatusByRef, setOmduStatusByRef] = useState<Record<string, string>>({});
+  const [expeditingTransferKey, setExpeditingTransferKey] = useState<string | null>(null);
 
   const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
 
@@ -1023,6 +1100,8 @@ export function PlanningApsView() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [convertedOrders, setConvertedOrders] = useState<Set<string>>(new Set());
   const [selectedPloIds, setSelectedPloIds] = useState<Set<string>>(new Set());
+  const [md07Sort, setMd07Sort] = useState<{ key: Md07SortKey; dir: "asc" | "desc" } | null>(null);
+  const [md04Sort, setMd04Sort] = useState<{ key: Md04SortKey; dir: "asc" | "desc" } | null>(null);
 
   // Live MRP filter & Run controls
   const [plantFilter, setPlantFilter] = useState<string>("");
@@ -1268,6 +1347,90 @@ export function PlanningApsView() {
     );
   }, [allMd04Rows, partFilter]);
 
+  const md04OtherPlants = useMemo<Md04OtherPlantRow[]>(() => {
+    const raw = md04Query.data?.other_plants_availability;
+    if (!Array.isArray(raw)) return [];
+    return (raw as Array<Record<string, unknown>>).map((item) => ({
+      part_id: String(item.part_id ?? ""),
+      plant_id: String(item.plant_id ?? ""),
+      plant_name: String(item.plant_name ?? item.plant_id ?? ""),
+      unrestricted_qty: String(item.unrestricted_qty ?? "0"),
+      quarantined_qty: String(item.quarantined_qty ?? "0"),
+      reserved_qty: String(item.reserved_qty ?? "0"),
+      in_transit_in_qty: String(item.in_transit_in_qty ?? "0"),
+      net_available_qty: String(item.net_available_qty ?? "0"),
+      active_plant_id: String(item.active_plant_id ?? plantFilter ?? ""),
+      active_plant_shortage_qty: String(item.active_plant_shortage_qty ?? "0"),
+      can_cover_shortage: Boolean(item.can_cover_shortage),
+      recommended_expedite_qty: String(item.recommended_expedite_qty ?? "0"),
+    }));
+  }, [md04Query.data, plantFilter]);
+
+  const md04InboundTransfers = useMemo<Md04InboundTransferRow[]>(() => {
+    const raw = md04Query.data?.active_inbound_transfers;
+    if (!Array.isArray(raw)) return [];
+    return (raw as Array<Record<string, unknown>>).map((item) => ({
+      sto_id: String(item.sto_id ?? item.transfer_id ?? ""),
+      transfer_id: String(item.transfer_id ?? item.sto_id ?? ""),
+      part_id: String(item.part_id ?? ""),
+      supplying_plant: String(item.supplying_plant ?? item.from_plant_id ?? ""),
+      from_plant_id: String(item.from_plant_id ?? item.supplying_plant ?? ""),
+      receiving_plant: String(item.receiving_plant ?? item.to_plant_id ?? ""),
+      to_plant_id: String(item.to_plant_id ?? item.receiving_plant ?? ""),
+      qty_ordered: String(item.qty_ordered ?? "0"),
+      qty_in_transit: String(item.qty_in_transit ?? "0"),
+      qty_received: String(item.qty_received ?? "0"),
+      open_qty: String(item.open_qty ?? "0"),
+      due_date: item.due_date ? String(item.due_date) : null,
+      status: String(item.status ?? "in_transit"),
+      priority: String(item.priority ?? "normal"),
+      notes: item.notes ? String(item.notes) : null,
+    }));
+  }, [md04Query.data]);
+
+  const filteredMd04OtherPlants = useMemo(() => {
+    const needle = partFilter.trim().toLowerCase();
+    if (!needle) return md04OtherPlants;
+    return md04OtherPlants.filter(
+      (r) =>
+        r.part_id.toLowerCase().includes(needle) ||
+        r.plant_id.toLowerCase().includes(needle) ||
+        r.active_plant_id.toLowerCase().includes(needle),
+    );
+  }, [md04OtherPlants, partFilter]);
+
+  const filteredMd04InboundTransfers = useMemo(() => {
+    const needle = partFilter.trim().toLowerCase();
+    if (!needle) return md04InboundTransfers;
+    return md04InboundTransfers.filter(
+      (t) =>
+        t.part_id.toLowerCase().includes(needle) ||
+        t.transfer_id.toLowerCase().includes(needle) ||
+        t.from_plant_id.toLowerCase().includes(needle) ||
+        t.to_plant_id.toLowerCase().includes(needle),
+    );
+  }, [md04InboundTransfers, partFilter]);
+
+  const otherPlantsByPart = useMemo(() => {
+    const map = new Map<string, Md04OtherPlantRow[]>();
+    for (const row of md04OtherPlants) {
+      const list = map.get(row.part_id) ?? [];
+      list.push(row);
+      map.set(row.part_id, list);
+    }
+    return map;
+  }, [md04OtherPlants]);
+
+  const inboundTransfersByPart = useMemo(() => {
+    const map = new Map<string, Md04InboundTransferRow[]>();
+    for (const t of md04InboundTransfers) {
+      const list = map.get(t.part_id) ?? [];
+      list.push(t);
+      map.set(t.part_id, list);
+    }
+    return map;
+  }, [md04InboundTransfers]);
+
   const liveMd07Cockpit = useMemo(
     () => (isLiveServerConnected ? extractLiveMd07Cockpit(md07Query.data) : null),
     [md07Query.data, isLiveServerConnected],
@@ -1489,6 +1652,8 @@ export function PlanningApsView() {
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-cm25", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
@@ -1496,6 +1661,43 @@ export function PlanningApsView() {
       queryClient.invalidateQueries({ queryKey: ["mrp-exception-triage", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
     ]);
+  };
+
+  const handleExpediteMd04Transfer = async (row: Md04OtherPlantRow) => {
+    if (!canExpediteTransfer) return;
+    const recQty = parseDecimal(row.recommended_expedite_qty);
+    const netAvail = parseDecimal(row.net_available_qty);
+    const transferQty = recQty > 0 ? recQty : netAvail;
+    if (transferQty <= 0) {
+      pushToast({ tone: "warn", title: `No transferable stock available at ${row.plant_id}` });
+      return;
+    }
+    const key = `${row.part_id}|${row.plant_id}|${row.active_plant_id}`;
+    setExpeditingTransferKey(key);
+    try {
+      const res = await bomcadApi.expediteTransfer(activeTenant, {
+        company: activeCompany,
+        from_plant_id: row.plant_id,
+        to_plant_id: row.active_plant_id,
+        part_id: row.part_id,
+        qty: String(transferQty),
+        required_date: planningDate || todayIsoDate(),
+        priority: "expedite",
+        dispatch_now: true,
+        notes: `MD04 rescue transfer from ${row.plant_id} to ${row.active_plant_id}`,
+      });
+      await invalidatePlanningQueries();
+      const stoId = String(res.transfer_id ?? res.sto_id ?? "STO-EXP");
+      pushToast({
+        tone: "ok",
+        title: `Dispatched Expedite Transfer ${stoId}`,
+        detail: `${transferQty} of ${row.part_id} shipped (SAP 641) from ${row.plant_id} to ${row.active_plant_id}.`,
+      });
+    } catch (err) {
+      reportApiError(`Expedite transfer ${row.part_id}`, err);
+    } finally {
+      setExpeditingTransferKey(null);
+    }
   };
 
   const handleToggleCm25Rush = async (bar: Cm25Bar) => {
@@ -1818,7 +2020,7 @@ export function PlanningApsView() {
       await invalidatePlanningQueries();
       pushToast({
         tone: "ok",
-        title: `${target === "wo" ? "CO41" : "MD14"} converted ${ids.length} planned order(s)`,
+        title: `Converted ${ids.length} planned ${ids.length === 1 ? "order" : "orders"} to ${target === "wo" ? "work orders" : "purchase requisitions"}`,
       });
     } catch (err) {
       reportApiError(`Collective ${target.toUpperCase()} convert`, err);
@@ -2137,321 +2339,388 @@ export function PlanningApsView() {
     });
   };
 
-  const md04Columns = useMemo<ColumnDef<PlanningMd04Row, unknown>[]>(
-    () => [
-      {
-        id: "select",
-        header: "",
-        cell: ({ row }) => {
-          const r = row.original;
-          if (r.mrpElement !== "PlannedOrder" || convertedOrders.has(r.docRef)) return null;
-          const checked = selectedPloIds.has(r.docRef);
-          return (
-            <input
-              type="checkbox"
-              aria-label={`Select ${r.docRef}`}
-              checked={checked}
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => {
-                setSelectedPloIds((prev) => {
-                  const next = new Set(prev);
-                  if (e.target.checked) next.add(r.docRef);
-                  else next.delete(r.docRef);
-                  return next;
-                });
-              }}
-            />
-          );
-        },
-      },
-      { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="mono date-cell">{row.original.date}</span> },
-      { accessorKey: "plant", header: "Plant", cell: ({ row }) => <span className="mono">{row.original.plant}</span> },
-      { accessorKey: "partId", header: "Part", cell: ({ row }) => <span className="mono" style={{ fontWeight: 650 }}>{row.original.partId}</span> },
-      {
-        accessorKey: "mrpElement",
-        header: "MRP Element",
-        cell: ({ row }) => {
-          const r = row.original;
-          return (
-            <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
-              <span className="badge badge-neutral">{r.mrpElement}</span>
-              {r.plannedOrderKind && r.mrpElement === "PlannedOrder" && (
-                <span className="badge badge-blue mono">{r.plannedOrderKind.toUpperCase()}</span>
-              )}
-              {r.firmed && <span className="badge badge-amber">FIRMED</span>}
-            </div>
-          );
-        },
-      },
-      { accessorKey: "docRef", header: "Document", cell: ({ row }) => <span className="mono">{row.original.docRef}</span> },
-      {
-        accessorKey: "deltaQty",
-        header: "Receipt / Req",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className={`mono num ${row.original.deltaQty < 0 ? "money-neg" : "money-pos"}`}>
-            {row.original.deltaQty > 0 ? `+${row.original.deltaQty}` : row.original.deltaQty}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "projectedAvail",
-        header: "Proj Avail",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className={`mono num ${row.original.projectedAvail < 0 ? "money-neg" : ""}`} style={{ fontWeight: 700 }}>
-            {row.original.projectedAvail}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "peggedTo",
-        header: "Pegged To",
-        cell: ({ row }) => (
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span className="mono">{row.original.peggedTo}</span>
-            {row.original.docRef && row.original.mrpElement !== "Stock" && (
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ padding: "2px 6px", fontSize: "11px" }}
-                title={`Trace multi-level pegging for ${row.original.docRef}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setPeggingDocId(row.original.docRef);
-                }}
-              >
-                <GitBranch size={11} />
-                <span>Peg</span>
-              </button>
-            )}
-          </div>
-        ),
-      },
-      {
-        accessorKey: "exception",
-        header: "Exception / Action",
-        meta: { align: "right" },
-        cell: ({ row }) => {
-          const r = row.original;
-          const converted = convertedOrders.has(r.docRef);
-          if (r.mrpElement === "PlannedOrder" && !converted) {
-            const kind = r.plannedOrderKind ?? "make";
-            let primary: RowActionItem | undefined;
-            const overflow: RowActionItem[] = [];
-            if (kind === "make" && (canReleaseProd || canPlan)) {
-              primary = {
-                label: "Convert → WO",
-                onClick: () => void handleConvertPlannedOrder(r, "wo"),
-              };
-            } else if (kind === "buy") {
-              if (canCreateReq) {
-                primary = {
-                  label: "Convert → PR",
-                  onClick: () => void handleConvertPlannedOrder(r, "pr"),
-                };
-              }
-              if (canCreateDraftPo) {
-                const poItem: RowActionItem = {
-                  label: "Convert → Draft PO",
-                  onClick: () => void handleConvertPlannedOrder(r, "po"),
-                };
-                if (!primary) primary = poItem;
-                else overflow.push(poItem);
-              }
-            } else if (kind === "subcontract" && (canCreateDraftPo || canPlan)) {
-              primary = {
-                label: "Convert → Subcon PO",
-                onClick: () => void handleConvertPlannedOrder(r, "po"),
-              };
-            } else if (kind === "transfer" && canPlan) {
-              primary = {
-                label: "Convert → STO",
-                onClick: () => void handleConvertPlannedOrder(r, "sto"),
-              };
-            }
-            if (isLiveServerConnected && canPlan) {
-              overflow.push({
-                label: r.firmed ? "Unfirm order" : "Firm order",
-                onClick: () => void handleToggleFirm(r),
-              });
-            }
-            if (Math.abs(r.deltaQty) > 1 && canPlan) {
-              overflow.push({
-                label: "Split lot",
-                testId: `split-plo-btn-${r.docRef}`,
-                onClick: () => openSplitPlannedOrderModal(r),
-              });
-            }
-            if (isLiveServerConnected && r.docRef && r.docRef !== "STOCK") {
-              overflow.push({
-                label: "Trace pegging",
-                dividerBefore: overflow.length > 0,
-                onClick: () => setPeggingDocId(r.docRef),
-              });
-            }
-            return (
-              <div onClick={(e) => e.stopPropagation()}>
-                <RowActionMenu
-                  primary={primary}
-                  overflow={overflow}
-                  menuLabel={`Actions for ${r.docRef}`}
-                />
-              </div>
-            );
-          }
-          if (converted) return <span className="badge badge-green">Converted</span>;
-          return r.exception ? (
-            <span className="badge badge-red">{r.exception}</span>
-          ) : (
-            <span className="badge badge-green">OK</span>
-          );
-        },
-      },
-    ],
-    [
-      convertedOrders,
-      selectedPloIds,
-      isLiveServerConnected,
-      activeTenant,
-      activeCompany,
-      plantFilter,
-      planningDate,
-      canPlan,
-      canReleaseProd,
-      canCreateDraftPo,
-      canCreateReq,
-    ],
-  );
+  const toggleMd07Sort = (key: Md07SortKey) => {
+    setMd07Sort((prev) => {
+      if (!prev || prev.key !== key) return { key, dir: "asc" };
+      if (prev.dir === "asc") return { key, dir: "desc" };
+      return null;
+    });
+  };
 
-  const md07Columns = useMemo<ColumnDef<Md07CockpitRow, unknown>[]>(
-    () => [
-      {
-        accessorKey: "actionPriority",
-        header: "Priority",
-        cell: ({ row }) => {
-          const p = row.original.actionPriority;
+  const toggleMd04Sort = (key: Md04SortKey) => {
+    setMd04Sort((prev) => {
+      if (!prev || prev.key !== key) return { key, dir: "asc" };
+      if (prev.dir === "asc") return { key, dir: "desc" };
+      return null;
+    });
+  };
+
+  const filteredSortedMd07Rows = useMemo<Md07CockpitRow[]>(() => {
+    const base = liveMd07Cockpit?.rows ?? [];
+    const needle = partFilter.trim().toLowerCase();
+    const filtered = needle
+      ? base.filter((r) => {
+          const excText = Object.keys(r.exceptionGroupCounts)
+            .map((g) => EXCEPTION_GROUP_LABELS[Number(g)] ?? "")
+            .join(" ");
           return (
-            <span
-              className={`badge ${p === "critical" ? "badge-red" : p === "warning" ? "badge-orange" : "badge-green"}`}
-            >
-              {p === "critical" ? "CRITICAL" : p === "warning" ? "WARNING" : "Healthy"}
-            </span>
+            r.partId.toLowerCase().includes(needle) ||
+            r.plantId.toLowerCase().includes(needle) ||
+            r.mrpController.toLowerCase().includes(needle) ||
+            excText.toLowerCase().includes(needle)
           );
-        },
-      },
-      { accessorKey: "plantId", header: "Plant", cell: ({ row }) => <span className="mono">{row.original.plantId}</span> },
-      { accessorKey: "partId", header: "Part", cell: ({ row }) => <span className="mono" style={{ fontWeight: 700 }}>{row.original.partId}</span> },
-      { accessorKey: "mrpController", header: "Controller", cell: ({ row }) => <span className="mono">{row.original.mrpController}</span> },
-      {
-        accessorKey: "onHand",
-        header: "On Hand / SS",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="mono num">
-            {row.original.onHand} / {row.original.safetyStock}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "daysOfSupply",
-        header: "RDS1 / RDS2",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="mono num">
-            {row.original.daysOfSupply ?? "—"}d / {row.original.receiptDaysOfSupply ?? "—"}d
-          </span>
-        ),
-      },
-      {
-        accessorKey: "plannedOrdersCount",
-        header: "Planned Orders",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="mono num" style={{ fontWeight: 650 }}>
-            {row.original.plannedOrdersCount} ({row.original.totalPlannedOrderQty})
-          </span>
-        ),
-      },
-      {
-        id: "groups",
-        header: "SAP Exception Groups",
-        cell: ({ row }) => {
-          const entries = Object.entries(row.original.exceptionGroupCounts);
-          if (entries.length === 0) {
-            return row.original.actionPriority === "critical" ? (
-              <span className="badge badge-red">Action Required</span>
+        })
+      : base;
+    if (!md07Sort) return filtered;
+    const factor = md07Sort.dir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (md07Sort.key) {
+        case "actionPriority":
+          return (PRIORITY_SORT_RANK[a.actionPriority] - PRIORITY_SORT_RANK[b.actionPriority]) * factor;
+        case "plantId":
+          return a.plantId.localeCompare(b.plantId) * factor;
+        case "partId":
+          return a.partId.localeCompare(b.partId) * factor;
+        case "mrpController":
+          return a.mrpController.localeCompare(b.mrpController) * factor;
+        case "onHand":
+          return (a.onHand - b.onHand) * factor;
+        case "daysOfSupply": {
+          const av = a.daysOfSupply !== null ? parseDecimal(a.daysOfSupply) : Number.POSITIVE_INFINITY;
+          const bv = b.daysOfSupply !== null ? parseDecimal(b.daysOfSupply) : Number.POSITIVE_INFINITY;
+          return (av - bv) * factor;
+        }
+        case "plannedOrdersCount":
+          return (a.plannedOrdersCount - b.plannedOrdersCount) * factor;
+      }
+    });
+  }, [liveMd07Cockpit, partFilter, md07Sort]);
+
+  const sortMd04Rows = (input: PlanningMd04Row[]): PlanningMd04Row[] => {
+    if (!md04Sort) return input;
+    const factor = md04Sort.dir === "asc" ? 1 : -1;
+    return [...input].sort((a, b) => {
+      switch (md04Sort.key) {
+        case "date":
+          return a.date.localeCompare(b.date) * factor;
+        case "plant":
+          return a.plant.localeCompare(b.plant) * factor;
+        case "partId":
+          return a.partId.localeCompare(b.partId) * factor;
+        case "mrpElement":
+          return a.mrpElement.localeCompare(b.mrpElement) * factor;
+        case "docRef":
+          return a.docRef.localeCompare(b.docRef) * factor;
+        case "deltaQty":
+          return (a.deltaQty - b.deltaQty) * factor;
+        case "projectedAvail":
+          return (a.projectedAvail - b.projectedAvail) * factor;
+      }
+    });
+  };
+
+  const renderMd04RowActions = (r: PlanningMd04Row) => {
+    const converted = convertedOrders.has(r.docRef);
+    if (r.mrpElement === "PlannedOrder" && !converted) {
+      const kind = r.plannedOrderKind ?? "make";
+      let primary: RowActionItem | undefined;
+      const overflow: RowActionItem[] = [];
+      if (kind === "make" && (canReleaseProd || canPlan)) {
+        primary = {
+          label: "Convert → WO",
+          onClick: () => void handleConvertPlannedOrder(r, "wo"),
+        };
+      } else if (kind === "buy") {
+        if (canCreateReq) {
+          primary = {
+            label: "Convert → PR",
+            onClick: () => void handleConvertPlannedOrder(r, "pr"),
+          };
+        }
+        if (canCreateDraftPo) {
+          const poItem: RowActionItem = {
+            label: "Convert → Draft PO",
+            onClick: () => void handleConvertPlannedOrder(r, "po"),
+          };
+          if (!primary) primary = poItem;
+          else overflow.push(poItem);
+        }
+      } else if (kind === "subcontract" && (canCreateDraftPo || canPlan)) {
+        primary = {
+          label: "Convert → Subcon PO",
+          onClick: () => void handleConvertPlannedOrder(r, "po"),
+        };
+      } else if (kind === "transfer" && canPlan) {
+        primary = {
+          label: "Convert → STO",
+          onClick: () => void handleConvertPlannedOrder(r, "sto"),
+        };
+      }
+      if (isLiveServerConnected && canPlan) {
+        overflow.push({
+          label: r.firmed ? "Unfirm order" : "Firm order",
+          onClick: () => void handleToggleFirm(r),
+        });
+      }
+      if (Math.abs(r.deltaQty) > 1 && canPlan) {
+        overflow.push({
+          label: "Split lot",
+          testId: `split-plo-btn-${r.docRef}`,
+          onClick: () => openSplitPlannedOrderModal(r),
+        });
+      }
+      if (isLiveServerConnected && r.docRef && r.docRef !== "STOCK") {
+        overflow.push({
+          label: "Trace pegging",
+          dividerBefore: overflow.length > 0,
+          onClick: () => setPeggingDocId(r.docRef),
+        });
+      }
+      const rescue = (otherPlantsByPart.get(r.partId) ?? []).find(
+        (s) => s.active_plant_id === r.plant && parseDecimal(s.recommended_expedite_qty) > 0,
+      );
+      const rescueKey = rescue ? `${rescue.part_id}|${rescue.plant_id}|${rescue.active_plant_id}` : "";
+      const secondary: RowActionItem | undefined =
+        rescue && canExpediteTransfer
+          ? {
+              label:
+                expeditingTransferKey === rescueKey
+                  ? "Dispatching…"
+                  : `Expedite ${rescue.recommended_expedite_qty} from ${rescue.plant_id}`,
+              disabled: expeditingTransferKey === rescueKey,
+              testId: `md04-row-expedite-${r.docRef}`,
+              onClick: () => void handleExpediteMd04Transfer(rescue),
+            }
+          : undefined;
+      return (
+        <div onClick={(e) => e.stopPropagation()}>
+          <RowActionMenu
+            primary={primary}
+            secondary={secondary}
+            overflow={overflow}
+            menuLabel={`Actions for ${r.docRef}`}
+          />
+        </div>
+      );
+    }
+    if (converted) {
+      return (
+        <span className="status-signal ok">
+          <span className="dot" aria-hidden="true" />
+          <span>Converted</span>
+        </span>
+      );
+    }
+    const rescue = (otherPlantsByPart.get(r.partId) ?? []).find(
+      (s) => s.active_plant_id === r.plant && parseDecimal(s.recommended_expedite_qty) > 0,
+    );
+    if (rescue && canExpediteTransfer && (r.exception || r.projectedAvail < 0)) {
+      const rescueKey = `${rescue.part_id}|${rescue.plant_id}|${rescue.active_plant_id}`;
+      return (
+        <div
+          style={{ display: "inline-flex", alignItems: "center", gap: 6, justifyContent: "flex-end" }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {r.exception && <span className="badge badge-red">{r.exception}</span>}
+          <RowActionMenu
+            primary={{
+              label:
+                expeditingTransferKey === rescueKey
+                  ? "Dispatching…"
+                  : `Expedite from ${rescue.plant_id}`,
+              disabled: expeditingTransferKey === rescueKey,
+              testId: `md04-row-expedite-${r.docRef}`,
+              onClick: () => void handleExpediteMd04Transfer(rescue),
+            }}
+            menuLabel={`Transfer actions for ${r.partId}`}
+          />
+        </div>
+      );
+    }
+    return r.exception ? (
+      <span className="badge badge-red">{r.exception}</span>
+    ) : (
+      <span className="status-signal ok">
+        <span className="dot" aria-hidden="true" />
+        <span>Balanced</span>
+      </span>
+    );
+  };
+
+  const renderMd04Table = (rows: PlanningMd04Row[], onRowClick: (row: PlanningMd04Row) => void) => {
+    const sorted = sortMd04Rows(rows);
+    const sortArrow = (key: Md04SortKey) =>
+      md04Sort?.key === key ? (
+        md04Sort.dir === "asc" ? (
+          <ArrowUp size={11} />
+        ) : (
+          <ArrowDown size={11} />
+        )
+      ) : null;
+
+    return (
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th style={{ width: 28 }} />
+              <th className="sortable" onClick={() => toggleMd04Sort("date")}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  Date{sortArrow("date")}
+                </span>
+              </th>
+              <th className="sortable" onClick={() => toggleMd04Sort("plant")}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  Plant{sortArrow("plant")}
+                </span>
+              </th>
+              <th className="sortable" onClick={() => toggleMd04Sort("partId")}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  Part{sortArrow("partId")}
+                </span>
+              </th>
+              <th className="sortable" onClick={() => toggleMd04Sort("mrpElement")}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  Element{sortArrow("mrpElement")}
+                </span>
+              </th>
+              <th className="sortable" onClick={() => toggleMd04Sort("docRef")}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  Document{sortArrow("docRef")}
+                </span>
+              </th>
+              <th className="sortable align-right" onClick={() => toggleMd04Sort("deltaQty")}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
+                  Receipt / Req{sortArrow("deltaQty")}
+                </span>
+              </th>
+              <th className="sortable align-right" onClick={() => toggleMd04Sort("projectedAvail")}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
+                  Projected avail{sortArrow("projectedAvail")}
+                </span>
+              </th>
+              <th>Pegged to</th>
+              <th className="align-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sorted.length === 0 ? (
+              <tr>
+                <td colSpan={10} style={{ textAlign: "center", padding: "24px 12px", color: "var(--text-muted)", cursor: "default" }}>
+                  No matching supply or demand records.
+                </td>
+              </tr>
             ) : (
-              <span className="badge badge-green">No Exceptions</span>
-            );
-          }
-          return (
-            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-              {entries.map(([g, cnt]) => {
-                const gNum = Number(g);
-                const tone = gNum === 2 || gNum === 3 || gNum === 7 ? "badge-red" : "badge-orange";
-                return (
-                  <span key={g} className={`badge ${tone} mono`}>
-                    {SAP_EXC_GROUP_LABELS[gNum] ?? `G${g}`}: {cnt}
-                  </span>
+              sorted.map((r) => {
+                const siblings = (otherPlantsByPart.get(r.partId) ?? []).filter(
+                  (s) => parseDecimal(s.net_available_qty) > 0,
                 );
-              })}
-            </div>
-          );
-        },
-      },
-      {
-        id: "actions",
-        header: "Actions",
-        meta: { align: "right" },
-        cell: ({ row }) => {
-          const r = row.original;
-          const secondary: RowActionItem | undefined =
-            r.convertibleWoOrderIds.length > 0 && (canReleaseProd || canPlan)
-              ? {
-                  label: `CO41 (${r.convertibleWoOrderIds.length})`,
-                  onClick: () => void handleCollectiveMd07Convert(r.convertibleWoOrderIds, "wo"),
-                }
-              : r.convertiblePrOrderIds.length > 0 && canCreateReq
-                ? {
-                    label: `MD14 (${r.convertiblePrOrderIds.length})`,
-                    onClick: () => void handleCollectiveMd07Convert(r.convertiblePrOrderIds, "pr"),
-                  }
-                : undefined;
-          const overflow: RowActionItem[] = [];
-          if (
-            r.convertibleWoOrderIds.length > 0 &&
-            (canReleaseProd || canPlan) &&
-            r.convertiblePrOrderIds.length > 0 &&
-            canCreateReq
-          ) {
-            overflow.push({
-              label: `Convert to PRs · MD14 (${r.convertiblePrOrderIds.length})`,
-              onClick: () => void handleCollectiveMd07Convert(r.convertiblePrOrderIds, "pr"),
-            });
-          }
-          return (
-            <div onClick={(e) => e.stopPropagation()}>
-              <RowActionMenu
-                primary={{
-                  label: "MD04",
-                  onClick: () => {
-                    setPlantFilter(r.plantId);
-                    setPartFilter(r.partId);
-                    setSubtab("md04");
-                  },
-                }}
-                secondary={secondary}
-                overflow={overflow}
-                menuLabel={`Actions for ${r.partId}`}
-              />
-            </div>
-          );
-        },
-      },
-    ],
-    [activeTenant, canPlan, canReleaseProd, canCreateReq],
-  );
+                const inbound = inboundTransfersByPart.get(r.partId) ?? [];
+                const canSelect = r.mrpElement === "PlannedOrder" && !convertedOrders.has(r.docRef);
+                const checked = selectedPloIds.has(r.docRef);
+                return (
+                  <tr
+                    key={r.id}
+                    className={selectedId === r.id ? "selected" : undefined}
+                    onClick={() => onRowClick(r)}
+                  >
+                    <td onClick={(e) => e.stopPropagation()}>
+                      {canSelect && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${r.docRef}`}
+                          checked={checked}
+                          onChange={(e) => {
+                            setSelectedPloIds((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(r.docRef);
+                              else next.delete(r.docRef);
+                              return next;
+                            });
+                          }}
+                        />
+                      )}
+                    </td>
+                    <td className="num date-cell" title={r.date || undefined}>
+                      {formatShortDate(r.date)}
+                    </td>
+                    <td className="nowrap">{r.plant}</td>
+                    <td>
+                      <div className="mono nowrap" style={{ fontWeight: 600 }}>
+                        {r.partId}
+                      </div>
+                      {(siblings.length > 0 || inbound.length > 0) && (
+                        <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", marginTop: 2 }}>
+                          {siblings.slice(0, 2).map((s) => (
+                            <span
+                              key={`${s.plant_id}-${s.part_id}`}
+                              className={`badge ${parseDecimal(s.recommended_expedite_qty) > 0 ? "badge-teal" : "badge-neutral"} num`}
+                              style={{ fontSize: 10 }}
+                            >
+                              {s.plant_id}: {s.net_available_qty} avail
+                            </span>
+                          ))}
+                          {inbound.slice(0, 1).map((t) => (
+                            <span
+                              key={t.transfer_id}
+                              className="badge badge-blue num"
+                              style={{ fontSize: 10 }}
+                            >
+                              In transit +{t.qty_in_transit} ({t.from_plant_id})
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td className="nowrap">
+                      <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "nowrap" }}>
+                        <span className="badge badge-neutral">{r.mrpElement}</span>
+                        {r.plannedOrderKind && r.mrpElement === "PlannedOrder" && (
+                          <span className="badge badge-blue">{formatEnumLabel(r.plannedOrderKind)}</span>
+                        )}
+                        {r.firmed && <span className="badge badge-amber">Firmed</span>}
+                      </div>
+                    </td>
+                    <td className="mono nowrap">{r.docRef}</td>
+                    <td className={`align-right num nowrap ${r.deltaQty < 0 ? "money-neg" : "money-pos"}`}>
+                      {r.deltaQty > 0 ? `+${r.deltaQty}` : r.deltaQty}
+                    </td>
+                    <td
+                      className={`align-right num nowrap ${r.projectedAvail < 0 ? "money-neg" : ""}`}
+                      style={{ fontWeight: 600 }}
+                    >
+                      {r.projectedAvail}
+                    </td>
+                    <td className="nowrap">
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span>{r.peggedTo}</span>
+                        {r.docRef && r.mrpElement !== "Stock" && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ padding: "2px 6px", fontSize: "11px" }}
+                            title={`Trace multi-level pegging for ${r.docRef}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPeggingDocId(r.docRef);
+                            }}
+                          >
+                            <GitBranch size={11} />
+                            <span>Peg</span>
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                    <td className="align-right">{renderMd04RowActions(r)}</td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
 
   const cm25CalendarAxis = useMemo(() => {
     const datedMs: number[] = [];
@@ -2499,20 +2768,43 @@ export function PlanningApsView() {
   return (
     <>
       <div className="page-header">
-        <h1 className="page-title">Planning (MD04 / MD07 / CM25 APS)</h1>
+        <div className="page-header-left">
+          <h1 className="page-title">Planning</h1>
+          {subtab !== "hana-mrp" && isLiveServerConnected && liveMd07Cockpit && (
+            <div className="inline-metric num" data-testid="planning-summary-strip">
+              <span style={{ color: liveMd07Cockpit.criticalCount > 0 ? "var(--err-ink)" : undefined }}>
+                {liveMd07Cockpit.criticalCount} critical
+              </span>
+              <span aria-hidden="true">·</span>
+              <span style={{ color: liveMd07Cockpit.warningCount > 0 ? "var(--warn-ink)" : undefined }}>
+                {liveMd07Cockpit.warningCount} warning
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{liveMd07Cockpit.healthyCount} covered</span>
+              {(liveMd07Cockpit.totalConvertibleWo > 0 || liveMd07Cockpit.totalConvertiblePr > 0) && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {liveMd07Cockpit.totalConvertibleWo} WO / {liveMd07Cockpit.totalConvertiblePr} PR convertible
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
         {subtab !== "hana-mrp" && (
           <div className="page-actions" style={{ flexWrap: "wrap" }}>
             {isLiveServerConnected && canPlan && (
               <>
                 <select
-                  className="input mono"
+                  className="select inline-select"
                   aria-label="MRP mode"
                   value={mrpRunMode}
                   onChange={(e) => setMrpRunMode(e.target.value as "regenerative" | "netch")}
-                  style={{ width: 138 }}
+                  style={{ height: 30, minWidth: 132 }}
                 >
                   <option value="regenerative">Regenerative</option>
-                  <option value="netch">NETCH (Net Chg)</option>
+                  <option value="netch">Net change</option>
                 </select>
                 <button
                   type="button"
@@ -2533,7 +2825,7 @@ export function PlanningApsView() {
               onClick={() => setShortageAnalyzerOpen(true)}
             >
               <Sparkles size={13} />
-              <span>Run Shortage Analyzer</span>
+              <span>Shortage analyzer</span>
             </button>
             {subtab === "cm25" && canPlan && (
               <button
@@ -2557,11 +2849,12 @@ export function PlanningApsView() {
           aria-selected={subtab === "md07"}
           className={`subtab${subtab === "md07" ? " active" : ""}`}
           data-testid="planning-tab-md07"
+          title="MD07 MRP exceptions"
           onClick={() => setSubtab("md07")}
         >
           <AlertTriangle size={13} />
-          <span>MD07 Exceptions</span>
-          <span className="subtab-count">{md07BadgeCount}</span>
+          <span>Exceptions</span>
+          {md07BadgeCount > 0 && <span className="tab-count num">{md07BadgeCount}</span>}
         </button>
         <button
           type="button"
@@ -2569,10 +2862,11 @@ export function PlanningApsView() {
           aria-selected={subtab === "md04"}
           className={`subtab${subtab === "md04" ? " active" : ""}`}
           data-testid="planning-tab-md04"
+          title="MD04 stock and requirements pegging"
           onClick={() => setSubtab("md04")}
         >
           <Activity size={13} />
-          <span>MD04 Pegging</span>
+          <span>Supply &amp; demand</span>
         </button>
         <button
           type="button"
@@ -2580,10 +2874,11 @@ export function PlanningApsView() {
           aria-selected={subtab === "cm25"}
           className={`subtab${subtab === "cm25" ? " active" : ""}`}
           data-testid="planning-tab-cm25"
+          title="CM25 work center capacity schedule"
           onClick={() => setSubtab("cm25")}
         >
           <Wrench size={13} />
-          <span>CM25 Capacity</span>
+          <span>Capacity</span>
         </button>
         <button
           type="button"
@@ -2591,10 +2886,11 @@ export function PlanningApsView() {
           aria-selected={subtab === "whatif"}
           className={`subtab${subtab === "whatif" ? " active" : ""}`}
           data-testid="planning-tab-whatif"
+          title="Scenario simulation"
           onClick={() => setSubtab("whatif")}
         >
           <Play size={13} />
-          <span>What-If</span>
+          <span>What-if</span>
         </button>
         {profileConfig.showHanaTabs && (
           <button
@@ -2611,83 +2907,91 @@ export function PlanningApsView() {
         )}
       </div>
 
-      {/* Live Plant / Controller / Date Filter Strip */}
       {isLiveServerConnected && subtab !== "hana-mrp" && (
-        <div className="card" style={{ marginBottom: "var(--gap-md)" }}>
-          <div className="card-body" style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-            <div className="field" style={{ minWidth: 140 }}>
-              <label htmlFor="mrp-plant-filter">Plant</label>
-              <select
-                id="mrp-plant-filter"
-                className="input mono"
-                value={plantFilter}
-                onChange={(e) => setPlantFilter(e.target.value)}
-              >
-                <option value="">All Plants</option>
-                {availablePlants.map((p) => (
-                  <option key={p} value={p}>{p}</option>
-                ))}
-              </select>
-            </div>
-            <div className="field" style={{ minWidth: 130 }}>
-              <label htmlFor="mrp-controller-filter">MRP Controller (DISPO)</label>
-              <input
-                id="mrp-controller-filter"
-                className="input mono"
-                placeholder="All controllers"
-                value={controllerFilter}
-                onChange={(e) => setControllerFilter(e.target.value)}
-              />
-            </div>
-            <div className="field" style={{ minWidth: 150 }}>
-              <label htmlFor="mrp-part-filter">Part Filter</label>
-              <input
-                id="mrp-part-filter"
-                className="input mono"
-                placeholder="Filter by part ID…"
-                value={partFilter}
-                onChange={(e) => setPartFilter(e.target.value)}
-              />
-            </div>
-            <div className="field" style={{ minWidth: 140 }}>
-              <label htmlFor="mrp-planning-date">Planning Date</label>
-              <input
-                id="mrp-planning-date"
-                type="date"
-                className="input mono"
-                value={planningDate}
-                onChange={(e) => setPlanningDate(e.target.value)}
-              />
-            </div>
-            {(plantFilter || controllerFilter || partFilter) && (
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => {
-                  setPlantFilter("");
-                  setControllerFilter("");
-                  setPartFilter("");
-                }}
-              >
-                Clear Filters
-              </button>
-            )}
-          </div>
+        <div className="filter-bar" style={{ justifyContent: "flex-start", gap: 8 }}>
+          <select
+            id="mrp-plant-filter"
+            aria-label="Plant"
+            className="select inline-select"
+            value={plantFilter}
+            onChange={(e) => setPlantFilter(e.target.value)}
+            style={{ height: 30, padding: "0 10px" }}
+          >
+            <option value="">All plants</option>
+            {availablePlants.map((p) => (
+              <option key={p} value={p}>{p}</option>
+            ))}
+          </select>
+          <input
+            id="mrp-controller-filter"
+            aria-label="Planner"
+            className="input"
+            placeholder="Planner"
+            value={controllerFilter}
+            onChange={(e) => setControllerFilter(e.target.value)}
+            style={{ width: 132, height: 30, padding: "0 10px" }}
+          />
+          <label className="table-search" style={{ height: 30, width: 220 }}>
+            <Search size={13} style={{ flexShrink: 0 }} />
+            <input
+              id="mrp-part-filter"
+              type="search"
+              aria-label="Search parts"
+              placeholder="Search parts…"
+              value={partFilter}
+              onChange={(e) => setPartFilter(e.target.value)}
+            />
+          </label>
+          <input
+            id="mrp-planning-date"
+            type="date"
+            aria-label="Planning date"
+            className="input num"
+            value={planningDate}
+            onChange={(e) => setPlanningDate(e.target.value)}
+            style={{ width: 146, height: 30, padding: "0 10px" }}
+          />
+          {(plantFilter || controllerFilter || partFilter) && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ height: 30 }}
+              onClick={() => {
+                setPlantFilter("");
+                setControllerFilter("");
+                setPartFilter("");
+              }}
+            >
+              Clear
+            </button>
+          )}
+          {subtab === "md04" && selectedPloIds.size > 0 && canPlan && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="batch-convert-plo-btn"
+              style={{ marginLeft: "auto", height: 30 }}
+              onClick={() => void handleBatchConvertSelected()}
+            >
+              <ArrowRightLeft size={12} />
+              <span>Batch convert ({selectedPloIds.size})</span>
+            </button>
+          )}
         </div>
       )}
 
       {subtab === "cm25" && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">CM25 Finite-Capacity Work Center Dispatch Board</h2>
+            <h2 className="card-title">Work center capacity schedule</h2>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <span className="rush-pill">
                 <Flame size={10} />
-                <span>RUSH (P0)</span>
+                <span>Rush</span>
               </span>
-              <span className="badge badge-amber">HIGH (P1)</span>
-              <span className="badge badge-teal">Scheduled Job</span>
-              <span className="badge badge-red">Persistent PM Breakdown / Outage</span>
+              <span className="badge badge-amber">High</span>
+              <span className="badge badge-teal">Scheduled job</span>
+              <span className="badge badge-red">Maintenance outage</span>
             </div>
           </div>
           <div>
@@ -2721,7 +3025,7 @@ export function PlanningApsView() {
                     }}
                   >
                     {cm25CalendarAxis.ticks.map((t, i) => (
-                      <span key={`${t.iso}-${i}`} className="mono" title={t.iso}>
+                      <span key={`${t.iso}-${i}`} className="num" title={t.iso}>
                         {t.label}
                       </span>
                     ))}
@@ -2880,20 +3184,22 @@ export function PlanningApsView() {
                           </span>
                           {(bar.startDate || bar.dueDate) && (
                             <span
-                              className="mono"
+                              className="num"
                               data-testid={`cm25-bar-dates-${bar.id}`}
+                              title={`${bar.startDate || "TBD"} → ${bar.dueDate || "TBD"}`}
                               style={{
                                 fontSize: "var(--text-xs)",
                                 color: "var(--text-secondary)",
                                 whiteSpace: "nowrap",
                               }}
                             >
-                              {bar.startDate || "TBD"} → {bar.dueDate || "TBD"}
+                              {bar.startDate ? formatShortDate(bar.startDate) : "TBD"} →{" "}
+                              {bar.dueDate ? formatShortDate(bar.dueDate) : "TBD"}
                             </span>
                           )}
                           {!isOutage && bar.delayDays !== undefined && bar.delayDays > 0 && (
-                            <span className="badge badge-red mono" style={{ fontSize: 10 }}>
-                              +{bar.delayDays}d Late
+                            <span className="badge badge-red num" style={{ fontSize: 10 }}>
+                              +{bar.delayDays}d late
                             </span>
                           )}
                         </div>
@@ -3029,11 +3335,11 @@ export function PlanningApsView() {
                       )}
                     </div>
                     <div
-                      className="mono num"
+                      className="num"
                       data-testid={`cm25-util-${wc.workCenterId}`}
                       style={{
                         textAlign: "right",
-                        fontWeight: 700,
+                        fontWeight: 650,
                         paddingTop: 4,
                         color: wc.utilizationPct >= 95 ? "var(--status-red)" : undefined,
                       }}
@@ -3055,167 +3361,502 @@ export function PlanningApsView() {
       )}
 
       {subtab === "md04" && (
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">MD04 Stock / Requirements Pegging</h2>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              {selectedPloIds.size > 0 && canPlan && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="batch-convert-plo-btn"
-                  onClick={() => void handleBatchConvertSelected()}
-                >
-                  <ArrowRightLeft size={12} />
-                  <span>Batch Convert ({selectedPloIds.size})</span>
-                </button>
-              )}
-              <span className="badge badge-neutral mono">Q-Stock Excluded from Unrestricted ATP</span>
+        <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+          {!isLiveServerConnected && selectedPloIds.size > 0 && canPlan && (
+            <div className="filter-bar" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="batch-convert-plo-btn"
+                onClick={() => void handleBatchConvertSelected()}
+              >
+                <ArrowRightLeft size={12} />
+                <span>Batch convert ({selectedPloIds.size})</span>
+              </button>
             </div>
-          </div>
-          <DataTable
-            data={md04Rows}
-            columns={md04Columns}
-            getRowId={(r) => r.id}
-            selectedId={selectedId}
-            onSelectRow={(row) => {
-              setSelectedId(row.id);
-              inspect({
-                id: row.docRef,
-                kind: `MD04 · ${row.mrpElement}`,
-                area: "operations",
-                title: `${row.partId} (${row.plant})`,
-                status: {
-                  label: row.exception ?? "Balanced",
-                  tone: row.exception ? "red" : "green",
+          )}
+          {renderMd04Table(md04Rows, (row) => {
+            setSelectedId(row.id);
+            inspect({
+              id: row.docRef,
+              kind: row.mrpElement,
+              area: "operations",
+              title: `${row.partId} (${row.plant})`,
+              status: {
+                label: row.exception ?? "Balanced",
+                tone: row.exception ? "red" : "green",
+              },
+              deepLink: `bomcad://${activeTenant}/operations/planning/md04/${row.docRef}`,
+              sections: [
+                {
+                  title: "Supply & demand",
+                  items: [
+                    { label: "Requirement date", value: formatShortDate(row.date, true) },
+                    { label: "Delta qty", value: String(row.deltaQty) },
+                    { label: "Projected avail", value: String(row.projectedAvail) },
+                    { label: "Pegged to", value: row.peggedTo },
+                    ...(row.plannedOrderKind
+                      ? [{ label: "Planned order kind", value: formatEnumLabel(row.plannedOrderKind) }]
+                      : []),
+                    ...(row.sourcePlant ? [{ label: "Source plant", value: row.sourcePlant }] : []),
+                  ],
                 },
-                deepLink: `bomcad://${activeTenant}/operations/planning/md04/${row.docRef}`,
-                sections: [
-                  {
-                    title: "MRP II Pegging",
-                    items: [
-                      { label: "Requirement Date", value: row.date, mono: true },
-                      { label: "Delta Qty", value: String(row.deltaQty), mono: true },
-                      { label: "Projected Avail", value: String(row.projectedAvail), mono: true },
-                      { label: "Pegged To", value: row.peggedTo, mono: true },
-                      ...(row.plannedOrderKind
-                        ? [{ label: "Planned Order Kind", value: row.plannedOrderKind.toUpperCase(), mono: true }]
-                        : []),
-                      ...(row.sourcePlant
-                        ? [{ label: "Source Plant", value: row.sourcePlant, mono: true }]
-                        : []),
-                    ],
-                  },
-                ],
-              });
-            }}
-            searchPlaceholder="Filter MD04 by part, document, or exception…"
-          />
+              ],
+            });
+          })}
+
+          {(filteredMd04OtherPlants.length > 0 || filteredMd04InboundTransfers.length > 0) && (
+            <div className="card" data-testid="md04-multi-plant-panel">
+              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                <h2 className="card-title">
+                  <Truck size={14} />
+                  <span>Sibling plant stock &amp; inbound transfers</span>
+                </h2>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <span className="badge badge-teal num">
+                    {filteredMd04OtherPlants.filter((r) => parseDecimal(r.recommended_expedite_qty) > 0).length} rescue recommendation(s)
+                  </span>
+                  <span className="badge badge-blue num">
+                    {filteredMd04InboundTransfers.length} active inbound STO(s)
+                  </span>
+                </div>
+              </div>
+
+              {filteredMd04OtherPlants.length > 0 && (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Part</th>
+                        <th>Active plant shortage</th>
+                        <th>Sibling plant</th>
+                        <th className="align-right">Unrestricted / Net avail</th>
+                        <th className="align-right">Recommended rescue</th>
+                        <th className="align-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredMd04OtherPlants.map((row) => {
+                        const netAvail = parseDecimal(row.net_available_qty);
+                        const recQty = parseDecimal(row.recommended_expedite_qty);
+                        const shortage = parseDecimal(row.active_plant_shortage_qty);
+                        const transferKey = `${row.part_id}|${row.plant_id}|${row.active_plant_id}`;
+                        const isBusy = expeditingTransferKey === transferKey;
+                        return (
+                          <tr
+                            key={`${row.part_id}-${row.plant_id}-${row.active_plant_id}`}
+                            data-testid={`md04-sibling-row-${row.part_id}-${row.plant_id}`}
+                          >
+                            <td className="mono nowrap" style={{ fontWeight: 650 }}>{row.part_id}</td>
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span>{row.active_plant_id}</span>
+                                {shortage > 0 ? (
+                                  <span className="badge badge-red num">Short {row.active_plant_shortage_qty}</span>
+                                ) : (
+                                  <span className="badge badge-green">Balanced</span>
+                                )}
+                              </div>
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>{row.plant_name}</div>
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                {row.plant_id}
+                              </div>
+                            </td>
+                            <td className="align-right num">
+                              <div>{row.net_available_qty} avail</div>
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                {row.unrestricted_qty} shelf · {row.in_transit_in_qty} in transit
+                              </div>
+                            </td>
+                            <td className="align-right num">
+                              {recQty > 0 ? (
+                                <span className={`badge ${row.can_cover_shortage ? "badge-green" : "badge-amber"} num`}>
+                                  {row.recommended_expedite_qty} {row.can_cover_shortage ? "(Covers full)" : "(Partial)"}
+                                </span>
+                              ) : (
+                                <span style={{ color: "var(--text-muted)" }}>—</span>
+                              )}
+                            </td>
+                            <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                              <RowActionMenu
+                                primary={
+                                  canExpediteTransfer && netAvail > 0
+                                    ? {
+                                        label: isBusy ? "Dispatching…" : "Expedite transfer",
+                                        disabled: isBusy,
+                                        testId: `md04-expedite-transfer-${row.part_id}-${row.plant_id}`,
+                                        onClick: () => void handleExpediteMd04Transfer(row),
+                                      }
+                                    : undefined
+                                }
+                                menuLabel={`Transfer actions for ${row.part_id} from ${row.plant_id}`}
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {filteredMd04InboundTransfers.length > 0 && (
+                <div
+                  data-testid="md04-inbound-transfers"
+                  style={{ borderTop: "1px solid var(--border-hairline)" }}
+                >
+                  <div
+                    style={{
+                      padding: "8px 14px",
+                      fontSize: "var(--text-xs)",
+                      fontWeight: 650,
+                      color: "var(--text-muted)",
+                      background: "var(--bg-panel)",
+                    }}
+                  >
+                    ACTIVE INBOUND TRANSFERS ({filteredMd04InboundTransfers.length})
+                  </div>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>STO #</th>
+                          <th>Part</th>
+                          <th>Route</th>
+                          <th className="align-right">In transit / Ordered</th>
+                          <th>Due</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredMd04InboundTransfers.map((t) => (
+                          <tr key={t.transfer_id} data-testid={`md04-inbound-sto-${t.transfer_id}`}>
+                            <td className="mono nowrap" style={{ fontWeight: 650 }}>{t.transfer_id}</td>
+                            <td className="mono nowrap">{t.part_id}</td>
+                            <td className="nowrap">{t.from_plant_id} → {t.to_plant_id}</td>
+                            <td className="align-right num nowrap">
+                              {t.qty_in_transit} / {t.qty_ordered}
+                            </td>
+                            <td className="num date-cell" title={t.due_date || undefined}>
+                              {formatShortDate(t.due_date)}
+                            </td>
+                            <td>
+                              <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                                <span className="badge badge-blue">{formatStatusLabel(t.status)}</span>
+                                {t.priority && t.priority !== "normal" && (
+                                  <span className="badge badge-orange">{formatEnumLabel(t.priority)}</span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       {subtab === "md07" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-lg)" }}>
           {isLiveServerConnected && liveMd07Cockpit ? (
             <>
-              <div className="kpi-grid">
-                <div className="kpi-card">
-                  <span className="kpi-label">Critical Parts</span>
-                  <span className="kpi-value mono num" style={{ color: "var(--status-red)" }}>
-                    {liveMd07Cockpit.criticalCount}
-                  </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Warning / Reschedule</span>
-                  <span className="kpi-value mono num" style={{ color: "var(--status-orange)" }}>
-                    {liveMd07Cockpit.warningCount}
-                  </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Healthy Covered</span>
-                  <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                    {liveMd07Cockpit.healthyCount}
-                  </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Convertible Planned Orders</span>
-                  <span className="kpi-value mono num">
-                    {liveMd07Cockpit.totalConvertibleWo} WO · {liveMd07Cockpit.totalConvertiblePr} PR
-                  </span>
-                </div>
+              <div className="table-wrap">
+                <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+                  <colgroup>
+                    <col style={{ width: 84 }} />
+                    <col style={{ width: 54 }} />
+                    <col style={{ width: 128 }} />
+                    <col style={{ width: 56 }} />
+                    <col style={{ width: 86 }} />
+                    <col style={{ width: 88 }} />
+                    <col style={{ width: 112 }} />
+                    <col />
+                    <col style={{ width: 108 }} />
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th className="sortable" onClick={() => toggleMd07Sort("actionPriority")}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          Priority
+                          {md07Sort?.key === "actionPriority" &&
+                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
+                      <th className="sortable" onClick={() => toggleMd07Sort("plantId")}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          Plant
+                          {md07Sort?.key === "plantId" &&
+                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
+                      <th className="sortable" onClick={() => toggleMd07Sort("partId")}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          Part
+                          {md07Sort?.key === "partId" &&
+                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
+                      <th className="sortable" onClick={() => toggleMd07Sort("mrpController")}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          Planner
+                          {md07Sort?.key === "mrpController" &&
+                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
+                      <th
+                        className="sortable align-right"
+                        title="On hand / Safety stock"
+                        onClick={() => toggleMd07Sort("onHand")}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
+                          On hand
+                          {md07Sort?.key === "onHand" &&
+                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
+                      <th
+                        className="sortable align-right"
+                        title="Stock days of supply / Receipt days of supply (RDS1 / RDS2)"
+                        onClick={() => toggleMd07Sort("daysOfSupply")}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
+                          Supply
+                          {md07Sort?.key === "daysOfSupply" &&
+                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
+                      <th className="sortable align-right" onClick={() => toggleMd07Sort("plannedOrdersCount")}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
+                          Planned
+                          {md07Sort?.key === "plannedOrdersCount" &&
+                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
+                      <th>Exceptions</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredSortedMd07Rows.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={9}
+                          style={{ textAlign: "center", padding: "24px 12px", color: "var(--text-muted)", cursor: "default" }}
+                        >
+                          No matching planning exceptions.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredSortedMd07Rows.map((row) => {
+                        const excEntries = Object.entries(row.exceptionGroupCounts);
+                        const overflow: RowActionItem[] = [];
+                        if (row.convertibleWoOrderIds.length > 0 && (canReleaseProd || canPlan)) {
+                          overflow.push({
+                            label:
+                              row.convertibleWoOrderIds.length > 1
+                                ? `Convert to WO (${row.convertibleWoOrderIds.length})`
+                                : "Convert to WO",
+                            title: "Convert planned orders to work orders (CO41)",
+                            onClick: () => void handleCollectiveMd07Convert(row.convertibleWoOrderIds, "wo"),
+                          });
+                        }
+                        if (row.convertiblePrOrderIds.length > 0 && canCreateReq) {
+                          overflow.push({
+                            label:
+                              row.convertiblePrOrderIds.length > 1
+                                ? `Convert to PR (${row.convertiblePrOrderIds.length})`
+                                : "Convert to PR",
+                            title: "Convert planned orders to purchase requisitions (MD14)",
+                            onClick: () => void handleCollectiveMd07Convert(row.convertiblePrOrderIds, "pr"),
+                          });
+                        }
+
+                        return (
+                          <tr
+                            key={row.id}
+                            className={selectedId === row.id ? "selected" : undefined}
+                            onClick={() => {
+                              setSelectedId(row.id);
+                              inspect({
+                                id: `${row.plantId}:${row.partId}`,
+                                kind: "Material coverage",
+                                area: "operations",
+                                title: `${row.partId} @ ${row.plantId}`,
+                                status: {
+                                  label:
+                                    row.actionPriority === "critical"
+                                      ? "Critical"
+                                      : row.actionPriority === "warning"
+                                        ? "Warning"
+                                        : "Covered",
+                                  tone:
+                                    row.actionPriority === "critical"
+                                      ? "red"
+                                      : row.actionPriority === "warning"
+                                        ? "orange"
+                                        : "green",
+                                },
+                                deepLink: `bomcad://${activeTenant}/operations/planning/md07/${row.plantId}/${row.partId}`,
+                                sections: [
+                                  {
+                                    title: "Coverage & exceptions",
+                                    items: [
+                                      { label: "Planner", value: row.mrpController },
+                                      { label: "On hand / Safety", value: `${row.onHand} / ${row.safetyStock}` },
+                                      { label: "Total demand", value: String(row.totalDemand) },
+                                      {
+                                        label: "Planned",
+                                        value: formatPlannedOrders(row.plannedOrdersCount, row.totalPlannedOrderQty),
+                                      },
+                                      {
+                                        label: "Days of supply",
+                                        value: formatSupplyDays(row.daysOfSupply, row.receiptDaysOfSupply),
+                                      },
+                                    ],
+                                  },
+                                ],
+                              });
+                            }}
+                          >
+                            <td className="nowrap">
+                              <span
+                                className={`status-signal ${
+                                  row.actionPriority === "critical"
+                                    ? "err"
+                                    : row.actionPriority === "warning"
+                                      ? "warn"
+                                      : "ok"
+                                }`}
+                              >
+                                <span className="dot" aria-hidden="true" />
+                                <span>
+                                  {row.actionPriority === "critical"
+                                    ? "Critical"
+                                    : row.actionPriority === "warning"
+                                      ? "Warning"
+                                      : "Covered"}
+                                </span>
+                              </span>
+                            </td>
+                            <td className="nowrap">{row.plantId}</td>
+                            <td
+                              className="mono"
+                              style={{
+                                fontWeight: 600,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={row.partId}
+                            >
+                              {row.partId}
+                            </td>
+                            <td className="nowrap cell-secondary">{row.mrpController}</td>
+                            <td className="align-right num nowrap">
+                              {row.onHand} / {row.safetyStock}
+                            </td>
+                            <td className="align-right num nowrap">
+                              {formatSupplyDays(row.daysOfSupply, row.receiptDaysOfSupply)}
+                            </td>
+                            <td className="align-right num nowrap">
+                              {formatPlannedOrders(row.plannedOrdersCount, row.totalPlannedOrderQty)}
+                            </td>
+                            <td>
+                              {excEntries.length === 0 ? (
+                                row.actionPriority === "critical" ? (
+                                  <span className="status-signal err">
+                                    <span className="dot" aria-hidden="true" />
+                                    <span>Action required</span>
+                                  </span>
+                                ) : (
+                                  <span className="cell-muted">None</span>
+                                )
+                              ) : (
+                                <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                                  {excEntries.map(([g, cnt]) => {
+                                    const gNum = Number(g);
+                                    const isSevere = gNum === 2 || gNum === 3 || gNum === 7;
+                                    return (
+                                      <span
+                                        key={g}
+                                        className="num"
+                                        style={{
+                                          display: "inline-flex",
+                                          alignItems: "center",
+                                          padding: "1px 6px",
+                                          borderRadius: 4,
+                                          fontSize: 11,
+                                          fontWeight: 500,
+                                          whiteSpace: "nowrap",
+                                          background: isSevere ? "var(--status-red-bg)" : "var(--bg-subtle)",
+                                          color: isSevere ? "var(--err-ink)" : "var(--ink-secondary)",
+                                          border: isSevere
+                                            ? "1px solid transparent"
+                                            : "1px solid var(--line-default)",
+                                        }}
+                                      >
+                                        {EXCEPTION_GROUP_LABELS[gNum] ?? `Group ${g}`} · {cnt}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </td>
+                            <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                              <RowActionMenu
+                                primary={{
+                                  label: "Inspect",
+                                  title: "Open supply & demand pegging (MD04)",
+                                  onClick: () => {
+                                    setPlantFilter(row.plantId);
+                                    setPartFilter(row.partId);
+                                    setSubtab("md04");
+                                  },
+                                }}
+                                overflow={overflow}
+                                menuLabel={`Actions for ${row.partId}`}
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
 
-              <div className="card">
-                <div className="card-header">
-                  <h2 className="card-title">MD07 MRP Controller Exception Cockpit</h2>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <span className="badge badge-red">
-                      {liveMd07Cockpit.criticalCount + liveMd07Cockpit.warningCount} actionable
-                    </span>
+              {liveExceptions.length > 0 && (
+                <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                    <h2 className="card-title">Rescheduling actions</h2>
+                    <span className="cell-muted num">{liveExceptions.length}</span>
                   </div>
-                </div>
-                <DataTable
-                  data={liveMd07Cockpit.rows}
-                  columns={md07Columns}
-                  getRowId={(r) => r.id}
-                  selectedId={selectedId}
-                  onSelectRow={(row) => {
-                    setSelectedId(row.id);
-                    inspect({
-                      id: `${row.plantId}:${row.partId}`,
-                      kind: "MD07 Material Coverage",
-                      area: "operations",
-                      title: `${row.partId} @ ${row.plantId}`,
-                      status: {
-                        label: row.actionPriority.toUpperCase(),
-                        tone:
-                          row.actionPriority === "critical"
-                            ? "red"
-                            : row.actionPriority === "warning"
-                              ? "orange"
-                              : "green",
-                      },
-                      deepLink: `bomcad://${activeTenant}/operations/planning/md07/${row.plantId}/${row.partId}`,
-                      sections: [
-                        {
-                          title: "Coverage & Exceptions",
-                          items: [
-                            { label: "MRP Controller", value: row.mrpController, mono: true },
-                            { label: "On Hand / Safety Stock", value: `${row.onHand} / ${row.safetyStock}`, mono: true },
-                            { label: "Total Demand", value: String(row.totalDemand), mono: true },
-                            { label: "Planned Orders", value: `${row.plannedOrdersCount} (${row.totalPlannedOrderQty})`, mono: true },
-                            { label: "Days of Supply (RDS1/RDS2)", value: `${row.daysOfSupply ?? "—"} / ${row.receiptDaysOfSupply ?? "—"}`, mono: true },
-                          ],
-                        },
-                      ],
-                    });
-                  }}
-                  searchPlaceholder="Filter MD07 by part, plant, controller…"
-                />
-              </div>
-
-              {/* Actionable OMDU Exception Triage & 1-Click Execute */}
-              <div className="card">
-                <div className="card-header">
-                  <h2 className="card-title">OMDU Rescheduling Exceptions &amp; 1-Click Execute</h2>
-                  <span className="badge badge-neutral mono">{liveExceptions.length} messages</span>
-                </div>
-                {liveExceptions.length === 0 ? (
-                  <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                    Zero open MRP exception messages for the selected scope.
-                  </div>
-                ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+                      <colgroup>
+                        <col style={{ width: 138 }} />
+                        <col style={{ width: 156 }} />
+                        <col />
+                        <col style={{ width: 112 }} />
+                        <col style={{ width: 56 }} />
+                        <col style={{ width: 120 }} />
+                        <col style={{ width: 108 }} />
+                      </colgroup>
                       <thead>
                         <tr>
                           <th>Part / Plant</th>
                           <th>Document</th>
                           <th>Exception</th>
-                          <th>Date / Rec Date</th>
+                          <th title="Scheduled / Recommended date">Date</th>
                           <th className="align-right">Qty</th>
-                          <th>Triage Status</th>
-                          <th className="align-right">1-Click OMDU Action</th>
+                          <th>Status</th>
+                          <th className="align-right">Action</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3224,16 +3865,42 @@ export function PlanningApsView() {
                           const omduState = omduStatusByRef[exc.referenceId];
                           return (
                             <tr key={exc.key}>
-                              <td className="mono" style={{ fontWeight: 650 }}>
-                                {exc.partId} {exc.plant ? `(${exc.plant})` : ""}
+                              <td style={{ minWidth: 0 }}>
+                                <div
+                                  className="mono"
+                                  style={{
+                                    fontWeight: 600,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={exc.partId}
+                                >
+                                  {exc.partId}
+                                </div>
+                                {exc.plant && (
+                                  <div className="cell-muted" style={{ fontSize: 11 }}>
+                                    {exc.plant}
+                                  </div>
+                                )}
                               </td>
-                              <td className="mono">
-                                <span>{exc.referenceId}</span>
+                              <td style={{ minWidth: 0 }}>
+                                <div
+                                  className="mono"
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={exc.referenceId}
+                                >
+                                  {exc.referenceId}
+                                </div>
                                 {omduState && (
                                   <span
                                     className={`badge ${omduState === "expedite_requested" ? "badge-amber" : "badge-green"}`}
                                     data-testid={`omdu-status-${exc.referenceId}`}
-                                    style={{ marginLeft: 6 }}
+                                    style={{ marginTop: 2 }}
                                   >
                                     {formatStatusLabel(omduState)}
                                   </span>
@@ -3245,17 +3912,18 @@ export function PlanningApsView() {
                                   {exc.message}
                                 </div>
                               </td>
-                              <td className="mono date-cell">
-                                {exc.date}
-                                {exc.recommendedDate ? ` → ${exc.recommendedDate}` : ""}
+                              <td className="num date-cell">
+                                {formatShortDate(exc.date)}
+                                {exc.recommendedDate ? ` → ${formatShortDate(exc.recommendedDate)}` : ""}
                               </td>
-                              <td className="align-right mono num">{exc.qty}</td>
+                              <td className="align-right num nowrap">{exc.qty}</td>
                               <td>
                                 <select
-                                  className="input mono"
+                                  className="select inline-select"
                                   aria-label={`Triage ${exc.referenceId}`}
                                   disabled={!canPlan}
                                   value={triageStatus}
+                                  style={{ height: 28, width: "100%" }}
                                   onChange={(e) =>
                                     void handleTriageException(
                                       exc,
@@ -3304,7 +3972,7 @@ export function PlanningApsView() {
                                         ]
                                       : []),
                                   ]}
-                                  menuLabel={`OMDU actions for ${exc.referenceId}`}
+                                  menuLabel={`Actions for ${exc.referenceId}`}
                                 />
                               </td>
                             </tr>
@@ -3313,23 +3981,14 @@ export function PlanningApsView() {
                       </tbody>
                     </table>
                   </div>
-                )}
-              </div>
+                </section>
+              )}
             </>
           ) : (
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title">MD07 MRP Controller Exception Cockpit</h2>
-                <span className="badge badge-red">{md07BadgeCount} actionable</span>
-              </div>
-              <DataTable
-                data={isLiveServerConnected ? md04Rows.filter((r) => r.exception !== null) : offlineMd07Rows}
-                columns={md04Columns}
-                getRowId={(r) => r.id}
-                selectedId={selectedId}
-                onSelectRow={(row) => setSelectedId(row.id)}
-              />
-            </div>
+            renderMd04Table(
+              isLiveServerConnected ? md04Rows.filter((r) => r.exception !== null) : offlineMd07Rows,
+              (row) => setSelectedId(row.id),
+            )
           )}
         </div>
       )}
@@ -3337,8 +3996,8 @@ export function PlanningApsView() {
       {subtab === "whatif" && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Forked In-Memory What-If Simulator</h2>
-            <span className="badge badge-teal">Non-Mutating Store Fork</span>
+            <h2 className="card-title">What-if simulator</h2>
+            <span className="badge badge-teal">Isolated scenario</span>
           </div>
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div className="form-grid">
@@ -3438,7 +4097,7 @@ export function PlanningApsView() {
                     <span className="kpi-value" style={{ color: "var(--status-red)" }}>
                       {whatIfResult.newShortages}
                     </span>
-                    <span className="kpi-sub mono">
+                    <span className="kpi-sub num">
                       Baseline: {whatIfResult.baselineExceptions} · {whatIfResult.deltasApplied} delta(s)
                     </span>
                   </div>
@@ -3447,7 +4106,7 @@ export function PlanningApsView() {
                     <span className="kpi-value" style={{ color: "var(--status-orange)" }}>
                       {whatIfResult.pushedJobs}
                     </span>
-                    <span className="kpi-sub mono">
+                    <span className="kpi-sub num">
                       Orders: {whatIfResult.baselineOrders} → {whatIfResult.scenarioOrders}
                     </span>
                   </div>
@@ -3459,7 +4118,7 @@ export function PlanningApsView() {
                       {whatIfResult.capacityUtilPct !== null ? `${whatIfResult.capacityUtilPct}%` : "N/A"}
                     </span>
                     {whatIfResult.estimatedSpendDelta && (
-                      <span className="kpi-sub mono">Spend Δ: {whatIfResult.estimatedSpendDelta}</span>
+                      <span className="kpi-sub num">Spend Δ: {whatIfResult.estimatedSpendDelta}</span>
                     )}
                   </div>
                 </div>

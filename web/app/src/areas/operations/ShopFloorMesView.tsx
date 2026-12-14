@@ -5,7 +5,6 @@ import {
   CalendarClock,
   CheckCircle2,
   ClipboardCheck,
-  DollarSign,
   Flame,
   LayoutGrid,
   ListChecks,
@@ -32,6 +31,7 @@ import { RowActionMenu, type RowActionItem } from "../../components/RowActionMen
 import { WoReleaseModal } from "./WoReleaseModal";
 import {
   formatMoney,
+  formatShortDate,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
@@ -319,7 +319,7 @@ export function ShopFloorMesView() {
 
   const [previewJobs, setPreviewJobs] = useState<MesJob[]>(INITIAL_JOBS);
   const [liveOverrides, setLiveOverrides] = useState<Record<string, Partial<MesJob>>>({});
-  const [selectedWo, setSelectedWo] = useState<string>(INITIAL_JOBS[0].workOrderId);
+  const [selectedWo, setSelectedWo] = useState<string>("");
 
   // View mode & COHV Control Table controls (default = Control Table COHV)
   const [viewMode, setViewMode] = useState<WoViewMode>("table");
@@ -516,14 +516,10 @@ export function ShopFloorMesView() {
   ]);
 
   useEffect(() => {
-    if (jobs.length === 0) {
-      if (isLiveServerConnected) setSelectedWo("");
-      return;
+    if (selectedWo && !jobs.some((j) => j.workOrderId === selectedWo)) {
+      setSelectedWo("");
     }
-    if (!jobs.some((j) => j.workOrderId === selectedWo)) {
-      setSelectedWo(jobs[0].workOrderId);
-    }
-  }, [jobs, selectedWo, isLiveServerConnected]);
+  }, [jobs, selectedWo]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.workOrderId === selectedWo) ?? jobs[0] ?? null,
@@ -695,18 +691,18 @@ export function ShopFloorMesView() {
       return { label: formatStatusLabel("in_progress"), badgeClass: "badge-green", signalTone: "ok" };
     }
     if (job.status === "QA Hold") {
-      return { label: formatStatusLabel("on_hold"), badgeClass: "badge-red", signalTone: "danger" };
+      return { label: formatStatusLabel("on_hold"), badgeClass: "badge-red", signalTone: "err" };
     }
     if (job.status === "Cancelled") {
-      return { label: formatStatusLabel("cancelled"), badgeClass: "badge-red", signalTone: "danger" };
+      return { label: formatStatusLabel("cancelled"), badgeClass: "badge-red", signalTone: "err" };
     }
     if (job.status === "Completed") {
-      return { label: formatStatusLabel("completed"), badgeClass: "badge-blue", signalTone: "info" };
+      return { label: formatStatusLabel("completed"), badgeClass: "badge-blue", signalTone: "ok" };
     }
     if (job.rawStatus === "released") {
-      return { label: formatStatusLabel("released"), badgeClass: "badge-teal", signalTone: "info" };
+      return { label: formatStatusLabel("released"), badgeClass: "badge-teal", signalTone: "run" };
     }
-    return { label: formatStatusLabel(job.rawStatus || job.status), badgeClass: "badge-neutral", signalTone: "muted" };
+    return { label: formatStatusLabel(job.rawStatus || job.status), badgeClass: "badge-neutral", signalTone: "neutral" };
   };
 
   const getComponentReadinessBadge = (job: MesJob): { label: string; badgeClass: string } => {
@@ -1726,20 +1722,19 @@ export function ShopFloorMesView() {
           ],
         },
         {
-          title: "Live Job Costing",
+          title: "Job costing",
           items: [
             { label: "Station", value: job.station, mono: true },
-            { label: "Clock Phase", value: formatPhaseLabel(job.phase), mono: true },
+            { label: "Clock phase", value: formatPhaseLabel(job.phase) },
             { label: "Operator", value: job.operator },
             {
               label: "Good / Scrap / Target",
               value: `${job.goodQty} / ${job.scrapQty} / ${job.targetQty}`,
-              mono: true,
             },
-            { label: "Direct Material", value: formatMoney(job.actualMaterial), mono: true },
-            { label: "Direct Labor", value: formatMoney(job.actualLabor), mono: true },
-            { label: "Machine Overhead", value: formatMoney(job.actualOverhead), mono: true },
-            { label: "Total Actual WIP", value: formatMoney(totalCost), mono: true },
+            { label: "Direct material", value: formatMoney(job.actualMaterial) },
+            { label: "Direct labor", value: formatMoney(job.actualLabor) },
+            { label: "Machine overhead", value: formatMoney(job.actualOverhead) },
+            { label: "Total actual WIP", value: formatMoney(totalCost) },
           ],
         },
         ...(job.components.length > 0
@@ -1972,8 +1967,8 @@ export function ShopFloorMesView() {
           onClick={() => setViewMode("table")}
         >
           <Table2 size={13} />
-          <span>Control Table (COHV)</span>
-          <span className="subtab-count">{jobs.length}</span>
+          <span>Work Orders</span>
+          {jobs.length > 0 && <span className="tab-count num">{jobs.length}</span>}
         </button>
         <button
           type="button"
@@ -1984,7 +1979,7 @@ export function ShopFloorMesView() {
           onClick={() => setViewMode("cards")}
         >
           <LayoutGrid size={13} />
-          <span>Shop Cards</span>
+          <span>Cards</span>
         </button>
       </div>
 
@@ -2030,11 +2025,11 @@ export function ShopFloorMesView() {
           </div>
         </div>
       ) : viewMode === "table" ? (
-        /* =================================================================== */
-        /* CONTROL TABLE VIEW (COHV / COOIS Multi-Order Cockpit)               */
-        /* =================================================================== */
-        <div className="card" data-testid="wo-cohv-table">
-          <div className="filter-bar" style={{ padding: "10px 14px", margin: 0, borderBottom: "1px solid var(--border-hairline)" }}>
+        <div
+          data-testid="wo-cohv-table"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
+        >
+          <div className="filter-bar">
             <div className="chip-group" role="group" aria-label="Filter work orders">
               {(
                 [
@@ -2056,19 +2051,20 @@ export function ShopFloorMesView() {
                   onClick={() => setCohvFilter(key)}
                 >
                   <span>{label}</span>
-                  <span className="mono" style={{ opacity: 0.72, marginLeft: 4 }}>
-                    {count}
-                  </span>
+                  {(key === "all" || count > 0) && (
+                    <span className="num cell-muted">{count}</span>
+                  )}
                 </button>
               ))}
             </div>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginLeft: "auto" }}>
-              <label className="table-search" style={{ minWidth: 190 }}>
+              <label className="table-search" style={{ width: 210, minWidth: 196 }}>
                 <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                 <input
                   type="search"
                   data-testid="wo-cohv-search"
-                  placeholder="Search WO, part, work center…"
+                  aria-label="Search work orders"
+                  placeholder="Search work orders…"
                   value={cohvSearch}
                   onChange={(e) => setCohvSearch(e.target.value)}
                 />
@@ -2077,6 +2073,7 @@ export function ShopFloorMesView() {
                 type="button"
                 className="btn"
                 data-testid="wo-cohv-sort-btn"
+                style={{ minHeight: 28, padding: "0 10px" }}
                 onClick={() =>
                   setCohvSort((prev) =>
                     prev === "due_asc" ? "due_desc" : prev === "due_desc" ? "priority" : "due_asc",
@@ -2122,7 +2119,7 @@ export function ShopFloorMesView() {
           </div>
 
           {filteredSortedCohvJobs.length === 0 ? (
-            <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+            <div style={{ padding: "28px 12px", textAlign: "center", fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
               No work orders match the selected filter.
             </div>
           ) : (
@@ -2167,7 +2164,7 @@ export function ShopFloorMesView() {
                     return (
                       <tr
                         key={job.workOrderId}
-                        className={selectedWo === job.workOrderId ? "selected" : undefined}
+                        className={checked || selectedWo === job.workOrderId ? "selected" : undefined}
                         data-testid={`wo-table-row-${job.workOrderId}`}
                         onClick={() => inspectJob(job)}
                       >
@@ -2187,7 +2184,7 @@ export function ShopFloorMesView() {
                             }}
                           />
                         </td>
-                        <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>
+                        <td className="mono nowrap" style={{ fontWeight: 600 }}>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                             <span>{job.workOrderId}</span>
                             {job.isRush && (
@@ -2199,22 +2196,21 @@ export function ShopFloorMesView() {
                           </div>
                         </td>
                         <td>
-                          <div className="mono" style={{ fontWeight: 600 }}>
+                          <div className="mono nowrap" style={{ fontWeight: 600 }}>
                             {job.partId}
                           </div>
-                          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                             Rev {job.revision}
                           </div>
                         </td>
-                        <td className="align-right mono num" style={{ whiteSpace: "nowrap" }}>
+                        <td className="align-right num nowrap">
                           {job.goodQty}/{job.targetQty}
                         </td>
-                        <td className="date-cell" style={{ whiteSpace: "nowrap" }}>
+                        <td className="num date-cell nowrap" title={job.dueDate || undefined}>
                           <span
-                            className="mono date-cell"
-                            style={{ color: overdue ? "var(--status-red)" : undefined, fontWeight: overdue ? 650 : 500 }}
+                            style={{ color: overdue ? "var(--status-red)" : undefined, fontWeight: overdue ? 600 : 450 }}
                           >
-                            {job.dueDate || "—"}
+                            {formatShortDate(job.dueDate)}
                           </span>
                           {overdue && (
                             <span className="badge badge-red" style={{ marginLeft: 6, fontSize: 10 }}>
@@ -2222,16 +2218,16 @@ export function ShopFloorMesView() {
                             </span>
                           )}
                         </td>
-                        <td style={{ whiteSpace: "nowrap" }}>
+                        <td className="nowrap">
                           <span className={`status-signal ${statusBadge.signalTone}`}>
                             <span className="dot" aria-hidden="true" />
                             <span>{statusBadge.label}</span>
                           </span>
                         </td>
-                        <td style={{ whiteSpace: "nowrap" }}>
-                          <span className={`badge ${readiness.badgeClass} mono`}>{readiness.label}</span>
+                        <td className="nowrap">
+                          <span className={`badge ${readiness.badgeClass} num`}>{readiness.label}</span>
                         </td>
-                        <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                        <td className="mono nowrap">
                           {job.station}
                         </td>
                         <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -2293,10 +2289,10 @@ export function ShopFloorMesView() {
                       <span className="dot" aria-hidden="true" />
                       <span>{statusBadge.label}</span>
                     </span>
-                    <span className="badge badge-teal mono">{formatPhaseLabel(job.phase)}</span>
+                    <span className="badge badge-teal">{formatPhaseLabel(job.phase)}</span>
                     {job.dueDate && (
-                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                        Due {job.dueDate}
+                      <span className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }} title={job.dueDate}>
+                        Due {formatShortDate(job.dueDate)}
                       </span>
                     )}
                   </div>
@@ -2383,9 +2379,9 @@ export function ShopFloorMesView() {
                       </div>
                     </div>
                     <div>
-                      <div className="kpi-label">Due Date &amp; Components</div>
-                      <div className="mono" style={{ fontWeight: 650 }}>
-                        {job.dueDate || "Not scheduled"}
+                      <div className="kpi-label">Due date &amp; components</div>
+                      <div className="num" style={{ fontWeight: 600 }} title={job.dueDate || undefined}>
+                        {job.dueDate ? formatShortDate(job.dueDate) : "Not scheduled"}
                       </div>
                       <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                         {job.components.length} component(s) · {job.isRush ? "Rush" : formatStatusLabel(job.priority)}
@@ -2393,14 +2389,14 @@ export function ShopFloorMesView() {
                     </div>
                     <div>
                       <div className="kpi-label">Yield (Good / Scrap / Target)</div>
-                      <div className="mono num" style={{ fontWeight: 700 }}>
+                      <div className="num" style={{ fontWeight: 650 }}>
                         {job.goodQty} / <span className="money-neg">{job.scrapQty}</span> / {job.targetQty} EA
                       </div>
                     </div>
                     <div>
-                      <div className="kpi-label">Live Actual WIP Cost</div>
-                      <div className="money" style={{ fontWeight: 700 }}>{formatMoney(totalCost)}</div>
-                      <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      <div className="kpi-label">Actual WIP cost</div>
+                      <div className="money" style={{ fontWeight: 650 }}>{formatMoney(totalCost)}</div>
+                      <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                         Mat {formatMoney(job.actualMaterial)} · Lab {formatMoney(job.actualLabor)}
                       </div>
                     </div>
@@ -2412,79 +2408,84 @@ export function ShopFloorMesView() {
         </div>
       )}
 
-      {/* Live Job Costing Sheet Panel (`GET /ops/work-orders/{id}/costing`) */}
-      {selectedJob && (
-        <section
-          data-testid="mes-job-costing-card"
-          style={{
-            marginTop: "var(--gap-md)",
-            background: "var(--bg-surface)",
-            border: "1px solid var(--border)",
-            borderRadius: "var(--radius-md)",
-            overflow: "hidden",
-          }}
-        >
-          <div className="card-header">
-            <h2 className="card-title">
-              <DollarSign size={14} />
-              <span>
-                Quoted-vs-Actual Job Costing Sheet · <span className="mono">{selectedJob.workOrderId}</span>
-              </span>
-            </h2>
-            <span className="badge badge-neutral">
-              {isLiveServerConnected ? "Live Job Costing" : "Preview Breakdown"}
-            </span>
-          </div>
-          <div className="card-body">
+      {selectedJob && (() => {
+        const actualMaterialVal = parseDecimal(String(costingData?.actual_material_cost ?? selectedJob.actualMaterial));
+        const actualLaborVal = parseDecimal(String(costingData?.actual_total_labor_cost ?? selectedJob.actualLabor));
+        const actualOverheadVal = parseDecimal(String(costingData?.actual_machine_overhead_cost ?? selectedJob.actualOverhead));
+        const actualOutsideVal = parseDecimal(String(costingData?.outside_processing_cost ?? selectedJob.actualOutside));
+        const actualScrapVal = parseDecimal(String(costingData?.scrap_cost ?? selectedJob.actualScrap));
+        const totalActualCostVal =
+          actualMaterialVal + actualLaborVal + actualOverheadVal + actualOutsideVal + actualScrapVal;
+        const qtyCompletedVal =
+          costingData?.qty_completed !== undefined && costingData?.qty_completed !== null
+            ? parseDecimal(String(costingData.qty_completed))
+            : selectedJob.goodQty;
+        const jobNotStarted = totalActualCostVal <= 0 && qtyCompletedVal <= 0;
+
+        return (
+          <section
+            data-testid="mes-job-costing-card"
+            style={{
+              marginTop: "var(--gap-sm)",
+              paddingTop: "var(--gap-md)",
+              borderTop: "1px solid var(--line-default)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+              <h2 className="card-title">
+                <span>
+                  Job costing · <span className="mono">{selectedJob.workOrderId}</span>
+                </span>
+              </h2>
+            </div>
             {isLiveServerConnected && costingQuery.isLoading ? (
               <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                Loading live Job Costing Sheet for {selectedJob.workOrderId}…
+                Loading job costing for {selectedJob.workOrderId}…
               </div>
             ) : (
               <div className="kpi-grid">
                 <div>
-                  <div className="kpi-label">Quoted Revenue</div>
-                  <div className="money" style={{ fontWeight: 700 }}>
+                  <div className="kpi-label">Quoted revenue</div>
+                  <div className="money" style={{ fontWeight: 650 }}>
                     {formatMoney(String(costingData?.quoted_revenue ?? selectedJob.quotedTotal ?? "0.00"))}
                   </div>
-                  <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Gross Margin:{" "}
-                    {costingData?.actual_gross_margin_pct !== undefined &&
-                    costingData?.actual_gross_margin_pct !== null
-                      ? `${String(costingData.actual_gross_margin_pct)}%`
-                      : "—"}
+                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    {jobNotStarted ? (
+                      <>Gross margin: — (Not started)</>
+                    ) : costingData?.actual_gross_margin_pct !== undefined &&
+                      costingData?.actual_gross_margin_pct !== null ? (
+                      <>Gross margin: {String(costingData.actual_gross_margin_pct)}%</>
+                    ) : (
+                      <>Gross margin: —</>
+                    )}
                   </div>
                 </div>
                 <div>
-                  <div className="kpi-label">Net Direct Material</div>
-                  <div className="money" style={{ fontWeight: 700 }}>
-                    {formatMoney(String(costingData?.actual_material_cost ?? selectedJob.actualMaterial))}
+                  <div className="kpi-label">Net direct material</div>
+                  <div className="money" style={{ fontWeight: 650 }}>
+                    {formatMoney(actualMaterialVal)}
                   </div>
-                  <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Remnant Credit: {formatMoney(String(costingData?.remnant_credit_cost ?? "0.00"))}
+                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    Remnant credit: {formatMoney(String(costingData?.remnant_credit_cost ?? "0.00"))}
                   </div>
                 </div>
                 <div>
-                  <div className="kpi-label">Setup + Run Labor</div>
-                  <div className="money" style={{ fontWeight: 700 }}>
-                    {formatMoney(String(costingData?.actual_total_labor_cost ?? selectedJob.actualLabor))}
+                  <div className="kpi-label">Setup + Run labor</div>
+                  <div className="money" style={{ fontWeight: 650 }}>
+                    {formatMoney(actualLaborVal)}
                   </div>
-                  <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                     Setup {String(costingData?.actual_setup_minutes ?? "0")}m · Run{" "}
                     {String(costingData?.actual_run_minutes ?? "0")}m
                   </div>
                 </div>
                 <div>
                   <div className="kpi-label">Overhead · Subcontract · Scrap</div>
-                  <div className="money" style={{ fontWeight: 700 }}>
-                    {formatMoney(
-                      parseDecimal(String(costingData?.actual_machine_overhead_cost ?? selectedJob.actualOverhead)) +
-                        parseDecimal(String(costingData?.outside_processing_cost ?? selectedJob.actualOutside)) +
-                        parseDecimal(String(costingData?.scrap_cost ?? selectedJob.actualScrap)),
-                    )}
+                  <div className="money" style={{ fontWeight: 650 }}>
+                    {formatMoney(actualOverheadVal + actualOutsideVal + actualScrapVal)}
                   </div>
-                  <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Unit Cost:{" "}
+                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    Unit cost:{" "}
                     {formatMoney(
                       String(
                         costingData?.actual_unit_cost ??
@@ -2505,9 +2506,9 @@ export function ShopFloorMesView() {
                 </div>
               </div>
             )}
-          </div>
-        </section>
-      )}
+          </section>
+        );
+      })()}
 
       {/* Shared part datalist */}
       <datalist id="mes-part-options">

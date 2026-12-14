@@ -13,6 +13,7 @@ import {
   GitBranch,
   History,
   Layers,
+  Link2,
   ListTree,
   MessageSquare,
   Play,
@@ -28,7 +29,7 @@ import {
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import { formatMoney, formatSignedMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -39,8 +40,71 @@ import type {
   EcoWorkflowDto,
   ExportEcoToJiraResponse,
   ItemRecord,
+  SalesOrderRecord,
   TenantMemberDto,
 } from "../../types/domain";
+
+interface EcoShortComponentDto {
+  part_id: string;
+  required_qty?: string;
+  available_unrestricted?: string;
+  shortage_qty?: string;
+  lead_time_days?: number;
+}
+
+interface EcoImpactedSalesOrderDto {
+  sales_order_id: string;
+  customer_id?: string;
+  customer_name?: string;
+  customer_po_number?: string | null;
+  status?: string;
+  link_source?: string;
+  is_special_order?: boolean;
+  impacted_qty?: string;
+  order_total?: string;
+  material_cost_delta_extended?: string;
+  labor_cost_delta_extended?: string;
+  setup_cost_delta?: string;
+  total_cost_delta?: string;
+  margin_delta?: string;
+  original_promised_date?: string | null;
+  delivery_slip_days?: number;
+  revised_projected_ship_date?: string | null;
+  customer_notified?: boolean;
+  linked_work_order_ids?: string[];
+  linked_reason?: string | null;
+  linked_by_name?: string | null;
+  slip_breakdown?: {
+    material_lead_time_delta_days?: number;
+    routing_schedule_delta_days?: number;
+    slip_rule?: string;
+    short_components?: EcoShortComponentDto[];
+  };
+}
+
+interface EcoSpecialOrderImpactDto {
+  material_cost_delta_per_unit?: string;
+  labor_cost_delta_per_unit?: string;
+  setup_cost_delta_per_batch?: string;
+  setup_minutes_delta?: string;
+  run_minutes_delta_per_unit?: string;
+  material_lead_time_delta_days?: number;
+  routing_schedule_delta_days?: number;
+  estimated_slip_days?: number;
+  total_impacted_sales_orders?: number;
+  total_special_orders?: number;
+  total_cost_delta_across_orders?: string;
+  total_margin_delta_across_orders?: string;
+  max_delivery_slip_days?: number;
+  impacted_sales_orders?: EcoImpactedSalesOrderDto[];
+}
+
+function formatLinkSourceLabel(raw?: string): string {
+  const k = (raw ?? "").trim().toLowerCase();
+  if (k === "explicit") return "Linked";
+  if (k === "auto_bom_match") return "BOM Match";
+  return formatEnumLabel(raw);
+}
 
 const BOM_ACTIONS = ["add", "remove", "change_qty", "replace_part"] as const;
 const BOM_UNITS = ["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"] as const;
@@ -233,6 +297,11 @@ export function EcoDetailDrawer({
   const canReviewEco = caps.can_review_eco || caps.can_approve_eco;
   const canApproveEco = caps.can_approve_eco;
   const canPushWoCap = caps.can_approve_eco || caps.can_release_production;
+  const canLinkSalesOrder =
+    caps.can_edit_engineering_master ||
+    caps.can_manage_quality ||
+    caps.can_write_sales ||
+    caps.is_admin;
 
   const detailQuery = useQuery({
     queryKey: ["ecm-eco-detail", activeTenant, ecoId],
@@ -243,6 +312,46 @@ export function EcoDetailDrawer({
 
   const detail = detailQuery.data ?? null;
   const eco = detail?.eco ?? null;
+  const detailRecord = detail as (typeof detail & Record<string, unknown>) | null;
+
+  const embeddedSpecialOrderImpact = useMemo<EcoSpecialOrderImpactDto | null>(() => {
+    const raw = detailRecord?.special_order_impact;
+    return raw && typeof raw === "object" ? (raw as EcoSpecialOrderImpactDto) : null;
+  }, [detailRecord]);
+
+  const specialOrderImpactQuery = useQuery({
+    queryKey: ["ecm-eco-special-order-impact", activeTenant, ecoId],
+    queryFn: () => bomcadApi.getEcoSpecialOrderImpact(activeTenant, ecoId!),
+    enabled: Boolean(ecoId) && liveAuthenticated && Boolean(detail) && !embeddedSpecialOrderImpact,
+    retry: false,
+  });
+
+  const specialOrderImpact: EcoSpecialOrderImpactDto | null = useMemo(() => {
+    if (embeddedSpecialOrderImpact) return embeddedSpecialOrderImpact;
+    const raw = specialOrderImpactQuery.data;
+    if (raw && typeof raw === "object" && Object.keys(raw).length > 0) {
+      return raw as EcoSpecialOrderImpactDto;
+    }
+    return null;
+  }, [embeddedSpecialOrderImpact, specialOrderImpactQuery.data]);
+
+  const [showLinkSoForm, setShowLinkSoForm] = useState(false);
+  const [linkSoId, setLinkSoId] = useState("");
+  const [linkSoReason, setLinkSoReason] = useState("");
+  const [linkSoNotified, setLinkSoNotified] = useState(false);
+
+  const salesOrdersQuery = useQuery({
+    queryKey: ["master", activeTenant, "sales-orders"],
+    queryFn: () =>
+      bomcadApi.listMaster<SalesOrderRecord>(activeTenant, "sales-orders", { include_archived: false }),
+    enabled: Boolean(ecoId) && liveAuthenticated && showLinkSoForm,
+    retry: false,
+  });
+
+  const availableSalesOrders = useMemo(
+    () => (salesOrdersQuery.data?.items ?? []).filter((e) => !e.archived).map((e) => e.data),
+    [salesOrdersQuery.data],
+  );
 
   const whereUsedQuery = useQuery({
     queryKey: ["item-where-used", activeTenant, eco?.part_id],
@@ -319,6 +428,10 @@ export function EcoDetailDrawer({
     setPushWoSummary(null);
     setPushWoWarnings([]);
     setCommentBody("");
+    setShowLinkSoForm(false);
+    setLinkSoId("");
+    setLinkSoReason("");
+    setLinkSoNotified(false);
   }, [ecoId]);
 
   // Pre-select all open work orders when detail loads
@@ -332,8 +445,50 @@ export function EcoDetailDrawer({
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ecm-eco-detail", activeTenant, ecoId] }),
+      queryClient.invalidateQueries({ queryKey: ["ecm-eco-special-order-impact", activeTenant, ecoId] }),
       queryClient.invalidateQueries({ queryKey: ["ecm-eco-comments", activeTenant, ecoId] }),
     ]);
+  };
+
+  const handleLinkSalesOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!eco) return;
+    const trimmedSo = linkSoId.trim();
+    if (!trimmedSo) {
+      pushToast({ tone: "warn", title: "Enter or select a Sales Order ID to link" });
+      return;
+    }
+    setBusyAction("link-so");
+    try {
+      const res = await bomcadApi.linkEcoToSalesOrder(activeTenant, eco.eco_id, {
+        company: activeCompany,
+        sales_order_id: trimmedSo,
+        reason: linkSoReason.trim() || undefined,
+        customer_notified: linkSoNotified,
+      });
+      await refreshEco();
+      setShowLinkSoForm(false);
+      setLinkSoId("");
+      setLinkSoReason("");
+      setLinkSoNotified(false);
+      const impactOut =
+        res.special_order_impact && typeof res.special_order_impact === "object"
+          ? (res.special_order_impact as EcoSpecialOrderImpactDto)
+          : null;
+      const slipDays = Number(impactOut?.max_delivery_slip_days ?? impactOut?.estimated_slip_days ?? 0);
+      pushToast({
+        tone: "ok",
+        title: `Linked ${eco.eco_id} to Sales Order ${trimmedSo}`,
+        detail:
+          slipDays > 0
+            ? `Projected schedule slip: +${slipDays} day(s) across impacted orders.`
+            : "Special-order cost and delivery impact updated.",
+      });
+    } catch (err) {
+      reportApiError(`Link ${eco.eco_id} to ${trimmedSo}`, err);
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const openEditDraft = () => {
@@ -857,7 +1012,6 @@ export function EcoDetailDrawer({
   const canPushToWorkOrders =
     canPushWoCap && (statusLower === "approved" || statusLower === "implemented");
 
-  const detailRecord = detail as (typeof detail & Record<string, unknown>) | null;
   const workflowVersion = useMemo(() => {
     const wfRec = detail?.workflow as ({ version?: number } & Record<string, unknown>) | null | undefined;
     const raw = eco?.workflow_version ?? detailRecord?.workflow_version ?? wfRec?.version;
@@ -2231,6 +2385,349 @@ export function EcoDetailDrawer({
               </div>
             </div>
           </div>
+
+          {/* Special-Order Cost, Schedule Slip & Margin Impact */}
+          {(() => {
+            const impactedOrders = Array.isArray(specialOrderImpact?.impacted_sales_orders)
+              ? specialOrderImpact.impacted_sales_orders
+              : [];
+            const matDeltaUnit = parseDecimal(specialOrderImpact?.material_cost_delta_per_unit ?? "0");
+            const laborDeltaUnit = parseDecimal(specialOrderImpact?.labor_cost_delta_per_unit ?? "0");
+            const setupDeltaBatch = parseDecimal(specialOrderImpact?.setup_cost_delta_per_batch ?? "0");
+            const matLtDays = Number(specialOrderImpact?.material_lead_time_delta_days ?? 0);
+            const routingDays = Number(specialOrderImpact?.routing_schedule_delta_days ?? 0);
+            const estSlipDays = Number(
+              specialOrderImpact?.max_delivery_slip_days ??
+                specialOrderImpact?.estimated_slip_days ??
+                0,
+            );
+            const totalCostDelta = parseDecimal(specialOrderImpact?.total_cost_delta_across_orders ?? "0");
+            const totalMarginDelta = parseDecimal(
+              specialOrderImpact?.total_margin_delta_across_orders ?? "0",
+            );
+            return (
+              <div className="card" data-testid="eco-special-order-impact-section">
+                <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <h3 className="card-title">
+                    <Link2 size={14} />
+                    <span>Special-Order &amp; Margin Impact</span>
+                  </h3>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                    <span className="badge badge-neutral mono">
+                      {impactedOrders.length} affected SO{impactedOrders.length === 1 ? "" : "s"}
+                    </span>
+                    {estSlipDays > 0 && (
+                      <span className="badge badge-orange mono">
+                        +{estSlipDays}d slip
+                      </span>
+                    )}
+                    {canLinkSalesOrder && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                        data-testid="eco-link-so-toggle-btn"
+                        onClick={() => setShowLinkSoForm((v) => !v)}
+                      >
+                        <Link2 size={11} />
+                        <span>{showLinkSoForm ? "Cancel Link" : "Link Sales Order"}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {showLinkSoForm && canLinkSalesOrder && (
+                    <form
+                      onSubmit={(e) => void handleLinkSalesOrder(e)}
+                      data-testid="eco-link-so-form"
+                      style={{
+                        padding: 10,
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-panel)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1.6fr", gap: 8 }}>
+                        <label className="form-field">
+                          <span>Sales Order ID</span>
+                          <input
+                            className="input mono"
+                            required
+                            list="eco-link-so-options"
+                            placeholder="e.g. SO-2026-0042"
+                            value={linkSoId}
+                            onChange={(e) => setLinkSoId(e.target.value)}
+                            data-testid="eco-link-so-input"
+                          />
+                          <datalist id="eco-link-so-options">
+                            {availableSalesOrders.map((so) => (
+                              <option key={so.id} value={so.id}>
+                                {so.id} · {so.customer_id} ({formatStatusLabel(so.status)})
+                              </option>
+                            ))}
+                          </datalist>
+                        </label>
+                        <label className="form-field">
+                          <span>Reason (optional)</span>
+                          <input
+                            className="input"
+                            placeholder="e.g. Customer-requested special-order revision"
+                            value={linkSoReason}
+                            onChange={(e) => setLinkSoReason(e.target.value)}
+                            data-testid="eco-link-so-reason-input"
+                          />
+                        </label>
+                      </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-xs)", cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={linkSoNotified}
+                            onChange={(e) => setLinkSoNotified(e.target.checked)}
+                            data-testid="eco-link-so-notified-checkbox"
+                          />
+                          <span>Customer notified of cost/schedule impact</span>
+                        </label>
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          style={{ padding: "4px 10px", fontSize: "var(--text-xs)" }}
+                          disabled={busyAction === "link-so" || !linkSoId.trim()}
+                          data-testid="eco-link-so-submit-btn"
+                        >
+                          {busyAction === "link-so" ? "Linking…" : "Link Sales Order"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* Per-Unit Cost, Routing, Slip & Margin Rollup */}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-panel)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 600 }}>
+                        BOM Material Δ / Unit
+                      </div>
+                      <div
+                        className="mono num"
+                        style={{
+                          fontWeight: 700,
+                          marginTop: 2,
+                          color:
+                            matDeltaUnit > 0.001
+                              ? "var(--status-orange)"
+                              : matDeltaUnit < -0.001
+                                ? "var(--status-green)"
+                                : undefined,
+                        }}
+                      >
+                        {formatSignedMoney(matDeltaUnit)}
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-panel)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 600 }}>
+                        Routing Labor / Setup Δ
+                      </div>
+                      <div className="mono num" style={{ fontWeight: 700, marginTop: 2 }}>
+                        {formatSignedMoney(laborDeltaUnit)} / ea
+                      </div>
+                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                        Setup {formatSignedMoney(setupDeltaBatch)}
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-panel)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 600 }}>
+                        FIFO Schedule Slip
+                      </div>
+                      <div
+                        className="mono num"
+                        style={{
+                          fontWeight: 700,
+                          marginTop: 2,
+                          color: estSlipDays > 0 ? "var(--status-orange)" : "var(--status-green)",
+                        }}
+                      >
+                        {estSlipDays > 0 ? `+${estSlipDays} days` : "On schedule"}
+                      </div>
+                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                        Mat +{matLtDays}d · WC +{routingDays}d
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-panel)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 600 }}>
+                        Order Margin Δ
+                      </div>
+                      <div
+                        className="mono num"
+                        style={{
+                          fontWeight: 700,
+                          marginTop: 2,
+                          color:
+                            totalMarginDelta < -0.001
+                              ? "var(--status-red)"
+                              : totalMarginDelta > 0.001
+                                ? "var(--status-green)"
+                                : undefined,
+                        }}
+                      >
+                        {formatSignedMoney(totalMarginDelta)}
+                      </div>
+                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                        Cost Δ {formatSignedMoney(totalCostDelta)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {impactedOrders.length === 0 ? (
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                      No open Sales Orders are matched to {eco.part_id} yet. Link a special order above to quantify cost, margin, and ship-date impact.
+                    </div>
+                  ) : (
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Sales Order</th>
+                            <th className="align-right">Qty</th>
+                            <th className="align-right">Cost Δ</th>
+                            <th className="align-right">Margin Δ</th>
+                            <th>Revised Ship Date</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {impactedOrders.map((so) => {
+                            const marginVal = parseDecimal(so.margin_delta ?? "0");
+                            const slip = Number(so.delivery_slip_days ?? 0);
+                            const shortComps = Array.isArray(so.slip_breakdown?.short_components)
+                              ? so.slip_breakdown.short_components
+                              : [];
+                            return (
+                              <tr key={so.sales_order_id} data-testid={`eco-impact-so-row-${so.sales_order_id}`}>
+                                <td>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost mono"
+                                      style={{ padding: "1px 5px", fontSize: "var(--text-xs)", fontWeight: 700 }}
+                                      onClick={() => {
+                                        emitNavHints({
+                                          "bomcad.sales.tab": "orders",
+                                          "bomcad.sales.focusOrderId": so.sales_order_id,
+                                        });
+                                        onClose();
+                                        navigate("ops.sales");
+                                      }}
+                                    >
+                                      {so.sales_order_id} ↗
+                                    </button>
+                                    <span className="badge badge-neutral" style={{ fontSize: 10 }}>
+                                      {formatLinkSourceLabel(so.link_source)}
+                                    </span>
+                                    {so.is_special_order && (
+                                      <span className="badge badge-teal" style={{ fontSize: 10 }}>
+                                        Special Order
+                                      </span>
+                                    )}
+                                    {so.customer_notified && (
+                                      <span className="badge badge-green" style={{ fontSize: 10 }}>
+                                        Notified
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+                                    {so.customer_name || so.customer_id || "Customer"}
+                                    {so.status ? ` · ${formatStatusLabel(so.status)}` : ""}
+                                    {so.linked_reason ? ` · ${so.linked_reason}` : ""}
+                                  </div>
+                                </td>
+                                <td className="align-right mono num">{so.impacted_qty ?? "0"}</td>
+                                <td className="align-right money">
+                                  {formatSignedMoney(so.total_cost_delta ?? "0")}
+                                </td>
+                                <td
+                                  className="align-right money"
+                                  style={{
+                                    fontWeight: 650,
+                                    color:
+                                      marginVal < -0.001
+                                        ? "var(--status-red)"
+                                        : marginVal > 0.001
+                                          ? "var(--status-green)"
+                                          : undefined,
+                                  }}
+                                >
+                                  {formatSignedMoney(marginVal)}
+                                </td>
+                                <td>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                    <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                                      {so.original_promised_date || "—"} →{" "}
+                                      <strong>{so.revised_projected_ship_date || so.original_promised_date || "—"}</strong>
+                                    </span>
+                                    <span className={`badge ${slip > 0 ? "badge-orange" : "badge-green"} mono`} style={{ fontSize: 10 }}>
+                                      {slip > 0 ? `+${slip}d` : "On time"}
+                                    </span>
+                                  </div>
+                                  {shortComps.length > 0 && (
+                                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3 }}>
+                                      {shortComps.map((sc) => (
+                                        <span key={sc.part_id} className="badge badge-red mono" style={{ fontSize: 10 }}>
+                                          Short {sc.part_id} ({sc.shortage_qty}, LT {sc.lead_time_days ?? 0}d)
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Open Work Orders & 1-Click Push BOM Redlines */}
           <div className="card" data-testid="eco-push-wo-section">

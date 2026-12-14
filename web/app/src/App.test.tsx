@@ -439,7 +439,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
 
     // Boots straight into Operations -> Planning (NOT hardcoded books.reports!)
     expect(
-      screen.getByRole("heading", { name: /Planning \(MD04 \/ MD07 \/ CM25 APS\)/i }),
+      screen.getByRole("heading", { name: /^Planning$/i }),
     ).toBeInTheDocument();
 
     // Native Mac `bomcad:route` switches to Books -> Money Out immediately

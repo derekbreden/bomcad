@@ -7,12 +7,14 @@ import {
   Boxes,
   CheckCircle2,
   ClipboardCheck,
+  GitBranch,
   History,
   Layers,
   PackageCheck,
   PackagePlus,
   Pencil,
   Plus,
+  ReceiptText,
   RefreshCw,
   RotateCcw,
   ScanLine,
@@ -23,6 +25,7 @@ import {
   Trash2,
   Truck,
   Upload,
+  UserCheck,
   Wrench,
   XCircle,
 } from "lucide-react";
@@ -71,9 +74,170 @@ import type {
   WorkOrderRecord,
 } from "../../types/domain";
 
-type InvSubtab = "shelf" | "purchasing" | "remnants" | "movements" | "reconcile" | "hana-mmbe";
+type InvSubtab =
+  | "shelf"
+  | "purchasing"
+  | "buyer-queue"
+  | "remnants"
+  | "movements"
+  | "reconcile"
+  | "hana-mmbe";
 type ShelfQuickFilter = "all" | "low_or_out" | "on_order";
 type PoItemCategory = "stock" | "non_stock" | "service";
+
+interface OneTimeVendorRequestDto {
+  id: string;
+  company?: string;
+  vendor_name: string;
+  contact_name?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  tax_id?: string | null;
+  payment_terms_days?: number;
+  justification?: string | null;
+  notes?: string | null;
+  linked_pr_id?: string | null;
+  status: string;
+  requested_by?: string;
+  requested_at?: string;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  approved_vendor_id?: string | null;
+  rejected_by?: string | null;
+  rejected_at?: string | null;
+  rejection_reason?: string | null;
+}
+
+interface BuyerQueuePrDto {
+  id: string;
+  pr_id: string;
+  plant_id: string;
+  item_id: string;
+  description?: string | null;
+  qty: string;
+  unit: string;
+  needed_date: string;
+  status: string;
+  item_category: string;
+  preferred_vendor_id?: string | null;
+  preferred_vendor_name?: string | null;
+  is_non_stock: boolean;
+  expense_account?: string | null;
+  cost_center?: string | null;
+  work_order_id?: string | null;
+  urgency?: string;
+  justification?: string | null;
+  estimated_unit_cost?: string;
+  estimated_total?: string;
+  pending_one_time_vendor_request_id?: string | null;
+  ready_to_convert: boolean;
+  requisition?: ExtendedRequisitionRecord;
+}
+
+interface BuyerQueueDraftPoDto {
+  id: string;
+  po_id: string;
+  plant_id: string;
+  vendor_id: string;
+  vendor_name?: string | null;
+  order_date: string;
+  expected_date?: string | null;
+  currency: string;
+  status: string;
+  line_count: number;
+  total_value: string;
+  is_non_stock: boolean;
+  linked_pr_ids: string[];
+  linked_work_order_ids: string[];
+  purchase_order?: ExtendedPoRecord;
+}
+
+interface NonStockTraceDto {
+  pr_id: string;
+  requisition?: ExtendedRequisitionRecord | null;
+  non_stock_meta?: Record<string, unknown> | null;
+  one_time_vendor_request?: OneTimeVendorRequestDto | null;
+  vendor?: VendorRecord | null;
+  purchase_order?: ExtendedPoRecord | null;
+  receipts?: Array<Record<string, unknown>>;
+  journal_entries?: Array<{
+    id: string;
+    posting_date?: string;
+    description?: string;
+    lines?: Array<{
+      account?: string;
+      debit?: string;
+      credit?: string;
+      memo?: string;
+    }>;
+  }>;
+  work_order?: (WorkOrderRecord & { actual_outside_cost?: string }) | null;
+  status_summary?: {
+    stage?: string;
+    pr_status?: string;
+    one_time_vendor_status?: string | null;
+    vendor_id?: string | null;
+    po_id?: string | null;
+    po_status?: string | null;
+    qty_ordered?: string;
+    qty_received?: string;
+    receipt_count?: number;
+    journal_entry_count?: number;
+    total_gl_posted?: string;
+    gl_balanced?: boolean;
+    work_order_id?: string | null;
+    work_order_actual_outside_cost?: string | null;
+    complete?: boolean;
+  };
+}
+
+interface MultiPlantByPlantDto {
+  plant_id: string;
+  plant_name: string;
+  unrestricted: string;
+  quarantined: string;
+  reserved: string;
+  in_transit_in: string;
+  in_transit_out: string;
+  open_po_qty: string;
+  open_demand_qty: string;
+  available: string;
+  net_atp: string;
+}
+
+interface MultiPlantTransferRecDto {
+  from_plant_id: string;
+  to_plant_id: string;
+  transferable_qty: string;
+  shortage_qty: string;
+  suggested_transfer_qty: string;
+}
+
+interface MultiPlantPartDto {
+  part_id: string;
+  name: string;
+  total_unrestricted: string;
+  total_quarantined: string;
+  total_in_transit: string;
+  by_plant: MultiPlantByPlantDto[];
+  transfer_recommendations: MultiPlantTransferRecDto[];
+}
+
+interface MultiPlantActiveTransferDto {
+  sto_id: string;
+  transfer_id: string;
+  from_plant_id: string;
+  to_plant_id: string;
+  part_id: string;
+  qty_ordered: string;
+  qty_in_transit: string;
+  qty_received: string;
+  open_qty: string;
+  due_date?: string | null;
+  status: string;
+  priority: string;
+  notes?: string | null;
+}
 
 type StockBucketCode =
   | "Unrestricted"
@@ -562,6 +726,23 @@ export function InventoryRemnantsView() {
     caps.can_create_requisition ||
     caps.can_edit_planning_params ||
     caps.can_manage_procurement;
+  const canCreateNonStockPr =
+    !isLiveServerConnected ||
+    caps.can_create_requisition ||
+    caps.can_edit_planning_params ||
+    caps.can_edit_engineering_master ||
+    caps.can_manage_procurement ||
+    caps.is_admin;
+  const canDecideOtv =
+    !isLiveServerConnected ||
+    caps.can_manage_procurement ||
+    caps.can_manage_finance_master ||
+    caps.is_admin;
+  const canExpediteTransfer =
+    !isLiveServerConnected ||
+    caps.can_edit_planning_params ||
+    caps.can_post_stock ||
+    caps.can_manage_procurement;
   const canReleaseProd = !isLiveServerConnected || caps.can_release_production;
   const canEditMaterial =
     !isLiveServerConnected || caps.can_edit_engineering_master || caps.can_edit_planning_params;
@@ -668,8 +849,25 @@ export function InventoryRemnantsView() {
   const [issuingPoId, setIssuingPoId] = useState<string | null>(null);
   const [downloadingPdfPoId, setDownloadingPdfPoId] = useState<string | null>(null);
 
-  // Modal: + New Purchase Requisition (`POST /master/requisitions`)
+  // Modal: + New Purchase Requisition (Stock & Non-Stock ME51N)
   const [newReqOpen, setNewReqOpen] = useState(false);
+  const [newReqInitialMode, setNewReqInitialMode] = useState<"stock" | "non_stock">("stock");
+
+  // Buyer Queue, One-Time Vendor, Non-Stock Trace & Expedite Transfer state
+  const [otvStatusFilter, setOtvStatusFilter] = useState<"all" | "pending" | "approved" | "rejected">("all");
+  const [busyOtvId, setBusyOtvId] = useState<string | null>(null);
+  const [rejectingOtv, setRejectingOtv] = useState<OneTimeVendorRequestDto | null>(null);
+  const [rejectOtvReason, setRejectOtvReason] = useState("");
+  const [submittingOtvReject, setSubmittingOtvReject] = useState(false);
+  const [tracePrId, setTracePrId] = useState<string | null>(null);
+  const [expeditingTransferKey, setExpeditingTransferKey] = useState<string | null>(null);
+  const [manualTransferOpen, setManualTransferOpen] = useState(false);
+  const [manualTransferPartId, setManualTransferPartId] = useState("");
+  const [manualTransferFromPlant, setManualTransferFromPlant] = useState("");
+  const [manualTransferToPlant, setManualTransferToPlant] = useState("");
+  const [manualTransferQty, setManualTransferQty] = useState("1");
+  const [manualTransferNotes, setManualTransferNotes] = useState("");
+  const [submittingManualTransfer, setSubmittingManualTransfer] = useState(false);
 
   // Modal: Edit PO Line Cost / Qty / Cost Center / WO (`PATCH /procure/purchase-orders/{id}/lines/{line_no}`)
   const [editingPoLinesPo, setEditingPoLinesPo] = useState<ExtendedPoRecord | null>(null);
@@ -712,6 +910,7 @@ export function InventoryRemnantsView() {
     const rawTab = consumeNavHint("bomcad.inventory.tab");
     if (rawTab) {
       if (rawTab === "purchasing") hintedTab = "purchasing";
+      else if (rawTab === "buyer-queue" || rawTab === "buyer_queue") hintedTab = "buyer-queue";
       else if (rawTab === "shelf") hintedTab = "shelf";
       else if (rawTab === "stock" || rawTab === "movements") hintedTab = "movements";
       else if (rawTab === "remnants") hintedTab = "remnants";
@@ -822,21 +1021,21 @@ export function InventoryRemnantsView() {
     queryKey: ["master", activeTenant, "purchase-orders"],
     queryFn: () =>
       bomcadApi.listMaster<ExtendedPoRecord>(activeTenant, "purchase-orders", { include_archived: false }),
-    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing"),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || subtab === "buyer-queue"),
     retry: false,
   });
 
   const vendorsQuery = useQuery({
     queryKey: ["master", activeTenant, "vendors"],
     queryFn: () => bomcadApi.listMaster<VendorRecord>(activeTenant, "vendors", { include_archived: false }),
-    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing"),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || subtab === "buyer-queue"),
     retry: false,
   });
 
   const plantsQuery = useQuery({
     queryKey: ["master", activeTenant, "plants"],
     queryFn: () => bomcadApi.listMaster<PlantRecord>(activeTenant, "plants", { include_archived: false }),
-    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing"),
+    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || subtab === "buyer-queue"),
     retry: false,
   });
 
@@ -851,7 +1050,9 @@ export function InventoryRemnantsView() {
     queryKey: ["master", activeTenant, "work-orders"],
     queryFn: () =>
       bomcadApi.listMaster<WorkOrderRecord>(activeTenant, "work-orders", { include_archived: false }),
-    enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || newPoOpen || newReqOpen),
+    enabled:
+      liveAuthenticated &&
+      (subtab === "shelf" || subtab === "purchasing" || subtab === "buyer-queue" || newPoOpen || newReqOpen),
     retry: false,
   });
 
@@ -866,7 +1067,35 @@ export function InventoryRemnantsView() {
     queryKey: ["master", activeTenant, "requisitions"],
     queryFn: () =>
       bomcadApi.listMaster<ExtendedRequisitionRecord>(activeTenant, "requisitions", { include_archived: false }),
-    enabled: liveAuthenticated && subtab === "purchasing",
+    enabled: liveAuthenticated && (subtab === "purchasing" || subtab === "buyer-queue"),
+    retry: false,
+  });
+
+  const buyerQueueQuery = useQuery({
+    queryKey: ["procure-buyer-queue", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.getBuyerQueue(activeTenant),
+    enabled: liveAuthenticated && (subtab === "purchasing" || subtab === "buyer-queue"),
+    retry: false,
+  });
+
+  const otvRequestsQuery = useQuery({
+    queryKey: ["procure-otv-requests", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.listOneTimeVendorRequests(activeTenant),
+    enabled: liveAuthenticated && (subtab === "purchasing" || subtab === "buyer-queue"),
+    retry: false,
+  });
+
+  const nonStockTraceQuery = useQuery({
+    queryKey: ["procure-non-stock-trace", activeTenant, tracePrId],
+    queryFn: () => bomcadApi.getNonStockTrace(activeTenant, tracePrId!),
+    enabled: liveAuthenticated && Boolean(tracePrId),
+    retry: false,
+  });
+
+  const multiPlantStockQuery = useQuery({
+    queryKey: ["ops-multi-plant-stock", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.getMultiPlantStock(activeTenant),
+    enabled: liveAuthenticated && subtab === "shelf",
     retry: false,
   });
 
@@ -1494,12 +1723,243 @@ export function InventoryRemnantsView() {
       queryClient.invalidateQueries({ queryKey: ["ledger-movements", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-reconcile", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "requisitions"] }),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "vendors"] }),
+      queryClient.invalidateQueries({ queryKey: ["procure-buyer-queue", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["procure-otv-requests", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["procure-non-stock-trace", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
     ]);
+  };
+
+  // Parsed Buyer Queue, One-Time Vendor, and Multi-Plant Stock views
+  const buyerQueueOpenPrs = useMemo<BuyerQueuePrDto[]>(() => {
+    const raw = buyerQueueQuery.data?.open_requisitions;
+    return Array.isArray(raw) ? (raw as BuyerQueuePrDto[]) : [];
+  }, [buyerQueueQuery.data]);
+
+  const buyerQueueOpenPrById = useMemo(() => {
+    const map = new Map<string, BuyerQueuePrDto>();
+    for (const pr of buyerQueueOpenPrs) {
+      map.set(pr.pr_id || pr.id, pr);
+    }
+    return map;
+  }, [buyerQueueOpenPrs]);
+
+  const buyerQueueDraftPos = useMemo<BuyerQueueDraftPoDto[]>(() => {
+    const raw = buyerQueueQuery.data?.draft_purchase_orders;
+    return Array.isArray(raw) ? (raw as BuyerQueueDraftPoDto[]) : [];
+  }, [buyerQueueQuery.data]);
+
+  const buyerQueueSummary = useMemo(() => {
+    const raw =
+      buyerQueueQuery.data?.summary && typeof buyerQueueQuery.data.summary === "object"
+        ? (buyerQueueQuery.data.summary as Record<string, unknown>)
+        : {};
+    return {
+      openPrCount: Number(raw.open_pr_count ?? buyerQueueOpenPrs.length),
+      nonStockPrCount: Number(
+        raw.non_stock_pr_count ?? buyerQueueOpenPrs.filter((p) => p.is_non_stock).length,
+      ),
+      draftPoCount: Number(raw.draft_po_count ?? buyerQueueDraftPos.length),
+      pendingVendorCount: Number(raw.pending_vendor_count ?? 0),
+      totalQueueValue: String(raw.total_queue_value ?? "0"),
+    };
+  }, [buyerQueueQuery.data, buyerQueueOpenPrs, buyerQueueDraftPos]);
+
+  const otvRequests = useMemo<OneTimeVendorRequestDto[]>(() => {
+    const fromList = Array.isArray(otvRequestsQuery.data?.requests)
+      ? (otvRequestsQuery.data.requests as OneTimeVendorRequestDto[])
+      : [];
+    const fromQueue = Array.isArray(buyerQueueQuery.data?.pending_one_time_vendors)
+      ? (buyerQueueQuery.data.pending_one_time_vendors as OneTimeVendorRequestDto[])
+      : [];
+    const byId = new Map<string, OneTimeVendorRequestDto>();
+    for (const r of fromQueue) byId.set(r.id, r);
+    for (const r of fromList) byId.set(r.id, r);
+    const rank = (status: string) =>
+      status === "pending" ? 0 : status === "approved" ? 1 : 2;
+    return Array.from(byId.values()).sort(
+      (a, b) => rank(a.status) - rank(b.status) || b.id.localeCompare(a.id),
+    );
+  }, [otvRequestsQuery.data, buyerQueueQuery.data]);
+
+  const pendingOtvCount = useMemo(
+    () => otvRequests.filter((r) => r.status === "pending").length,
+    [otvRequests],
+  );
+
+  const filteredOtvRequests = useMemo(() => {
+    if (otvStatusFilter === "all") return otvRequests;
+    return otvRequests.filter((r) => r.status === otvStatusFilter);
+  }, [otvRequests, otvStatusFilter]);
+
+  const multiPlantPlants = useMemo<Array<{ plant_id: string; name: string }>>(() => {
+    const raw = multiPlantStockQuery.data?.plants;
+    if (!Array.isArray(raw)) return [];
+    return (raw as Array<Record<string, unknown>>).map((p) => ({
+      plant_id: String(p.plant_id ?? ""),
+      name: String(p.name ?? p.plant_id ?? ""),
+    }));
+  }, [multiPlantStockQuery.data]);
+
+  const multiPlantParts = useMemo<MultiPlantPartDto[]>(() => {
+    const raw = multiPlantStockQuery.data?.parts;
+    return Array.isArray(raw) ? (raw as MultiPlantPartDto[]) : [];
+  }, [multiPlantStockQuery.data]);
+
+  const multiPlantByPart = useMemo(() => {
+    const map = new Map<string, MultiPlantPartDto>();
+    for (const p of multiPlantParts) map.set(p.part_id, p);
+    return map;
+  }, [multiPlantParts]);
+
+  const multiPlantActiveTransfers = useMemo<MultiPlantActiveTransferDto[]>(() => {
+    const raw = multiPlantStockQuery.data?.active_transfers;
+    return Array.isArray(raw) ? (raw as MultiPlantActiveTransferDto[]) : [];
+  }, [multiPlantStockQuery.data]);
+
+  const filteredMultiPlantParts = useMemo(() => {
+    const needle = shelfSearch.trim().toLowerCase();
+    return multiPlantParts.filter((p) => {
+      const hasActivity =
+        p.transfer_recommendations.length > 0 ||
+        parseDecimal(p.total_unrestricted) > 0 ||
+        parseDecimal(p.total_in_transit) > 0 ||
+        p.by_plant.some((bp) => parseDecimal(bp.open_demand_qty) > 0);
+      if (!hasActivity) return false;
+      if (!needle) return true;
+      return (
+        p.part_id.toLowerCase().includes(needle) ||
+        p.name.toLowerCase().includes(needle)
+      );
+    });
+  }, [multiPlantParts, shelfSearch]);
+
+  const nonStockTraceData = (nonStockTraceQuery.data ?? null) as NonStockTraceDto | null;
+
+  const handleApproveOtv = async (otv: OneTimeVendorRequestDto) => {
+    if (!canDecideOtv) return;
+    setBusyOtvId(otv.id);
+    try {
+      const res = await bomcadApi.approveOneTimeVendorRequest(activeTenant, otv.id, {
+        company: activeCompany,
+      });
+      await invalidateInventoryQueries();
+      const vendor =
+        res.vendor && typeof res.vendor === "object"
+          ? (res.vendor as Record<string, unknown>)
+          : null;
+      const vendorId = String(vendor?.id ?? "OTV");
+      const updatedPrId = res.updated_pr_id ? String(res.updated_pr_id) : otv.linked_pr_id ?? "";
+      pushToast({
+        tone: "ok",
+        title: `Approved One-Time Vendor ${otv.vendor_name}`,
+        detail: updatedPrId
+          ? `Created vendor ${vendorId} and bound to ${updatedPrId} for PO conversion.`
+          : `Created approved vendor ${vendorId}.`,
+      });
+    } catch (err) {
+      reportApiError(`Approve one-time vendor ${otv.id}`, err);
+    } finally {
+      setBusyOtvId(null);
+    }
+  };
+
+  const handleRejectOtvSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectingOtv || !canDecideOtv) return;
+    const reason = rejectOtvReason.trim();
+    if (!reason) {
+      pushToast({ tone: "warn", title: "Enter a rejection reason" });
+      return;
+    }
+    setSubmittingOtvReject(true);
+    try {
+      await bomcadApi.rejectOneTimeVendorRequest(activeTenant, rejectingOtv.id, { reason });
+      await invalidateInventoryQueries();
+      pushToast({
+        tone: "info",
+        title: `Rejected One-Time Vendor ${rejectingOtv.vendor_name}`,
+        detail: reason,
+      });
+      setRejectingOtv(null);
+      setRejectOtvReason("");
+    } catch (err) {
+      reportApiError(`Reject one-time vendor ${rejectingOtv.id}`, err);
+    } finally {
+      setSubmittingOtvReject(false);
+    }
+  };
+
+  const handleExpediteShelfTransfer = async (params: {
+    partId: string;
+    fromPlantId: string;
+    toPlantId: string;
+    qty: string;
+    notes?: string;
+  }) => {
+    if (!canExpediteTransfer) return;
+    const qtyNum = parseDecimal(params.qty);
+    if (qtyNum <= 0) {
+      pushToast({ tone: "warn", title: "Transfer quantity must be greater than zero" });
+      return;
+    }
+    const key = `${params.partId}|${params.fromPlantId}|${params.toPlantId}`;
+    setExpeditingTransferKey(key);
+    try {
+      const res = await bomcadApi.expediteTransfer(activeTenant, {
+        company: activeCompany,
+        from_plant_id: params.fromPlantId,
+        to_plant_id: params.toPlantId,
+        part_id: params.partId,
+        qty: String(qtyNum),
+        required_date: todayIsoDate(),
+        priority: "expedite",
+        dispatch_now: true,
+        notes: params.notes?.trim() || `Expedite transfer from ${params.fromPlantId} to ${params.toPlantId}`,
+      });
+      await invalidateInventoryQueries();
+      const transferId = String(res.transfer_id ?? res.sto_id ?? "STO-EXP");
+      pushToast({
+        tone: "ok",
+        title: `Dispatched Transfer ${transferId}`,
+        detail: `${qtyNum} of ${params.partId} shipped (SAP 641) from ${params.fromPlantId} to ${params.toPlantId}.`,
+      });
+    } catch (err) {
+      reportApiError(`Expedite transfer ${params.partId}`, err);
+    } finally {
+      setExpeditingTransferKey(null);
+    }
+  };
+
+  const handleManualTransferSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualTransferPartId.trim() || !manualTransferFromPlant || !manualTransferToPlant) {
+      pushToast({ tone: "warn", title: "Choose a part, source plant, and destination plant" });
+      return;
+    }
+    if (manualTransferFromPlant === manualTransferToPlant) {
+      pushToast({ tone: "warn", title: "Source and destination plants must be different" });
+      return;
+    }
+    setSubmittingManualTransfer(true);
+    try {
+      await handleExpediteShelfTransfer({
+        partId: manualTransferPartId.trim(),
+        fromPlantId: manualTransferFromPlant,
+        toPlantId: manualTransferToPlant,
+        qty: manualTransferQty,
+        notes: manualTransferNotes,
+      });
+      setManualTransferOpen(false);
+    } finally {
+      setSubmittingManualTransfer(false);
+    }
   };
 
   // Modal openers
@@ -1909,6 +2369,12 @@ export function InventoryRemnantsView() {
           ),
         );
         const wipWoIds = wipWoIdsFromRes.length > 0 ? wipWoIdsFromRes : wipWoIdsFromLines;
+        const glEntries = Array.isArray(res.non_stock_gl_entries)
+          ? (res.non_stock_gl_entries as Array<Record<string, unknown>>)
+          : [];
+        const glIds = glEntries
+          .map((g) => String(g.journal_entry_id ?? g.id ?? "").trim())
+          .filter(Boolean);
         pushToast({
           tone: "ok",
           title:
@@ -1919,9 +2385,9 @@ export function InventoryRemnantsView() {
                 : `Received ${receivingPo.id} into shelf stock`,
           detail:
             wipWoIds.length > 0
-              ? `Direct material/service cost charged to Work Order ${wipWoIds.join(", ")} WIP (1310) with no shelf inventory added.`
+              ? `Direct material/service cost charged to Work Order ${wipWoIds.join(", ")} WIP (1310)${glIds.length > 0 ? ` (${glIds.join(", ")})` : ""} with no shelf inventory added.`
               : nonStockExpensed
-                ? "Expense posted directly to your books with no shelf inventory added."
+                ? `Expense posted directly to books${glIds.length > 0 ? ` (${glIds.join(", ")})` : ""} with no shelf inventory added.`
                 : `${linesToReceive.length} line(s) added to available inventory.`,
         });
       } else {
@@ -2627,6 +3093,10 @@ export function InventoryRemnantsView() {
       title: "Purchasing & Purchase Orders",
       subtitle: "Order stock parts, shop supplies, or outside services from suppliers and receive deliveries.",
     },
+    "buyer-queue": {
+      title: "Buyer Queue & One-Time Vendors",
+      subtitle: "Approve one-time vendors, convert non-stock requisitions, and inspect end-to-end procurement traces.",
+    },
     remnants: {
       title: "Bar Stock & 6-dp Remnants",
       subtitle: "Track mill heat lots and MTR certificates, cut blanks with kerf, and restock usable drops.",
@@ -2676,15 +3146,47 @@ export function InventoryRemnantsView() {
               )}
             </>
           )}
-          {subtab === "purchasing" && canCreateDraftPo && (
+          {subtab === "purchasing" && (
+            <>
+              {canCreateNonStockPr && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="purchasing-new-non-stock-pr-btn"
+                  onClick={() => {
+                    setNewReqInitialMode("non_stock");
+                    setNewReqOpen(true);
+                  }}
+                >
+                  <ReceiptText size={13} />
+                  <span>Non-Stock PR (ME51N)</span>
+                </button>
+              )}
+              {canCreateDraftPo && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="new-po-btn"
+                  onClick={() => openNewPoModal()}
+                >
+                  <Plus size={13} />
+                  <span>{canApprovePo ? "New Purchase Order" : "New Draft PO"}</span>
+                </button>
+              )}
+            </>
+          )}
+          {subtab === "buyer-queue" && canCreateNonStockPr && (
             <button
               type="button"
               className="btn btn-primary"
-              data-testid="new-po-btn"
-              onClick={() => openNewPoModal()}
+              data-testid="buyer-queue-new-non-stock-pr-btn"
+              onClick={() => {
+                setNewReqInitialMode("non_stock");
+                setNewReqOpen(true);
+              }}
             >
-              <Plus size={13} />
-              <span>{canApprovePo ? "New Purchase Order" : "New Draft PO"}</span>
+              <ReceiptText size={13} />
+              <span>New Non-Stock PR (ME51N)</span>
             </button>
           )}
           {subtab === "remnants" && (
@@ -2769,6 +3271,24 @@ export function InventoryRemnantsView() {
           <span>Purchasing &amp; POs</span>
           {shelfStats.openPoCount > 0 && (
             <span className="badge badge-teal mono">{shelfStats.openPoCount}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subtab === "buyer-queue"}
+          className={`subtab${subtab === "buyer-queue" ? " active" : ""}`}
+          data-testid="inv-tab-buyer-queue"
+          onClick={() => setSubtab("buyer-queue")}
+        >
+          <UserCheck size={13} />
+          <span>Buyer Queue</span>
+          {pendingOtvCount + buyerQueueSummary.openPrCount > 0 && (
+            <span
+              className={`badge ${pendingOtvCount > 0 ? "badge-amber" : "badge-teal"} mono`}
+            >
+              {pendingOtvCount + buyerQueueSummary.openPrCount}
+            </span>
           )}
         </button>
         <button
@@ -2962,6 +3482,26 @@ export function InventoryRemnantsView() {
                           }
                         : undefined;
                       const overflow: RowActionItem[] = [];
+                      const mpPart = multiPlantByPart.get(row.partId);
+                      const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
+                      if (topTransferRec && canExpediteTransfer) {
+                        const tKey = `${row.partId}|${topTransferRec.from_plant_id}|${topTransferRec.to_plant_id}`;
+                        overflow.push({
+                          label:
+                            expeditingTransferKey === tKey
+                              ? "Dispatching Transfer…"
+                              : `Expedite ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`,
+                          disabled: expeditingTransferKey === tKey,
+                          testId: `shelf-row-expedite-${row.partId}`,
+                          onClick: () =>
+                            void handleExpediteShelfTransfer({
+                              partId: row.partId,
+                              fromPlantId: topTransferRec.from_plant_id,
+                              toPlantId: topTransferRec.to_plant_id,
+                              qty: topTransferRec.suggested_transfer_qty,
+                            }),
+                        });
+                      }
                       if (row.isManufactured && canCreateDraftPo) {
                         overflow.push({
                           label: canApprovePo ? "Order / Create PO" : "Create Draft PO",
@@ -3060,6 +3600,14 @@ export function InventoryRemnantsView() {
                                   <span>{warn}</span>
                                 </span>
                               ))}
+                              {topTransferRec && (
+                                <span
+                                  className="badge badge-teal mono"
+                                  data-testid={`shelf-rescue-badge-${row.partId}`}
+                                >
+                                  Sibling rescue: {topTransferRec.suggested_transfer_qty} ({topTransferRec.from_plant_id} → {topTransferRec.to_plant_id})
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -3078,6 +3626,193 @@ export function InventoryRemnantsView() {
               </div>
             )}
           </div>
+
+          {/* Multi-Plant Stock Visibility & 1-Click Expedite Transfers */}
+          {isLiveServerConnected &&
+            (multiPlantPlants.length > 1 ||
+              filteredMultiPlantParts.some((p) => p.transfer_recommendations.length > 0) ||
+              multiPlantActiveTransfers.length > 0) && (
+              <div className="card" data-testid="shelf-multi-plant-card">
+                <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <h2 className="card-title">
+                    <Truck size={14} />
+                    <span>Multi-Plant Stock &amp; Expedite Transfers</span>
+                  </h2>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span className="badge badge-neutral mono">
+                      {multiPlantPlants.length} plant{multiPlantPlants.length === 1 ? "" : "s"}
+                    </span>
+                    {multiPlantActiveTransfers.length > 0 && (
+                      <span className="badge badge-blue mono">
+                        {multiPlantActiveTransfers.length} active transfer(s)
+                      </span>
+                    )}
+                    {canExpediteTransfer && multiPlantPlants.length >= 2 && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                        data-testid="shelf-open-expedite-modal-btn"
+                        onClick={() => {
+                          setManualTransferPartId(filteredMultiPlantParts[0]?.part_id ?? shelfRows[0]?.partId ?? "");
+                          setManualTransferFromPlant(multiPlantPlants[0]?.plant_id ?? "");
+                          setManualTransferToPlant(multiPlantPlants[1]?.plant_id ?? "");
+                          setManualTransferQty("1");
+                          setManualTransferNotes("");
+                          setManualTransferOpen(true);
+                        }}
+                      >
+                        <ArrowRightLeft size={11} />
+                        <span>Expedite Transfer</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {filteredMultiPlantParts.length > 0 && (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Part</th>
+                          <th>Per-Plant Stock &amp; Net ATP</th>
+                          <th>Transfer Recommendation</th>
+                          <th className="align-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredMultiPlantParts.map((mp) => {
+                          const rec = mp.transfer_recommendations[0] ?? null;
+                          const recKey = rec
+                            ? `${mp.part_id}|${rec.from_plant_id}|${rec.to_plant_id}`
+                            : "";
+                          const isBusy = expeditingTransferKey === recKey;
+                          return (
+                            <tr key={mp.part_id} data-testid={`multi-plant-part-row-${mp.part_id}`}>
+                              <td>
+                                <div className="mono" style={{ fontWeight: 650 }}>{mp.part_id}</div>
+                                {mp.name !== mp.part_id && (
+                                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                    {mp.name}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                                  {mp.by_plant.map((bp) => {
+                                    const atp = parseDecimal(bp.net_atp);
+                                    const inTransit = parseDecimal(bp.in_transit_in);
+                                    return (
+                                      <span
+                                        key={`${mp.part_id}-${bp.plant_id}`}
+                                        className={`badge ${
+                                          atp < 0 ? "badge-red" : parseDecimal(bp.available) > 0 ? "badge-green" : "badge-neutral"
+                                        } mono`}
+                                        style={{ fontSize: 10.5 }}
+                                      >
+                                        {bp.plant_id}: {bp.available} avail
+                                        {inTransit > 0 ? ` (+${bp.in_transit_in} transit)` : ""}
+                                        {atp < 0 ? ` · ATP ${bp.net_atp}` : ""}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+                              <td>
+                                {rec ? (
+                                  <span className="badge badge-teal mono">
+                                    Move {rec.suggested_transfer_qty}: {rec.from_plant_id} → {rec.to_plant_id} (short {rec.shortage_qty})
+                                  </span>
+                                ) : (
+                                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                    Balanced across plants
+                                  </span>
+                                )}
+                              </td>
+                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                                <RowActionMenu
+                                  primary={
+                                    rec && canExpediteTransfer
+                                      ? {
+                                          label: isBusy ? "Dispatching…" : "Expedite Transfer",
+                                          disabled: isBusy,
+                                          testId: `shelf-expedite-transfer-${mp.part_id}-${rec.from_plant_id}-${rec.to_plant_id}`,
+                                          onClick: () =>
+                                            void handleExpediteShelfTransfer({
+                                              partId: mp.part_id,
+                                              fromPlantId: rec.from_plant_id,
+                                              toPlantId: rec.to_plant_id,
+                                              qty: rec.suggested_transfer_qty,
+                                            }),
+                                        }
+                                      : undefined
+                                  }
+                                  menuLabel={`Multi-plant actions for ${mp.part_id}`}
+                                />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {multiPlantActiveTransfers.length > 0 && (
+                  <div
+                    data-testid="shelf-active-transfers"
+                    style={{ borderTop: "1px solid var(--border-hairline)" }}
+                  >
+                    <div
+                      style={{
+                        padding: "8px 14px",
+                        fontSize: "var(--text-xs)",
+                        fontWeight: 650,
+                        color: "var(--text-muted)",
+                        background: "var(--bg-panel)",
+                      }}
+                    >
+                      ACTIVE INTER-PLANT TRANSFERS (SAP 641)
+                    </div>
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Transfer #</th>
+                            <th>Part</th>
+                            <th>Route</th>
+                            <th className="align-right">In Transit / Ordered</th>
+                            <th>Due</th>
+                            <th>Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {multiPlantActiveTransfers.map((t) => (
+                            <tr key={t.transfer_id} data-testid={`shelf-active-sto-${t.transfer_id}`}>
+                              <td className="mono" style={{ fontWeight: 650 }}>{t.transfer_id}</td>
+                              <td className="mono">{t.part_id}</td>
+                              <td className="mono">{t.from_plant_id} → {t.to_plant_id}</td>
+                              <td className="align-right mono num">
+                                {t.qty_in_transit} / {t.qty_ordered}
+                              </td>
+                              <td className="mono date-cell">{t.due_date || "—"}</td>
+                              <td>
+                                <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
+                                  <span className="badge badge-blue">{formatStatusLabel(t.status)}</span>
+                                  {t.priority && t.priority !== "normal" && (
+                                    <span className="badge badge-orange">{formatEnumLabel(t.priority)}</span>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
         </div>
       )}
 
@@ -3399,7 +4134,10 @@ export function InventoryRemnantsView() {
                     type="button"
                     className="btn btn-primary"
                     data-testid="new-requisition-btn"
-                    onClick={() => setNewReqOpen(true)}
+                    onClick={() => {
+                      setNewReqInitialMode("stock");
+                      setNewReqOpen(true);
+                    }}
                   >
                     <Plus size={12} />
                     <span>New Requisition</span>
@@ -3430,6 +4168,14 @@ export function InventoryRemnantsView() {
                         reqVendorOverride[req.id] ?? req.preferred_vendor_id ?? vendorsList[0]?.id ?? "";
                       const isBusy = convertingReqId === req.id;
                       const reqCat = String(req.item_category ?? "stock").toLowerCase();
+                      const bqMeta = buyerQueueOpenPrById.get(req.id);
+                      const isNonStockPr =
+                        reqCat === "non_stock" ||
+                        reqCat === "service" ||
+                        Boolean(bqMeta?.is_non_stock) ||
+                        req.id.toUpperCase().startsWith("PR-NS-");
+                      const pendingOtvId = bqMeta?.pending_one_time_vendor_request_id ?? null;
+                      const blockedByOtv = Boolean(pendingOtvId);
                       return (
                         <tr key={req.id} data-testid={`pr-row-${req.id}`}>
                           <td className="mono" style={{ fontWeight: 700 }}>
@@ -3442,6 +4188,9 @@ export function InventoryRemnantsView() {
                               </span>
                               {reqCat === "non_stock" && <span className="badge badge-amber">Non-Stock (N)</span>}
                               {reqCat === "service" && <span className="badge badge-blue">Service</span>}
+                              {pendingOtvId && (
+                                <span className="badge badge-orange mono">Pending {pendingOtvId}</span>
+                              )}
                               {req.work_order_id && (
                                 <span className="badge badge-teal mono">F · {req.work_order_id}</span>
                               )}
@@ -3506,13 +4255,420 @@ export function InventoryRemnantsView() {
                                 canApprovePo
                                   ? {
                                       label: isBusy ? "Converting…" : "Convert to PO",
-                                      disabled: isBusy,
+                                      disabled: isBusy || blockedByOtv,
+                                      title: blockedByOtv
+                                        ? `Approve ${pendingOtvId} in Buyer Queue before converting`
+                                        : undefined,
                                       testId: `pr-convert-btn-${req.id}`,
                                       onClick: () => void handleConvertReqToPo(req),
                                     }
                                   : undefined
                               }
+                              secondary={
+                                isNonStockPr && isLiveServerConnected
+                                  ? {
+                                      label: "Trace",
+                                      testId: `pr-trace-btn-${req.id}`,
+                                      onClick: () => setTracePrId(req.id),
+                                    }
+                                  : undefined
+                              }
                               menuLabel={`Actions for ${req.id}`}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 2B: Buyer Queue & One-Time Vendors                                */}
+      {/* ===================================================================== */}
+      {subtab === "buyer-queue" && (
+        <div
+          data-testid="inv-buyer-queue-panel"
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+        >
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <span className="kpi-label">Open Requisitions</span>
+              <span className="kpi-value mono num">{buyerQueueSummary.openPrCount}</span>
+              <span className="kpi-sub">{buyerQueueSummary.nonStockPrCount} non-stock (ME51N)</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Pending One-Time Vendors</span>
+              <span
+                className="kpi-value mono num"
+                style={{ color: pendingOtvCount > 0 ? "var(--status-orange)" : "var(--status-green)" }}
+              >
+                {pendingOtvCount}
+              </span>
+              <span className="kpi-sub">Awaiting procurement or finance approval</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Draft POs Awaiting Issue</span>
+              <span className="kpi-value mono num">{buyerQueueSummary.draftPoCount}</span>
+              <span className="kpi-sub">Ready for buyer release</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Total Queue Value</span>
+              <span className="kpi-value money">
+                {formatMoney(buyerQueueSummary.totalQueueValue, companyCurrency)}
+              </span>
+              <span className="kpi-sub">Open PRs + draft POs</span>
+            </div>
+          </div>
+
+          {/* One-Time Vendor Requests */}
+          <div className="card" data-testid="buyer-queue-otv-card">
+            <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+              <h2 className="card-title">
+                <UserCheck size={14} />
+                <span>One-Time Vendor Requests</span>
+              </h2>
+              <div className="chip-group" role="group" aria-label="Filter one-time vendor requests">
+                {(["all", "pending", "approved", "rejected"] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    className={`filter-chip${otvStatusFilter === st ? " active" : ""}`}
+                    onClick={() => setOtvStatusFilter(st)}
+                  >
+                    {st === "all" ? `All (${otvRequests.length})` : formatStatusLabel(st)}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {filteredOtvRequests.length === 0 ? (
+              <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                No one-time vendor requests in this filter. Submit a non-stock PR (ME51N) with an inline one-time vendor to route onboarding here.
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Request #</th>
+                      <th>Vendor &amp; Contact</th>
+                      <th>Tax ID / Terms</th>
+                      <th>Linked PR</th>
+                      <th>Status</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredOtvRequests.map((otv) => {
+                      const isPending = otv.status === "pending";
+                      const isBusy = busyOtvId === otv.id;
+                      const overflow: RowActionItem[] = [];
+                      if (otv.linked_pr_id && isLiveServerConnected) {
+                        overflow.push({
+                          label: "Non-Stock Trace",
+                          testId: `otv-trace-btn-${otv.id}`,
+                          onClick: () => setTracePrId(otv.linked_pr_id!),
+                        });
+                      }
+                      return (
+                        <tr key={otv.id} data-testid={`otv-row-${otv.id}`}>
+                          <td className="mono" style={{ fontWeight: 700 }}>{otv.id}</td>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{otv.vendor_name}</div>
+                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                              {[otv.email, otv.justification].filter(Boolean).join(" · ") || "—"}
+                            </div>
+                          </td>
+                          <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                            <div>{otv.tax_id || "—"}</div>
+                            <div style={{ color: "var(--text-muted)" }}>
+                              Net {otv.payment_terms_days ?? 30}d
+                            </div>
+                          </td>
+                          <td className="mono">
+                            {otv.linked_pr_id ? (
+                              <span className="badge badge-neutral mono">{otv.linked_pr_id}</span>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                otv.status === "approved"
+                                  ? "badge-green"
+                                  : otv.status === "rejected"
+                                    ? "badge-red"
+                                    : "badge-amber"
+                              }`}
+                            >
+                              {formatStatusLabel(otv.status)}
+                            </span>
+                            {otv.approved_vendor_id && (
+                              <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 2 }}>
+                                Vendor {otv.approved_vendor_id}
+                              </div>
+                            )}
+                            {otv.rejection_reason && (
+                              <div style={{ fontSize: 10.5, color: "var(--status-red)", marginTop: 2 }}>
+                                {otv.rejection_reason}
+                              </div>
+                            )}
+                          </td>
+                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              primary={
+                                isPending && canDecideOtv
+                                  ? {
+                                      label: isBusy ? "Approving…" : "Approve",
+                                      disabled: isBusy,
+                                      testId: `otv-approve-btn-${otv.id}`,
+                                      onClick: () => void handleApproveOtv(otv),
+                                    }
+                                  : undefined
+                              }
+                              secondary={
+                                isPending && canDecideOtv
+                                  ? {
+                                      label: "Reject",
+                                      tone: "danger",
+                                      disabled: isBusy,
+                                      testId: `otv-reject-btn-${otv.id}`,
+                                      onClick: () => {
+                                        setRejectingOtv(otv);
+                                        setRejectOtvReason("");
+                                      },
+                                    }
+                                  : undefined
+                              }
+                              overflow={overflow}
+                              menuLabel={`Actions for ${otv.id}`}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Unified Buyer Queue Open PRs */}
+          <div className="card" data-testid="buyer-queue-prs-card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <ClipboardCheck size={14} />
+                <span>Open Requisitions in Queue</span>
+              </h2>
+              <span className="badge badge-teal mono">{buyerQueueOpenPrs.length} open</span>
+            </div>
+            {buyerQueueOpenPrs.length === 0 ? (
+              <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                No open requisitions waiting in the buyer queue.
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>PR #</th>
+                      <th>Description &amp; Accounting</th>
+                      <th className="align-right">Qty / Est Total</th>
+                      <th>Supplier / Gate</th>
+                      <th>Needed</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {buyerQueueOpenPrs.map((pr) => {
+                      const prId = pr.pr_id || pr.id;
+                      const isBusy = convertingReqId === prId;
+                      const reqRecord: ExtendedRequisitionRecord = pr.requisition ?? {
+                        id: prId,
+                        company: activeCompany,
+                        plant_id: pr.plant_id,
+                        item_id: pr.item_id,
+                        qty: pr.qty,
+                        unit: pr.unit,
+                        needed_date: pr.needed_date,
+                        status: pr.status as ExtendedRequisitionRecord["status"],
+                        item_category: pr.item_category,
+                        preferred_vendor_id: pr.preferred_vendor_id ?? undefined,
+                        description: pr.description ?? undefined,
+                        expense_account: pr.expense_account ?? undefined,
+                        cost_center: pr.cost_center ?? undefined,
+                        work_order_id: pr.work_order_id ?? undefined,
+                        estimated_unit_cost: pr.estimated_unit_cost,
+                      };
+                      return (
+                        <tr key={prId} data-testid={`buyer-queue-pr-row-${prId}`}>
+                          <td className="mono" style={{ fontWeight: 700 }}>{prId}</td>
+                          <td>
+                            <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                              <span style={{ fontWeight: 600 }}>
+                                {pr.description || pr.item_id}
+                              </span>
+                              {pr.is_non_stock && <span className="badge badge-amber">Non-Stock</span>}
+                              {pr.urgency && pr.urgency !== "routine" && (
+                                <span
+                                  className={`badge ${pr.urgency === "line_down" ? "badge-red" : "badge-orange"}`}
+                                >
+                                  {formatEnumLabel(pr.urgency)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
+                              {[
+                                pr.expense_account ? `Acct ${pr.expense_account}` : "",
+                                pr.cost_center ? `CC ${pr.cost_center}` : "",
+                                pr.work_order_id ? `WO ${pr.work_order_id}` : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" · ") || pr.plant_id}
+                            </div>
+                          </td>
+                          <td className="align-right mono num">
+                            <div>{pr.qty} {pr.unit}</div>
+                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                              {formatMoney(pr.estimated_total ?? "0", companyCurrency)}
+                            </div>
+                          </td>
+                          <td>
+                            {!pr.ready_to_convert && pr.pending_one_time_vendor_request_id ? (
+                              <span className="badge badge-orange mono">
+                                Blocked · {pr.pending_one_time_vendor_request_id}
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: "var(--text-xs)" }}>
+                                {pr.preferred_vendor_name ||
+                                  (pr.preferred_vendor_id
+                                    ? vendorNameById.get(pr.preferred_vendor_id) ?? pr.preferred_vendor_id
+                                    : "Select vendor")}
+                              </span>
+                            )}
+                          </td>
+                          <td className="mono date-cell">{pr.needed_date}</td>
+                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              primary={
+                                canApprovePo
+                                  ? {
+                                      label: isBusy ? "Converting…" : "Convert to PO",
+                                      disabled: isBusy || !pr.ready_to_convert,
+                                      title: !pr.ready_to_convert
+                                        ? "Approve pending one-time vendor first"
+                                        : undefined,
+                                      testId: `buyer-queue-convert-pr-${prId}`,
+                                      onClick: () => void handleConvertReqToPo(reqRecord),
+                                    }
+                                  : undefined
+                              }
+                              secondary={
+                                pr.is_non_stock
+                                  ? {
+                                      label: "Trace",
+                                      testId: `buyer-queue-trace-pr-${prId}`,
+                                      onClick: () => setTracePrId(prId),
+                                    }
+                                  : undefined
+                              }
+                              menuLabel={`Buyer queue actions for ${prId}`}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Draft Purchase Orders in Buyer Queue */}
+          <div className="card" data-testid="buyer-queue-draft-pos-card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <ShoppingCart size={14} />
+                <span>Draft Purchase Orders Awaiting Issue</span>
+              </h2>
+              <span className="badge badge-neutral mono">{buyerQueueDraftPos.length} draft</span>
+            </div>
+            {buyerQueueDraftPos.length === 0 ? (
+              <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                No draft purchase orders waiting to be issued.
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>PO #</th>
+                      <th>Vendor</th>
+                      <th>Scope</th>
+                      <th className="align-right">Total</th>
+                      <th>Expected</th>
+                      <th className="align-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {buyerQueueDraftPos.map((po) => {
+                      const poId = po.po_id || po.id;
+                      const linkedPr = po.linked_pr_ids?.[0] ?? null;
+                      const targetPo: ExtendedPoRecord = po.purchase_order ?? {
+                        id: poId,
+                        company: activeCompany,
+                        plant_id: po.plant_id,
+                        vendor_id: po.vendor_id,
+                        order_date: po.order_date,
+                        expected_date: po.expected_date ?? undefined,
+                        currency: po.currency,
+                        status: po.status as ExtendedPoRecord["status"],
+                        lines: [],
+                      };
+                      return (
+                        <tr key={poId} data-testid={`buyer-queue-draft-po-${poId}`}>
+                          <td className="mono" style={{ fontWeight: 700 }}>{poId}</td>
+                          <td>{po.vendor_name || po.vendor_id}</td>
+                          <td>
+                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                              <span className="badge badge-neutral mono">
+                                {po.line_count} line{po.line_count === 1 ? "" : "s"}
+                              </span>
+                              {po.is_non_stock && <span className="badge badge-amber">Non-Stock</span>}
+                              {po.linked_work_order_ids.map((wid) => (
+                                <span key={wid} className="badge badge-teal mono">WO {wid}</span>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="align-right money">{formatMoney(po.total_value, po.currency)}</td>
+                          <td className="mono date-cell">{po.expected_date || "—"}</td>
+                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              primary={
+                                canApprovePo
+                                  ? {
+                                      label: issuingPoId === poId ? "Issuing…" : "Issue PO",
+                                      disabled: issuingPoId === poId,
+                                      testId: `buyer-queue-issue-po-${poId}`,
+                                      onClick: () => void handleIssuePo(targetPo),
+                                    }
+                                  : undefined
+                              }
+                              secondary={
+                                linkedPr && po.is_non_stock
+                                  ? {
+                                      label: "Trace",
+                                      testId: `buyer-queue-trace-po-${poId}`,
+                                      onClick: () => setTracePrId(linkedPr),
+                                    }
+                                  : undefined
+                              }
+                              menuLabel={`Draft PO actions for ${poId}`}
                             />
                           </td>
                         </tr>
@@ -4732,6 +5888,7 @@ export function InventoryRemnantsView() {
         activeCompany={activeCompany}
         defaultPlantId={defaultPlantId}
         defaultCurrency={companyCurrency}
+        initialMode={newReqInitialMode}
         isLiveServerConnected={isLiveServerConnected}
         itemsList={itemsList}
         vendorsList={vendorsList}
@@ -4742,6 +5899,390 @@ export function InventoryRemnantsView() {
         pushToast={pushToast}
         reportApiError={reportApiError}
       />
+
+      {/* MODAL: Reject One-Time Vendor Request */}
+      <DrawerModal
+        open={Boolean(rejectingOtv)}
+        onClose={() => setRejectingOtv(null)}
+        title={rejectingOtv ? `Reject One-Time Vendor · ${rejectingOtv.id}` : "Reject One-Time Vendor"}
+        subtitle={rejectingOtv ? rejectingOtv.vendor_name : undefined}
+        variant="modal"
+        width="sm"
+        testId="otv-reject-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setRejectingOtv(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="otv-reject-form"
+              className="btn btn-danger"
+              disabled={submittingOtvReject || !rejectOtvReason.trim()}
+              data-testid="otv-reject-confirm-btn"
+            >
+              {submittingOtvReject ? "Rejecting…" : "Confirm Rejection"}
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="otv-reject-form"
+          onSubmit={(e) => void handleRejectOtvSubmit(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        >
+          <label className="form-field">
+            <span>Rejection Reason</span>
+            <textarea
+              className="textarea"
+              rows={3}
+              required
+              placeholder="Explain why this one-time vendor request cannot be approved…"
+              value={rejectOtvReason}
+              onChange={(e) => setRejectOtvReason(e.target.value)}
+              data-testid="otv-reject-reason-input"
+            />
+          </label>
+        </form>
+      </DrawerModal>
+
+      {/* MODAL: Non-Stock Audit Trace (PR -> OTV -> Vendor -> PO -> GR -> GL -> WO) */}
+      <DrawerModal
+        open={Boolean(tracePrId)}
+        onClose={() => setTracePrId(null)}
+        title={tracePrId ? `Non-Stock Audit Trace · ${tracePrId}` : "Non-Stock Trace"}
+        subtitle="End-to-end chain from ME51N requisition through vendor onboarding, PO, goods receipt, balanced GL, and work order."
+        variant="modal"
+        width="lg"
+        testId="non-stock-trace-modal"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <button type="button" className="btn btn-primary" onClick={() => setTracePrId(null)}>
+              Done
+            </button>
+          </div>
+        }
+      >
+        {nonStockTraceQuery.isLoading ? (
+          <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)", padding: 10 }}>
+            Loading non-stock audit chain…
+          </div>
+        ) : nonStockTraceQuery.isError || !nonStockTraceData ? (
+          <div className="banner banner-error">
+            Could not load trace details for {tracePrId}.
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {/* Overall Stage Banner */}
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+                padding: "8px 12px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-panel)",
+              }}
+            >
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <GitBranch size={14} style={{ color: "var(--accent)" }} />
+                <strong style={{ fontSize: "var(--text-sm)" }}>
+                  Stage: {formatStatusLabel(nonStockTraceData.status_summary?.stage ?? "open_requisition")}
+                </strong>
+              </div>
+              <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+                <span className="badge badge-neutral mono">
+                  Rcvd {nonStockTraceData.status_summary?.qty_received ?? "0"} / {nonStockTraceData.status_summary?.qty_ordered ?? "0"}
+                </span>
+                {(nonStockTraceData.status_summary?.journal_entry_count ?? 0) > 0 && (
+                  <span
+                    className={`badge ${nonStockTraceData.status_summary?.gl_balanced ? "badge-green" : "badge-red"} mono`}
+                  >
+                    GL {formatMoney(nonStockTraceData.status_summary?.total_gl_posted ?? "0", companyCurrency)}{" "}
+                    {nonStockTraceData.status_summary?.gl_balanced ? "Balanced" : "Unbalanced"}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* 7-Link Audit Chain Strip: PR -> OTV -> Vendor -> PO -> GR -> GL -> WO */}
+            <div
+              data-testid="non-stock-trace-chain"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(112px, 1fr))",
+                gap: 8,
+              }}
+            >
+              {[
+                {
+                  step: "1. PR",
+                  id: nonStockTraceData.pr_id,
+                  active: Boolean(nonStockTraceData.requisition || nonStockTraceData.non_stock_meta),
+                  sub: formatStatusLabel(nonStockTraceData.status_summary?.pr_status ?? "open"),
+                },
+                {
+                  step: "2. OTV",
+                  id: nonStockTraceData.one_time_vendor_request?.id ?? "None",
+                  active: Boolean(nonStockTraceData.one_time_vendor_request),
+                  sub: nonStockTraceData.one_time_vendor_request
+                    ? formatStatusLabel(nonStockTraceData.one_time_vendor_request.status)
+                    : "Approved vendor",
+                },
+                {
+                  step: "3. Vendor",
+                  id: nonStockTraceData.vendor?.id ?? "Pending",
+                  active: Boolean(nonStockTraceData.vendor),
+                  sub: nonStockTraceData.vendor?.name ?? "Unassigned",
+                },
+                {
+                  step: "4. PO",
+                  id: nonStockTraceData.purchase_order?.id ?? "Not converted",
+                  active: Boolean(nonStockTraceData.purchase_order),
+                  sub: nonStockTraceData.purchase_order
+                    ? formatStatusLabel(nonStockTraceData.purchase_order.status)
+                    : "Awaiting buyer",
+                },
+                {
+                  step: "5. GR",
+                  id: `${nonStockTraceData.receipts?.length ?? 0} receipt(s)`,
+                  active: (nonStockTraceData.receipts?.length ?? 0) > 0,
+                  sub: `Qty ${nonStockTraceData.status_summary?.qty_received ?? "0"}`,
+                },
+                {
+                  step: "6. GL",
+                  id: `${nonStockTraceData.journal_entries?.length ?? 0} JE(s)`,
+                  active: (nonStockTraceData.journal_entries?.length ?? 0) > 0,
+                  sub: formatMoney(nonStockTraceData.status_summary?.total_gl_posted ?? "0", companyCurrency),
+                },
+                {
+                  step: "7. WO",
+                  id: nonStockTraceData.work_order?.id ?? "Direct Exp",
+                  active: Boolean(nonStockTraceData.work_order),
+                  sub: nonStockTraceData.work_order
+                    ? formatStatusLabel(nonStockTraceData.work_order.status)
+                    : "No WO linked",
+                },
+              ].map((node) => (
+                <div
+                  key={node.step}
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    border: `1px solid ${node.active ? "var(--accent)" : "var(--border-hairline)"}`,
+                    background: node.active ? "var(--bg-panel)" : "transparent",
+                  }}
+                >
+                  <div style={{ fontSize: 10, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase" }}>
+                    {node.step}
+                  </div>
+                  <div className="mono" style={{ fontSize: "var(--text-xs)", fontWeight: 700, marginTop: 2 }}>
+                    {node.id}
+                  </div>
+                  <div style={{ fontSize: 10.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                    {node.sub}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Goods Receipts & Balanced GL Journal Lines */}
+            {Array.isArray(nonStockTraceData.journal_entries) && nonStockTraceData.journal_entries.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
+                  POSTED GENERAL LEDGER ENTRIES
+                </div>
+                {nonStockTraceData.journal_entries.map((je) => (
+                  <div
+                    key={je.id}
+                    style={{
+                      border: "1px solid var(--border-hairline)",
+                      borderRadius: "var(--radius-sm)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: "6px 10px",
+                        background: "var(--bg-panel)",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        fontSize: "var(--text-xs)",
+                      }}
+                    >
+                      <strong className="mono">{je.id}</strong>
+                      <span className="mono" style={{ color: "var(--text-muted)" }}>
+                        {je.posting_date || "—"}
+                      </span>
+                    </div>
+                    {Array.isArray(je.lines) && je.lines.length > 0 && (
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Account</th>
+                            <th>Memo</th>
+                            <th className="align-right">Debit</th>
+                            <th className="align-right">Credit</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {je.lines.map((ln, idx) => (
+                            <tr key={`${je.id}-${idx}`}>
+                              <td className="mono" style={{ fontWeight: 650 }}>{ln.account || "—"}</td>
+                              <td style={{ fontSize: "var(--text-xs)" }}>{ln.memo || je.description || "—"}</td>
+                              <td className="align-right money">
+                                {parseDecimal(ln.debit) > 0 ? formatMoney(ln.debit, companyCurrency) : "—"}
+                              </td>
+                              <td className="align-right money">
+                                {parseDecimal(ln.credit) > 0 ? formatMoney(ln.credit, companyCurrency) : "—"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {nonStockTraceData.work_order && (
+              <div
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--border-hairline)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  fontSize: "var(--text-xs)",
+                }}
+              >
+                <span>
+                  Work Order <strong className="mono">{nonStockTraceData.work_order.id}</strong> (
+                  {nonStockTraceData.work_order.item_id}) ·{" "}
+                  {formatStatusLabel(nonStockTraceData.work_order.status)}
+                </span>
+                <span className="mono">
+                  Outside Cost:{" "}
+                  <strong>
+                    {formatMoney(
+                      nonStockTraceData.status_summary?.work_order_actual_outside_cost ??
+                        nonStockTraceData.work_order.actual_outside_cost ??
+                        "0",
+                      companyCurrency,
+                    )}
+                  </strong>
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </DrawerModal>
+
+      {/* MODAL: Manual Inter-Plant Expedite Transfer (SAP 641) */}
+      <DrawerModal
+        open={manualTransferOpen}
+        onClose={() => setManualTransferOpen(false)}
+        title="Expedite Inter-Plant Stock Transfer"
+        subtitle="Dispatch an expedited Stock Transfer Order (SAP 641) between sibling plants."
+        variant="modal"
+        width="sm"
+        testId="shelf-expedite-transfer-modal"
+        footer={
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" className="btn" onClick={() => setManualTransferOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="shelf-expedite-transfer-form"
+              className="btn btn-primary"
+              disabled={submittingManualTransfer}
+              data-testid="shelf-expedite-transfer-submit-btn"
+            >
+              <Truck size={12} />
+              <span>{submittingManualTransfer ? "Dispatching…" : "Dispatch Transfer (641)"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="shelf-expedite-transfer-form"
+          onSubmit={(e) => void handleManualTransferSubmit(e)}
+          className="form-grid"
+        >
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="exp-part">Part ID</label>
+            <input
+              id="exp-part"
+              className="input mono"
+              list="inv-part-options"
+              required
+              value={manualTransferPartId}
+              onChange={(e) => setManualTransferPartId(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="exp-from-plant">From Plant (Supplying)</label>
+            <select
+              id="exp-from-plant"
+              className="select mono"
+              required
+              value={manualTransferFromPlant}
+              onChange={(e) => setManualTransferFromPlant(e.target.value)}
+            >
+              {multiPlantPlants.map((pl) => (
+                <option key={pl.plant_id} value={pl.plant_id}>
+                  {pl.name} ({pl.plant_id})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="exp-to-plant">To Plant (Receiving)</label>
+            <select
+              id="exp-to-plant"
+              className="select mono"
+              required
+              value={manualTransferToPlant}
+              onChange={(e) => setManualTransferToPlant(e.target.value)}
+            >
+              {multiPlantPlants.map((pl) => (
+                <option key={pl.plant_id} value={pl.plant_id}>
+                  {pl.name} ({pl.plant_id})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="exp-qty">Quantity</label>
+            <input
+              id="exp-qty"
+              type="number"
+              min="0.001"
+              step="any"
+              className="input mono num"
+              required
+              value={manualTransferQty}
+              onChange={(e) => setManualTransferQty(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="exp-notes">Notes (optional)</label>
+            <input
+              id="exp-notes"
+              className="input"
+              placeholder="e.g. Rush line-down replenishment"
+              value={manualTransferNotes}
+              onChange={(e) => setManualTransferNotes(e.target.value)}
+            />
+          </div>
+        </form>
+      </DrawerModal>
 
       {/* ===================================================================== */}
       {/* MODAL: Edit PO Line Cost / Qty (`PATCH /procure/purchase-orders/{id}/lines/{line_no}`) */}

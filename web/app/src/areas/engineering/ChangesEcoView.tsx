@@ -8,6 +8,7 @@ import {
   FolderKanban,
   GitCompare,
   Layers,
+  Link2,
   Play,
   Plus,
   Settings2,
@@ -38,6 +39,7 @@ import type {
   EcoWorkflowDto,
   ImplementEcoResponse,
   ItemRecord,
+  SalesOrderRecord,
   TenantFileMeta,
   TenantMemberDto,
   WorkOrderRecord,
@@ -634,6 +636,12 @@ export function ChangesEcoView() {
   const canEditEng = !isLiveServerConnected || caps.can_edit_engineering_master;
   const canApproveEco = !isLiveServerConnected || caps.can_approve_eco;
   const canPushWo = !isLiveServerConnected || caps.can_approve_eco || caps.can_release_production;
+  const canLinkSalesOrder =
+    !isLiveServerConnected ||
+    caps.can_edit_engineering_master ||
+    caps.can_manage_quality ||
+    caps.can_write_sales ||
+    caps.is_admin;
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
@@ -655,6 +663,11 @@ export function ChangesEcoView() {
   const [workflowModalOpen, setWorkflowModalOpen] = useState(false);
   const [teamModalOpen, setTeamModalOpen] = useState(false);
   const [detailEcoId, setDetailEcoId] = useState<string | null>(null);
+  const [linkSoModalEco, setLinkSoModalEco] = useState<EcoRecordDto | null>(null);
+  const [linkSoId, setLinkSoId] = useState("");
+  const [linkSoReason, setLinkSoReason] = useState("");
+  const [linkSoNotified, setLinkSoNotified] = useState(false);
+  const [linkingSo, setLinkingSo] = useState(false);
 
   // Live Compare-ECO parameters (never leak demo ECO-2026-09 / PRT-SHF-405 on live tenants)
   const [ecoId, setEcoId] = useState(() => (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09"));
@@ -790,6 +803,68 @@ export function ChangesEcoView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const linkSalesOrdersQuery = useQuery({
+    queryKey: ["master", activeTenant, "sales-orders"],
+    queryFn: () =>
+      bomcadApi.listMaster<SalesOrderRecord>(activeTenant, "sales-orders", { include_archived: false }),
+    enabled: liveAuthenticated && Boolean(linkSoModalEco),
+    retry: false,
+  });
+
+  const linkableSalesOrders = useMemo(
+    () => (linkSalesOrdersQuery.data?.items ?? []).filter((e) => !e.archived).map((e) => e.data),
+    [linkSalesOrdersQuery.data],
+  );
+
+  const handleLinkSalesOrderFromQueue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!linkSoModalEco) return;
+    const trimmedSo = linkSoId.trim();
+    if (!trimmedSo) {
+      pushToast({ tone: "warn", title: "Enter or select a Sales Order ID" });
+      return;
+    }
+    setLinkingSo(true);
+    try {
+      const res = await bomcadApi.linkEcoToSalesOrder(activeTenant, linkSoModalEco.eco_id, {
+        company: activeCompany,
+        sales_order_id: trimmedSo,
+        reason: linkSoReason.trim() || undefined,
+        customer_notified: linkSoNotified,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ecm-eco-detail", activeTenant, linkSoModalEco.eco_id] }),
+        queryClient.invalidateQueries({
+          queryKey: ["ecm-eco-special-order-impact", activeTenant, linkSoModalEco.eco_id],
+        }),
+      ]);
+      const targetEcoId = linkSoModalEco.eco_id;
+      const impact =
+        res.special_order_impact && typeof res.special_order_impact === "object"
+          ? (res.special_order_impact as Record<string, unknown>)
+          : null;
+      const slipDays = Number(impact?.max_delivery_slip_days ?? impact?.estimated_slip_days ?? 0);
+      setLinkSoModalEco(null);
+      setLinkSoId("");
+      setLinkSoReason("");
+      setLinkSoNotified(false);
+      setDetailEcoId(targetEcoId);
+      pushToast({
+        tone: "ok",
+        title: `Linked ${targetEcoId} to ${trimmedSo}`,
+        detail:
+          slipDays > 0
+            ? `Projected schedule slip: +${slipDays} day(s). Opened impact summary.`
+            : "Opened special-order cost and margin impact summary.",
+      });
+    } catch (err) {
+      reportApiError(`Link ${linkSoModalEco.eco_id} to ${trimmedSo}`, err);
+    } finally {
+      setLinkingSo(false);
+    }
+  };
 
   const hanaPlmQuery = useQuery({
     queryKey: ["hana-engineering-plm", activeTenant],
@@ -2551,6 +2626,21 @@ export function ChangesEcoView() {
                                           testId: `eco-download-pdf-btn-${eco.eco_id}`,
                                           onClick: () => void handleDownloadEcoPacketPdf(eco.eco_id),
                                         },
+                                        ...(canLinkSalesOrder
+                                          ? [
+                                              {
+                                                label: "Link Sales Order",
+                                                disabled: isBusy,
+                                                testId: `eco-link-so-btn-${eco.eco_id}`,
+                                                onClick: () => {
+                                                  setLinkSoModalEco(eco);
+                                                  setLinkSoId(eco.sales_order_id ?? "");
+                                                  setLinkSoReason("");
+                                                  setLinkSoNotified(false);
+                                                },
+                                              },
+                                            ]
+                                          : []),
                                         ...(canApproveEco &&
                                         !canDirectApprove &&
                                         (statusLower === "draft" ||
@@ -3749,6 +3839,83 @@ export function ChangesEcoView() {
             {renderRoutingRedlineEditor(implRoutingChanges, setImplRoutingChanges, "eco-implement")}
           </div>
         )}
+      </DrawerModal>
+
+      {/* Link Sales Order to ECO Modal */}
+      <DrawerModal
+        open={Boolean(linkSoModalEco)}
+        onClose={() => setLinkSoModalEco(null)}
+        title={linkSoModalEco ? `Link Sales Order · ${linkSoModalEco.eco_id}` : "Link Sales Order"}
+        subtitle={
+          linkSoModalEco
+            ? `Evaluate BOM cost, routing labor/setup, FIFO slip days, and margin impact for ${linkSoModalEco.part_id}.`
+            : undefined
+        }
+        variant="modal"
+        width="sm"
+        testId="eco-queue-link-so-modal"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setLinkSoModalEco(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="eco-queue-link-so-form"
+              className="btn btn-primary"
+              disabled={linkingSo || !linkSoId.trim()}
+              data-testid="eco-queue-link-so-submit-btn"
+            >
+              <Link2 size={12} />
+              <span>{linkingSo ? "Linking…" : "Link & View Impact"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="eco-queue-link-so-form"
+          onSubmit={(e) => void handleLinkSalesOrderFromQueue(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        >
+          <label className="form-field">
+            <span>Sales Order ID</span>
+            <input
+              className="input mono"
+              required
+              list="eco-queue-link-so-options"
+              placeholder="e.g. SO-2026-0042"
+              value={linkSoId}
+              onChange={(e) => setLinkSoId(e.target.value)}
+              data-testid="eco-queue-link-so-input"
+            />
+            <datalist id="eco-queue-link-so-options">
+              {linkableSalesOrders.map((so) => (
+                <option key={so.id} value={so.id}>
+                  {so.id} · {so.customer_id} ({formatStatusLabel(so.status)})
+                </option>
+              ))}
+            </datalist>
+          </label>
+          <label className="form-field">
+            <span>Linkage Reason (optional)</span>
+            <input
+              className="input"
+              placeholder="e.g. Customer-requested special-order revision"
+              value={linkSoReason}
+              onChange={(e) => setLinkSoReason(e.target.value)}
+              data-testid="eco-queue-link-so-reason-input"
+            />
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-xs)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={linkSoNotified}
+              onChange={(e) => setLinkSoNotified(e.target.checked)}
+              data-testid="eco-queue-link-so-notified-checkbox"
+            />
+            <span>Customer notified of cost and schedule impact</span>
+          </label>
+        </form>
       </DrawerModal>
 
       {/* Rich ECO Detail Drawer (CCB Sign-Offs, Checklist, Comments, Where-Used, Push to WOs, JIRA) */}

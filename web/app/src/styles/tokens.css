@@ -18,7 +18,7 @@
   --bg-studio-center: #ffffff;
   --bg-studio-edge: #f2f5f8;
   --bg-glass: rgba(255, 255, 255, 0.92);
-  --bg-scrim: rgba(10, 37, 64, 0.24);
+  --bg-scrim: rgba(10, 37, 64, 0.14);
 
   /* Hairlines */
   --line-subtle: #edf1f6;
@@ -53,8 +53,8 @@
   --run-dot: #2563eb;
   --run-ink: #1d4ed8;
 
-  --warn-dot: #d97706;
-  --warn-ink: #9a4a0c;
+  --warn-dot: #c2610c;
+  --warn-ink: #8a3f06;
 
   --err-dot: #dc2626;
   --err-ink: #b42318;

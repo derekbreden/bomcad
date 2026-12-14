@@ -5,16 +5,10 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
-  Building2,
-  Download,
-  FileBarChart2,
-  FilePenLine,
-  FileSpreadsheet,
   ListTree,
   LogIn,
   Receipt,
   RefreshCw,
-  Scale,
   WifiOff,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -249,14 +243,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     openInvoices === 0 &&
     openBills === 0;
 
-  const apAccountLabel =
-    liveLiab["2100"] !== undefined || isLiveServerConnected
-      ? "AP (2100) + Card (2050)"
-      : "AP (2100 / 2000) + Card (2050)";
-
   const secondaryActionLabel = isLiveServerConnected
     ? profileConfig.copy.booksOverviewActionLabel
-    : "Friday Batch Billing";
+    : "Friday batch billing";
   const secondaryActionRoute = isLiveServerConnected
     ? profileConfig.copy.booksOverviewActionRoute
     : "books.money-in";
@@ -297,7 +286,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">Books Overview</h1>
+          <h1 className="page-title">Books overview</h1>
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
           <div className="segmented" role="group" aria-label="Accounting basis">
@@ -318,53 +307,56 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               Accrual
             </button>
           </div>
-          {canEditBooks && (
+          {!liveEmpty && (
             <>
+              {canEditBooks && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setTaxInfoOpen(true)}
+                    data-testid="books-overview-tax-info-btn"
+                  >
+                    {isAgFarm ? "Farm tax info" : "Company tax info"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setOpeningBalOpen(true)}
+                    data-testid="books-overview-opening-bal-btn"
+                  >
+                    Opening balances
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setQbImportOpen(true)}
+                    data-testid="books-overview-qb-import-btn"
+                  >
+                    Import books
+                  </button>
+                </>
+              )}
+              {caps.can_download_backup && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={downloadingBackup}
+                  onClick={() => void handleDownloadBackup()}
+                  data-testid="books-overview-backup-btn"
+                >
+                  {downloadingBackup ? "Saving backup…" : "Back up"}
+                </button>
+              )}
               <button
                 type="button"
-                className="btn"
-                onClick={() => setTaxInfoOpen(true)}
-                data-testid="books-overview-tax-info-btn"
+                className="btn btn-primary"
+                onClick={() => navigate("books.reports")}
               >
-                <Building2 size={13} />
-                <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setOpeningBalOpen(true)}
-                data-testid="books-overview-opening-bal-btn"
-              >
-                <Scale size={13} />
-                <span>Opening Balances</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setQbImportOpen(true)}
-                data-testid="books-overview-qb-import-btn"
-              >
-                <FileSpreadsheet size={13} />
-                <span>{isAgFarm ? "Import PcMars / QB" : "Import QuickBooks"}</span>
+                {isAgFarm ? "Schedule F & reports" : "Reports & P&L"}
               </button>
             </>
           )}
-          {caps.can_download_backup && (
-            <button
-              type="button"
-              className="btn"
-              disabled={downloadingBackup}
-              onClick={() => void handleDownloadBackup()}
-              data-testid="books-overview-backup-btn"
-            >
-              <Download size={13} />
-              <span>{downloadingBackup ? "Saving Backup…" : "Download Backup"}</span>
-            </button>
-          )}
-          <button type="button" className="btn btn-primary" onClick={() => navigate("books.reports")}>
-            <FileBarChart2 size={13} />
-            <span>{isAgFarm ? "Schedule F & Reports" : "P&L & Balance Sheet"}</span>
-          </button>
         </div>
       </div>
 
@@ -420,87 +412,236 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
       )}
 
       {liveEmpty ? (
-        <div className="card" data-testid="books-overview-empty" style={{ maxWidth: 680 }}>
-          <div className="card-header">
-            <h2 className="card-title">
-              {isAgFarm ? "Get started with your farm books" : "Get started with your books"}
-            </h2>
-            <span className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {basis === "cash" ? "Cash basis" : "Accrual basis"} · {formatMoney(0)} balanced
-            </span>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-              {isAgFarm
-                ? "Your farm chart of accounts is ready. Start by recording a check, entering bank & loan opening balances, or bringing over prior books from PcMars or QuickBooks."
-                : "Your chart of accounts is ready. Enter opening balances, import existing books from QuickBooks, or record your first transaction."}
+        <>
+          <div className="card" data-testid="books-overview-empty">
+            <div className="card-header">
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 20 20"
+                  aria-hidden="true"
+                  style={{ flexShrink: 0 }}
+                >
+                  <circle
+                    cx="10"
+                    cy="10"
+                    r="8"
+                    fill="none"
+                    stroke="var(--line-default)"
+                    strokeWidth="2.2"
+                  />
+                  <circle
+                    cx="10"
+                    cy="10"
+                    r="8"
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth="2.2"
+                    strokeDasharray="12 50"
+                    strokeLinecap="round"
+                    transform="rotate(-90 10 10)"
+                  />
+                </svg>
+                <h2 className="card-title">Setup guide</h2>
+              </div>
+              <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                {isAgFarm
+                  ? "Your farm chart of accounts is ready · 3 steps"
+                  : "Your chart of accounts is ready · 3 steps"}
+              </span>
             </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              {isAgFarm ? (
-                <>
+
+            <div style={{ display: "flex", flexDirection: "column" }}>
+              {/* Step 1: Tax details */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 16,
+                  padding: "14px var(--card-pad)",
+                  borderBottom: "1px solid var(--line-subtle)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                  <span
+                    className="num"
+                    style={{
+                      width: 22,
+                      height: 22,
+                      borderRadius: "50%",
+                      border: "1px solid var(--line-control)",
+                      color: "var(--ink-secondary)",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      display: "grid",
+                      placeItems: "center",
+                      flexShrink: 0,
+                      marginTop: 1,
+                    }}
+                  >
+                    1
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
+                      {isAgFarm ? "Add farm tax details" : "Add company tax details"}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                      Enter your EIN, entity type, and fiscal year so tax forms and 1099s are ready.
+                    </div>
+                  </div>
+                </div>
+                {canEditBooks && (
                   <button
                     type="button"
-                    className="btn btn-primary"
-                    onClick={() => navigate("books.banking")}
-                    data-testid="books-empty-write-check-btn"
+                    className="btn"
+                    onClick={() => setTaxInfoOpen(true)}
+                    data-testid="books-overview-tax-info-btn"
                   >
-                    <FilePenLine size={13} />
-                    <span>Write first check</span>
+                    Set up tax info
                   </button>
-                  {canEditBooks && (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setOpeningBalOpen(true)}
-                      data-testid="books-empty-opening-bal-btn"
-                    >
-                      <Scale size={13} />
-                      <span>Enter opening balances</span>
-                    </button>
-                  )}
-                  {canEditBooks && (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setQbImportOpen(true)}
-                      data-testid="books-empty-import-btn"
-                    >
-                      <FileSpreadsheet size={13} />
-                      <span>Import PcMars or QuickBooks</span>
-                    </button>
-                  )}
-                </>
-              ) : (
-                <>
-                  {canEditBooks && (
+                )}
+              </div>
+
+              {/* Step 2: Opening balances or import (single primary CTA) */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 16,
+                  padding: "14px var(--card-pad)",
+                  borderBottom: "1px solid var(--line-subtle)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                  <span
+                    className="num"
+                    style={{
+                      width: 22,
+                      height: 22,
+                      borderRadius: "50%",
+                      background: "var(--accent-tint)",
+                      border: "1px solid var(--accent-border)",
+                      color: "var(--accent-ink)",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      display: "grid",
+                      placeItems: "center",
+                      flexShrink: 0,
+                      marginTop: 1,
+                    }}
+                  >
+                    2
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
+                      Enter opening balances or import prior books
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                      Start from real bank, credit card, and loan balances before writing checks.
+                    </div>
+                  </div>
+                </div>
+                {canEditBooks && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <button
                       type="button"
                       className="btn btn-primary"
                       onClick={() => setOpeningBalOpen(true)}
+                      data-testid="books-overview-opening-bal-btn"
                     >
-                      <Scale size={13} />
-                      <span>Enter opening balances</span>
+                      Enter opening balances
                     </button>
-                  )}
-                  {canEditBooks && (
-                    <button type="button" className="btn" onClick={() => setQbImportOpen(true)}>
-                      <FileSpreadsheet size={13} />
-                      <span>Import from QuickBooks</span>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setQbImportOpen(true)}
+                      data-testid="books-overview-qb-import-btn"
+                    >
+                      {isAgFarm ? "Import PcMars or QuickBooks" : "Import from QuickBooks"}
                     </button>
-                  )}
-                  <button type="button" className="btn" onClick={() => navigate("books.banking")}>
-                    <BookOpen size={13} />
-                    <span>Open Checkbook</span>
-                  </button>
-                  <button type="button" className="btn" onClick={() => navigate("books.money-in")}>
-                    <ArrowDownLeft size={13} />
-                    <span>Create first invoice</span>
-                  </button>
-                </>
-              )}
+                  </div>
+                )}
+              </div>
+
+              {/* Step 3: First check or deposit */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 16,
+                  padding: "14px var(--card-pad)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                  <span
+                    className="num"
+                    style={{
+                      width: 22,
+                      height: 22,
+                      borderRadius: "50%",
+                      border: "1px solid var(--line-control)",
+                      color: "var(--ink-secondary)",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      display: "grid",
+                      placeItems: "center",
+                      flexShrink: 0,
+                      marginTop: 1,
+                    }}
+                  >
+                    3
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
+                      Write your first check or deposit
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                      Record checks, deposits, and transfers in your checkbook register.
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => navigate("books.banking")}
+                  data-testid="books-empty-write-check-btn"
+                >
+                  Open checkbook
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+
+          <div className="kpi-grid" data-testid="books-overview-zero-kpis">
+            <div className="kpi-card" onClick={() => navigate("books.banking")}>
+              <span className="kpi-label">Checking</span>
+              <span className="kpi-value money">{formatMoney(0)}</span>
+              <span className="kpi-sub">Not yet reconciled</span>
+            </div>
+            <div className="kpi-card" onClick={() => navigate("books.money-in")}>
+              <span className="kpi-label">Receivables</span>
+              <span className="kpi-value money">{formatMoney(0)}</span>
+              <span className="kpi-sub">0 open invoices</span>
+            </div>
+            <div className="kpi-card" onClick={() => navigate("books.money-out")}>
+              <span className="kpi-label">Payables</span>
+              <span className="kpi-value money">{formatMoney(0)}</span>
+              <span className="kpi-sub">0 open bills</span>
+            </div>
+            <div className="kpi-card" onClick={() => navigate("books.reports")}>
+              <span className="kpi-label">Net income</span>
+              <span className="kpi-value money">{formatMoney(0)}</span>
+              <span className="kpi-sub">{basis === "cash" ? "Cash basis" : "Accrual basis"}</span>
+            </div>
+          </div>
+        </>
       ) : (
         <>
           {(!isLiveServerConnected || (liveAuthenticated && !liveError && !liveLoading)) && (
@@ -544,31 +685,31 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                   })
                 }
               >
-                <span className="kpi-label">Checking Cash (1100)</span>
+                <span className="kpi-label">Checking</span>
                 <span className={`kpi-value money ${normalizeZero(checking) < 0 ? "money-neg" : ""}`}>
                   {formatMoney(checking)}
                 </span>
                 <span className="kpi-sub">
                   {latestCompletedRecon
                     ? `Reconciled ${latestCompletedRecon.statement_date}`
-                    : `+ ${formatMoney(reserve)} reserve (1110)`}
+                    : `+ ${formatMoney(reserve)} reserve`}
                 </span>
               </div>
               <div className="kpi-card" onClick={() => navigate("books.money-in")}>
-                <span className="kpi-label">Accounts Receivable (1200)</span>
+                <span className="kpi-label">Receivables</span>
                 <span className="kpi-value money">{formatMoney(ar)}</span>
                 <span className="kpi-sub">{openInvoices} open invoices</span>
               </div>
               <div className="kpi-card" onClick={() => navigate("books.money-out")}>
-                <span className="kpi-label">{apAccountLabel}</span>
+                <span className="kpi-label">Payables &amp; card</span>
                 <span className="kpi-value money">{formatMoney(ap + cc)}</span>
                 <span className="kpi-sub">
-                  {openBills} open bills · CC {formatMoney(cc)}
+                  {openBills} open bills · card {formatMoney(cc)}
                 </span>
               </div>
               <div className="kpi-card" onClick={() => navigate("books.reports")}>
                 <span className="kpi-label">
-                  YTD Net Income ({basis === "cash" ? "Cash" : "Accrual"})
+                  Net income ({basis === "cash" ? "cash" : "accrual"})
                 </span>
                 <span
                   className={`kpi-value money ${normalizeZero(netIncome) < 0 ? "money-neg" : "money-pos"}`}
@@ -576,17 +717,17 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                   {formatMoney(netIncome)}
                 </span>
                 <span className="kpi-sub">
-                  Rev {formatMoney(rev)} · OpEx {formatMoney(opex)}
+                  Income {formatMoney(rev)} · expenses {formatMoney(opex)}
                   {pendingProposals > 0 ? ` · ${pendingProposals} pending` : ""}
                 </span>
               </div>
             </div>
           )}
 
-          {/* Everyday Shortcuts */}
+          {/* Everyday shortcuts */}
           <div className="card" data-testid="books-quick-actions">
             <div className="card-header">
-              <h2 className="card-title">Everyday Shortcuts</h2>
+              <h2 className="card-title">Everyday shortcuts</h2>
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -621,7 +762,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               >
                 <BookOpen size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
                 <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-                  <div style={{ fontWeight: 600 }}>Checkbook Register</div>
+                  <div style={{ fontWeight: 600 }}>Checkbook register</div>
                   <div
                     style={{
                       fontSize: "var(--text-xs)",
@@ -652,7 +793,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               >
                 <ListTree size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
                 <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-                  <div style={{ fontWeight: 600 }}>Chart of Accounts</div>
+                  <div style={{ fontWeight: 600 }}>Chart of accounts</div>
                   <div
                     style={{
                       fontSize: "var(--text-xs)",
@@ -684,7 +825,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                 <ArrowDownLeft size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
                 <div style={{ minWidth: 0, whiteSpace: "normal" }}>
                   <div style={{ fontWeight: 600 }}>
-                    {isAgFarm ? "Grain Sales & Money In" : "Invoices & Money In"}
+                    {isAgFarm ? "Grain sales & money in" : "Invoices & money in"}
                   </div>
                   <div
                     style={{
@@ -718,7 +859,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               >
                 <Receipt size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
                 <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-                  <div style={{ fontWeight: 600 }}>Bills, Receipts &amp; 1099s</div>
+                  <div style={{ fontWeight: 600 }}>Bills, receipts &amp; 1099s</div>
                   <div
                     style={{
                       fontSize: "var(--text-xs)",

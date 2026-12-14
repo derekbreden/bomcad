@@ -17,17 +17,14 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeftRight,
-  BookOpen,
   Building2,
   CheckCircle2,
-  Database,
   Download,
   FileBarChart2,
   FilePlus2,
   History,
   Landmark,
   Layers,
-  ListTree,
   Lock,
   LogIn,
   Plus,
@@ -2576,10 +2573,9 @@ export function ReportsCpaView() {
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">Financial Reports &amp; CPA</h1>
+          <h1 className="page-title">Reports &amp; CPA</h1>
         </div>
-        <div className="page-actions" style={{ flexWrap: "wrap" }}>
-          {/* Tax-Year Switcher (2025 | 2026 | YTD | All) */}
+        <div className="page-actions" style={{ flexWrap: "wrap", gap: 6 }}>
           <div
             className="segmented"
             role="group"
@@ -2605,16 +2601,7 @@ export function ReportsCpaView() {
               </button>
             ))}
           </div>
-          {/* Cash / Accrual Segmented Toggle */}
           <div className="segmented" role="group" aria-label="Accounting basis">
-            <button
-              type="button"
-              className={basis === "accrual" ? "active" : ""}
-              onClick={() => setBasis("accrual")}
-              data-testid="basis-accrual-btn"
-            >
-              Accrual
-            </button>
             <button
               type="button"
               className={basis === "cash" ? "active" : ""}
@@ -2623,19 +2610,27 @@ export function ReportsCpaView() {
             >
               Cash
             </button>
+            <button
+              type="button"
+              className={basis === "accrual" ? "active" : ""}
+              onClick={() => setBasis("accrual")}
+              data-testid="basis-accrual-btn"
+            >
+              Accrual
+            </button>
           </div>
           <input
             type="date"
-            className="input mono"
-            style={{ width: 132 }}
+            className="input num"
+            style={{ width: 122, height: 28, padding: "2px 6px", fontSize: 12 }}
             value={fromDate}
             onChange={(e) => setFromDate(e.target.value)}
             aria-label="Report start date"
           />
           <input
             type="date"
-            className="input mono"
-            style={{ width: 132 }}
+            className="input num"
+            style={{ width: 122, height: 28, padding: "2px 6px", fontSize: 12 }}
             value={toDate}
             onChange={(e) => setToDate(e.target.value)}
             aria-label="Report end date"
@@ -2647,10 +2642,9 @@ export function ReportsCpaView() {
               onClick={() => void handleDownloadBackup()}
               disabled={downloadingBackup}
               data-testid="books-download-backup-btn"
-              title="Download a complete local .tar.gz backup of your company workspace"
+              title="Download a complete local backup of your company workspace"
             >
-              <Archive size={13} />
-              <span>{downloadingBackup ? "Saving Backup…" : "Backup (.tar.gz)"}</span>
+              {downloadingBackup ? "Saving backup…" : "Back up"}
             </button>
           )}
           {caps.can_export_financials && (
@@ -2662,114 +2656,111 @@ export function ReportsCpaView() {
               data-testid="books-download-cpa-zip-btn"
               title={`Export CPA package for ${profileConfig.copy.taxScheduleLabel}`}
             >
-              <Download size={13} />
-              <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
+              {downloadingZip ? "Preparing package…" : "Send to CPA"}
             </button>
           )}
         </div>
       </div>
 
-      <div className="subtabs" role="tablist" style={{ flexWrap: "wrap" }}>
+      <div
+        className="subtabs"
+        role="tablist"
+        style={{ flexWrap: "nowrap", gap: 14, overflowX: "auto" }}
+      >
         <button
           type="button"
           role="tab"
           aria-selected={reportTab === "pnl"}
           className={`subtab${reportTab === "pnl" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
           onClick={() => setReportTab("pnl")}
+          data-testid="tab-pnl"
         >
-          <FileBarChart2 size={13} />
-          <span>Profit &amp; Loss</span>
+          Profit &amp; Loss
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={reportTab === "schedule-f"}
           className={`subtab${reportTab === "schedule-f" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
           onClick={() => setReportTab("schedule-f")}
           data-testid="tab-schedule-f"
         >
-          <Scale size={13} />
-          <span>IRS Schedule F</span>
+          Schedule F
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={reportTab === "balance-sheet"}
           className={`subtab${reportTab === "balance-sheet" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
           onClick={() => setReportTab("balance-sheet")}
         >
-          <span>Balance Sheet</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "chart-of-accounts"}
-          className={`subtab${reportTab === "chart-of-accounts" ? " active" : ""}`}
-          onClick={() => setReportTab("chart-of-accounts")}
-          data-testid="tab-chart-of-accounts"
-        >
-          <ListTree size={13} />
-          <span>Chart of Accounts</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "general-ledger"}
-          className={`subtab${reportTab === "general-ledger" ? " active" : ""}`}
-          onClick={() => setReportTab("general-ledger")}
-          data-testid="tab-general-ledger"
-        >
-          <BookOpen size={13} />
-          <span>General Ledger</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "cash-accrual-bridge"}
-          className={`subtab${reportTab === "cash-accrual-bridge" ? " active" : ""}`}
-          onClick={() => setReportTab("cash-accrual-bridge")}
-          data-testid="cash-accrual-bridge-tab"
-        >
-          <ArrowLeftRight size={13} />
-          <span>Cash vs Accrual</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "dimension"}
-          className={`subtab${reportTab === "dimension" ? " active" : ""}`}
-          onClick={() => setReportTab("dimension")}
-        >
-          <span>By Enterprise</span>
+          Balance Sheet
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={reportTab === "cash-flow"}
           className={`subtab${reportTab === "cash-flow" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
           onClick={() => setReportTab("cash-flow")}
         >
-          <span>Cash Flow</span>
+          Cash Flow
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "dimension"}
+          className={`subtab${reportTab === "dimension" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
+          onClick={() => setReportTab("dimension")}
+        >
+          By Enterprise
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={reportTab === "trial-balance"}
           className={`subtab${reportTab === "trial-balance" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
           onClick={() => setReportTab("trial-balance")}
         >
-          <span>Trial Balance</span>
+          Trial Balance
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "chart-of-accounts"}
+          className={`subtab${reportTab === "chart-of-accounts" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
+          onClick={() => setReportTab("chart-of-accounts")}
+          data-testid="tab-chart-of-accounts"
+        >
+          Accounts
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={reportTab === "general-ledger"}
+          className={`subtab${reportTab === "general-ledger" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
+          onClick={() => setReportTab("general-ledger")}
+          data-testid="tab-general-ledger"
+        >
+          General Ledger
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={reportTab === "cpa-close"}
           className={`subtab${reportTab === "cpa-close" ? " active" : ""}`}
+          style={{ fontSize: 12.5 }}
           onClick={() => setReportTab("cpa-close")}
           data-testid="tab-cpa-close"
         >
-          <Lock size={13} />
-          <span>CPA &amp; Close</span>
+          Close
         </button>
         {showHanaTab && (
           <button
@@ -2777,11 +2768,11 @@ export function ReportsCpaView() {
             role="tab"
             aria-selected={reportTab === "hana-finance"}
             className={`subtab${reportTab === "hana-finance" ? " active" : ""}`}
+            style={{ fontSize: 12.5 }}
             onClick={() => setReportTab("hana-finance")}
             data-testid="hana-finance-tab"
           >
-            <Database size={13} />
-            <span>SAP HANA</span>
+            SAP HANA
           </button>
         )}
       </div>
@@ -2976,7 +2967,7 @@ export function ReportsCpaView() {
                       disabled={downloadingZip}
                     >
                       <Download size={13} />
-                      <span>{downloadingZip ? "Building .zip…" : "Download CPA .zip"}</span>
+                      <span>{downloadingZip ? "Preparing package…" : "Send to CPA"}</span>
                     </button>
                   )}
                   {caps.can_post_journal && (
@@ -2991,6 +2982,13 @@ export function ReportsCpaView() {
                       />
                     </label>
                   )}
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setReportTab("cash-accrual-bridge")}
+                  >
+                    Compare Cash vs Accrual
+                  </button>
                 </div>
               </div>
             </div>
@@ -3016,7 +3014,7 @@ export function ReportsCpaView() {
                       data-testid="cpa-download-backup-btn"
                     >
                       <Archive size={13} />
-                      <span>{downloadingBackup ? "Saving Backup…" : "Download Backup (.tar.gz)"}</span>
+                      <span>{downloadingBackup ? "Saving backup…" : "Back up"}</span>
                     </button>
                   )}
                   {caps.can_restore_backup && (
@@ -3026,7 +3024,7 @@ export function ReportsCpaView() {
                       data-testid="restore-backup-btn"
                     >
                       <Upload size={13} />
-                      <span>Restore Backup (.tar.gz)</span>
+                      <span>Restore backup</span>
                       <input
                         type="file"
                         accept=".tar.gz,.tgz,application/gzip,application/x-gzip"
@@ -3047,16 +3045,28 @@ export function ReportsCpaView() {
         </div>
       )}
 
-      {/* 1b. IRS Schedule F (Form 1040) + Below-the-Line Form 4797 */}
       {reportTab === "schedule-f" && (
-        <div className="card" data-testid="schedule-f-statement">
-          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">
-              IRS Schedule F (Form 1040) — {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
+        <div data-testid="schedule-f-statement">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 8,
+              padding: "2px 0 10px",
+            }}
+          >
+            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--ink-primary)" }}>
+              IRS Schedule F (Form 1040) — {basis === "cash" ? "Cash basis" : "Accrual basis"}
             </h2>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <span className="badge badge-teal mono">
-                {effectiveTaxYear ? `Tax Year ${effectiveTaxYear}` : `${fromDate} → ${toDate}`}
+              <span className="badge badge-teal num">
+                {taxYearChoice === "ytd" && effectiveTaxYear
+                  ? `YTD ${effectiveTaxYear}`
+                  : effectiveTaxYear
+                    ? `Tax Year ${effectiveTaxYear}`
+                    : `${fromDate} – ${toDate}`}
               </span>
               <button
                 type="button"
@@ -3065,8 +3075,7 @@ export function ReportsCpaView() {
                 onClick={handleExportScheduleFCsv}
                 data-testid="schedule-f-export-csv-btn"
               >
-                <Download size={12} />
-                <span>Export CSV</span>
+                Export CSV
               </button>
               <button
                 type="button"
@@ -3075,8 +3084,7 @@ export function ReportsCpaView() {
                 onClick={handlePrintScheduleF}
                 data-testid="schedule-f-print-btn"
               >
-                <Printer size={12} />
-                <span>Print</span>
+                Print
               </button>
             </div>
           </div>
@@ -3087,9 +3095,9 @@ export function ReportsCpaView() {
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th style={{ width: 96 }}>IRS Line</th>
-                    <th>Schedule F Description</th>
-                    <th style={{ width: 160 }}>GL Accounts</th>
+                    <th style={{ width: 68 }}>IRS Line</th>
+                    <th>Description</th>
+                    <th style={{ width: 220 }}>Accounts</th>
                     <th className="align-right" style={{ width: 140 }}>
                       Amount
                     </th>
@@ -3097,7 +3105,7 @@ export function ReportsCpaView() {
                 </thead>
                 <tbody>
                   <tr className="stmt-section-row">
-                    <td colSpan={4}>Part I — Farm Income ({scheduleFModel.partIIncome.length} lines)</td>
+                    <td colSpan={4}>Part I — Farm income</td>
                   </tr>
                   {scheduleFModel.partIIncome.length === 0 ? (
                     <tr>
@@ -3106,25 +3114,71 @@ export function ReportsCpaView() {
                       </td>
                     </tr>
                   ) : (
-                    scheduleFModel.partIIncome.map((line) => (
-                      <tr key={`sf-inc-${line.line}-${line.label}`}>
-                        <td className="mono">Line {line.line}</td>
-                        <td>{line.label}</td>
-                        <td className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          {line.accounts.map((a) => a.accountCode).join(", ") || "—"}
-                        </td>
-                        <td className="align-right money">{formatMoney(line.amount)}</td>
-                      </tr>
-                    ))
+                    scheduleFModel.partIIncome.map((line) => {
+                      const isZero = Math.abs(normalizeZero(line.amount)) < 0.005;
+                      const isSubtotalLine = line.line.trim().toLowerCase() === "1c";
+                      const accountNames = line.accounts
+                        .map((a) => a.accountName || a.accountCode)
+                        .join(", ");
+                      const accountTitle = line.accounts
+                        .map((a) => (a.accountName ? `${a.accountCode} ${a.accountName}` : a.accountCode))
+                        .join(", ");
+                      return (
+                        <tr
+                          key={`sf-inc-${line.line}-${line.label}`}
+                          style={
+                            isSubtotalLine
+                              ? {
+                                  background: "var(--bg-subtle)",
+                                  fontWeight: 550,
+                                  borderTop: "1px solid var(--line-default)",
+                                }
+                              : undefined
+                          }
+                        >
+                          <td className="num" style={{ color: "var(--ink-muted)" }}>
+                            {line.line}
+                          </td>
+                          <td style={isSubtotalLine ? { fontWeight: 550 } : undefined}>
+                            {line.label}
+                          </td>
+                          <td
+                            style={{
+                              fontSize: 12,
+                              color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
+                              maxWidth: 220,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={accountTitle || undefined}
+                          >
+                            {accountNames || "—"}
+                          </td>
+                          <td
+                            className="align-right money num"
+                            style={
+                              isZero
+                                ? { color: "var(--ink-faint)", fontWeight: 400 }
+                                : { color: "var(--ink-primary)", fontWeight: 550 }
+                            }
+                          >
+                            {formatMoney(line.amount)}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-gross-income">
-                    <td className="mono">Line 9</td>
-                    <td colSpan={2}>Gross Farm Income</td>
-                    <td className="align-right money">{formatMoney(scheduleFModel.grossFarmIncomeLine9)}</td>
+                    <td className="num">9</td>
+                    <td colSpan={2}>Gross farm income</td>
+                    <td className="align-right money num">
+                      {formatMoney(scheduleFModel.grossFarmIncomeLine9)}
+                    </td>
                   </tr>
 
                   <tr className="stmt-section-row">
-                    <td colSpan={4}>Part II — Farm Expenses ({scheduleFModel.partIIExpenses.length} lines)</td>
+                    <td colSpan={4}>Part II — Farm expenses</td>
                   </tr>
                   {scheduleFModel.partIIExpenses.length === 0 ? (
                     <tr>
@@ -3133,28 +3187,60 @@ export function ReportsCpaView() {
                       </td>
                     </tr>
                   ) : (
-                    scheduleFModel.partIIExpenses.map((line) => (
-                      <tr key={`sf-exp-${line.line}-${line.label}`}>
-                        <td className="mono">Line {line.line}</td>
-                        <td>{line.label}</td>
-                        <td className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          {line.accounts.map((a) => a.accountCode).join(", ") || "—"}
-                        </td>
-                        <td className="align-right money">{formatMoney(line.amount)}</td>
-                      </tr>
-                    ))
+                    scheduleFModel.partIIExpenses.map((line) => {
+                      const isZero = Math.abs(normalizeZero(line.amount)) < 0.005;
+                      const accountNames = line.accounts
+                        .map((a) => a.accountName || a.accountCode)
+                        .join(", ");
+                      const accountTitle = line.accounts
+                        .map((a) => (a.accountName ? `${a.accountCode} ${a.accountName}` : a.accountCode))
+                        .join(", ");
+                      return (
+                        <tr key={`sf-exp-${line.line}-${line.label}`}>
+                          <td className="num" style={{ color: "var(--ink-muted)" }}>
+                            {line.line}
+                          </td>
+                          <td>{line.label}</td>
+                          <td
+                            style={{
+                              fontSize: 12,
+                              color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
+                              maxWidth: 220,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={accountTitle || undefined}
+                          >
+                            {accountNames || "—"}
+                          </td>
+                          <td
+                            className="align-right money num"
+                            style={
+                              isZero
+                                ? { color: "var(--ink-faint)", fontWeight: 400 }
+                                : { color: "var(--ink-primary)", fontWeight: 550 }
+                            }
+                          >
+                            {formatMoney(line.amount)}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-total-expenses">
-                    <td className="mono">Line 33</td>
-                    <td colSpan={2}>Total Farm Expenses</td>
-                    <td className="align-right money">{formatMoney(scheduleFModel.totalFarmExpensesLine33)}</td>
+                    <td className="num">33</td>
+                    <td colSpan={2}>Total farm expenses</td>
+                    <td className="align-right money num">
+                      {formatMoney(scheduleFModel.totalFarmExpensesLine33)}
+                    </td>
                   </tr>
 
                   <tr className="stmt-grand-row" data-testid="schedule-f-net-profit">
-                    <td className="mono">Line 34</td>
-                    <td colSpan={2}>Net Farm Profit or (Loss) — Subject to Schedule SE</td>
+                    <td className="num">34</td>
+                    <td colSpan={2}>Net farm profit or (loss) — Subject to Schedule SE</td>
                     <td
-                      className={`align-right money ${
+                      className={`align-right money num ${
                         normalizeZero(scheduleFModel.netFarmProfitLine34) < 0 ? "money-neg" : "money-pos"
                       }`}
                     >
@@ -3162,10 +3248,9 @@ export function ReportsCpaView() {
                     </td>
                   </tr>
 
-                  {/* Form 4797 Separately Reported BELOW Net Farm Profit */}
                   <tr className="stmt-section-row" data-testid="schedule-f-form-4797-section">
                     <td colSpan={4}>
-                      Form 4797 (Part I / Part III) — Sales of Breeding Livestock &amp; Farm Machinery (4900 / 4910 / 4920 · Not Subject to SE Tax)
+                      Form 4797 (Part I / Part III) — Breeding livestock &amp; machinery sales (not subject to SE tax)
                     </td>
                   </tr>
                   {scheduleFModel.form4797Dispositions.length === 0 ? (
@@ -3177,16 +3262,16 @@ export function ReportsCpaView() {
                   ) : (
                     scheduleFModel.form4797Dispositions.map((disp) => (
                       <tr key={`f4797-${disp.accountCode}-${disp.formPart}`}>
-                        <td className="mono">{disp.accountCode}</td>
+                        <td className="num" style={{ color: "var(--ink-muted)" }}>
+                          {disp.accountCode}
+                        </td>
                         <td>
                           <div style={{ fontWeight: 500 }}>{disp.accountName}</div>
                           <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{disp.taxLineHint}</div>
                         </td>
-                        <td className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          {disp.formPart}
-                        </td>
+                        <td style={{ fontSize: 12, color: "var(--ink-muted)" }}>{disp.formPart}</td>
                         <td
-                          className={`align-right money ${
+                          className={`align-right money num ${
                             normalizeZero(disp.netAmount) < 0 ? "money-neg" : ""
                           }`}
                         >
@@ -3196,10 +3281,10 @@ export function ReportsCpaView() {
                     ))
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-form-4797-total">
-                    <td className="mono">4797</td>
-                    <td colSpan={2}>Form 4797 Net Capital / Sec. 1231 / Sec. 1245 Dispositions</td>
+                    <td className="num">4797</td>
+                    <td colSpan={2}>Form 4797 net capital / Sec. 1231 / Sec. 1245 dispositions</td>
                     <td
-                      className={`align-right money ${
+                      className={`align-right money num ${
                         normalizeZero(scheduleFModel.form4797NetTotal) < 0 ? "money-neg" : ""
                       }`}
                     >
@@ -3208,9 +3293,9 @@ export function ReportsCpaView() {
                   </tr>
                   <tr className="stmt-grand-row" data-testid="schedule-f-comprehensive-net">
                     <td />
-                    <td colSpan={2}>Total Comprehensive Net Income (Schedule F Line 34 + Form 4797)</td>
+                    <td colSpan={2}>Total comprehensive net income (Schedule F Line 34 + Form 4797)</td>
                     <td
-                      className={`align-right money ${
+                      className={`align-right money num ${
                         normalizeZero(scheduleFModel.totalComprehensiveNetIncome) < 0
                           ? "money-neg"
                           : "money-pos"
@@ -3234,8 +3319,8 @@ export function ReportsCpaView() {
               Income Statement (P&amp;L) — {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
             </h2>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <span className="badge badge-teal mono">
-                {fromDate} → {toDate}
+              <span className="badge badge-teal num">
+                {fromDate} – {toDate}
               </span>
               <button
                 type="button"
