@@ -506,7 +506,36 @@ function isOrderClosedStatus(status?: string): boolean {
 function isEngineeringBlockText(text?: string | null): boolean {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
-  return /(?:^|[\s_:-])(?:02(?:$|[\s_:-])|eng|eco|cad|design|drawing|spec|technical)/i.test(trimmed);
+  return /(?:^|[\s_:"'(/,-])(?:02(?:$|[\s_:"')/,-])|eng|eco|cad|design|drawing|spec|technical)/i.test(
+    trimmed,
+  );
+}
+
+function extractCustomerDeliveryHoldReason(
+  customer?: ExtendedCustomerRecord | null,
+  blocker?: ExtendedSalesOrderBlocker | null,
+): string {
+  const custCode = customer?.delivery_block?.trim();
+  if (custCode) return custCode;
+  const detail = blocker?.detail?.trim() ?? "";
+  const quoted = detail.match(/delivery block:\s*"([^"]+)"/i);
+  if (quoted?.[1]) return quoted[1];
+  return detail;
+}
+
+function isCustomerDeliveryEngineeringHold(
+  customer?: ExtendedCustomerRecord | null,
+  blockers: ExtendedSalesOrderBlocker[] = [],
+): boolean {
+  if (isEngineeringBlockText(customer?.delivery_block)) return true;
+  const customerDeliveryBlockers = blockers.filter(
+    (b) => b.code.toUpperCase() === "CUSTOMER_DELIVERY_BLOCK",
+  );
+  return customerDeliveryBlockers.some(
+    (b) =>
+      (b.department ?? "").trim().toLowerCase() === "engineering" ||
+      isEngineeringBlockText(extractCustomerDeliveryHoldReason(customer, b)),
+  );
 }
 
 type HoldReleaseScope = "finance" | "engineering" | "mixed";
@@ -530,19 +559,31 @@ function classifyOrderHoldReleaseScope(
 
   const hasBillingHold =
     Boolean(order.billing_block?.trim()) ||
-    blockers.some((b) => b.code.toUpperCase() === "ORDER_BILLING_BLOCK");
+    Boolean(customer?.billing_block?.trim()) ||
+    blockers.some((b) =>
+      ["ORDER_BILLING_BLOCK", "CUSTOMER_BILLING_BLOCK"].includes(b.code.toUpperCase()),
+    );
 
   const deliveryBlockText = order.delivery_block?.trim() ?? "";
   const deliveryBlockers = blockers.filter(
     (b) => b.code.toUpperCase() === "ORDER_DELIVERY_BLOCK",
   );
-  const hasDeliveryHold = Boolean(deliveryBlockText) || deliveryBlockers.length > 0;
-  const deliveryBlockIsEngineering =
+  const hasOrderDeliveryHold = Boolean(deliveryBlockText) || deliveryBlockers.length > 0;
+  const orderDeliveryIsEngineering =
     isEngineeringBlockText(deliveryBlockText) ||
     deliveryBlockers.some((b) => (b.department ?? "").trim().toLowerCase() === "engineering");
 
-  const hasEngDeliveryHold = hasDeliveryHold && deliveryBlockIsEngineering;
-  const hasFinanceDeliveryHold = hasDeliveryHold && !deliveryBlockIsEngineering;
+  const hasCustomerDeliveryHold =
+    Boolean(customer?.delivery_block?.trim()) ||
+    blockers.some((b) => b.code.toUpperCase() === "CUSTOMER_DELIVERY_BLOCK");
+  const customerDeliveryIsEngineering =
+    hasCustomerDeliveryHold && isCustomerDeliveryEngineeringHold(customer, blockers);
+
+  const hasEngDeliveryHold =
+    (hasOrderDeliveryHold && orderDeliveryIsEngineering) || customerDeliveryIsEngineering;
+  const hasFinanceDeliveryHold =
+    (hasOrderDeliveryHold && !orderDeliveryIsEngineering) ||
+    (hasCustomerDeliveryHold && !customerDeliveryIsEngineering);
   const hasFinanceHold = hasCreditHold || hasBillingHold || hasFinanceDeliveryHold;
 
   if (hasEngDeliveryHold && hasFinanceHold) return "mixed";
@@ -1586,6 +1627,7 @@ export function SalesCpqView() {
   const canEditOrders =
     !caps.is_agent &&
     (caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin);
+  const canPostDeposit = !caps.is_agent && (caps.can_post_journal || caps.is_admin);
   const queryClient = useQueryClient();
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -3181,7 +3223,14 @@ export function SalesCpqView() {
       ]
         .filter(Boolean)
         .join(" and ");
-      const targetDept = hasCustomerBillingBlock ? "finance" : "sales";
+      const customerDeliveryIsEngineering =
+        hasCustomerDeliveryBlock &&
+        isCustomerDeliveryEngineeringHold(
+          cust,
+          (matchingDiag?.blockers ?? []) as ExtendedSalesOrderBlocker[],
+        );
+      const targetDept =
+        !hasCustomerBillingBlock && customerDeliveryIsEngineering ? "engineering" : "finance";
       if (!isLiveServerConnected) {
         pushToast({
           tone: "info",
@@ -3616,7 +3665,19 @@ export function SalesCpqView() {
   };
 
   const handlePrefillEscalationFromBlocker = (blocker: ExtendedSalesOrderBlocker) => {
-    setEscDept(mapDepartmentToHub(blocker.department));
+    const code = blocker.code.toUpperCase();
+    const mappedDept =
+      code === "CUSTOMER_DELIVERY_BLOCK"
+        ? isCustomerDeliveryEngineeringHold(
+            activeSelectedOrder
+              ? customerMap.get(activeSelectedOrder.customer_id)
+              : undefined,
+            [blocker],
+          )
+          ? "engineering"
+          : "finance"
+        : mapDepartmentToHub(blocker.department);
+    setEscDept(mappedDept);
     setEscPriority(blocker.severity === "error" ? "high" : "normal");
     setEscTitle(blocker.title);
     setEscSummary(
@@ -4788,6 +4849,10 @@ export function SalesCpqView() {
       const isMasterPersisted = (quotesQuery.data?.quotes ?? []).some(
         (q) => String(q.id ?? "") === awardQuoteTarget.id,
       );
+      const effectiveDepositPct =
+        canPostDeposit && awardDepositPct.trim() && parseDecimal(awardDepositPct) > 0
+          ? awardDepositPct.trim()
+          : undefined;
 
       if (isMasterPersisted) {
         const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
@@ -4801,7 +4866,7 @@ export function SalesCpqView() {
               : undefined,
           customer_po: awardCustomerPo.trim() || undefined,
           create_work_order: awardCreateWo,
-          deposit_pct: awardDepositPct.trim() || undefined,
+          ...(effectiveDepositPct ? { deposit_pct: effectiveDepositPct } : {}),
         });
         createdSoId = String(
           res.sales_order_id ??
@@ -4864,9 +4929,7 @@ export function SalesCpqView() {
         detail: [
           woToastSegment,
           awardCustomerPo.trim() ? `PO ${awardCustomerPo.trim()}` : "",
-          awardDepositPct.trim() && parseDecimal(awardDepositPct) > 0
-            ? `${awardDepositPct}% deposit`
-            : "",
+          isMasterPersisted && effectiveDepositPct ? `${effectiveDepositPct}% deposit` : "",
         ]
           .filter(Boolean)
           .join(" · "),
@@ -7238,6 +7301,37 @@ export function SalesCpqView() {
                                         (a) => a.line_no === stockLineForBlocker.line_no,
                                       )
                                     : undefined;
+                                  const isPartStatusBlocker =
+                                    code === "MATERIAL_STATUS_BLOCKED" ||
+                                    code === "ITEM_INACTIVE" ||
+                                    code === "ITEM_DISCONTINUED";
+                                  const partLineMatch = isPartStatusBlocker
+                                    ? /\bLine\s+(\d+)\b/i.exec(blocker.detail ?? "")
+                                    : null;
+                                  const partLineNoFromDetail = partLineMatch
+                                    ? Number(partLineMatch[1])
+                                    : null;
+                                  const partLineForBlocker = isPartStatusBlocker
+                                    ? (partLineNoFromDetail != null
+                                        ? (activeSelectedOrder.lines ?? []).find(
+                                            (l) => l.line_no === partLineNoFromDetail,
+                                          )
+                                        : undefined) ??
+                                      (activeSelectedOrder.lines ?? []).find(
+                                        (l) => l.item_id === blocker.target_id,
+                                      ) ??
+                                      activeSelectedOrder.lines?.[0]
+                                    : undefined;
+                                  const partLineShippedNum = parseDecimal(
+                                    partLineForBlocker?.qty_shipped ?? "0",
+                                  );
+                                  const canSwapBlockedPartLine = Boolean(
+                                    isPartStatusBlocker &&
+                                      partLineForBlocker &&
+                                      canEditOrders &&
+                                      !shipClosed &&
+                                      isLiveServerConnected,
+                                  );
 
                                   const resolveBlockerAction = (): {
                                     label: string;
@@ -7580,6 +7674,29 @@ export function SalesCpqView() {
                                             }}
                                           >
                                             Split line →
+                                          </button>
+                                        )}
+                                        {canSwapBlockedPartLine && partLineForBlocker && (
+                                          <button
+                                            type="button"
+                                            className="btn-link"
+                                            data-testid={`so-blocker-swap-${blocker.code}`}
+                                            disabled={partLineShippedNum > 0}
+                                            title={
+                                              partLineShippedNum > 0
+                                                ? "Split the remaining unshipped quantity before swapping the SKU"
+                                                : undefined
+                                            }
+                                            onClick={() => {
+                                              if (!canEditOrders || shipClosed) return;
+                                              openOrderRescue(
+                                                "swap",
+                                                activeSelectedOrder,
+                                                partLineForBlocker,
+                                              );
+                                            }}
+                                          >
+                                            Swap SKU →
                                           </button>
                                         )}
                                         {primaryAction && (
@@ -12011,18 +12128,30 @@ export function SalesCpqView() {
             />
           </div>
 
-          <div className="field">
-            <label htmlFor="award-deposit">Customer Deposit (%)</label>
-            <input
-              id="award-deposit"
-              type="number"
-              min={0}
-              max={100}
-              className="input mono num"
-              value={awardDepositPct}
-              onChange={(e) => setAwardDepositPct(e.target.value)}
-            />
-          </div>
+          {canPostDeposit ? (
+            <div className="field">
+              <label htmlFor="award-deposit">Customer Deposit (%)</label>
+              <input
+                id="award-deposit"
+                type="number"
+                min={0}
+                max={100}
+                className="input mono num"
+                value={awardDepositPct}
+                onChange={(e) => setAwardDepositPct(e.target.value)}
+              />
+            </div>
+          ) : (
+            <div
+              className="field"
+              style={{ gridColumn: "1 / -1" }}
+              data-testid="award-deposit-finance-note"
+            >
+              <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                Customer deposits are posted by Finance after order award.
+              </span>
+            </div>
+          )}
 
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>

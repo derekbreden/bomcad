@@ -32,7 +32,7 @@ import {
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
-import { bomcadApi } from "../../api/client";
+import { bomcadApi, BomcadApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
   DEMO_ENGINEERING_PARTS,
@@ -773,6 +773,7 @@ export function InventoryRemnantsView() {
   const [buildWoQty, setBuildWoQty] = useState("10");
   const [buildWoPlantId, setBuildWoPlantId] = useState("");
   const [buildWoDueDate, setBuildWoDueDate] = useState(() => addDaysIso(todayIsoDate(), 7));
+  const [buildWoAutoRelease, setBuildWoAutoRelease] = useState(false);
   const [submittingBuildWo, setSubmittingBuildWo] = useState(false);
 
   // Offline preview state
@@ -2456,6 +2457,7 @@ export function InventoryRemnantsView() {
     setBuildWoQty(String(suggestedQty));
     setBuildWoPlantId(shelfPlantFilter || row.plantBreakdown[0]?.plant || defaultPlantId);
     setBuildWoDueDate(addDaysIso(todayIsoDate(), 7));
+    setBuildWoAutoRelease(false);
   };
 
   const handleCreateWorkOrderFromShelf = async (e: React.FormEvent) => {
@@ -2479,24 +2481,81 @@ export function InventoryRemnantsView() {
           qty_ordered: String(qtyNum),
           start_date: todayIsoDate(),
           due_date: buildWoDueDate || addDaysIso(todayIsoDate(), 7),
+          auto_release: buildWoAutoRelease,
         });
         await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] });
         await invalidateInventoryQueries();
-        const createdId = String((res as Record<string, unknown>).id ?? (res as Record<string, unknown>).work_order_id ?? "");
+        const rec = res.record as Record<string, unknown> | undefined;
+        const wo = res.work_order as Record<string, unknown> | undefined;
+        const createdId = String(
+          rec?.id ??
+            wo?.id ??
+            (res as Record<string, unknown>).id ??
+            (res as Record<string, unknown>).work_order_id ??
+            "",
+        );
+        const createdStatusRaw = String(
+          rec?.status ?? wo?.status ?? (buildWoAutoRelease ? "released" : "planned"),
+        )
+          .trim()
+          .toLowerCase();
+        const isCreatedReleased = createdStatusRaw === "released";
         pushToast({
           tone: "ok",
-          title: `Created Work Order ${createdId || buildWoPart.partId}`,
-          detail: `Scheduled ${qtyNum} ${buildWoPart.unit} of ${buildWoPart.partId} at ${buildWoPlantId || defaultPlantId}.`,
+          title: `Created ${isCreatedReleased ? "Released" : "Planned"} Work Order ${createdId || buildWoPart.partId}`,
+          detail: isCreatedReleased
+            ? `Released ${qtyNum} ${buildWoPart.unit} of ${buildWoPart.partId} at ${buildWoPlantId || defaultPlantId}.`
+            : `Staged ${qtyNum} ${buildWoPart.unit} of ${buildWoPart.partId} at ${buildWoPlantId || defaultPlantId} as Planned; release from Shop Floor after checking parts.`,
         });
       } else {
         pushToast({
           tone: "ok",
-          title: `Staged preview Work Order for ${buildWoPart.partId}`,
+          title: `Staged preview ${buildWoAutoRelease ? "Released" : "Planned"} Work Order for ${buildWoPart.partId}`,
           detail: `${qtyNum} ${buildWoPart.unit} due ${buildWoDueDate}.`,
         });
       }
       setBuildWoPart(null);
     } catch (err) {
+      if (
+        isLiveServerConnected &&
+        buildWoAutoRelease &&
+        err instanceof BomcadApiError &&
+        (err.status === 409 || err.code === "MISSING_PARTS")
+      ) {
+        await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] });
+        await invalidateInventoryQueries();
+        const details =
+          err.details && typeof err.details === "object"
+            ? (err.details as Record<string, unknown>)
+            : null;
+        const shortageWoId = String(
+          details?.work_order_id ??
+            details?.id ??
+            (details?.record as Record<string, unknown> | undefined)?.id ??
+            (details?.work_order as Record<string, unknown> | undefined)?.id ??
+            "",
+        ).trim();
+        if (shortageWoId) {
+          pushToast({
+            tone: "warn",
+            title: `Work Order ${shortageWoId} staged as Planned`,
+            detail:
+              err.message ||
+              "Component shortages blocked immediate release. Open Shop Floor to review missing parts and release.",
+          });
+          setBuildWoPart(null);
+        } else {
+          setBuildWoAutoRelease(false);
+          pushToast({
+            tone: "warn",
+            title: "Immediate release blocked by missing parts",
+            detail:
+              err.message ||
+              "Leave immediate release unchecked to stage this work order as Planned and review shortages on Shop Floor.",
+          });
+        }
+        return;
+      }
       reportApiError(`Create Work Order for ${buildWoPart.partId}`, err);
     } finally {
       setSubmittingBuildWo(false);
@@ -7335,7 +7394,7 @@ export function InventoryRemnantsView() {
         title={buildWoPart ? `Build / Create Work Order · ${buildWoPart.partId}` : "Create Work Order"}
         subtitle={
           buildWoPart
-            ? `${buildWoPart.name} · Rev ${buildWoPart.revision} · Schedule shop floor build directly from stock`
+            ? `${buildWoPart.name} · Rev ${buildWoPart.revision} · Stage a planned work order from stock`
             : undefined
         }
         variant="modal"
@@ -7354,7 +7413,13 @@ export function InventoryRemnantsView() {
               disabled={submittingBuildWo}
             >
               <Wrench size={13} />
-              <span>{submittingBuildWo ? "Creating…" : "Create Work Order"}</span>
+              <span>
+                {submittingBuildWo
+                  ? "Creating…"
+                  : buildWoAutoRelease
+                    ? "Create & Release"
+                    : "Create Work Order"}
+              </span>
             </button>
           </div>
         }
@@ -7413,6 +7478,24 @@ export function InventoryRemnantsView() {
                 value={buildWoDueDate}
                 onChange={(e) => setBuildWoDueDate(e.target.value)}
               />
+            </div>
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label
+                htmlFor="build-wo-auto-release"
+                style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+              >
+                <input
+                  id="build-wo-auto-release"
+                  type="checkbox"
+                  data-testid="shelf-create-wo-auto-release"
+                  checked={buildWoAutoRelease}
+                  disabled={!canReleaseProd}
+                  onChange={(e) => setBuildWoAutoRelease(e.target.checked)}
+                />
+                <span>
+                  <strong>Release to shop floor immediately</strong> — leave unchecked to stage as Planned for missing-parts review
+                </span>
+              </label>
             </div>
           </form>
         )}

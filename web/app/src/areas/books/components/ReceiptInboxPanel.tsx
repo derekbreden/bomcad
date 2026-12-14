@@ -896,16 +896,28 @@ export function ReceiptInboxPanel({
             <span className="badge badge-neutral">PDF · JPG · PNG · Batch Ready</span>
           </div>
           <div className="table-wrap">
-            <table className="data-table">
+            <table
+              className="data-table data-table--compact"
+              style={{ tableLayout: "fixed", width: "100%", minWidth: 840 }}
+            >
+              <colgroup>
+                <col style={{ width: 104 }} />
+                <col style={{ width: 146 }} />
+                <col />
+                <col />
+                <col style={{ width: 102 }} />
+                <col style={{ width: 128 }} />
+                <col style={{ width: 124 }} />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Receipt ID</th>
                   <th>File</th>
-                  <th>Vendor & Date</th>
+                  <th>Vendor &amp; Date</th>
                   <th>Category / GL</th>
                   <th className="align-right">Total</th>
                   <th>Status</th>
-                  <th className="align-right">Action</th>
+                  <th className="align-right" style={{ whiteSpace: "nowrap" }}>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -978,25 +990,71 @@ export function ReceiptInboxPanel({
                     return (
                     <React.Fragment key={rec.receipt_id}>
                     <tr>
-                      <td className="mono" style={{ fontWeight: 700 }}>
+                      <td
+                        className="mono"
+                        style={{
+                          fontWeight: 700,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={rec.receipt_id}
+                      >
                         {rec.receipt_id}
                       </td>
-                      <td>
-                        <div>{rec.filename}</div>
-                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      <td style={{ overflow: "hidden" }}>
+                        <div
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={rec.filename}
+                        >
+                          {rec.filename}
+                        </div>
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: "var(--text-xs)",
+                            color: "var(--text-muted)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={rec.mime_type}
+                        >
                           {rec.mime_type}
                         </div>
                       </td>
                       <td
                         data-testid={`receipt-vendor-${rec.receipt_id}`}
+                        style={{ overflow: "hidden" }}
                         title={
                           vendorDiffersFromOcr && rec.extracted.vendor
                             ? `Approved vendor (OCR read "${rec.extracted.vendor}")`
-                            : undefined
+                            : `${displayVendor} — ${displayDate}`
                         }
                       >
-                        <div>{displayVendor}</div>
-                        <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        <div
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {displayVendor}
+                        </div>
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: "var(--text-xs)",
+                            color: "var(--text-secondary)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
                           {displayDate}
                         </div>
                       </td>
@@ -1025,6 +1083,7 @@ export function ReceiptInboxPanel({
                           return (
                             <td
                               data-testid={`receipt-suggested-gl-${rec.receipt_id}`}
+                              style={{ overflow: "hidden" }}
                               title={breakdownTooltip}
                             >
                               <div style={{ fontWeight: 600 }}>Split ({approvedSplits.length})</div>
@@ -1032,7 +1091,7 @@ export function ReceiptInboxPanel({
                                 style={{
                                   fontSize: "var(--text-xs)",
                                   color: "var(--text-secondary)",
-                                  maxWidth: 260,
+                                  maxWidth: "100%",
                                   overflow: "hidden",
                                   textOverflow: "ellipsis",
                                   whiteSpace: "nowrap",
@@ -1050,10 +1109,17 @@ export function ReceiptInboxPanel({
                           const recodedHint =
                             ocrCode && ocrCode !== code
                               ? `Approved GL (OCR suggested ${formatGlLabel(ocrCode)})`
-                              : undefined;
+                              : name
+                                ? `${code} — ${name}`
+                                : code;
                           return (
                             <td
                               data-testid={`receipt-suggested-gl-${rec.receipt_id}`}
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
                               title={recodedHint}
                             >
                               {name ? (
@@ -1070,7 +1136,15 @@ export function ReceiptInboxPanel({
                         const code = rec.extracted.suggested_category || defaultExpenseAccount;
                         const name = coaNameByCode.get(code);
                         return (
-                          <td data-testid={`receipt-suggested-gl-${rec.receipt_id}`}>
+                          <td
+                            data-testid={`receipt-suggested-gl-${rec.receipt_id}`}
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={name ? `${code} — ${name}` : code}
+                          >
                             {name ? (
                               <>
                                 <span className="mono">{code}</span>
@@ -1114,7 +1188,7 @@ export function ReceiptInboxPanel({
                           </button>
                         )}
                       </td>
-                      <td>
+                      <td style={{ whiteSpace: "nowrap" }}>
                         <span
                           className={`badge ${
                             rec.status === "approved" ? "badge-green" : "badge-amber"
@@ -1123,7 +1197,7 @@ export function ReceiptInboxPanel({
                           {rec.status === "approved" ? "Approved & Posted" : "Needs Review"}
                         </span>
                       </td>
-                      <td className="align-right">
+                      <td className="align-right" style={{ whiteSpace: "nowrap" }}>
                         {rec.status === "approved" ? (
                           <button
                             type="button"

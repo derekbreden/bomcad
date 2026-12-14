@@ -1482,13 +1482,6 @@ export function EcoDetailDrawer({
     );
   }, [activeRoles, caps, detail?.workflow?.stages]);
 
-  const canToggleChecklist =
-    !caps.is_agent &&
-    statusLower !== "approved" &&
-    statusLower !== "implemented" &&
-    statusLower !== "rejected" &&
-    (canEditEng || canApproveEco || matchesAnyWorkflowStage || caps.can_write_draft);
-
   const canPostComment =
     !caps.is_agent &&
     (caps.can_write_draft || canReviewEco || canApproveEco || matchesAnyWorkflowStage || caps.is_admin);
@@ -1839,6 +1832,13 @@ export function EcoDetailDrawer({
     () => evaluatedStages.some((st) => st.canActOnStage),
     [evaluatedStages],
   );
+
+  const canToggleChecklist =
+    !caps.is_agent &&
+    statusLower !== "approved" &&
+    statusLower !== "implemented" &&
+    statusLower !== "rejected" &&
+    (canEditEng || caps.can_manage_quality || caps.is_admin || hasActiveStageControls);
 
   const workflowChecklistTemplates = useMemo(
     () =>

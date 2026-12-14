@@ -25,6 +25,7 @@ import { InventoryRemnantsView } from "./areas/operations/InventoryRemnantsView"
 import { ShopFloorMesView } from "./areas/operations/ShopFloorMesView";
 import { QualityCertsView } from "./areas/operations/QualityCertsView";
 import { SalesCpqView } from "./areas/operations/SalesCpqView";
+import { IssuesView } from "./areas/issues/IssuesView";
 import { MasterDataView } from "./areas/operations/MasterDataView";
 import { IntegrationsImportView } from "./areas/operations/IntegrationsImportView";
 import { BooksOverviewView } from "./areas/books/BooksOverviewView";
@@ -310,6 +311,8 @@ function WorkspaceShell() {
         return <QualityCertsView />;
       case "ops.sales":
         return <SalesCpqView />;
+      case "ops.issues":
+        return <IssuesView />;
       case "ops.master":
         return <MasterDataView />;
       case "ops.integrations":

@@ -284,6 +284,11 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+function isTerminalEscalationStatus(status?: string): boolean {
+  const normalized = (status ?? "").trim().toLowerCase();
+  return normalized === "resolved" || normalized === "closed";
+}
+
 export function SalesEscalationsPanel({
   tenant,
   company,
@@ -401,12 +406,11 @@ export function SalesEscalationsPanel({
   });
 
   const listQuery = useQuery({
-    queryKey: ["hub-escalations", tenant, company, department, overdueOnly, preOrderOnly, statusMode],
+    queryKey: ["hub-escalations", tenant, company, department, overdueOnly, preOrderOnly],
     queryFn: async () =>
       (await bomcadApi.listHubEscalations(tenant, {
         company,
         department: department === "All" ? undefined : department,
-        status: statusMode === "resolved" ? "resolved" : undefined,
         overdue_only: overdueOnly ? true : undefined,
         pre_order_only: preOrderOnly ? true : undefined,
       })) as unknown as HubListResponse,
@@ -454,19 +458,64 @@ export function SalesEscalationsPanel({
   const visibleItems = useMemo(() => {
     const raw = listData?.escalations ?? [];
     if (statusMode === "active") {
-      return raw.filter((item) => item.status !== "resolved" && item.status !== "closed");
+      return raw.filter((item) => !isTerminalEscalationStatus(item.status));
+    }
+    if (statusMode === "resolved") {
+      return raw.filter((item) => isTerminalEscalationStatus(item.status));
     }
     return raw;
   }, [listData, statusMode]);
 
-  const deptCounts = summary?.department_counts ?? listData?.department_counts ?? {};
-  const totalCount = useMemo(() => {
-    const all = summary?.escalations ?? listData?.escalations ?? [];
+  const summaryItems = useMemo(
+    () =>
+      Array.isArray(summary?.escalations)
+        ? summary.escalations
+        : Array.isArray(listData?.escalations)
+          ? listData.escalations
+          : null,
+    [summary, listData],
+  );
+
+  const statusScopedSummary = useMemo(() => {
+    if (!summaryItems) return null;
     if (statusMode === "active") {
-      return all.filter((t) => t.status !== "resolved" && t.status !== "closed").length;
+      return summaryItems.filter((item) => !isTerminalEscalationStatus(item.status));
     }
-    return summary?.total ?? listData?.total ?? all.length;
-  }, [summary, listData, statusMode]);
+    if (statusMode === "resolved") {
+      return summaryItems.filter((item) => isTerminalEscalationStatus(item.status));
+    }
+    return summaryItems;
+  }, [summaryItems, statusMode]);
+
+  const deptCounts = useMemo(() => {
+    if (!statusScopedSummary) {
+      return summary?.department_counts ?? listData?.department_counts ?? {};
+    }
+    const counts: Record<string, number> = {};
+    for (const item of statusScopedSummary) {
+      counts[item.department] = (counts[item.department] ?? 0) + 1;
+    }
+    return counts;
+  }, [statusScopedSummary, summary, listData]);
+
+  const totalCount = useMemo(() => {
+    if (statusScopedSummary) {
+      return statusScopedSummary.length;
+    }
+    return summary?.total ?? listData?.total ?? 0;
+  }, [statusScopedSummary, summary, listData]);
+
+  const activeCount = useMemo(
+    () => (summaryItems ? summaryItems.filter((t) => !isTerminalEscalationStatus(t.status)).length : 0),
+    [summaryItems],
+  );
+
+  const resolvedCount = useMemo(
+    () => (summaryItems ? summaryItems.filter((t) => isTerminalEscalationStatus(t.status)).length : 0),
+    [summaryItems],
+  );
+
+  const allCount = summaryItems ? summaryItems.length : (summary?.total ?? listData?.total ?? 0);
 
   const detail = detailQuery.data ?? null;
 
@@ -721,7 +770,7 @@ export function SalesEscalationsPanel({
     [detail, replyParentId],
   );
 
-  const isTerminal = detail?.status === "resolved" || detail?.status === "closed";
+  const isTerminal = isTerminalEscalationStatus(detail?.status);
 
   return (
     <div
@@ -787,7 +836,8 @@ export function SalesEscalationsPanel({
               data-testid="escalations-status-open"
               onClick={() => setStatusMode("active")}
             >
-              Active
+              <span>Active</span>
+              {activeCount > 0 && <span className="num cell-muted">{activeCount}</span>}
             </button>
             <button
               type="button"
@@ -795,7 +845,8 @@ export function SalesEscalationsPanel({
               data-testid="escalations-status-resolved"
               onClick={() => setStatusMode("resolved")}
             >
-              Resolved
+              <span>Resolved</span>
+              {resolvedCount > 0 && <span className="num cell-muted">{resolvedCount}</span>}
             </button>
             <button
               type="button"
@@ -803,7 +854,8 @@ export function SalesEscalationsPanel({
               data-testid="escalations-status-all"
               onClick={() => setStatusMode("all")}
             >
-              All
+              <span>All</span>
+              {allCount > 0 && <span className="num cell-muted">{allCount}</span>}
             </button>
           </div>
           <button
@@ -852,7 +904,9 @@ export function SalesEscalationsPanel({
             <span>
               {statusMode === "active"
                 ? `No active escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}.`
-                : "No escalations match the current filters."}
+                : statusMode === "resolved"
+                  ? `No resolved or closed escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}.`
+                  : "No escalations match the current filters."}
             </span>
           </div>
         ) : (

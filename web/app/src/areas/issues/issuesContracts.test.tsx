@@ -1,0 +1,501 @@
+import React, { useEffect, useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { AppStateProvider, useAppState } from "../../state/AppStateContext";
+import { ToastStack } from "../../components/ToastStack";
+import type { AuthMeResponse } from "../../api/client";
+import type {
+  BoardView,
+  IssueDetail,
+  IssueProject,
+  IssueRecord,
+  IssueSprint,
+  ProjectMetrics,
+} from "../../api/issuesClient";
+import { READ_ONLY_CAPABILITIES, type TenantMemberDto, type TenantSummary } from "../../types/domain";
+import { IssuesView } from "./IssuesView";
+
+interface CapturedRequest {
+  method: string;
+  path: string;
+  search: string;
+  body: unknown;
+}
+
+const TENANT = "acme-hydraulics";
+const ELENA_ID = "0195f1a2-7b4c-7000-8000-000000000001";
+const MARCUS_ID = "0195f1a2-7b4c-7000-8000-000000000002";
+
+const MEMBERS: TenantMemberDto[] = [
+  { user_id: ELENA_ID, email: "elena@acme.test", display_name: "Elena Vance", is_active: true, created_at: "2026-01-01T00:00:00Z", roles: ["admin"], allowed_companies: ["US01"], allowed_plants: ["1010"] },
+  { user_id: MARCUS_ID, email: "marcus@acme.test", display_name: "Marcus Reed", is_active: true, created_at: "2026-01-01T00:00:00Z", roles: ["engineer"], allowed_companies: ["US01"], allowed_plants: ["1010"] },
+];
+
+const PROJECT_ENG: IssueProject = {
+  key: "ENG",
+  name: "Hydraulics Engineering",
+  description: "Manifold and valve engineering",
+  company: "US01",
+  board_kind: "scrum",
+  lead_id: ELENA_ID,
+  default_assignee_id: null,
+  workflow: {
+    statuses: [
+      { key: "todo", name: "To Do", category: "todo", is_initial: true },
+      { key: "in_progress", name: "In Progress", category: "in_progress", wip_limit: 1 },
+      { key: "done", name: "Done", category: "done" },
+    ],
+    transitions: [
+      { name: "Start", from: ["todo"], to: "in_progress" },
+      { name: "Resolve", from: ["in_progress"], to: "done", require_resolution: true, require_comment: true },
+    ],
+  },
+  next_issue_number: 3,
+  archived: false,
+  version: 1,
+  created_at: "2026-06-01T00:00:00Z",
+  updated_at: "2026-06-01T00:00:00Z",
+};
+
+const SPRINT_1: IssueSprint = {
+  id: "0195f1a2-7b4c-7000-8000-100000000001",
+  project_key: "ENG",
+  name: "Sprint 1",
+  goal: "Ship manifold rev B",
+  state: "planned",
+  start_date: "2026-06-01",
+  end_date: "2026-06-14",
+  created_at: "2026-06-01T00:00:00Z",
+  updated_at: "2026-06-01T00:00:00Z",
+};
+
+const SPRINT_2: IssueSprint = {
+  id: "0195f1a2-7b4c-7000-8000-100000000002",
+  project_key: "ENG",
+  name: "Sprint 2",
+  goal: "Qualification builds",
+  state: "planned",
+  start_date: "2026-06-15",
+  end_date: "2026-06-28",
+  created_at: "2026-06-02T00:00:00Z",
+  updated_at: "2026-06-02T00:00:00Z",
+};
+
+function makeIssue(overrides: Partial<IssueRecord> & Pick<IssueRecord, "key" | "title">): IssueRecord {
+  return {
+    id: `id-${overrides.key}`,
+    project_key: "ENG",
+    company: "US01",
+    issue_type: "bug",
+    description: "Valve seat leakage above 3000 psi",
+    status: "in_progress",
+    status_category: "in_progress",
+    priority: "high",
+    resolution: null,
+    assignee_id: ELENA_ID,
+    reporter_id: MARCUS_ID,
+    parent_key: null,
+    sprint_id: SPRINT_1.id,
+    story_points: 5,
+    estimate_minutes: 240,
+    logged_minutes: 60,
+    rank: 100,
+    labels: ["hydraulics"],
+    components: [],
+    due_date: "2026-06-12",
+    custom_fields: {},
+    version: 3,
+    created_at: "2026-06-01T09:00:00Z",
+    updated_at: "2026-06-02T10:00:00Z",
+    resolved_at: null,
+    ...overrides,
+  };
+}
+
+function jsonResp(data: unknown, status = 200) {
+  return new Response(JSON.stringify({ ok: true, data }), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function LiveIssuesBoot({ authSession, children }: { authSession?: AuthMeResponse; children: React.ReactNode }) {
+  const { setTenants, setActiveTenant, setIsLiveServerConnected, setAuthUser, hydrateAuthSession } = useAppState();
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    const tenants: TenantSummary[] = [{
+      slug: TENANT,
+      legal_name: "Acme Hydraulics",
+      business_profile: "cnc_job_shop",
+      schema_version: 2,
+      last_seq: 10,
+      event_count: 10,
+      companies: ["US01"],
+      wal_mode: true,
+      reader_pool_size: 4,
+    }];
+    setTenants(tenants);
+    setActiveTenant(TENANT);
+    setIsLiveServerConnected(true);
+    if (authSession) hydrateAuthSession(authSession);
+    else setAuthUser({ email: "elena@acme.test", display_name: "Elena Vance" });
+    setReady(true);
+  }, [authSession, hydrateAuthSession, setActiveTenant, setAuthUser, setIsLiveServerConnected, setTenants]);
+
+  if (!ready) return null;
+  return (
+    <>
+      {children}
+      <ToastStack />
+    </>
+  );
+}
+
+function renderLiveIssues(authSession?: AuthMeResponse) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <AppStateProvider>
+        <LiveIssuesBoot authSession={authSession}>
+          <IssuesView />
+        </LiveIssuesBoot>
+      </AppStateProvider>
+    </QueryClientProvider>,
+  );
+}
+
+function mockIssuesFetch(handler: (req: CapturedRequest) => Response | Promise<Response>) {
+  const requests: CapturedRequest[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+    const req: CapturedRequest = { method, path: url.pathname, search: url.search, body };
+    requests.push(req);
+    if (url.pathname.endsWith("/members")) {
+      return jsonResp({ tenant: TENANT, members: MEMBERS, available_roles: ["admin", "engineer", "auditor"] });
+    }
+    return handler(req);
+  });
+  return requests;
+}
+
+describe("Issues Workspace HTTP Wire-Contract Suite", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it("renders empty state and creates the first project via POST /issues/projects", async () => {
+    let projects: IssueProject[] = [];
+    const requests = mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp(projects);
+      if (req.method === "POST" && req.path.endsWith("/issues/projects")) {
+        projects = [PROJECT_ENG];
+        return jsonResp(PROJECT_ENG, 201);
+      }
+      if (req.path.endsWith("/board")) {
+        return jsonResp({ project: PROJECT_ENG, active_sprint: null, planned_sprints: [], columns: [], backlog_count: 0, total_story_points: 0 } satisfies BoardView);
+      }
+      if (req.path.endsWith("/sprints")) return jsonResp([]);
+      return jsonResp({});
+    });
+
+    renderLiveIssues();
+    const firstBtn = await screen.findByTestId("issues-create-first-project-btn");
+    fireEvent.click(firstBtn);
+
+    fireEvent.change(await screen.findByTestId("project-key-input"), { target: { value: "eng" } });
+    fireEvent.change(screen.getByTestId("project-name-input"), { target: { value: "Hydraulics Engineering" } });
+    fireEvent.click(screen.getByTestId("submit-create-project-btn"));
+
+    await waitFor(() => {
+      const post = requests.find((r) => r.method === "POST" && r.path === `/api/tenants/${TENANT}/issues/projects`);
+      expect(post).toBeDefined();
+      expect(post?.body).toMatchObject({ key: "ENG", name: "Hydraulics Engineering", company: "US01" });
+    });
+    expect(await screen.findByTestId("issues-project-select")).toHaveValue("ENG");
+  });
+
+  it("renders board columns with WIP exceeded indicator and creates an issue with initial ECO link", async () => {
+    const issue1 = makeIssue({ key: "ENG-1", title: "Fix check-valve chatter" });
+    const issue2 = makeIssue({ key: "ENG-2", title: "Update manifold bore tolerance" });
+    const board: BoardView = {
+      project: PROJECT_ENG,
+      active_sprint: { ...SPRINT_1, state: "active" },
+      planned_sprints: [SPRINT_2],
+      columns: [
+        { status: PROJECT_ENG.workflow.statuses[0], wip_exceeded: false, issues: [] },
+        { status: PROJECT_ENG.workflow.statuses[1], wip_exceeded: true, issues: [issue1, issue2] },
+        { status: PROJECT_ENG.workflow.statuses[2], wip_exceeded: false, issues: [] },
+      ],
+      backlog_count: 1,
+      total_story_points: 10,
+    };
+
+    const requests = mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([PROJECT_ENG]);
+      if (req.path.endsWith("/board")) return jsonResp(board);
+      if (req.path.endsWith("/sprints")) return jsonResp([{ ...SPRINT_1, state: "active" }, SPRINT_2]);
+      if (req.method === "POST" && req.path === `/api/tenants/${TENANT}/issues`) {
+        const created = makeIssue({ key: "ENG-3", title: "Release spool valve ECO", status: "todo", status_category: "todo" });
+        return jsonResp({ issue: created, comments: [], links: [], attachments: [], children: [], activity: [], allowed_transitions: [] } satisfies IssueDetail, 201);
+      }
+      return jsonResp({});
+    });
+
+    renderLiveIssues();
+    expect(await screen.findByTestId("issue-card-ENG-1")).toBeInTheDocument();
+    expect(screen.getByTestId("board-column-count-in_progress")).toHaveTextContent("2 / 1");
+    expect(screen.getAllByTitle("Elena Vance").length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain(ELENA_ID);
+
+    fireEvent.click(screen.getByTestId("issues-new-issue-btn"));
+    fireEvent.change(await screen.findByTestId("issue-title-input"), { target: { value: "Release spool valve ECO" } });
+    fireEvent.change(screen.getByTestId("issue-link-kind-select"), { target: { value: "eco" } });
+    fireEvent.change(screen.getByTestId("issue-link-id-input"), { target: { value: "ECO-2026-0001" } });
+    fireEvent.click(screen.getByTestId("submit-create-issue-btn"));
+
+    await waitFor(() => {
+      const post = requests.find((r) => r.method === "POST" && r.path === `/api/tenants/${TENANT}/issues`);
+      expect(post?.body).toMatchObject({
+        project_key: "ENG",
+        title: "Release spool valve ECO",
+        initial_links: [{ kind: "domain_entity", entity_kind: "eco", entity_id: "ECO-2026-0001", label: null }],
+      });
+    });
+  });
+
+  it("opens issue detail, transitions with resolution and comment, posts comments, and adds/removes links without exposing UUIDs", async () => {
+    const issue1 = makeIssue({ key: "ENG-1", title: "Fix check-valve chatter", version: 3 });
+    let detail: IssueDetail = {
+      issue: issue1,
+      comments: [],
+      links: [{ id: "lnk-1", issue_key: "ENG-1", target: { kind: "domain_entity", entity_kind: "part", entity_id: "PRT-200", label: "Check valve" }, created_by: ELENA_ID, created_at: "2026-06-01T10:00:00Z" }],
+      attachments: [],
+      children: [],
+      activity: [],
+      allowed_transitions: [{ name: "Resolve", from: ["in_progress"], to: "done", require_resolution: true, require_comment: true }],
+    };
+
+    const requests = mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([PROJECT_ENG]);
+      if (req.path.endsWith("/board")) {
+        return jsonResp({ project: PROJECT_ENG, active_sprint: null, planned_sprints: [], columns: [{ status: PROJECT_ENG.workflow.statuses[1], wip_exceeded: false, issues: [detail.issue] }], backlog_count: 0, total_story_points: 5 } satisfies BoardView);
+      }
+      if (req.path.endsWith("/sprints")) return jsonResp([]);
+      if (req.method === "GET" && req.path.endsWith("/issues/ENG-1")) return jsonResp(detail);
+      if (req.method === "POST" && req.path.endsWith("/issues/ENG-1/transition")) {
+        detail = { ...detail, issue: { ...detail.issue, status: "done", status_category: "done", resolution: "fixed", version: 4 }, allowed_transitions: [] };
+        return jsonResp(detail);
+      }
+      if (req.method === "POST" && req.path.endsWith("/issues/ENG-1/comments")) {
+        const body = req.body as { body: string; internal_only?: boolean };
+        const comment = { id: "cmt-1", issue_key: "ENG-1", author_id: ELENA_ID, author_name: "Elena Vance", body: body.body, internal_only: Boolean(body.internal_only), created_at: "2026-06-02T11:00:00Z", updated_at: "2026-06-02T11:00:00Z" };
+        detail = { ...detail, comments: [...detail.comments, comment] };
+        return jsonResp(comment, 201);
+      }
+      if (req.method === "POST" && req.path.endsWith("/issues/ENG-1/links")) {
+        const body = req.body as { target: IssueDetail["links"][number]["target"] };
+        const added = { id: "lnk-2", issue_key: "ENG-1", target: body.target, created_by: ELENA_ID, created_at: "2026-06-02T11:05:00Z" };
+        detail = { ...detail, links: [...detail.links, added] };
+        return jsonResp(added, 201);
+      }
+      if (req.method === "DELETE" && req.path.endsWith("/issues/ENG-1/links/lnk-1")) {
+        detail = { ...detail, links: detail.links.filter((l) => l.id !== "lnk-1") };
+        return jsonResp({ deleted: true });
+      }
+      return jsonResp({});
+    });
+
+    renderLiveIssues();
+    fireEvent.click(await screen.findByTestId("issue-card-ENG-1"));
+    expect(await screen.findByRole("button", { name: "Resolve" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(ELENA_ID);
+    expect(document.body.textContent).not.toContain(MARCUS_ID);
+    expect(screen.getAllByText("Marcus Reed").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
+    fireEvent.change(screen.getByLabelText("Resolution"), { target: { value: "fixed" } });
+    fireEvent.change(screen.getByPlaceholderText("Required comment for this transition"), { target: { value: "Verified on 3500 psi bench" } });
+    fireEvent.click(screen.getByTestId("issue-transition-confirm-btn"));
+
+    await waitFor(() => {
+      const trReq = requests.find((r) => r.method === "POST" && r.path.endsWith("/issues/ENG-1/transition"));
+      expect(trReq?.body).toEqual({ expected_version: 3, to_status: "done", resolution: "fixed", comment: "Verified on 3500 psi bench" });
+    });
+
+    fireEvent.change(screen.getByTestId("issue-comment-input"), { target: { value: "Bench cert attached to traveler." } });
+    fireEvent.click(screen.getByTestId("issue-comment-submit-btn"));
+    await waitFor(() => {
+      const cmtReq = requests.find((r) => r.method === "POST" && r.path.endsWith("/issues/ENG-1/comments"));
+      expect(cmtReq?.body).toMatchObject({ body: "Bench cert attached to traveler." });
+    });
+
+    const linksSection = screen.getByTestId("issue-links-section");
+    fireEvent.click(within(linksSection).getByRole("button", { name: /Add link/i }));
+    fireEvent.change(within(linksSection).getByLabelText("Linked record type"), { target: { value: "ncr" } });
+    fireEvent.change(within(linksSection).getByPlaceholderText("Record ID"), { target: { value: "NCR-2026-07" } });
+    fireEvent.submit(within(linksSection).getByPlaceholderText("Record ID").closest("form")!);
+    await waitFor(() => {
+      const addReq = requests.find((r) => r.method === "POST" && r.path.endsWith("/issues/ENG-1/links"));
+      expect(addReq?.body).toMatchObject({ target: { kind: "domain_entity", entity_kind: "ncr", entity_id: "NCR-2026-07" } });
+    });
+
+    const removeButtons = within(linksSection).getAllByRole("button", { name: "Remove link" });
+    fireEvent.click(removeButtons[0]);
+    await waitFor(() => {
+      expect(requests.some((r) => r.method === "DELETE" && r.path.endsWith("/issues/ENG-1/links/lnk-1"))).toBe(true);
+    });
+  });
+
+  it("starts a planned sprint and completes an active sprint with rollover from the Backlog tab", async () => {
+    let sprints: IssueSprint[] = [SPRINT_1, SPRINT_2];
+    const items = [
+      makeIssue({ key: "ENG-1", title: "Open valve task", sprint_id: SPRINT_1.id }),
+      makeIssue({ key: "ENG-2", title: "Done spool check", status: "done", status_category: "done", sprint_id: SPRINT_1.id }),
+    ];
+
+    const requests = mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([PROJECT_ENG]);
+      if (req.path.endsWith("/sprints") && req.method === "GET") return jsonResp(sprints);
+      if (req.path.endsWith("/board")) {
+        return jsonResp({
+          project: PROJECT_ENG,
+          active_sprint: sprints.find((s) => s.state === "active") ?? null,
+          planned_sprints: sprints.filter((s) => s.state === "planned"),
+          columns: [{ status: PROJECT_ENG.workflow.statuses[1], wip_exceeded: false, issues: items }],
+          backlog_count: 0,
+          total_story_points: 10,
+        } satisfies BoardView);
+      }
+      if (req.method === "GET" && req.path === `/api/tenants/${TENANT}/issues`) {
+        return jsonResp({ items, total: items.length, limit: 200, offset: 0 });
+      }
+      if (req.method === "POST" && req.path.endsWith(`/sprints/${SPRINT_1.id}/start`)) {
+        sprints = [{ ...SPRINT_1, state: "active" }, SPRINT_2];
+        return jsonResp(sprints[0]);
+      }
+      if (req.method === "POST" && req.path.endsWith(`/sprints/${SPRINT_1.id}/complete`)) {
+        sprints = [{ ...SPRINT_1, state: "completed" }, SPRINT_2];
+        return jsonResp({ sprint: sprints[0], completed_issues: 1, completed_points: 5, rolled_over_issues: 1, rolled_over_points: 5, rolled_over_keys: ["ENG-1"], rollover_sprint_id: SPRINT_2.id });
+      }
+      return jsonResp({});
+    });
+
+    renderLiveIssues();
+    fireEvent.click(await screen.findByTestId("issues-tab-backlog"));
+
+    fireEvent.click(await screen.findByTestId(`start-sprint-btn-${SPRINT_1.id}`));
+    await waitFor(() => {
+      expect(requests.some((r) => r.method === "POST" && r.path.endsWith(`/sprints/${SPRINT_1.id}/start`))).toBe(true);
+    });
+
+    fireEvent.click(await screen.findByTestId(`complete-sprint-btn-${SPRINT_1.id}`));
+    fireEvent.change(await screen.findByTestId("rollover-sprint-select"), { target: { value: SPRINT_2.id } });
+    fireEvent.click(screen.getByTestId("submit-complete-sprint-btn"));
+
+    await waitFor(() => {
+      const comp = requests.find((r) => r.method === "POST" && r.path.endsWith(`/sprints/${SPRINT_1.id}/complete`));
+      expect(comp?.body).toEqual({ rollover_sprint_id: SPRINT_2.id });
+    });
+  });
+
+  it("sends structured query param in List & Query tab and renders metrics and velocity in Metrics tab", async () => {
+    const metrics: ProjectMetrics = {
+      project_key: "ENG",
+      total_issues: 6,
+      open_issues: 2,
+      done_issues: 4,
+      unassigned_open: 1,
+      overdue_open: 1,
+      by_category: { todo: 1, in_progress: 1, done: 4 },
+      by_priority: { highest: 1, high: 2, medium: 3 },
+      by_type: { bug: 2, task: 4 },
+      wip_violations: ["in_progress"],
+      avg_cycle_hours: 14.2,
+      sprint_velocity: [{ sprint_id: SPRINT_1.id, sprint_name: "Sprint 1", completed_at: "2026-06-14T18:00:00Z", completed_issues: 4, completed_points: 18, rolled_over_issues: 1, rolled_over_points: 3 }],
+    };
+
+    const requests = mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([PROJECT_ENG]);
+      if (req.path.endsWith("/board")) return jsonResp({ project: PROJECT_ENG, active_sprint: null, planned_sprints: [], columns: [], backlog_count: 0, total_story_points: 0 } satisfies BoardView);
+      if (req.path.endsWith("/sprints")) return jsonResp([SPRINT_1]);
+      if (req.method === "GET" && req.path === `/api/tenants/${TENANT}/issues`) return jsonResp({ items: [], total: 0, limit: 200, offset: 0 });
+      if (req.method === "GET" && req.path.endsWith("/metrics")) return jsonResp(metrics);
+      return jsonResp({});
+    });
+
+    renderLiveIssues();
+    fireEvent.click(await screen.findByTestId("issues-tab-list"));
+    fireEvent.change(await screen.findByTestId("issues-query-input"), { target: { value: "priority >= high AND status != done" } });
+
+    await waitFor(() => {
+      const qReq = requests.find((r) => r.method === "GET" && r.path === `/api/tenants/${TENANT}/issues` && new URLSearchParams(r.search).get("query") === "priority >= high AND status != done");
+      expect(qReq).toBeDefined();
+      expect(new URLSearchParams(qReq!.search).get("text")).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId("issues-tab-metrics"));
+    expect(await screen.findByText("14.2h")).toBeInTheDocument();
+    expect(screen.getByText("WIP limit exceeded")).toBeInTheDocument();
+    expect(screen.getByText("Sprint 1")).toBeInTheDocument();
+    expect(screen.getByText("18")).toBeInTheDocument();
+  });
+
+  it("hides all mutating controls for a read-only Auditor across empty state, board, backlog, and drawer", async () => {
+    const auditorSession: AuthMeResponse = {
+      email: "auditor@acme.test",
+      display_name: "External Auditor",
+      memberships: [{ tenant_slug: TENANT, roles: ["auditor"], capabilities: READ_ONLY_CAPABILITIES }],
+      default_capabilities: READ_ONLY_CAPABILITIES,
+    };
+
+    mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([]);
+      return jsonResp({});
+    });
+    const emptyRender = renderLiveIssues(auditorSession);
+    expect(await screen.findByText("No issue projects yet")).toBeInTheDocument();
+    expect(screen.queryByTestId("issues-create-first-project-btn")).not.toBeInTheDocument();
+    emptyRender.unmount();
+
+    const issue1 = makeIssue({ key: "ENG-1", title: "Audit check-valve spec" });
+    const activeSprint: IssueSprint = { ...SPRINT_1, state: "active" };
+    mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([PROJECT_ENG]);
+      if (req.path.endsWith("/sprints")) return jsonResp([activeSprint, SPRINT_2]);
+      if (req.path.endsWith("/board")) {
+        return jsonResp({ project: PROJECT_ENG, active_sprint: activeSprint, planned_sprints: [SPRINT_2], columns: [{ status: PROJECT_ENG.workflow.statuses[1], wip_exceeded: false, issues: [issue1] }], backlog_count: 0, total_story_points: 5 } satisfies BoardView);
+      }
+      if (req.method === "GET" && req.path === `/api/tenants/${TENANT}/issues`) return jsonResp({ items: [issue1], total: 1, limit: 200, offset: 0 });
+      if (req.method === "GET" && req.path.endsWith("/issues/ENG-1")) {
+        return jsonResp({ issue: issue1, comments: [], links: [], attachments: [], children: [], activity: [], allowed_transitions: [{ name: "Resolve", from: ["in_progress"], to: "done" }] } satisfies IssueDetail);
+      }
+      return jsonResp({});
+    });
+
+    renderLiveIssues(auditorSession);
+    expect(await screen.findByTestId("issue-card-ENG-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("issues-new-issue-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("issues-new-project-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("issues-project-settings-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("issues-board-complete-sprint-btn")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("issues-tab-backlog"));
+    await screen.findByText("Audit check-valve spec");
+    expect(screen.queryByTestId("issues-create-sprint-btn")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Start sprint/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Complete sprint/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("backlog-move-ENG-1")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("issues-tab-board"));
+    fireEvent.click(await screen.findByTestId("issue-card-ENG-1"));
+    await screen.findByText("No comments yet.");
+    expect(screen.queryByRole("button", { name: "Resolve" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("issue-comment-submit-btn")).not.toBeInTheDocument();
+  });
+});

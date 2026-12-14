@@ -35,7 +35,7 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { emitNavHints } from "../../lib/navHints";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CreateQualityNcrRequest,
@@ -52,6 +52,25 @@ import type {
 } from "../../types/domain";
 
 type QualitySubtab = "ncrs" | "capas" | "certs" | "plans_gauges";
+
+function mapQualityTabHint(raw: string | null): QualitySubtab | null {
+  if (!raw) return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "ncr" || normalized === "ncrs") return "ncrs";
+  if (normalized === "capa" || normalized === "capas") return "capas";
+  if (normalized === "cert" || normalized === "certs" || normalized === "coc" || normalized === "fai") {
+    return "certs";
+  }
+  if (
+    normalized === "plans_gauges" ||
+    normalized === "plans-gauges" ||
+    normalized === "plans" ||
+    normalized === "gauges"
+  ) {
+    return "plans_gauges";
+  }
+  return null;
+}
 
 const QUALITY_ESCALATION_DEPARTMENTS = ["quality", "engineering"];
 
@@ -293,13 +312,18 @@ export function QualityCertsView() {
   const [subtab, setSubtab] = useState<QualitySubtab>(() =>
     isLiveServerConnected ? "ncrs" : "certs",
   );
+  const hasExplicitSubtabRef = useRef(false);
   const prevLiveRef = useRef(isLiveServerConnected);
   useEffect(() => {
     if (!prevLiveRef.current && isLiveServerConnected) {
-      setSubtab("ncrs");
+      if (!hasExplicitSubtabRef.current) {
+        setSubtab("ncrs");
+      }
       setLastCocError(null);
     } else if (prevLiveRef.current && !isLiveServerConnected) {
-      setSubtab("certs");
+      if (!hasExplicitSubtabRef.current) {
+        setSubtab("certs");
+      }
     }
     prevLiveRef.current = isLiveServerConnected;
   }, [isLiveServerConnected]);
@@ -328,6 +352,35 @@ export function QualityCertsView() {
   const [ncrSortCol, setNcrSortCol] = useState<"ncr_id" | "qty" | "severity" | "created_at">("ncr_id");
   const [ncrSortDir, setNcrSortDir] = useState<"asc" | "desc">("desc");
   const [detailNcrId, setDetailNcrId] = useState<string | null>(null);
+  const [focusedCapaId, setFocusedCapaId] = useState<string | null>(null);
+  const [pendingFocusCapaId, setPendingFocusCapaId] = useState<string | null>(null);
+  const capaCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useNavHintListener(() => {
+    const tabHint = mapQualityTabHint(consumeNavHint("bomcad.quality.tab"));
+    if (tabHint) {
+      hasExplicitSubtabRef.current = true;
+      setSubtab(tabHint);
+    }
+    const focusNcrId = consumeNavHint("bomcad.quality.focusNcrId")?.trim();
+    if (focusNcrId) {
+      hasExplicitSubtabRef.current = true;
+      setSubtab("ncrs");
+      setNcrSearch("");
+      setNcrSeverityFilter("all");
+      setNcrStatusFilter("all");
+      setNcrPartFilter("all");
+      setNcrLotFilter("all");
+      setDetailNcrId(focusNcrId);
+    }
+    const focusCapaId = consumeNavHint("bomcad.quality.focusCapaId")?.trim();
+    if (focusCapaId) {
+      hasExplicitSubtabRef.current = true;
+      setSubtab("capas");
+      setFocusedCapaId(focusCapaId);
+      setPendingFocusCapaId(focusCapaId);
+    }
+  });
 
   // Drawer 5: MRB Disposition (`POST /quality/ncrs/{id}/disposition`)
   const [mrbNcr, setMrbNcr] = useState<QualityNcrDto | null>(null);
@@ -612,13 +665,35 @@ export function QualityCertsView() {
     ncrPartFilter !== "all" ||
     ncrLotFilter !== "all";
 
-  const detailNcr = useMemo(
-    () =>
-      detailNcrId
-        ? liveNcrs.find((n) => (n.ncr_id || n.id || "") === detailNcrId) ?? null
-        : null,
-    [detailNcrId, liveNcrs],
-  );
+  const detailNcr = useMemo(() => {
+    if (!detailNcrId) return null;
+    const target = detailNcrId.trim().toLowerCase();
+    return (
+      liveNcrs.find((n) => (n.ncr_id || n.id || "").trim().toLowerCase() === target) ?? null
+    );
+  }, [detailNcrId, liveNcrs]);
+
+  useEffect(() => {
+    if (!pendingFocusCapaId || liveCapas.length === 0) return;
+    const target = pendingFocusCapaId.trim().toLowerCase();
+    const matched = liveCapas.find(
+      (c) => (c.capa_id || c.id || "").trim().toLowerCase() === target,
+    );
+    if (!matched) return;
+    const matchedId = matched.capa_id || matched.id || pendingFocusCapaId;
+    setFocusedCapaId(matchedId);
+    setPendingFocusCapaId(null);
+    const statusLower = String(matched.status ?? "open").toLowerCase();
+    const isClosed = statusLower.includes("closed") || statusLower.includes("verified");
+    if (!isClosed && canManageQuality) {
+      setCapa8dTarget(matched);
+      setCapa8dDraft(readCapa8d(matched));
+    }
+    const rowEl = capaCardRefs.current.get(matchedId);
+    if (rowEl && typeof rowEl.scrollIntoView === "function") {
+      rowEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [canManageQuality, liveCapas, pendingFocusCapaId]);
   const needsMemberLookup = useMemo(() => {
     if (!liveAuthenticated) return false;
     const isUnresolvedUuid = (name?: string | null, rawId?: string | null) => {
@@ -2629,69 +2704,26 @@ export function QualityCertsView() {
                       ? [capa.ncr_id]
                       : [];
                 const completed8d = countCompleted8d(capa);
-
-                const primary: RowActionItem | undefined =
-                  !isClosed && canManageQuality
-                    ? {
-                        label: "Edit 8D",
-                        testId: `capa-edit-8d-btn-${capaId}`,
-                        onClick: () => openCapa8dDrawer(capa),
-                      }
-                    : {
-                        label: isPdfBusy ? "PDF…" : "8D PDF",
-                        disabled: isPdfBusy,
-                        testId: `capa-8d-pdf-btn-${capaId}`,
-                        onClick: () => void handleDownloadCapa8dPdf(capa),
-                      };
-                const secondary: RowActionItem | undefined =
-                  !isClosed && canVerifyCloseCapa
-                    ? {
-                        label: "Verify & Close",
-                        disabled: isBusy,
-                        testId: `capa-verify-close-btn-${capaId}`,
-                        onClick: () => openVerifyCloseDrawer(capa),
-                      }
-                    : undefined;
-                const overflow: RowActionItem[] = [
-                  ...(!isClosed && canManageQuality
-                    ? [
-                        {
-                          label: isPdfBusy ? "Exporting 8D PDF…" : "Download 8D CAPA PDF",
-                          disabled: isPdfBusy,
-                          testId: `capa-8d-pdf-btn-${capaId}`,
-                          onClick: () => void handleDownloadCapa8dPdf(capa),
-                        },
-                      ]
-                    : []),
-                  ...(linkedEco
-                    ? [
-                        {
-                          label: `Open Linked ${linkedEco}`,
-                          testId: `capa-linked-eco-${capaId}`,
-                          onClick: () => {
-                            emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
-                            navigate("eng.eco");
-                          },
-                        },
-                      ]
-                    : canManageQuality
-                      ? [
-                          {
-                            label: isBusy ? "Spawning ECO…" : "Spawn Engineering ECO",
-                            disabled: isBusy,
-                            testId: `capa-spawn-eco-btn-${capaId}`,
-                            onClick: () => void handleSpawnEcoFromCapa(capa),
-                          },
-                        ]
-                      : []),
-                ];
+                const isFocused = Boolean(
+                  focusedCapaId && focusedCapaId.trim().toLowerCase() === capaId.trim().toLowerCase(),
+                );
 
                 return (
                   <div
                     key={capaId}
+                    ref={(el) => {
+                      if (el) capaCardRefs.current.set(capaId, el);
+                      else capaCardRefs.current.delete(capaId);
+                    }}
                     data-testid={`capa-row-${capaId}`}
+                    data-focused={isFocused ? "true" : undefined}
                     style={{
-                      border: "1px solid var(--border-hairline)",
+                      border: isFocused
+                        ? "1.5px solid var(--accent)"
+                        : "1px solid var(--border-hairline)",
+                      boxShadow: isFocused
+                        ? "0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent)"
+                        : undefined,
                       borderRadius: "var(--radius-sm)",
                       padding: 12,
                       background: "var(--bg-panel)",
@@ -2732,7 +2764,7 @@ export function QualityCertsView() {
                           </button>
                         )}
                       </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         {!isClosed && canManageQuality && !canVerifyCloseCapa && (
                           <span
                             data-testid={`capa-qa-close-note-${capaId}`}
@@ -2741,12 +2773,64 @@ export function QualityCertsView() {
                             QA verification required to close
                           </span>
                         )}
-                        <RowActionMenu
-                          primary={primary}
-                          secondary={secondary}
-                          overflow={overflow}
-                          menuLabel={`Actions for ${capaId}`}
-                        />
+                        {!isClosed && canManageQuality && (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                            data-testid={`capa-edit-8d-btn-${capaId}`}
+                            onClick={() => openCapa8dDrawer(capa)}
+                          >
+                            Edit 8D
+                          </button>
+                        )}
+                        {linkedEco ? (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                            data-testid={`capa-linked-eco-${capaId}`}
+                            onClick={() => {
+                              emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
+                              navigate("eng.eco");
+                            }}
+                          >
+                            Open Linked {linkedEco}
+                          </button>
+                        ) : canManageQuality && !caps.is_agent ? (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                            disabled={isBusy}
+                            data-testid={`capa-spawn-eco-btn-${capaId}`}
+                            onClick={() => void handleSpawnEcoFromCapa(capa)}
+                          >
+                            {isBusy ? "Spawning ECO…" : "Spawn Engineering ECO"}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                          disabled={isPdfBusy}
+                          data-testid={`capa-8d-pdf-btn-${capaId}`}
+                          onClick={() => void handleDownloadCapa8dPdf(capa)}
+                        >
+                          {isPdfBusy ? "Exporting 8D PDF…" : "Download 8D CAPA PDF"}
+                        </button>
+                        {!isClosed && canVerifyCloseCapa && (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                            disabled={isBusy}
+                            data-testid={`capa-verify-close-btn-${capaId}`}
+                            onClick={() => openVerifyCloseDrawer(capa)}
+                          >
+                            Verify &amp; Close
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -4590,7 +4674,9 @@ export function QualityCertsView() {
                         className="btn"
                         onClick={() => {
                           setDetailNcrId(null);
+                          hasExplicitSubtabRef.current = true;
                           setSubtab("capas");
+                          setFocusedCapaId(cid);
                         }}
                       >
                         <span className="mono">{cid}</span>

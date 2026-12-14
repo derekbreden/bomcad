@@ -273,10 +273,18 @@ function readInitialDensity(): DensityMode {
 
 function readInitialTenant(): string {
   if (typeof window !== "undefined") {
-    const q = new URLSearchParams(window.location.search).get("tenant")?.trim();
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get("tenant")?.trim();
     if (q) return q;
     const hashResolved = resolveRouteTarget(window.location.hash);
     if (hashResolved.tenant) return hashResolved.tenant;
+    const routeParam = params.get("route")?.trim();
+    if (routeParam) {
+      const routeResolved = resolveRouteTarget(routeParam);
+      if (routeResolved.tenant) return routeResolved.tenant;
+    }
+    const pathResolved = resolveRouteTarget(window.location.pathname);
+    if (pathResolved.tenant) return pathResolved.tenant;
   }
   try {
     return localStorage.getItem("bomcad.tenant") || DEMO_TENANTS[0].slug;
@@ -304,7 +312,15 @@ export function hasExplicitInitialRoute(): boolean {
   const hasAreaParam = Boolean(params.get("area")?.trim());
   const hasDataRoute = Boolean(document.documentElement.dataset.route?.trim());
   const hasDataArea = Boolean(document.documentElement.dataset.area?.trim());
-  return hasHash || hasRouteParam || hasAreaParam || hasDataRoute || hasDataArea;
+  const hasPathnameRoute = Boolean(resolveRouteTarget(window.location.pathname).destination);
+  return (
+    hasHash ||
+    hasRouteParam ||
+    hasAreaParam ||
+    hasDataRoute ||
+    hasDataArea ||
+    hasPathnameRoute
+  );
 }
 
 function computeAuthIdentity(
@@ -323,12 +339,24 @@ function readInitialNavigation(): {
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
     const areaHint = params.get("area") || document.documentElement.dataset.area || undefined;
-    const rawRoute =
+    const explicitRoute =
       (window.location.hash.length > 1 ? window.location.hash : "") ||
       params.get("route") ||
       document.documentElement.dataset.route ||
       "";
-    const resolved = resolveRouteTarget(rawRoute, areaHint);
+    let resolved = explicitRoute ? resolveRouteTarget(explicitRoute, areaHint) : {};
+    if (!resolved.destination && window.location.pathname && window.location.pathname !== "/") {
+      const fromPathname = resolveRouteTarget(
+        `${window.location.pathname}${window.location.search}`,
+        areaHint,
+      );
+      if (fromPathname.destination) {
+        resolved = fromPathname;
+      }
+    }
+    if (!resolved.destination && areaHint) {
+      resolved = resolveRouteTarget("", areaHint);
+    }
     if (resolved.destination) {
       const proposalFromQuery = params.get("proposal")?.trim() || null;
       const focusedProposalId =
@@ -658,6 +686,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         nextDest = directMeta.id;
       } else {
         const resolved = resolveRouteTarget(target);
+        if (resolved.tenant) {
+          setActiveTenant(resolved.tenant);
+        }
         if (resolved.navHints) {
           emitNavHints(resolved.navHints);
         }
@@ -693,7 +724,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setLastDestByArea((prev) => ({ ...prev, [meta.area]: nextDest }));
       }
     },
-    [],
+    [setActiveTenant],
   );
 
   const setArea = useCallback(
@@ -769,7 +800,34 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const handleDeepLink = useCallback(
     (rawUrl: string) => {
-      const parsed = parseBomcadDeepLink(rawUrl);
+      const trimmed = rawUrl.trim();
+      let parsed = parseBomcadDeepLink(trimmed);
+      if (!parsed) {
+        if (/^https?:\/\//i.test(trimmed)) {
+          try {
+            const url = new URL(trimmed);
+            const areaHint = url.searchParams.get("area");
+            let resolved =
+              url.hash.length > 1 ? resolveRouteTarget(url.hash, areaHint) : {};
+            if (!resolved.destination && url.pathname && url.pathname !== "/") {
+              const fromPath = resolveRouteTarget(`${url.pathname}${url.search}`, areaHint);
+              if (fromPath.destination || fromPath.tenant || fromPath.navHints) {
+                resolved = fromPath;
+              }
+            }
+            if (resolved.destination || resolved.tenant || resolved.navHints) {
+              parsed = resolved;
+            }
+          } catch {
+            return;
+          }
+        } else if (trimmed.startsWith("/") || trimmed.startsWith("#")) {
+          const resolved = resolveRouteTarget(trimmed);
+          if (resolved.destination || resolved.tenant || resolved.navHints) {
+            parsed = resolved;
+          }
+        }
+      }
       if (!parsed) return;
       if (parsed.tenant) {
         setActiveTenant(parsed.tenant);
@@ -790,7 +848,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           area: parsed.area ?? "operations",
           title: `Linked Record · ${parsed.recordId}`,
           status: { label: "Opened via Deep Link", tone: "teal" },
-          deepLink: rawUrl.trim(),
+          deepLink: trimmed,
           sections: [
             {
               title: "Navigation Target",
@@ -842,8 +900,23 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     [handleDeepLink, navigate, setActiveTenant, setDensity, setTheme],
   );
 
+  const replayedInitialHintsRef = useRef(false);
+  useEffect(() => {
+    if (
+      !liveAuthenticated ||
+      replayedInitialHintsRef.current ||
+      !initialNavRef.current?.navHints
+    ) {
+      return;
+    }
+    replayedInitialHintsRef.current = true;
+    if (destinationRef.current === initialNavRef.current.destination) {
+      emitNavHints(initialNavRef.current.navHints);
+    }
+  }, [liveAuthenticated]);
+
   // Synchronize native Mac Bomcad.app events (`bomcad:route`, `bomcad:display`), URL `hashchange`,
-  // and Tauri v2 `"bomcad://deep-link"` events cleanly into React navigation & display state.
+  // browser `popstate`, and desktop `"bomcad://deep-link"` events into React navigation & display state.
   useEffect(() => {
     const onNativeRoute = (ev: Event) => {
       const detail = (ev as CustomEvent<ExternalRouteDetail>).detail;
@@ -879,6 +952,31 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    const onPopState = () => {
+      if (window.location.hash.length > 1) return;
+      if (!window.location.pathname || window.location.pathname === "/") return;
+      const areaHint =
+        new URLSearchParams(window.location.search).get("area") ||
+        document.documentElement.dataset.area ||
+        undefined;
+      const resolved = resolveRouteTarget(
+        `${window.location.pathname}${window.location.search}`,
+        areaHint,
+      );
+      if (resolved.tenant) {
+        setActiveTenant(resolved.tenant);
+      }
+      if (resolved.navHints) {
+        emitNavHints(resolved.navHints);
+      }
+      if (resolved.destination) {
+        navigate(resolved.destination);
+      }
+      if (resolved.destination === "ops.review" && resolved.recordId) {
+        setFocusedProposalId(resolved.recordId);
+      }
+    };
+
     const onWindowDeepLink = (ev: Event) => {
       const detail = (ev as CustomEvent<string | { url?: string }>).detail;
       const url = typeof detail === "string" ? detail : detail?.url;
@@ -888,6 +986,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("bomcad:route", onNativeRoute);
     window.addEventListener("bomcad:display", onNativeDisplay);
     window.addEventListener("hashchange", onHashChange);
+    window.addEventListener("popstate", onPopState);
     window.addEventListener("bomcad:deep-link", onWindowDeepLink);
 
     let unlistenTauri: (() => void) | null = null;
@@ -913,6 +1012,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("bomcad:route", onNativeRoute);
       window.removeEventListener("bomcad:display", onNativeDisplay);
       window.removeEventListener("hashchange", onHashChange);
+      window.removeEventListener("popstate", onPopState);
       window.removeEventListener("bomcad:deep-link", onWindowDeepLink);
       unlistenTauri?.();
     };

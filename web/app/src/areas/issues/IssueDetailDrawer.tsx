@@ -1,0 +1,837 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUpRight, Clock, Copy, Download, ExternalLink, Link2, Lock, Paperclip, Plus, Trash2, Upload, X } from "lucide-react";
+import { formatApiError } from "../../api/client";
+import { issuesApi, type IssueDetail, type IssueLink, type IssuePriority, type IssueProject, type IssueRelation, type IssueResolution, type IssueSprint, type IssueType, type LinkedEntityKind, type UpdateIssueRequest, type WorkflowTransition } from "../../api/issuesClient";
+import { DrawerModal } from "../../components/DrawerModal";
+import { triggerBlobDownload } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import type { TenantMemberDto } from "../../types/domain";
+import { ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RELATION_OPTIONS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, resolveLinkedEntityRoute, statusCategoryColor } from "./issueLabels";
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const BORDER = "1px solid var(--border-subtle, var(--line-default))";
+const COL: React.CSSProperties = { display: "flex", flexDirection: "column", gap: "8px" };
+const SECTION_STYLE: React.CSSProperties = { ...COL, paddingTop: "10px", borderTop: BORDER };
+const SECTION_LABEL: React.CSSProperties = { fontSize: "12px", fontWeight: 600, color: "var(--text-primary)" };
+const META_LABEL: React.CSSProperties = { fontSize: "11px", fontWeight: 550, color: "var(--text-muted)" };
+const ROW_BETWEEN: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" };
+const LIST_ROW: React.CSSProperties = { ...ROW_BETWEEN, padding: "6px 9px", borderRadius: "var(--radius-sm)", background: "var(--bg-subtle)", border: BORDER };
+const SUBTLE_BOX: React.CSSProperties = { padding: "10px", borderRadius: "var(--radius-md)", background: "var(--bg-subtle)", border: BORDER };
+const ELLIPSIS: React.CSSProperties = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
+const AVATAR_BASE: React.CSSProperties = { borderRadius: "50%", fontWeight: 600, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
+
+const INITIAL_LINK_FORM = {
+  open: false,
+  mode: "domain_entity" as "domain_entity" | "issue",
+  entityKind: "part" as LinkedEntityKind,
+  entityId: "",
+  entityLabel: "",
+  targetKey: "",
+  relation: "relates_to" as IssueRelation,
+};
+
+function dotStyle(color: string): React.CSSProperties {
+  return { width: "7px", height: "7px", borderRadius: "50%", background: color, flexShrink: 0 };
+}
+
+function priorityColor(priority: IssuePriority): string {
+  const tone = priorityTone(priority);
+  if (tone === "danger") return "var(--danger, var(--err-ink))";
+  if (tone === "warn") return "var(--warning, var(--warn-ink))";
+  return tone === "neutral" ? "var(--text-primary)" : "var(--text-muted)";
+}
+
+function normalizeLabelSlug(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "");
+}
+
+function MetaRow({ label, right, children }: { label: string; right?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+      <div style={ROW_BETWEEN}>
+        <span style={META_LABEL}>{label}</span>
+        {right}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export interface IssueDetailDrawerProps {
+  tenant: string;
+  issueKey: string | null;
+  project: IssueProject | null;
+  sprints: IssueSprint[];
+  members: TenantMemberDto[];
+  canWrite: boolean;
+  onClose: () => void;
+  onSelectIssue: (issueKey: string) => void;
+  onMutated: () => void;
+}
+
+export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members, canWrite, onClose, onSelectIssue, onMutated }: IssueDetailDrawerProps) {
+  const queryClient = useQueryClient();
+  const { navigate, pushToast, reportApiError } = useAppState();
+  const caps = useCapabilities();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const detailQuery = useQuery({
+    queryKey: ["issues-detail", tenant, issueKey],
+    queryFn: () => issuesApi.getIssue(tenant, issueKey!),
+    enabled: Boolean(tenant && issueKey),
+    staleTime: 10_000,
+  });
+
+  const detail = detailQuery.data;
+  const issue = detail?.issue;
+
+  const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [transitionPrompt, setTransitionPrompt] = useState<{ transition: WorkflowTransition; resolution: IssueResolution; comment: string } | null>(null);
+  const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
+  const [subtaskForm, setSubtaskForm] = useState({ open: false, title: "" });
+  const [logTime, setLogTime] = useState({ open: false, minutes: "" });
+  const [newLabel, setNewLabel] = useState("");
+  const [activeTab, setActiveTab] = useState<"comments" | "activity">("comments");
+  const [comment, setComment] = useState({ body: "", internal: false });
+
+  useEffect(() => {
+    setTransitionPrompt(null);
+    setLinkForm(INITIAL_LINK_FORM);
+    setSubtaskForm({ open: false, title: "" });
+    setLogTime({ open: false, minutes: "" });
+    setNewLabel("");
+    setComment({ body: "", internal: false });
+    setActiveTab("comments");
+  }, [issueKey]);
+
+  useEffect(() => {
+    if (!issue) return;
+    setDrafts({
+      title: issue.title,
+      description: issue.description,
+      parent: issue.parent_key ?? "",
+      points: issue.story_points != null ? String(issue.story_points) : "",
+      estimate: issue.estimate_minutes != null && issue.estimate_minutes > 0 ? formatDurationMinutes(issue.estimate_minutes) : "",
+    });
+  }, [issue?.key, issue?.version, issue?.title, issue?.description, issue?.parent_key, issue?.story_points, issue?.estimate_minutes]);
+
+  const statusNames = useMemo(() => new Map((project?.workflow.statuses ?? []).map((st) => [st.key, st.name])), [project]);
+  const statusOrder = useMemo(() => new Map((project?.workflow.statuses ?? []).map((st, idx) => [st.key, idx])), [project]);
+  const memberNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of members) {
+      const label = (m.display_name || m.email || "Team member").trim();
+      if (m.user_id) {
+        map.set(m.user_id, label);
+        map.set(m.user_id.toLowerCase(), label);
+      }
+      if (m.email) {
+        map.set(m.email, label);
+        map.set(m.email.toLowerCase(), label);
+      }
+    }
+    return map;
+  }, [members]);
+
+  const visibleTransitions = useMemo(() => (detail ? detail.allowed_transitions.filter((tr) => !(caps.is_agent && tr.human_only)) : []), [detail, caps.is_agent]);
+  const projectSprints = useMemo(() => (issue ? sprints.filter((s) => s.project_key === issue.project_key && (s.state !== "completed" || s.id === issue.sprint_id)) : sprints), [sprints, issue]);
+
+  const runAction = async (label: string, fn: () => Promise<IssueDetail | void>) => {
+    setBusyAction(label);
+    try {
+      const updated = await fn();
+      if (updated && issueKey) queryClient.setQueryData(["issues-detail", tenant, issueKey], updated);
+      await queryClient.invalidateQueries({ queryKey: ["issues-detail", tenant, issueKey] });
+      onMutated();
+    } catch (err) {
+      reportApiError(label, err);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const patchIssue = (patch: Omit<UpdateIssueRequest, "expected_version">, label: string) =>
+    !issue || !canWrite ? Promise.resolve() : runAction(label, () => issuesApi.updateIssue(tenant, issue.key, { expected_version: issue.version, ...patch }));
+
+  const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null) => {
+    if (!issue || !canWrite) return;
+    void runAction("Transition issue", async () => {
+      const updated = await issuesApi.transitionIssue(tenant, issue.key, {
+        expected_version: issue.version,
+        to_status: tr.to,
+        resolution: resolution ?? null,
+        comment: commentText?.trim() || null,
+      });
+      setTransitionPrompt(null);
+      pushToast({ tone: "ok", title: `${updated.issue.key} moved to ${formatIssueStatusLabel(updated.issue.status, statusNames)}` });
+      return updated;
+    });
+  };
+
+  const handleTransitionClick = (tr: WorkflowTransition) => {
+    if (!canWrite || busyAction) return;
+    if (tr.require_resolution || tr.require_comment) {
+      setTransitionPrompt({ transition: tr, resolution: "done", comment: "" });
+      return;
+    }
+    executeTransition(tr);
+  };
+
+  const handleConfirmTransition = (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!transitionPrompt || (transitionPrompt.transition.require_comment && !transitionPrompt.comment.trim())) return;
+    executeTransition(
+      transitionPrompt.transition,
+      transitionPrompt.transition.require_resolution ? transitionPrompt.resolution : null,
+      transitionPrompt.comment.trim() || null,
+    );
+  };
+
+  const handleAddLink = (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!issue || !canWrite) return;
+    if (linkForm.mode === "domain_entity" ? !linkForm.entityId.trim() : !linkForm.targetKey.trim()) return;
+    void runAction("Add link", async () => {
+      await issuesApi.addLink(tenant, issue.key, {
+        target:
+          linkForm.mode === "domain_entity"
+            ? { kind: "domain_entity", entity_kind: linkForm.entityKind, entity_id: linkForm.entityId.trim(), label: linkForm.entityLabel.trim() || null }
+            : { kind: "issue", target_key: linkForm.targetKey.trim().toUpperCase(), relation: linkForm.relation },
+      });
+      setLinkForm(INITIAL_LINK_FORM);
+    });
+  };
+
+  const handleOpenDomainLink = (kind: LinkedEntityKind, entityId: string) => {
+    const route = resolveLinkedEntityRoute(kind, entityId);
+    if (!route || route.externalUrl) return;
+    if (route.hints) emitNavHints(route.hints);
+    onClose();
+    navigate(route.destination);
+  };
+
+  const handleCreateSubtask = (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!issue || !canWrite || !subtaskForm.title.trim()) return;
+    void runAction("Create subtask", async () => {
+      const created = await issuesApi.createIssue(tenant, { project_key: issue.project_key, issue_type: "subtask", parent_key: issue.key, title: subtaskForm.title.trim() });
+      setSubtaskForm({ open: false, title: "" });
+      pushToast({ tone: "ok", title: `Created subtask ${created.issue.key}` });
+    });
+  };
+
+  const handleUploadAttachment = async (file: File | undefined) => {
+    if (!file || !issue || !canWrite) return;
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      pushToast({ tone: "error", title: "File too large", detail: "Attachments can be up to 10 MB." });
+      return;
+    }
+    await runAction("Upload attachment", async () => {
+      await issuesApi.addAttachment(tenant, issue.key, {
+        filename: file.name,
+        content_type: file.type || "application/octet-stream",
+        content_base64: await fileToBase64Payload(file),
+      });
+      pushToast({ tone: "ok", title: `Attached ${file.name}` });
+    });
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const handleDownloadAttachment = async (attachmentId: string, fallbackName: string) => {
+    if (!issue) return;
+    setBusyAction(`dl-${attachmentId}`);
+    try {
+      const res = await issuesApi.downloadAttachment(tenant, issue.key, attachmentId);
+      triggerBlobDownload(res.blob, res.filename || fallbackName);
+    } catch (err) {
+      reportApiError("Download attachment", err);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAddComment = (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!issue || !canWrite || !comment.body.trim()) return;
+    void runAction("Post comment", async () => {
+      await issuesApi.addComment(tenant, issue.key, { body: comment.body.trim(), internal_only: comment.internal });
+      setComment({ body: "", internal: false });
+    });
+  };
+
+  const commitEstimate = (raw: string, current: number | null | undefined) => {
+    if (!issue || !canWrite) return;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (current != null) void patchIssue({ estimate_minutes: null }, "Update estimate");
+      return;
+    }
+    const mins = parseDurationToMinutes(trimmed);
+    if (mins == null) {
+      setDrafts((d) => ({ ...d, estimate: current != null && current > 0 ? formatDurationMinutes(current) : "" }));
+      return;
+    }
+    if (mins !== (current ?? null)) {
+      void patchIssue({ estimate_minutes: mins }, "Update estimate");
+    } else {
+      setDrafts((d) => ({ ...d, estimate: mins > 0 ? formatDurationMinutes(mins) : "" }));
+    }
+  };
+
+  const commitIntField = (raw: string, current: number | null | undefined, field: "story_points") => {
+    if (!issue || !canWrite) return;
+    const trimmed = raw.trim();
+    const next = trimmed ? Number.parseInt(trimmed, 10) : null;
+    if ((trimmed && (!Number.isFinite(next) || (next ?? -1) < 0)) || next === (current ?? null)) return;
+    void patchIssue({ [field]: next }, "Update story points");
+  };
+
+  const commitParent = () => {
+    if (!issue || !canWrite) return;
+    const clean = drafts.parent.trim().toUpperCase();
+    if (clean !== (issue.parent_key ?? "")) void patchIssue({ parent_key: clean || null }, "Update parent");
+  };
+
+  const handleLogTime = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const mins = Number.parseInt(logTime.minutes.trim(), 10);
+    if (!issue || !canWrite || !Number.isFinite(mins) || mins <= 0) return;
+    await patchIssue({ add_logged_minutes: mins }, "Log time");
+    setLogTime({ open: false, minutes: "" });
+  };
+
+  const handleAddLabel = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!issue || !canWrite) return;
+    const slug = normalizeLabelSlug(newLabel);
+    if (slug && !issue.labels.includes(slug)) await patchIssue({ labels: [...issue.labels, slug] }, "Add label");
+    setNewLabel("");
+  };
+
+  const textDirty = Boolean(issue && (drafts.title.trim() !== issue.title || drafts.description !== issue.description));
+  const doneChildren = detail?.children.filter((c) => c.status_category === "done").length ?? 0;
+  const assigneeInList = Boolean(issue?.assignee_id && members.some((m) => m.user_id === issue.assignee_id));
+  const currentSprint = sprints.find((s) => s.id === issue?.sprint_id);
+  const reporterName = issue ? resolveIssueMemberName(issue.reporter_id, memberNames, "Team member") : "";
+
+  const handleCopyKey = () => {
+    if (!issue) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(issue.key);
+    }
+    pushToast({ tone: "info", title: `Copied ${issue.key}` });
+  };
+
+  return (
+    <DrawerModal
+      open={Boolean(issueKey)}
+      onClose={onClose}
+      title={issue ? `${issue.key} · ${ISSUE_TYPE_LABELS[issue.issue_type]}` : (issueKey ?? "Issue")}
+      subtitle={issue ? `${issue.resolution ? `${RESOLUTION_LABELS[issue.resolution]} · ` : ""}Updated ${formatShortIssueDate(issue.updated_at)}` : undefined}
+      variant="drawer"
+      width="xl"
+      testId="issue-detail-drawer"
+    >
+      {detailQuery.isLoading && <div style={{ padding: "24px 4px", fontSize: "13px", color: "var(--text-muted)" }}>Loading {issueKey}...</div>}
+      {detailQuery.isError && (
+        <div className="banner banner-error" style={{ justifyContent: "space-between" }}>
+          <span>{formatApiError(detailQuery.error).message}</span>
+          <button type="button" className="btn btn-xs" onClick={() => void detailQuery.refetch()}>Retry</button>
+        </div>
+      )}
+
+      {detail && issue && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          <div style={{ ...COL, paddingBottom: "10px", borderBottom: BORDER }}>
+            <div style={{ ...ROW_BETWEEN, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+                <span className="badge badge-neutral" style={{ gap: "6px" }}>
+                  <span style={dotStyle(statusCategoryColor(issue.status_category))} />
+                  {formatIssueStatusLabel(issue.status, statusNames)}
+                </span>
+                {issue.resolution && <span className="badge badge-teal">{RESOLUTION_LABELS[issue.resolution]}</span>}
+                {canWrite && visibleTransitions.length > 0 && (
+                  <>
+                    <span style={{ fontSize: "11px", color: "var(--text-muted)", margin: "0 2px" }}>Move to</span>
+                    {visibleTransitions.map((tr) => {
+                      const active = transitionPrompt?.transition.to === tr.to && transitionPrompt?.transition.name === tr.name;
+                      const currentIdx = statusOrder.get(issue.status) ?? -1;
+                      const targetIdx = statusOrder.get(tr.to) ?? -1;
+                      const isForward = targetIdx > currentIdx;
+                      return (
+                        <button
+                          key={`${tr.to}-${tr.name}`}
+                          type="button"
+                          className={active ? "btn btn-xs btn-primary" : "btn btn-xs"}
+                          style={!active && isForward ? { background: "var(--accent-tint)", borderColor: "var(--accent)", color: "var(--accent-ink, var(--accent))" } : undefined}
+                          disabled={Boolean(busyAction)}
+                          onClick={() => handleTransitionClick(tr)}
+                          title={`Move to ${formatIssueStatusLabel(tr.to, statusNames)}`}
+                        >
+                          {tr.name}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+              <button type="button" className="btn btn-xs btn-ghost" onClick={handleCopyKey} title={`Copy ${issue.key}`}>
+                <Copy size={12} /> Copy key
+              </button>
+            </div>
+
+            {canWrite && transitionPrompt && (
+              <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+                <span style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-primary)" }}>{transitionPrompt.transition.name}</span>
+                {transitionPrompt.transition.require_resolution && (
+                  <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.resolution} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, resolution: ev.target.value as IssueResolution } : p))}>
+                    {RESOLUTION_OPTIONS.map((res) => <option key={res} value={res}>{RESOLUTION_LABELS[res]}</option>)}
+                  </select>
+                )}
+                {transitionPrompt.transition.require_comment && (
+                  <input className="input" style={{ flex: "1 1 200px" }} value={transitionPrompt.comment} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} placeholder="Required comment for this transition" required />
+                )}
+                <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={Boolean(busyAction) || (Boolean(transitionPrompt.transition.require_comment) && !transitionPrompt.comment.trim())}>Confirm</button>
+                <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
+              </form>
+            )}
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", alignItems: "flex-start" }}>
+            <div style={{ flex: "999 1 400px", minWidth: 0, display: "flex", flexDirection: "column", gap: "14px" }}>
+              {/* Title and description */}
+              <div style={{ ...COL, gap: "6px" }}>
+                {canWrite ? (
+                  <>
+                    <input
+                      className="input"
+                      aria-label="Issue title"
+                      value={drafts.title}
+                      onChange={(ev) => setDrafts((d) => ({ ...d, title: ev.target.value }))}
+                      style={{ fontSize: "16px", fontWeight: 600, padding: "4px 6px", marginLeft: "-6px", border: "1px solid transparent", background: "transparent", boxShadow: "none" }}
+                    />
+                    <textarea
+                      className="textarea"
+                      aria-label="Issue description"
+                      rows={3}
+                      value={drafts.description}
+                      onChange={(ev) => setDrafts((d) => ({ ...d, description: ev.target.value }))}
+                      placeholder="Add context, acceptance criteria, or reproduction notes..."
+                      style={{ resize: "none", lineHeight: 1.48 }}
+                    />
+                    {textDirty && (
+                      <div style={{ display: "flex", gap: "6px" }}>
+                        <button type="button" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || !drafts.title.trim()} onClick={() => void patchIssue({ title: drafts.title.trim(), description: drafts.description }, "Save issue details")}>
+                          {busyAction === "Save issue details" ? "Saving..." : "Save changes"}
+                        </button>
+                        <button type="button" className="btn btn-ghost btn-xs" onClick={() => setDrafts((d) => ({ ...d, title: issue.title, description: issue.description }))}>Cancel</button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 600, color: "var(--text-primary)" }}>{issue.title}</h3>
+                    <div style={{ fontSize: "13px", color: issue.description ? "var(--text-secondary)" : "var(--text-muted)", whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
+                      {issue.description || "No description provided."}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Links */}
+              <section data-testid="issue-links-section" style={SECTION_STYLE}>
+                <div style={ROW_BETWEEN}>
+                  <span style={SECTION_LABEL}>Links · {detail.links.length}</span>
+                  {canWrite && (
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => setLinkForm((f) => ({ ...f, open: !f.open }))}>
+                      <Plus size={12} /> Add link
+                    </button>
+                  )}
+                </div>
+
+                {canWrite && linkForm.open && (
+                  <form onSubmit={handleAddLink} style={{ ...SUBTLE_BOX, ...COL }}>
+                    <div className="segmented" style={{ alignSelf: "flex-start" }}>
+                      <button type="button" className={linkForm.mode === "domain_entity" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "domain_entity" }))}>Bomcad record</button>
+                      <button type="button" className={linkForm.mode === "issue" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "issue" }))}>Another issue</button>
+                    </div>
+                    {linkForm.mode === "domain_entity" ? (
+                      <div className="form-grid">
+                        <select className="select" aria-label="Linked record type" value={linkForm.entityKind} onChange={(ev) => setLinkForm((f) => ({ ...f, entityKind: ev.target.value as LinkedEntityKind }))}>
+                          {LINKED_ENTITY_OPTIONS.map((k) => <option key={k} value={k}>{LINKED_ENTITY_LABELS[k]}</option>)}
+                        </select>
+                        <input className="input mono" value={linkForm.entityId} onChange={(ev) => setLinkForm((f) => ({ ...f, entityId: ev.target.value }))} placeholder={linkForm.entityKind === "url" ? "https://..." : "Record ID"} required />
+                        <input className="input" value={linkForm.entityLabel} onChange={(ev) => setLinkForm((f) => ({ ...f, entityLabel: ev.target.value }))} placeholder="Label (optional)" />
+                      </div>
+                    ) : (
+                      <div className="form-grid">
+                        <select className="select" aria-label="Issue link relation" value={linkForm.relation} onChange={(ev) => setLinkForm((f) => ({ ...f, relation: ev.target.value as IssueRelation }))}>
+                          {RELATION_OPTIONS.map((r) => <option key={r} value={r}>{RELATION_LABELS[r]}</option>)}
+                        </select>
+                        <input className="input mono" value={linkForm.targetKey} onChange={(ev) => setLinkForm((f) => ({ ...f, targetKey: ev.target.value.toUpperCase() }))} placeholder="ENG-12" required />
+                      </div>
+                    )}
+                    <div style={{ display: "flex", gap: "6px" }}>
+                      <button type="submit" className="btn btn-primary btn-xs" disabled={Boolean(busyAction)}>Add link</button>
+                      <button type="button" className="btn btn-ghost btn-xs" onClick={() => setLinkForm(INITIAL_LINK_FORM)}>Cancel</button>
+                    </div>
+                  </form>
+                )}
+
+                {detail.links.length === 0 ? (
+                  <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No linked issues or Bomcad records.</div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                    {detail.links.map((link: IssueLink) => {
+                      const target = link.target;
+                      const domainRoute = target.kind === "domain_entity" ? resolveLinkedEntityRoute(target.entity_kind, target.entity_id) : null;
+                      return (
+                        <div key={link.id} style={LIST_ROW}>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                            <Link2 size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                            {target.kind === "issue" ? (
+                              <>
+                                <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{RELATION_LABELS[target.relation]}</span>
+                                <button type="button" className="btn-link mono" onClick={() => onSelectIssue(target.target_key)}>{target.target_key}</button>
+                              </>
+                            ) : (
+                              <>
+                                <span className="badge badge-neutral">{LINKED_ENTITY_LABELS[target.entity_kind]}</span>
+                                {domainRoute?.externalUrl ? (
+                                  <a
+                                    href={domainRoute.externalUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="btn-link mono"
+                                    style={ELLIPSIS}
+                                  >
+                                    {target.entity_id}
+                                    <ExternalLink size={11} />
+                                  </a>
+                                ) : domainRoute ? (
+                                  <button type="button" className="btn-link mono" style={ELLIPSIS} onClick={() => handleOpenDomainLink(target.entity_kind, target.entity_id)}>
+                                    {target.entity_id}
+                                    <ArrowUpRight size={12} />
+                                  </button>
+                                ) : (
+                                  <span className="mono" style={{ fontSize: "12px", color: "var(--text-primary)" }}>{target.entity_id}</span>
+                                )}
+                                {target.label && <span style={{ ...ELLIPSIS, fontSize: "12px", color: "var(--text-secondary)" }}>{target.label}</span>}
+                              </>
+                            )}
+                          </div>
+                          {canWrite && (
+                            <button type="button" className="btn btn-icon btn-ghost" style={{ opacity: 0.45 }} aria-label="Remove link" title="Remove link" disabled={Boolean(busyAction)} onClick={() => void runAction("Remove link", async () => { await issuesApi.removeLink(tenant, issue.key, link.id); })}>
+                              <X size={13} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Subtasks */}
+              <section data-testid="issue-subtasks-section" style={SECTION_STYLE}>
+                <div style={ROW_BETWEEN}>
+                  <span style={SECTION_LABEL}>
+                    {detail.children.length > 0 ? `Subtasks · ${doneChildren} of ${detail.children.length} done` : "Subtasks · 0"}
+                  </span>
+                  {canWrite && issue.issue_type !== "subtask" && (
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => setSubtaskForm((s) => ({ ...s, open: !s.open }))}>
+                      <Plus size={12} /> Add subtask
+                    </button>
+                  )}
+                </div>
+
+                {canWrite && subtaskForm.open && (
+                  <form onSubmit={handleCreateSubtask} style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                    <input className="input" value={subtaskForm.title} onChange={(ev) => setSubtaskForm((s) => ({ ...s, title: ev.target.value }))} placeholder="Subtask title..." autoFocus required />
+                    <button type="submit" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || !subtaskForm.title.trim()}>Add</button>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => setSubtaskForm({ open: false, title: "" })}>Cancel</button>
+                  </form>
+                )}
+
+                {detail.children.length === 0 ? (
+                  <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No subtasks yet.</div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                    {detail.children.map((child) => (
+                      <button key={child.key} type="button" onClick={() => onSelectIssue(child.key)} style={{ ...LIST_ROW, background: "var(--bg-surface, var(--bg-elevated))", cursor: "pointer", textAlign: "left", width: "100%" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                          <span style={dotStyle(statusCategoryColor(child.status_category))} />
+                          <span className="mono" style={{ fontSize: "12px", color: "var(--text-muted)" }}>{child.key}</span>
+                          <span style={{ ...ELLIPSIS, fontSize: "12.5px", color: "var(--text-primary)" }}>{child.title}</span>
+                        </div>
+                        <span style={{ fontSize: "11.5px", color: "var(--text-muted)", flexShrink: 0 }}>{formatIssueStatusLabel(child.status, statusNames)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Attachments */}
+              <section data-testid="issue-attachments-section" style={SECTION_STYLE}>
+                <div style={ROW_BETWEEN}>
+                  <span style={SECTION_LABEL}>Attachments · {detail.attachments.length}</span>
+                  {canWrite && (
+                    <>
+                      <input ref={fileInputRef} type="file" style={{ display: "none" }} onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />
+                      <button type="button" className="btn btn-ghost btn-xs" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
+                        <Upload size={12} /> {busyAction === "Upload attachment" ? "Uploading..." : "Upload file"}
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {detail.attachments.length === 0 ? (
+                  <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No files attached.</div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                    {detail.attachments.map((att) => (
+                      <div key={att.id} style={LIST_ROW}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                          <Paperclip size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ ...ELLIPSIS, fontSize: "12.5px", fontWeight: 500, color: "var(--text-primary)" }}>{att.filename}</div>
+                            <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                              {formatAttachmentBytes(att.size_bytes)} · {resolveIssueMemberName(att.uploaded_by, memberNames, att.uploaded_by_name)} · {formatShortIssueDate(att.created_at)}
+                            </div>
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: "4px", flexShrink: 0 }}>
+                          <button type="button" className="btn btn-icon btn-ghost" aria-label={`Download ${att.filename}`} title="Download" disabled={Boolean(busyAction)} onClick={() => void handleDownloadAttachment(att.id, att.filename)}>
+                            <Download size={13} />
+                          </button>
+                          {canWrite && (
+                            <button type="button" className="btn btn-icon btn-ghost" aria-label={`Delete ${att.filename}`} title="Delete attachment" disabled={Boolean(busyAction)} onClick={() => void runAction("Delete attachment", async () => { await issuesApi.deleteAttachment(tenant, issue.key, att.id); })}>
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Comments and activity */}
+              <section style={{ ...SECTION_STYLE, gap: "10px" }}>
+                <div className="subtabs">
+                  <button type="button" className={`subtab ${activeTab === "comments" ? "active" : ""}`} onClick={() => setActiveTab("comments")}>
+                    Comments <span className="tab-count">{detail.comments.length}</span>
+                  </button>
+                  <button type="button" className={`subtab ${activeTab === "activity" ? "active" : ""}`} onClick={() => setActiveTab("activity")}>
+                    Activity <span className="tab-count">{detail.activity.length}</span>
+                  </button>
+                </div>
+
+                {activeTab === "comments" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                    {detail.comments.length === 0 ? (
+                      <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No comments yet.</div>
+                    ) : (
+                      detail.comments.map((c) => {
+                        const author = resolveIssueMemberName(c.author_id, memberNames, c.author_name || "Team member");
+                        return (
+                          <div key={c.id} style={{ ...SUBTLE_BOX, display: "flex", flexDirection: "column", gap: "5px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "7px" }}>
+                              <span style={{ ...AVATAR_BASE, width: "20px", height: "20px", background: "var(--accent-tint)", color: "var(--accent-ink, var(--accent))", fontSize: "10px" }}>{memberInitials(author)}</span>
+                              <span style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-primary)" }}>{author}</span>
+                              <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>{formatShortIssueDate(c.created_at)}</span>
+                              {c.internal_only && <span className="badge badge-amber" style={{ marginLeft: "auto" }}><Lock size={10} /> Internal</span>}
+                            </div>
+                            <div style={{ fontSize: "13px", color: "var(--text-secondary)", whiteSpace: "pre-wrap", lineHeight: 1.48 }}>{c.body}</div>
+                          </div>
+                        );
+                      })
+                    )}
+
+                    {canWrite && (
+                      <form onSubmit={handleAddComment} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                        <textarea data-testid="issue-comment-input" className="textarea" rows={2} style={{ resize: "none" }} value={comment.body} onChange={(ev) => setComment((c) => ({ ...c, body: ev.target.value }))} placeholder="Add a comment..." />
+                        <div style={ROW_BETWEEN}>
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "var(--text-secondary)", cursor: "pointer" }}>
+                            <input type="checkbox" checked={comment.internal} onChange={(ev) => setComment((c) => ({ ...c, internal: ev.target.checked }))} />
+                            Internal only
+                          </label>
+                          <button type="submit" data-testid="issue-comment-submit-btn" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || !comment.body.trim()}>
+                            {busyAction === "Post comment" ? "Posting..." : "Post comment"}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                ) : (
+                  <div style={COL}>
+                    {detail.activity.length === 0 ? (
+                      <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No activity recorded yet.</div>
+                    ) : (
+                      detail.activity.map((entry) => {
+                        const actor = resolveIssueMemberName(entry.actor_id, memberNames, entry.actor_name || "Team member");
+                        return (
+                          <div key={entry.id} style={{ ...ROW_BETWEEN, alignItems: "baseline", fontSize: "12.5px", paddingBottom: "7px", borderBottom: BORDER }}>
+                            <div style={{ color: "var(--text-secondary)", minWidth: 0 }}>
+                              <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>{actor}</strong>{" "}
+                              {formatActivityAction(entry.action, entry.field, entry.old_value, entry.new_value, memberNames)}
+                            </div>
+                            <span style={{ fontSize: "11.5px", color: "var(--text-muted)", flexShrink: 0 }}>{formatShortIssueDate(entry.created_at)}</span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {/* Quiet right metadata column */}
+            <aside style={{ ...SUBTLE_BOX, flex: "1 0 240px", minWidth: "240px", padding: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
+              <MetaRow label="Priority">
+                {canWrite ? (
+                  <select className="select" aria-label="Priority" value={issue.priority} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ priority: ev.target.value as IssuePriority }, "Update priority")}>
+                    {PRIORITY_OPTIONS.map((p) => <option key={p} value={p}>{PRIORITY_LABELS[p]}</option>)}
+                  </select>
+                ) : (
+                  <span style={{ fontSize: "12.5px", fontWeight: 550, color: priorityColor(issue.priority) }}>{PRIORITY_LABELS[issue.priority]}</span>
+                )}
+              </MetaRow>
+
+              <MetaRow label="Type">
+                {canWrite ? (
+                  <select className="select" aria-label="Issue type" value={issue.issue_type} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ issue_type: ev.target.value as IssueType }, "Update type")}>
+                    {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
+                  </select>
+                ) : (
+                  <span style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{ISSUE_TYPE_LABELS[issue.issue_type]}</span>
+                )}
+              </MetaRow>
+
+              <MetaRow label="Assignee">
+                {canWrite ? (
+                  <select className="select" aria-label="Assignee" value={issue.assignee_id ?? ""} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ assignee_id: ev.target.value || null }, "Update assignee")}>
+                    <option value="">Unassigned</option>
+                    {issue.assignee_id && !assigneeInList && <option value={issue.assignee_id}>{resolveIssueMemberName(issue.assignee_id, memberNames, "Team member")}</option>}
+                    {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.display_name || m.email}</option>)}
+                  </select>
+                ) : (
+                  <span style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{resolveIssueMemberName(issue.assignee_id, memberNames, "Unassigned")}</span>
+                )}
+              </MetaRow>
+
+              <MetaRow label="Reporter">
+                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                  <span style={{ ...AVATAR_BASE, width: "18px", height: "18px", background: "var(--bg-surface, var(--bg-elevated))", border: BORDER, color: "var(--text-secondary)", fontSize: "9.5px" }}>{memberInitials(reporterName)}</span>
+                  <span style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{reporterName}</span>
+                </div>
+              </MetaRow>
+
+              <MetaRow label="Sprint">
+                {canWrite ? (
+                  <select className="select" aria-label="Sprint" value={issue.sprint_id ?? ""} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ sprint_id: ev.target.value || null }, "Update sprint")}>
+                    <option value="">Backlog</option>
+                    {projectSprints.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select>
+                ) : (
+                  <span style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{currentSprint?.name ?? "Backlog"}</span>
+                )}
+              </MetaRow>
+
+              <MetaRow label="Parent" right={issue.parent_key && <button type="button" className="btn-link mono" style={{ fontSize: "11.5px" }} onClick={() => onSelectIssue(issue.parent_key!)}>Open {issue.parent_key}</button>}>
+                {canWrite ? (
+                  <input className={drafts.parent ? "input mono" : "input"} aria-label="Parent issue key" value={drafts.parent} onChange={(ev) => setDrafts((d) => ({ ...d, parent: ev.target.value.toUpperCase() }))} onBlur={commitParent} onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); commitParent(); } }} placeholder="Add parent key" />
+                ) : (
+                  <span className="mono" style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{issue.parent_key || "—"}</span>
+                )}
+              </MetaRow>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                <MetaRow label="Points">
+                  {canWrite ? (
+                    <input type="number" min={0} max={1000} className="input num" aria-label="Story points" value={drafts.points} onChange={(ev) => setDrafts((d) => ({ ...d, points: ev.target.value }))} onBlur={() => commitIntField(drafts.points, issue.story_points, "story_points")} onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); commitIntField(drafts.points, issue.story_points, "story_points"); } }} placeholder="—" />
+                  ) : (
+                    <span className="num" style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{issue.story_points != null ? issue.story_points : "—"}</span>
+                  )}
+                </MetaRow>
+                <MetaRow label="Due date">
+                  {canWrite ? (
+                    <input type="date" className="input" aria-label="Due date" value={issue.due_date?.slice(0, 10) ?? ""} disabled={Boolean(busyAction)} style={isIssueOverdue(issue.due_date, issue.status_category) ? { color: "var(--danger, var(--err-ink))" } : undefined} onChange={(ev) => void patchIssue({ due_date: ev.target.value || null }, "Update due date")} />
+                  ) : (
+                    <span style={{ fontSize: "12.5px", color: isIssueOverdue(issue.due_date, issue.status_category) ? "var(--danger, var(--err-ink))" : "var(--text-primary)" }}>
+                      {issue.due_date ? formatShortIssueDate(issue.due_date) : "—"}
+                    </span>
+                  )}
+                </MetaRow>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px", paddingTop: "8px", borderTop: BORDER }}>
+                <div style={ROW_BETWEEN}>
+                  <span style={META_LABEL}>Time tracking</span>
+                  {canWrite && <button type="button" className="btn-link" style={{ fontSize: "11.5px" }} onClick={() => setLogTime((l) => ({ ...l, open: !l.open }))}><Clock size={11} /> Log time</button>}
+                </div>
+                <div style={{ ...ROW_BETWEEN, fontSize: "12px" }}>
+                  <span style={{ color: "var(--text-muted)" }}>Estimate</span>
+                  {canWrite ? (
+                    <input
+                      type="text"
+                      className="input num"
+                      aria-label="Estimate duration"
+                      style={{ width: "86px", textAlign: "right", padding: "2px 6px", fontSize: "12px" }}
+                      value={drafts.estimate}
+                      onChange={(ev) => setDrafts((d) => ({ ...d, estimate: ev.target.value }))}
+                      onBlur={() => commitEstimate(drafts.estimate, issue.estimate_minutes)}
+                      onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); commitEstimate(drafts.estimate, issue.estimate_minutes); } }}
+                      placeholder="e.g. 4h"
+                    />
+                  ) : (
+                    <span className="num" style={{ color: "var(--text-primary)" }}>{formatDurationMinutes(issue.estimate_minutes)}</span>
+                  )}
+                </div>
+                <div style={{ ...ROW_BETWEEN, fontSize: "12px" }}>
+                  <span style={{ color: "var(--text-muted)" }}>Logged</span>
+                  <span className="num" style={{ color: "var(--text-primary)", fontWeight: 550 }}>{formatDurationMinutes(issue.logged_minutes)}</span>
+                </div>
+                {canWrite && logTime.open && (
+                  <form onSubmit={handleLogTime} style={{ display: "flex", gap: "5px" }}>
+                    <input type="number" min={1} className="input num" value={logTime.minutes} onChange={(ev) => setLogTime((l) => ({ ...l, minutes: ev.target.value }))} placeholder="Minutes" aria-label="Log time in minutes" required />
+                    <button type="submit" className="btn btn-primary btn-xs" disabled={Boolean(busyAction)}>Add</button>
+                  </form>
+                )}
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px", paddingTop: "8px", borderTop: BORDER }}>
+                <span style={META_LABEL}>Labels</span>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
+                  {issue.labels.length === 0 ? (
+                    <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>None</span>
+                  ) : (
+                    issue.labels.map((label) => (
+                      <span key={label} className="badge badge-neutral">
+                        {label}
+                        {canWrite && (
+                          <button type="button" onClick={() => void patchIssue({ labels: issue.labels.filter((l) => l !== label) }, "Remove label")} aria-label={`Remove label ${label}`} style={{ border: "none", background: "transparent", padding: 0, cursor: "pointer", color: "var(--text-muted)", display: "inline-flex" }}>
+                            <X size={10} />
+                          </button>
+                        )}
+                      </span>
+                    ))
+                  )}
+                </div>
+                {canWrite && (
+                  <form onSubmit={handleAddLabel} style={{ display: "flex", gap: "5px" }}>
+                    <input className="input" style={{ fontSize: "12px", padding: "3px 7px" }} value={newLabel} onChange={(ev) => setNewLabel(ev.target.value)} placeholder="Add label..." aria-label="Add label" />
+                    <button type="submit" className="btn btn-xs" disabled={Boolean(busyAction) || !newLabel.trim()} aria-label="Confirm add label"><Plus size={12} /></button>
+                  </form>
+                )}
+              </div>
+            </aside>
+          </div>
+        </div>
+      )}
+    </DrawerModal>
+  );
+}

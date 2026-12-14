@@ -184,6 +184,7 @@ export type DestinationId =
   | "ops.mes"
   | "ops.quality"
   | "ops.sales"
+  | "ops.issues"
   | "ops.master"
   | "ops.integrations"
   // Books
@@ -307,6 +308,14 @@ export const DESTINATIONS: DestinationDef[] = [
     shortLabel: "Sales & Orders",
     route: "/operations/sales",
     description: "CNC quantity-break quoting, white-label PDF quotes, sales orders, and ATP",
+  },
+  {
+    id: "ops.issues",
+    area: "operations",
+    label: "Issues",
+    shortLabel: "Issues",
+    route: "/operations/issues",
+    description: "Projects, Kanban and Scrum boards, sprint planning, backlog, and cross-domain issue tracking",
   },
   {
     id: "ops.master",

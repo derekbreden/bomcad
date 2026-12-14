@@ -113,8 +113,11 @@ interface StatementsModel {
   longTermLiabilities: StatementLine[];
   totalLiabilities: number;
   equityAccounts: StatementLine[];
+  otherEquityAccounts: StatementLine[];
+  retainedEarningsAccounts: StatementLine[];
   currentPeriodNetIncome: number;
   totalEquity: number;
+  balanceSheetBasis: "cash" | "accrual";
   isBalanced: boolean;
   cashFlow: CashFlowModel;
 }
@@ -172,6 +175,25 @@ const LEGACY_FX_CODES = new Set(["6100", "6110"]);
 function safeCurrency(raw: unknown, fallback = "USD"): string {
   const s = typeof raw === "string" ? raw.trim().toUpperCase() : "";
   return /^[A-Z]{3}$/.test(s) ? s : fallback;
+}
+
+function parseAccountingBasis(raw: unknown): "cash" | "accrual" | null {
+  if (typeof raw !== "string") return null;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "cash") return "cash";
+  if (norm === "accrual") return "accrual";
+  return null;
+}
+
+function defaultEquityAccountName(code: string): string {
+  if (code === "3000") return "Owner's Capital";
+  if (code === "3200") return "Retained Earnings";
+  if (code === "3300") return "Owner's Draw";
+  return `GL Account ${code}`;
+}
+
+function isRetainedEarningsLine(line: StatementLine): boolean {
+  return line.code === "3200" || line.name.toLowerCase().includes("retained earnings");
 }
 
 interface ScheduleFAccountBreakdown {
@@ -316,10 +338,17 @@ function buildPreviewScheduleF(basis: "cash" | "accrual", from: string, to: stri
   const partIIExpenses: ScheduleFLineModel[] = [
     {
       line: "16",
-      label: "Fertilizers and lime",
+      label: "Feed",
       irsReference: "Schedule F Part II, Line 16",
+      amount: 19600,
+      accounts: [{ accountCode: "6160", accountName: "Feed Purchased", amount: 19600 }],
+    },
+    {
+      line: "17",
+      label: "Fertilizers and lime",
+      irsReference: "Schedule F Part II, Line 17",
       amount: 64200,
-      accounts: [{ accountCode: "6210", accountName: "Fertilizer & Lime", amount: 64200 }],
+      accounts: [{ accountCode: "6170", accountName: "Fertilizers & Lime", amount: 64200 }],
     },
     {
       line: "19",
@@ -465,7 +494,44 @@ function extractLiveStatements(
 
   const assetsAll = mapEntries(bs.assets as Record<string, string> | undefined);
   const liabilitiesAll = mapEntries(bs.liabilities as Record<string, string> | undefined);
-  const equityAccounts = mapEntries(bs.equity_accounts as Record<string, string> | undefined);
+  const baseEquityAccounts: StatementLine[] = Object.entries(
+    (bs.equity_accounts as Record<string, string> | undefined) ?? {},
+  )
+    .map(([code, val]) => ({
+      code,
+      name: nameByCode.get(code) ?? defaultEquityAccountName(code),
+      amount: normalizeZero(parseDecimal(val)),
+    }))
+    .sort((a, b) => a.code.localeCompare(b.code));
+  const currentPeriodNetIncome = normalizeZero(parseDecimal(bs.current_period_net_income as string));
+  const totalEquity = normalizeZero(parseDecimal(bs.total_equity as string));
+  const rawSeparateRetained =
+    bs.retained_earnings !== undefined
+      ? normalizeZero(parseDecimal(bs.retained_earnings as string | number))
+      : bs.prior_unclosed_net_income !== undefined
+        ? normalizeZero(parseDecimal(bs.prior_unclosed_net_income as string | number))
+        : null;
+  const postedEquitySum = baseEquityAccounts.reduce((s, e) => s + e.amount, 0);
+  const equityAccounts = [...baseEquityAccounts];
+  if (
+    rawSeparateRetained !== null &&
+    Math.abs(rawSeparateRetained) > 0.004 &&
+    !equityAccounts.some(isRetainedEarningsLine) &&
+    Math.abs(postedEquitySum + rawSeparateRetained + currentPeriodNetIncome - totalEquity) <= 0.01
+  ) {
+    equityAccounts.push({
+      code: "3200",
+      name: nameByCode.get("3200") ?? "Retained Earnings",
+      amount: rawSeparateRetained,
+    });
+    equityAccounts.sort((a, b) => a.code.localeCompare(b.code));
+  }
+  const retainedEarningsAccounts = equityAccounts.filter(isRetainedEarningsLine);
+  const otherEquityAccounts = equityAccounts.filter((e) => !isRetainedEarningsLine(e));
+  const balanceSheetBasis: "cash" | "accrual" =
+    parseAccountingBasis(raw.balance_sheet_basis) ??
+    parseAccountingBasis(bs.basis) ??
+    "accrual";
 
   // Prefer backend classified balance sheet when present so 2510 Operating LOC lands in Current Liabilities.
   const classified = (raw.balance_sheet_classification ??
@@ -596,8 +662,11 @@ function extractLiveStatements(
     longTermLiabilities,
     totalLiabilities: normalizeZero(parseDecimal(bs.total_liabilities as string)),
     equityAccounts,
-    currentPeriodNetIncome: normalizeZero(parseDecimal(bs.current_period_net_income as string)),
-    totalEquity: normalizeZero(parseDecimal(bs.total_equity as string)),
+    otherEquityAccounts,
+    retainedEarningsAccounts,
+    currentPeriodNetIncome,
+    totalEquity,
+    balanceSheetBasis,
     isBalanced: Boolean(bs.is_balanced),
     cashFlow,
   };
@@ -633,6 +702,8 @@ function buildDemoStatements(basis: "cash" | "accrual"): StatementsModel {
     longTermLiabilities.reduce((s, r) => s + r.amount, 0);
 
   const equityAccounts = pick("equity");
+  const retainedEarningsAccounts = equityAccounts.filter(isRetainedEarningsLine);
+  const otherEquityAccounts = equityAccounts.filter((e) => !isRetainedEarningsLine(e));
   const totalEquity = equityAccounts.reduce((s, r) => s + r.amount, 0) + netIncome;
 
   const bankAccounts = currentAssets.filter((a) => a.code === "1100" || a.code === "1110");
@@ -664,8 +735,11 @@ function buildDemoStatements(basis: "cash" | "accrual"): StatementsModel {
     longTermLiabilities,
     totalLiabilities,
     equityAccounts,
+    otherEquityAccounts,
+    retainedEarningsAccounts,
     currentPeriodNetIncome: netIncome,
     totalEquity,
+    balanceSheetBasis: basis,
     isBalanced: Math.abs(totalAssets - (totalLiabilities + totalEquity)) < 0.01,
     cashFlow: {
       netIncome,
@@ -928,22 +1002,25 @@ export function ReportsCpaView() {
   });
   const [glAccountFilter, setGlAccountFilter] = useState("");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
-  type TaxYearChoice = "2025" | "2026" | "ytd" | "all";
+  const currentCalendarYear = new Date().getFullYear();
+  const priorTaxYear = currentCalendarYear - 1;
+  type TaxYearChoice = "prior" | "current" | "ytd" | "all";
   const [taxYearChoice, setTaxYearChoice] = useState<TaxYearChoice>("ytd");
   const [fromDate, setFromDate] = useState(yearStartIsoDate);
   const [toDate, setToDate] = useState(todayIsoDate);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [extendedZip, setExtendedZip] = useState<boolean>(() => isAgFarm);
+  const [cpaImportPeriod13, setCpaImportPeriod13] = useState(false);
 
   const handleSelectTaxYear = (choice: TaxYearChoice) => {
     setTaxYearChoice(choice);
-    if (choice === "2025") {
-      setFromDate("2025-01-01");
-      setToDate("2025-12-31");
-    } else if (choice === "2026") {
-      setFromDate("2026-01-01");
-      setToDate("2026-12-31");
+    if (choice === "prior") {
+      setFromDate(`${priorTaxYear}-01-01`);
+      setToDate(`${priorTaxYear}-12-31`);
+    } else if (choice === "current") {
+      setFromDate(`${currentCalendarYear}-01-01`);
+      setToDate(`${currentCalendarYear}-12-31`);
     } else if (choice === "ytd") {
       setFromDate(yearStartIsoDate());
       setToDate(todayIsoDate());
@@ -954,12 +1031,12 @@ export function ReportsCpaView() {
   };
 
   const effectiveTaxYear: number | undefined =
-    taxYearChoice === "2025"
-      ? 2025
-      : taxYearChoice === "2026"
-        ? 2026
+    taxYearChoice === "prior"
+      ? priorTaxYear
+      : taxYearChoice === "current"
+        ? currentCalendarYear
         : taxYearChoice === "ytd"
-          ? Number(toDate.slice(0, 4)) || new Date().getFullYear()
+          ? Number(toDate.slice(0, 4)) || currentCalendarYear
           : undefined;
 
   // Enterprise Acres inline edit state
@@ -968,7 +1045,6 @@ export function ReportsCpaView() {
   const [savingAcresKey, setSavingAcresKey] = useState<string | null>(null);
 
   // Tax-year lock & Backup restore confirmation state
-  const priorTaxYear = new Date().getFullYear() - 1;
   const [lockingTaxYear, setLockingTaxYear] = useState(false);
   const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
   const [restoringBackup, setRestoringBackup] = useState(false);
@@ -2148,6 +2224,7 @@ export function ReportsCpaView() {
 
   const handleExportBalanceSheetCsv = () => {
     if (!model) return;
+    const bsBasisShort = model.balanceSheetBasis === "cash" ? "Cash" : "Accrual";
     const rows: Array<Array<string | number>> = [
       ...model.currentAssets.map((a) => ["Current Assets", a.code, a.name, a.amount.toFixed(2)]),
       ...model.fixedAssets.map((a) => ["Fixed Assets", a.code, a.name, a.amount.toFixed(2)]),
@@ -2155,14 +2232,15 @@ export function ReportsCpaView() {
       ...model.currentLiabilities.map((l) => ["Current Liabilities", l.code, l.name, l.amount.toFixed(2)]),
       ...model.longTermLiabilities.map((l) => ["Long-Term Liabilities", l.code, l.name, l.amount.toFixed(2)]),
       ["Total", "", "Total Liabilities", model.totalLiabilities.toFixed(2)],
-      ...model.equityAccounts.map((e) => ["Equity", e.code, e.name, e.amount.toFixed(2)]),
-      ["Equity", "NET", `Current Period Net Income (${basis})`, model.currentPeriodNetIncome.toFixed(2)],
+      ...model.otherEquityAccounts.map((e) => ["Equity", e.code, e.name, e.amount.toFixed(2)]),
+      ...model.retainedEarningsAccounts.map((e) => ["Equity", e.code, e.name, e.amount.toFixed(2)]),
+      ["Equity", "NET", "Current Period Net Income", model.currentPeriodNetIncome.toFixed(2)],
       ["Total", "", "Total Equity", model.totalEquity.toFixed(2)],
       ["Total", "", "Total Liabilities & Equity", (model.totalLiabilities + model.totalEquity).toFixed(2)],
     ];
     exportRowsToCsv(
-      `balance-sheet-${toDate}.csv`,
-      ["Section", "GL Code", "Account", "Balance"],
+      `balance-sheet-${model.balanceSheetBasis}-${toDate}.csv`,
+      ["Section", "GL Code", "Account", `Balance (${bsBasisShort})`],
       rows,
     );
     pushToast({ tone: "ok", title: "Exported Balance Sheet CSV" });
@@ -2170,6 +2248,7 @@ export function ReportsCpaView() {
 
   const handlePrintBalanceSheet = () => {
     if (!model) return;
+    const bsBasisLabel = model.balanceSheetBasis === "cash" ? "Cash Basis" : "Accrual Basis";
     const rows: string[][] = [
       ...model.currentAssets.map((a) => [a.code, a.name, formatMoney(a.amount)]),
       ...model.fixedAssets.map((a) => [a.code, a.name, formatMoney(a.amount)]),
@@ -2177,13 +2256,15 @@ export function ReportsCpaView() {
       ...model.currentLiabilities.map((l) => [l.code, l.name, formatMoney(l.amount)]),
       ...model.longTermLiabilities.map((l) => [l.code, l.name, formatMoney(l.amount)]),
       ["", "Total Liabilities", formatMoney(model.totalLiabilities)],
-      ...model.equityAccounts.map((e) => [e.code, e.name, formatMoney(e.amount)]),
-      ["NET", `Current Period Net Income (${basis})`, formatMoney(model.currentPeriodNetIncome)],
+      ...model.otherEquityAccounts.map((e) => [e.code, e.name, formatMoney(e.amount)]),
+      ...model.retainedEarningsAccounts.map((e) => [e.code, e.name, formatMoney(e.amount)]),
+      ["NET", "Current Period Net Income", formatMoney(model.currentPeriodNetIncome)],
+      ["", "Total Equity", formatMoney(model.totalEquity)],
       ["", "Total Liabilities & Equity", formatMoney(model.totalLiabilities + model.totalEquity)],
     ];
     printLedgerTable({
-      title: `Balance Sheet — As Of ${toDate}`,
-      subtitle: `${activeTenant} · ${model.isBalanced ? "Balanced" : "Imbalance Detected"}`,
+      title: `Balance Sheet (${bsBasisLabel}) — As Of ${toDate}`,
+      subtitle: `${activeTenant} · ${bsBasisLabel} · ${model.isBalanced ? "Balanced" : "Imbalance Detected"}`,
       headers: ["GL Code", "Account", "Balance"],
       rows,
       rightAlignCols: [2],
@@ -2375,11 +2456,19 @@ export function ReportsCpaView() {
     if (!file) return;
     const csvText = await file.text();
     try {
-      const res = await bomcadApi.importCpaAdjustments(activeTenant, csvText);
+      const res = await bomcadApi.booksOp<{ posted_count: number; entry_ids: string[] }>(
+        activeTenant,
+        "books.export.import_cpa_adjustments",
+        {
+          csv_text: csvText,
+          period_13: cpaImportPeriod13,
+          ...(activeCompany ? { company: activeCompany } : {}),
+        },
+      );
       await invalidateFinanceQueries();
       pushToast({
         tone: "ok",
-        title: `Posted ${res.posted_count} CPA adjusting journal entries`,
+        title: `Posted ${res.posted_count} CPA adjusting journal entries${cpaImportPeriod13 ? " (Period 13)" : ""}`,
         detail: res.entry_ids.join(", "),
       });
     } catch (err) {
@@ -2389,7 +2478,7 @@ export function ReportsCpaView() {
         const lineCount = Math.max(1, csvText.trim().split(/\r?\n/).length - 1);
         pushToast({
           tone: "info",
-          title: `Parsed ${lineCount} CPA adjusting lines from ${file.name} (Preview)`,
+          title: `Parsed ${lineCount} CPA adjusting lines from ${file.name}${cpaImportPeriod13 ? " (Period 13)" : ""} (Preview)`,
           detail: "Ready to post adjusting journal entries once connected to a live workspace.",
         });
       }
@@ -2643,18 +2732,18 @@ export function ReportsCpaView() {
           >
             {(
               [
-                ["2025", "2025"],
-                ["2026", "2026"],
-                ["ytd", "YTD"],
-                ["all", "All"],
+                ["prior", String(priorTaxYear), `tax-year-${priorTaxYear}-btn`],
+                ["current", String(currentCalendarYear), `tax-year-${currentCalendarYear}-btn`],
+                ["ytd", "YTD", "tax-year-ytd-btn"],
+                ["all", "All", "tax-year-all-btn"],
               ] as const
-            ).map(([key, label]) => (
+            ).map(([key, label, testId]) => (
               <button
                 key={key}
                 type="button"
                 className={taxYearChoice === key ? "active" : ""}
                 onClick={() => handleSelectTaxYear(key)}
-                data-testid={`tax-year-${key}-btn`}
+                data-testid={testId}
               >
                 {label}
               </button>
@@ -3053,6 +3142,26 @@ export function ReportsCpaView() {
                   />
                   <span>Include Extended Schedules (Cash-Accrual Bridge, Fuel, Payroll &amp; Interest)</span>
                 </label>
+                {caps.can_post_journal && (
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--text-sm)",
+                      cursor: "pointer",
+                    }}
+                    title="Post imported CPA CSV entries into fiscal Period 13 for year-end audit adjustments even when periods 01-12 are closed"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={cpaImportPeriod13}
+                      onChange={(e) => setCpaImportPeriod13(e.target.checked)}
+                      data-testid="cpa-import-period-13-toggle"
+                    />
+                    <span>Post as Period 13 (year-end CPA audit adjustment)</span>
+                  </label>
+                )}
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   {caps.can_export_financials && (
                     <button
@@ -3074,7 +3183,12 @@ export function ReportsCpaView() {
                         type="file"
                         accept=".csv,text/csv"
                         hidden
-                        onChange={(e) => void handleImportCpaCsv(e.target.files?.[0] ?? null)}
+                        data-testid="cpa-import-csv-input"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] ?? null;
+                          e.target.value = "";
+                          void handleImportCpaCsv(file);
+                        }}
                       />
                     </label>
                   )}
@@ -3694,6 +3808,14 @@ export function ReportsCpaView() {
             <h2 className="card-title">Full Expanded Balance Sheet (As Of {toDate})</h2>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
               {model && (
+                <span
+                  className={`badge ${model.balanceSheetBasis === "cash" ? "badge-teal" : "badge-neutral"}`}
+                  data-testid="bs-basis-badge"
+                >
+                  {model.balanceSheetBasis === "cash" ? "Cash Basis" : "Accrual Basis"}
+                </span>
+              )}
+              {model && (
                 <span className={`badge ${model.isBalanced ? "badge-green" : "badge-red"}`}>
                   <CheckCircle2 size={12} />
                   <span>
@@ -3795,9 +3917,11 @@ export function ReportsCpaView() {
                   </tr>
 
                   <tr className="stmt-section-row">
-                    <td colSpan={3}>Equity (Capital 3000, Owner's Draw 3300, Current Period Net Income)</td>
+                    <td colSpan={3}>
+                      Equity (Capital 3000, Retained Earnings 3200, Owner&apos;s Draw 3300, Current Period Net Income)
+                    </td>
                   </tr>
-                  {model.equityAccounts.map((e) => (
+                  {model.otherEquityAccounts.map((e) => (
                     <tr key={e.code} onClick={() => inspectGlLine(e, "Equity")}>
                       <td className="mono">{e.code}</td>
                       <td>{e.name}</td>
@@ -3806,9 +3930,21 @@ export function ReportsCpaView() {
                       </td>
                     </tr>
                   ))}
+                  {model.retainedEarningsAccounts.map((e, idx) => (
+                    <tr key={e.code} onClick={() => inspectGlLine(e, "Equity")}>
+                      <td className="mono">{e.code}</td>
+                      <td>{e.name}</td>
+                      <td
+                        className={`align-right money ${normalizeZero(e.amount) < 0 ? "money-neg" : ""}`}
+                        data-testid={idx === 0 ? "bs-retained-earnings" : undefined}
+                      >
+                        {formatMoney(e.amount)}
+                      </td>
+                    </tr>
+                  ))}
                   <tr onClick={() => inspectGlLine({ code: "NI", name: "Current Period Net Income", amount: model.currentPeriodNetIncome }, "Equity")}>
                     <td className="mono">NET</td>
-                    <td>Current Period Net Income ({basis})</td>
+                    <td>Current Period Net Income</td>
                     <td
                       className={`align-right money ${
                         normalizeZero(model.currentPeriodNetIncome) < 0 ? "money-neg" : "money-pos"

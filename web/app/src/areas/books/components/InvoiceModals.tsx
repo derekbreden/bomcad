@@ -2188,7 +2188,7 @@ export function AgDomainQuickPanel() {
             onClick={() => setActiveAction("deferred")}
             data-testid="ag-deferred-contract-btn"
           >
-            + IRC §451(d) Deferred Contract
+            + IRC § 453 Deferred Contract
           </button>
           <button
             type="button"
@@ -2216,7 +2216,7 @@ export function AgDomainQuickPanel() {
           activeAction === "scale_ticket"
             ? "Record Grain Scale Ticket Settlement"
             : activeAction === "deferred"
-              ? "Record IRC §451(d) Deferred Grain Contract"
+              ? "Record IRC § 453 Deferred Grain Contract"
               : activeAction === "patronage"
                 ? "Record 1099-PATR Co-op Patronage Dividend"
                 : "Record USDA FSA / CCC Commodity Loan"
@@ -2396,7 +2396,7 @@ export function AgDomainQuickPanel() {
               ) : (
                 <div className="form-grid">
                   <div className="field">
-                    <label htmlFor="ag-pay-year">Deferred Payment Tax Year (IRC §451(d))</label>
+                    <label htmlFor="ag-pay-year">Deferred Payment Tax Year (IRC § 453)</label>
                     <input
                       id="ag-pay-year"
                       type="number"

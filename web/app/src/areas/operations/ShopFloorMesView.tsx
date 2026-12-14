@@ -28,7 +28,7 @@ import { bomcadApi, BomcadApiError, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
-import { WoReleaseModal } from "./WoReleaseModal";
+import { WoReleaseModal, type WoReleaseModalJob } from "./WoReleaseModal";
 import {
   formatMoney,
   formatShortDate,
@@ -508,7 +508,7 @@ export function ShopFloorMesView() {
   const [bulkReschedReason, setBulkReschedReason] = useState("Bulk schedule adjustment");
 
   // Release & Missing-Parts Check modal (`GET /availability` + `POST /release`)
-  const [releasingJob, setReleasingJob] = useState<MesJob | null>(null);
+  const [releasingJob, setReleasingJob] = useState<WoReleaseModalJob | null>(null);
 
   useNavHintListener(() => {
     const modeHint = consumeNavHint("bomcad.mes.viewMode");
@@ -538,6 +538,7 @@ export function ShopFloorMesView() {
   const [newWoDueDate, setNewWoDueDate] = useState(() => addDaysIso(todayIsoDate(), 7));
   const [newWoPriority, setNewWoPriority] = useState<WoPriority>("normal");
   const [newWoIsRush, setNewWoIsRush] = useState(false);
+  const [newWoAutoRelease, setNewWoAutoRelease] = useState(false);
   const [submittingNewWo, setSubmittingNewWo] = useState(false);
 
   // Modal: Kit / Issue Material (`POST /ops/work-orders/{id}/kit`)
@@ -1349,6 +1350,7 @@ export function ShopFloorMesView() {
     setNewWoDueDate(addDaysIso(today, 7));
     setNewWoPriority("normal");
     setNewWoIsRush(false);
+    setNewWoAutoRelease(false);
     setNewWoOpen(true);
   };
 
@@ -1364,32 +1366,42 @@ export function ShopFloorMesView() {
     const resolvedRevision = newWoRevision.trim() || resolveItemRevision(matchedItem);
     const effectiveRush = newWoIsRush || newWoPriority === "rush";
     const effectivePriority: WoPriority = effectiveRush ? "rush" : newWoPriority;
+    const resolvedPlantId = newWoPlantId.trim() || defaultPlantId;
+    const resolvedStartDate = newWoStartDate || todayIsoDate();
+    const resolvedDueDate = newWoDueDate || addDaysIso(resolvedStartDate, 7);
 
     setSubmittingNewWo(true);
     try {
       if (isLiveServerConnected) {
         const res = await bomcadApi.createWorkOrder(activeTenant, {
           company: activeCompany,
-          plant_id: newWoPlantId.trim() || defaultPlantId,
+          plant_id: resolvedPlantId,
           item_id: itemId,
           revision: resolvedRevision,
           qty_ordered: String(qtyNum),
-          start_date: newWoStartDate || todayIsoDate(),
-          due_date: newWoDueDate || addDaysIso(newWoStartDate || todayIsoDate(), 7),
+          start_date: resolvedStartDate,
+          due_date: resolvedDueDate,
           priority: effectivePriority,
           is_rush: effectiveRush,
+          auto_release: newWoAutoRelease,
         });
-        const createdId = String(
-          (res.record as Record<string, unknown> | undefined)?.id ??
-            (res.work_order as Record<string, unknown> | undefined)?.id ??
-            "",
-        );
+        const rec = res.record as Record<string, unknown> | undefined;
+        const wo = res.work_order as Record<string, unknown> | undefined;
+        const createdId = String(rec?.id ?? wo?.id ?? "");
+        const createdStatusRaw = String(
+          rec?.status ?? wo?.status ?? (newWoAutoRelease ? "released" : "planned"),
+        )
+          .trim()
+          .toLowerCase();
+        const isCreatedReleased = createdStatusRaw === "released";
         await invalidateLiveMes(createdId);
         if (createdId) setSelectedWo(createdId);
         pushToast({
           tone: "ok",
-          title: `Created Work Order${createdId ? ` ${createdId}` : ""}${effectiveRush ? " (RUSH)" : ""}`,
-          detail: `${qtyNum} EA of ${itemId} · Due ${newWoDueDate}.`,
+          title: `Created ${isCreatedReleased ? "Released" : "Planned"} Work Order${createdId ? ` ${createdId}` : ""}${effectiveRush ? " (RUSH)" : ""}`,
+          detail: isCreatedReleased
+            ? `${qtyNum} EA of ${itemId} · Due ${resolvedDueDate} · Released to shop floor.`
+            : `${qtyNum} EA of ${itemId} · Due ${resolvedDueDate} · Staged as Planned for missing-parts review.`,
         });
       } else {
         const woId = `WO-${String(Date.now()).slice(-4)}`;
@@ -1397,10 +1409,10 @@ export function ShopFloorMesView() {
           workOrderId: woId,
           partId: itemId,
           revision: resolvedRevision,
-          plantId: newWoPlantId.trim() || defaultPlantId,
-          startDate: newWoStartDate,
-          dueDate: newWoDueDate,
-          rawStatus: "released",
+          plantId: resolvedPlantId,
+          startDate: resolvedStartDate,
+          dueDate: resolvedDueDate,
+          rawStatus: newWoAutoRelease ? "released" : "planned",
           priority: effectivePriority,
           isRush: effectiveRush,
           components: [],
@@ -1424,12 +1436,74 @@ export function ShopFloorMesView() {
         setSelectedWo(woId);
         pushToast({
           tone: "ok",
-          title: `Created Work Order ${woId}${effectiveRush ? " (RUSH)" : ""}`,
-          detail: `${qtyNum} EA of ${itemId} · Due ${newWoDueDate}.`,
+          title: `Created ${newWoAutoRelease ? "Released" : "Planned"} Work Order ${woId}${effectiveRush ? " (RUSH)" : ""}`,
+          detail: newWoAutoRelease
+            ? `${qtyNum} EA of ${itemId} · Due ${resolvedDueDate} · Released to shop floor.`
+            : `${qtyNum} EA of ${itemId} · Due ${resolvedDueDate} · Staged as Planned for missing-parts review.`,
         });
       }
       setNewWoOpen(false);
     } catch (err) {
+      if (
+        isLiveServerConnected &&
+        newWoAutoRelease &&
+        err instanceof BomcadApiError &&
+        (err.status === 409 || err.code === "MISSING_PARTS")
+      ) {
+        const details =
+          err.details && typeof err.details === "object"
+            ? (err.details as Record<string, unknown>)
+            : null;
+        const shortageWoId = String(
+          details?.work_order_id ??
+            details?.id ??
+            (details?.record as Record<string, unknown> | undefined)?.id ??
+            (details?.work_order as Record<string, unknown> | undefined)?.id ??
+            "",
+        ).trim();
+        await invalidateLiveMes(shortageWoId || undefined);
+        if (shortageWoId) {
+          const rawComps = Array.isArray(details?.components)
+            ? (details.components as Array<Record<string, unknown>>)
+            : [];
+          const components: WorkOrderComponentRecord[] = rawComps
+            .filter((c) => c && typeof c === "object" && String(c.part_id ?? "").trim().length > 0)
+            .map((c) => ({
+              part_id: String(c.part_id),
+              description: String(c.description ?? c.part_id),
+              qty_required: String(c.qty_required ?? "0"),
+              qty_issued: String(c.qty_issued ?? "0"),
+              unit: String(c.unit ?? "ea"),
+            }));
+          setSelectedWo(shortageWoId);
+          setNewWoOpen(false);
+          setReleasingJob({
+            workOrderId: shortageWoId,
+            partId: itemId,
+            targetQty: qtyNum,
+            dueDate: resolvedDueDate,
+            plantId: resolvedPlantId,
+            components,
+          });
+          pushToast({
+            tone: "warn",
+            title: `Work Order ${shortageWoId} staged as Planned`,
+            detail:
+              err.message ||
+              "Component shortages blocked immediate release. Review availability or confirm an override.",
+          });
+        } else {
+          setNewWoAutoRelease(false);
+          pushToast({
+            tone: "warn",
+            title: "Immediate release blocked by missing parts",
+            detail:
+              err.message ||
+              "Leave immediate release unchecked to create this work order as Planned and review shortages.",
+          });
+        }
+        return;
+      }
       reportApiError("Create Work Order", err);
     } finally {
       setSubmittingNewWo(false);
@@ -3026,7 +3100,7 @@ export function ShopFloorMesView() {
         open={newWoOpen}
         onClose={() => setNewWoOpen(false)}
         title="New Work Order"
-        subtitle="Release a new shop-floor build order with optional Rush priority for CM25 dispatch."
+        subtitle="Stage a planned work order for material review before shop-floor release, with optional Rush priority."
         variant="modal"
         width="md"
         testId="new-work-order-modal"
@@ -3043,7 +3117,13 @@ export function ShopFloorMesView() {
               disabled={submittingNewWo}
             >
               <Plus size={13} />
-              <span>{submittingNewWo ? "Creating…" : "Create Work Order"}</span>
+              <span>
+                {submittingNewWo
+                  ? "Creating…"
+                  : newWoAutoRelease
+                    ? "Create & Release"
+                    : "Create Work Order"}
+              </span>
             </button>
           </>
         }
@@ -3168,6 +3248,24 @@ export function ShopFloorMesView() {
               />
               <span>
                 <strong>Rush Order</strong> — pin to top of CM25 dispatch queue
+              </span>
+            </label>
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label
+              htmlFor="new-wo-auto-release"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+            >
+              <input
+                id="new-wo-auto-release"
+                type="checkbox"
+                data-testid="new-wo-auto-release-checkbox"
+                checked={newWoAutoRelease}
+                disabled={!canReleaseProduction}
+                onChange={(e) => setNewWoAutoRelease(e.target.checked)}
+              />
+              <span>
+                <strong>Release to shop floor immediately</strong> — leave unchecked to stage as Planned for missing-parts review
               </span>
             </label>
           </div>
@@ -3494,16 +3592,25 @@ export function ShopFloorMesView() {
                             }
                           />
                         </div>
-                        <div className="field">
+                        <div
+                          className="field"
+                          title="Issued WIP is recorded through material kitting and stock issues and cannot be overwritten directly."
+                        >
                           <label>Qty Issued</label>
                           <input
                             className="input mono num"
+                            data-testid={`wo-comp-qty-issued-${idx}`}
                             value={row.qty_issued}
-                            onChange={(e) =>
-                              setCompDrafts((prev) =>
-                                prev.map((c, i) => (i === idx ? { ...c, qty_issued: e.target.value } : c)),
-                              )
-                            }
+                            readOnly
+                            disabled
+                            aria-readonly="true"
+                            title="Issued WIP is recorded through material kitting and stock issues and cannot be overwritten directly."
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--text-muted)",
+                              opacity: 0.78,
+                              cursor: "not-allowed",
+                            }}
                           />
                         </div>
                         <div className="field">

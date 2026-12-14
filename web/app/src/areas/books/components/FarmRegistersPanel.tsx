@@ -80,6 +80,29 @@ const CCC_SETTLEMENT_LABELS: Record<string, string> = {
   commodity_forfeiture: "Commodity Forfeiture",
 };
 
+interface DeferredInvoiceRecord {
+  invoice_id: string;
+  date?: string;
+  due_date?: string;
+  customer_name?: string;
+  grand_total?: string;
+  open_amount?: string;
+  status?: string;
+  customer_po?: string;
+}
+
+interface DeferredInvoiceCandidate {
+  invoiceId: string;
+  ticketId?: string;
+  deliveryDate?: string;
+  dueDate?: string;
+  customerName: string;
+  openAmount: number;
+  originalAmount: number;
+  isSettled: boolean;
+  matchKind: "contract" | "buyer";
+}
+
 export function FarmRegistersPanel() {
   const {
     activeTenant,
@@ -112,6 +135,24 @@ export function FarmRegistersPanel() {
   const ticketsQuery = useQuery({
     queryKey: ["ag-grain-tickets", activeTenant, taxYear],
     queryFn: () => bomcadApi.listAgGrainTickets(activeTenant, { company: companyCode, tax_year: taxYear }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const allYearsTicketsQuery = useQuery({
+    queryKey: ["ag-grain-tickets", activeTenant, "all-years"],
+    queryFn: () => bomcadApi.listAgGrainTickets(activeTenant, { company: companyCode }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const invoicesQuery = useQuery({
+    queryKey: ["books-invoices", activeTenant],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", {
+        as_of: todayIsoDate(),
+        ...(companyCode ? { company: companyCode } : {}),
+      }),
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -229,6 +270,20 @@ export function FarmRegistersPanel() {
   const tickets = useMemo(
     () => asArray<AgGrainScaleTicketRecord>(ticketsQuery.data, "tickets"),
     [ticketsQuery.data],
+  );
+  const allYearsTickets = useMemo(() => {
+    const all = asArray<AgGrainScaleTicketRecord>(allYearsTicketsQuery.data, "tickets");
+    if (all.length === 0) return tickets;
+    const seen = new Set(all.map((t) => t.ticket_id));
+    const merged = [...all];
+    for (const t of tickets) {
+      if (!seen.has(t.ticket_id)) merged.push(t);
+    }
+    return merged;
+  }, [allYearsTicketsQuery.data, tickets]);
+  const deferredInvoices = useMemo(
+    () => asArray<DeferredInvoiceRecord>(invoicesQuery.data, "invoices"),
+    [invoicesQuery.data],
   );
   const contracts = useMemo(
     () => asArray<AgGrainContractRecord>(contractsQuery.data, "contracts"),
@@ -387,6 +442,8 @@ export function FarmRegistersPanel() {
   // Deferred Payment Receipt modal state (for IRC § 453 deferred contracts)
   const [deferredPayContract, setDeferredPayContract] = useState<AgGrainContractRecord | null>(null);
   const [deferredPayInvoiceId, setDeferredPayInvoiceId] = useState("");
+  const [deferredPayInvoiceTouched, setDeferredPayInvoiceTouched] = useState(false);
+  const [deferredPayAllowManual, setDeferredPayAllowManual] = useState(false);
   const [deferredPayDate, setDeferredPayDate] = useState(todayIsoDate);
   const [deferredPayAmount, setDeferredPayAmount] = useState("0.00");
   const [deferredPayBank, setDeferredPayBank] = useState("1100");
@@ -450,18 +507,123 @@ export function FarmRegistersPanel() {
     setTicketModalOpen(true);
   };
 
+  const getDeferredInvoiceCandidates = (ctr: AgGrainContractRecord): DeferredInvoiceCandidate[] => {
+    const invoiceById = new Map<string, DeferredInvoiceRecord>();
+    for (const inv of deferredInvoices) {
+      if (inv?.invoice_id) invoiceById.set(inv.invoice_id, inv);
+    }
+    const buyerNorm = ctr.buyer_name.trim().toLowerCase();
+    const commodityNorm = ctr.commodity.trim().toLowerCase();
+    const seen = new Set<string>();
+    const out: DeferredInvoiceCandidate[] = [];
+
+    const pushCandidate = (
+      invoiceId: string,
+      matchKind: "contract" | "buyer",
+      ticket?: AgGrainScaleTicketRecord,
+      inv?: DeferredInvoiceRecord,
+    ) => {
+      const trimmedId = invoiceId.trim();
+      if (!trimmedId || seen.has(trimmedId)) return;
+      seen.add(trimmedId);
+      const resolvedInv = inv ?? invoiceById.get(trimmedId);
+      const originalAmount = resolvedInv?.grand_total
+        ? parseDecimal(resolvedInv.grand_total)
+        : parseDecimal(ticket?.net_settlement_amount ?? "0");
+      const openAmount =
+        resolvedInv?.open_amount !== undefined
+          ? parseDecimal(resolvedInv.open_amount)
+          : originalAmount;
+      const statusNorm = (resolvedInv?.status ?? "").trim().toLowerCase();
+      const isSettled = Boolean(resolvedInv) && (statusNorm === "paid" || openAmount <= 0.004);
+      out.push({
+        invoiceId: trimmedId,
+        ticketId: ticket?.ticket_id ?? resolvedInv?.customer_po,
+        deliveryDate: ticket?.date ?? resolvedInv?.date,
+        dueDate: ticket?.deferred_payment_date ?? resolvedInv?.due_date,
+        customerName: ticket?.elevator_name ?? resolvedInv?.customer_name ?? ctr.buyer_name,
+        openAmount: isSettled ? 0 : openAmount,
+        originalAmount,
+        isSettled,
+        matchKind,
+      });
+    };
+
+    for (const t of allYearsTickets) {
+      if (t.contract_id === ctr.contract_id && t.is_deferred_payment && t.invoice_id) {
+        pushCandidate(t.invoice_id, "contract", t);
+      }
+    }
+    for (const t of allYearsTickets) {
+      if (
+        !t.contract_id &&
+        t.is_deferred_payment &&
+        t.invoice_id &&
+        t.elevator_name.trim().toLowerCase() === buyerNorm &&
+        t.commodity.trim().toLowerCase() === commodityNorm
+      ) {
+        pushCandidate(t.invoice_id, "buyer", t);
+      }
+    }
+    for (const inv of deferredInvoices) {
+      if (
+        inv.invoice_id?.startsWith("GRAIN-DEF-") &&
+        (inv.customer_name ?? "").trim().toLowerCase() === buyerNorm
+      ) {
+        pushCandidate(inv.invoice_id, "buyer", undefined, inv);
+      }
+    }
+
+    return out.sort((a, b) => {
+      if (a.isSettled !== b.isSettled) return a.isSettled ? 1 : -1;
+      if (a.matchKind !== b.matchKind) return a.matchKind === "contract" ? -1 : 1;
+      return (a.deliveryDate ?? "").localeCompare(b.deliveryDate ?? "");
+    });
+  };
+
+  const activeDeferredCandidates = useMemo(
+    () => (deferredPayContract ? getDeferredInvoiceCandidates(deferredPayContract) : []),
+    [deferredPayContract, allYearsTickets, deferredInvoices],
+  );
+  const openDeferredCandidates = useMemo(
+    () => activeDeferredCandidates.filter((c) => !c.isSettled),
+    [activeDeferredCandidates],
+  );
+  const deferredContractHasDelivered =
+    deferredPayContract !== null && parseDecimal(deferredPayContract.delivered_bushels) > 0;
+  const deferredLookupLoading =
+    liveAuthenticated &&
+    Boolean(deferredPayContract) &&
+    (allYearsTicketsQuery.isLoading || invoicesQuery.isLoading);
+  const deferredManualFallbackBlocked =
+    Boolean(deferredPayContract) &&
+    deferredPayInvoiceId.trim().length === 0 &&
+    (deferredContractHasDelivered || openDeferredCandidates.length > 0);
+
+  useEffect(() => {
+    if (!deferredPayContract || deferredPayInvoiceTouched || deferredPayInvoiceId.trim()) return;
+    const best = openDeferredCandidates[0];
+    if (best) {
+      setDeferredPayInvoiceId(best.invoiceId);
+      if (best.openAmount > 0) {
+        setDeferredPayAmount(best.openAmount.toFixed(2));
+      }
+    }
+  }, [deferredPayContract, deferredPayInvoiceTouched, deferredPayInvoiceId, openDeferredCandidates]);
+
   const openRecordDeferredPayment = (ctr: AgGrainContractRecord) => {
-    const matchingTicket = tickets.find(
-      (t) => t.contract_id === ctr.contract_id && t.is_deferred_payment && t.invoice_id,
-    );
-    const estAmount = matchingTicket
-      ? matchingTicket.net_settlement_amount
+    const candidates = getDeferredInvoiceCandidates(ctr);
+    const bestOpen = candidates.find((c) => !c.isSettled);
+    const estAmount = bestOpen
+      ? bestOpen.openAmount.toFixed(2)
       : (
           parseDecimal(ctr.delivered_bushels || ctr.contracted_bushels) *
           parseDecimal(ctr.cash_price || "4.45")
         ).toFixed(2);
     setDeferredPayContract(ctr);
-    setDeferredPayInvoiceId(matchingTicket?.invoice_id ?? "");
+    setDeferredPayInvoiceId(bestOpen?.invoiceId ?? "");
+    setDeferredPayInvoiceTouched(false);
+    setDeferredPayAllowManual(false);
     setDeferredPayDate(ctr.deferred_payment_date || todayIsoDate());
     setDeferredPayAmount(estAmount);
     setDeferredPayBank("1100");
@@ -478,6 +640,20 @@ export function FarmRegistersPanel() {
       pushToast({ tone: "warn", title: "Enter a positive payment amount" });
       return;
     }
+    const invId = deferredPayInvoiceId.trim();
+    if (
+      !invId &&
+      (deferredContractHasDelivered || openDeferredCandidates.length > 0) &&
+      !deferredPayAllowManual
+    ) {
+      pushToast({
+        tone: "warn",
+        title: "Select a linked deferred invoice before posting",
+        detail:
+          "Posting an unlinked manual journal entry bypasses AR settlement and can double-count accrual revenue.",
+      });
+      return;
+    }
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
@@ -488,16 +664,15 @@ export function FarmRegistersPanel() {
     }
     setSubmitting(true);
     try {
-      const invId = deferredPayInvoiceId.trim();
       if (invId) {
-        await bomcadApi.booksOp(activeTenant, "books.invoices.receive_payment", {
+        await bomcadApi.booksOp(activeTenant, "books.payments.collect", {
           payment_id: `DEFPAY-${deferredPayContract.contract_id}-${Date.now().toString().slice(-5)}`,
           invoice_id: invId,
           date: deferredPayDate,
           amount: amt.toFixed(2),
           deposit_account: deferredPayBank,
-          method: "check",
-          memo: deferredPayMemo.trim(),
+          reference: deferredPayMemo.trim() || `DEF-PAY:${deferredPayContract.contract_id}`,
+          ...(companyCode ? { company: companyCode } : {}),
         });
       } else {
         await bomcadApi.booksOp(activeTenant, "books.journal.post", {
@@ -505,6 +680,7 @@ export function FarmRegistersPanel() {
           date: deferredPayDate,
           reference: `DEF-PAY:${deferredPayContract.contract_id}`,
           memo: deferredPayMemo.trim() || `Deferred payment ${deferredPayContract.contract_id}`,
+          ...(companyCode ? { company: companyCode } : {}),
           lines: [
             {
               account: deferredPayBank,
@@ -525,6 +701,7 @@ export function FarmRegistersPanel() {
       await Promise.all([
         invalidateAllFarm(),
         queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-undeposited", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
@@ -2434,7 +2611,11 @@ export function FarmRegistersPanel() {
               type="submit"
               form="farm-deferred-pay-form"
               className="btn btn-primary"
-              disabled={submitting}
+              disabled={
+                submitting ||
+                (deferredLookupLoading && !deferredPayInvoiceId.trim()) ||
+                (deferredManualFallbackBlocked && !deferredPayAllowManual)
+              }
               data-testid="farm-deferred-pay-submit"
             >
               {submitting ? "Posting…" : "Record Payment Receipt"}
@@ -2483,16 +2664,112 @@ export function FarmRegistersPanel() {
               </select>
             </div>
             <div className="field">
-              <label htmlFor="fdp-inv">Linked Deferred Invoice (Optional)</label>
+              <label htmlFor="fdp-inv">Linked Deferred Invoice</label>
+              {activeDeferredCandidates.length > 0 && (
+                <select
+                  id="fdp-inv-select"
+                  className="select mono"
+                  style={{ marginBottom: 4 }}
+                  data-testid="farm-deferred-invoice-select"
+                  value={
+                    activeDeferredCandidates.some((c) => c.invoiceId === deferredPayInvoiceId)
+                      ? deferredPayInvoiceId
+                      : ""
+                  }
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setDeferredPayInvoiceTouched(true);
+                    setDeferredPayInvoiceId(nextId);
+                    setDeferredPayAllowManual(false);
+                    const picked = activeDeferredCandidates.find((c) => c.invoiceId === nextId);
+                    if (picked && picked.openAmount > 0) {
+                      setDeferredPayAmount(picked.openAmount.toFixed(2));
+                    }
+                  }}
+                >
+                  {activeDeferredCandidates.map((c) => (
+                    <option key={c.invoiceId} value={c.invoiceId} disabled={c.isSettled}>
+                      {c.invoiceId} · {c.deliveryDate ?? c.dueDate ?? "prior delivery"} ·{" "}
+                      {c.isSettled ? "Paid" : `${formatMoney(c.openAmount)} open`}
+                    </option>
+                  ))}
+                  <option value="">Unlinked manual journal entry (no invoice)</option>
+                </select>
+              )}
               <input
                 id="fdp-inv"
                 className="input mono"
-                placeholder="Auto-filled from delivered scale ticket"
+                placeholder="Auto-filled from all-year delivered scale tickets"
                 value={deferredPayInvoiceId}
-                onChange={(e) => setDeferredPayInvoiceId(e.target.value)}
+                onChange={(e) => {
+                  setDeferredPayInvoiceTouched(true);
+                  setDeferredPayInvoiceId(e.target.value);
+                  if (e.target.value.trim()) setDeferredPayAllowManual(false);
+                }}
               />
             </div>
           </div>
+          {deferredLookupLoading && !deferredPayInvoiceId.trim() && (
+            <div className="banner banner-info">
+              <span>Checking all-year deferred grain deliveries and open AR invoices…</span>
+            </div>
+          )}
+          {deferredPayInvoiceId.trim().length > 0 && (
+            <div className="banner banner-info" data-testid="farm-deferred-invoice-banner">
+              <span>
+                Settles deferred invoice <strong className="mono">{deferredPayInvoiceId.trim()}</strong> via AR
+                payment receipt (clears GL 1200 AR and preserves Cash-Basis gross-up and IRC § 77 basis relief).
+              </span>
+            </div>
+          )}
+          {deferredManualFallbackBlocked && (
+            <div
+              className="banner banner-warn"
+              data-testid="farm-deferred-manual-warning"
+              style={{ flexDirection: "column", alignItems: "flex-start", gap: 8 }}
+            >
+              <div>
+                <strong>Deferred AR invoice settlement bypassed:</strong>{" "}
+                {openDeferredCandidates.length > 0 ? (
+                  <>
+                    Open deferred invoice{" "}
+                    <span className="mono">{openDeferredCandidates[0].invoiceId}</span> exists for this
+                    contract. Posting a raw manual{" "}
+                    <span className="mono">
+                      Dr {deferredPayBank} / Cr {defaultCropRevenueAcct}
+                    </span>{" "}
+                    journal entry will double-count accrual revenue, leave Accounts Receivable overstated, and
+                    omit Cash-Basis settlement gross-up and IRC § 77 basis relief. Select the deferred invoice
+                    above to settle it cleanly.
+                  </>
+                ) : (
+                  <>
+                    This contract already has{" "}
+                    <span className="mono">{deferredPayContract?.delivered_bushels} bu</span> delivered.
+                    Posting a raw manual{" "}
+                    <span className="mono">
+                      Dr {deferredPayBank} / Cr {defaultCropRevenueAcct}
+                    </span>{" "}
+                    entry without a linked <span className="mono">GRAIN-DEF-*</span> invoice can double-count
+                    accrual revenue, leave AR overstated, and omit Cash-Basis gross-up and IRC § 77 basis
+                    relief.
+                  </>
+                )}
+              </div>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={deferredPayAllowManual}
+                  onChange={(e) => setDeferredPayAllowManual(e.target.checked)}
+                  data-testid="farm-deferred-manual-override-checkbox"
+                />
+                <span>
+                  I understand this skips deferred AR invoice settlement and may double-count accrual revenue —
+                  post manual Dr {deferredPayBank} / Cr {defaultCropRevenueAcct} entry anyway
+                </span>
+              </label>
+            </div>
+          )}
           <div className="field">
             <label htmlFor="fdp-memo">Memo</label>
             <input

@@ -94,7 +94,8 @@ export function SalesPriceListsDrawer({
 }: SalesPriceListsDrawerProps) {
   const caps = useCapabilities();
   const canManagePriceLists =
-    caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin;
+    !caps.is_agent &&
+    (caps.can_manage_finance_master || caps.can_post_journal || caps.is_admin);
   const queryClient = useQueryClient();
 
   const priceListsQuery = useQuery({
@@ -127,6 +128,7 @@ export function SalesPriceListsDrawer({
   const [lookupResult, setLookupResult] = useState<SalesPriceLookupResponse | null>(null);
 
   const openCreateEditor = () => {
+    if (!canManagePriceLists) return;
     setListId(`PL-${priceLists.length + 1}`);
     setListName("New Volume Price List");
     setCurrency("USD");
@@ -148,6 +150,7 @@ export function SalesPriceListsDrawer({
   };
 
   const openEditPriceList = (pl: SalesPriceListDto) => {
+    if (!canManagePriceLists) return;
     setListId(pl.id);
     setListName(pl.name);
     setCurrency(pl.currency || "USD");
@@ -186,7 +189,7 @@ export function SalesPriceListsDrawer({
 
   const handleSavePriceList = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isLiveServerConnected) return;
+    if (!isLiveServerConnected || !canManagePriceLists) return;
     if (!listId.trim() || !listName.trim()) {
       onToast({ tone: "error", title: "Enter a Price List ID and Name." });
       return;
@@ -285,20 +288,41 @@ export function SalesPriceListsDrawer({
       width="xl"
       testId="sales-price-lists-drawer"
       title="Sales Price Lists & Margin Floors (VK11)"
-      subtitle="Maintain tiered customer pricing, quantity breaks, discount caps, and verify net margin floors."
+      subtitle={
+        canManagePriceLists
+          ? "Maintain tiered customer pricing, quantity breaks, discount caps, and verify net margin floors."
+          : "Look up tiered customer pricing, quantity breaks, discount caps, and verify net margin floors."
+      }
       footer={
-        <div style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: 8 }}>
-          <button
-            type="button"
-            className="btn"
-            data-testid="vk11-new-price-list-btn"
-            disabled={!isLiveServerConnected || !canManagePriceLists}
-            title={!canManagePriceLists ? "Read-only role cannot edit price lists" : undefined}
-            onClick={openCreateEditor}
-          >
-            <Plus size={13} />
-            <span>New Price List</span>
-          </button>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            width: "100%",
+            gap: 8,
+          }}
+        >
+          {canManagePriceLists ? (
+            <button
+              type="button"
+              className="btn"
+              data-testid="vk11-new-price-list-btn"
+              disabled={!isLiveServerConnected}
+              onClick={openCreateEditor}
+            >
+              <Plus size={13} />
+              <span>New Price List</span>
+            </button>
+          ) : (
+            <span
+              className="cell-muted"
+              style={{ fontSize: "var(--text-xs)" }}
+              data-testid="vk11-finance-only-note"
+            >
+              Price lists and discount caps are managed by Finance.
+            </span>
+          )}
           <button type="button" className="btn" onClick={onClose}>
             Done
           </button>
@@ -458,7 +482,7 @@ export function SalesPriceListsDrawer({
             </div>
 
             {/* Price List Editor Form */}
-            {editingMode && (
+            {editingMode && canManagePriceLists && (
               <form
                 onSubmit={(e) => void handleSavePriceList(e)}
                 className="card"
@@ -891,7 +915,9 @@ export function SalesPriceListsDrawer({
                 </div>
               ) : priceLists.length === 0 ? (
                 <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-                  No price lists configured yet. Click New Price List below to define tiered pricing and discount caps.
+                  {canManagePriceLists
+                    ? "No price lists configured yet. Click New Price List below to define tiered pricing and discount caps."
+                    : "No price lists configured yet. Finance manages commercial price lists and discount caps."}
                 </div>
               ) : (
                 <div className="table-wrap">
@@ -929,14 +955,21 @@ export function SalesPriceListsDrawer({
                                       label: "Edit",
                                       onClick: () => openEditPriceList(pl),
                                     }
-                                  : undefined
+                                  : {
+                                      label: "Test in Lookup",
+                                      onClick: () => setLookupPriceListId(pl.id),
+                                    }
                               }
-                              overflow={[
-                                {
-                                  label: "Test in Lookup",
-                                  onClick: () => setLookupPriceListId(pl.id),
-                                },
-                              ]}
+                              overflow={
+                                canManagePriceLists
+                                  ? [
+                                      {
+                                        label: "Test in Lookup",
+                                        onClick: () => setLookupPriceListId(pl.id),
+                                      },
+                                    ]
+                                  : []
+                              }
                               menuLabel={`Actions for price list ${pl.name}`}
                             />
                           </td>

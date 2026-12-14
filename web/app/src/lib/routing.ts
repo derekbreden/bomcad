@@ -41,7 +41,12 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "checks": "eng.fit",
   "eng.eco": "eng.eco",
   "engineering/eco": "eng.eco",
+  "engineering/ecos": "eng.eco",
+  "ecm": "eng.eco",
+  "ecm/eco": "eng.eco",
+  "ecm/ecos": "eng.eco",
   "eco": "eng.eco",
+  "ecos": "eng.eco",
   "eto-ecm": "eng.eco",
   "changes": "eng.eco",
   "engineering/changes": "eng.eco",
@@ -64,6 +69,13 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "copilots": "ops.review",
   "operations/copilots": "ops.review",
   "ops.planning": "ops.planning",
+  "ops.issues": "ops.issues",
+  "operations/issues": "ops.issues",
+  "engineering/issues": "ops.issues",
+  "issues": "ops.issues",
+  "boards": "ops.issues",
+  "sprints": "ops.issues",
+  "backlog": "ops.issues",
   "operations/planning": "ops.planning",
   "operations/mrp": "ops.planning",
   "planning": "ops.planning",
@@ -93,8 +105,20 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "shop_floor": "ops.mes",
   "ops.quality": "ops.quality",
   "operations/quality": "ops.quality",
+  "operations/quality/ncrs": "ops.quality",
+  "operations/quality/ncr": "ops.quality",
+  "operations/quality/capas": "ops.quality",
+  "operations/quality/capa": "ops.quality",
   "operations/compliance": "ops.quality",
   "quality": "ops.quality",
+  "quality/ncrs": "ops.quality",
+  "quality/ncr": "ops.quality",
+  "quality/capas": "ops.quality",
+  "quality/capa": "ops.quality",
+  "ncrs": "ops.quality",
+  "ncr": "ops.quality",
+  "capas": "ops.quality",
+  "capa": "ops.quality",
   "compliance": "ops.quality",
   "certs": "ops.quality",
   "ops.sales": "ops.sales",
@@ -182,7 +206,41 @@ const ROUTE_NAV_HINTS: Record<string, Record<string, string>> = {
   "operations/purchase-orders": { "bomcad.inventory.tab": "purchasing" },
   "purchasing": { "bomcad.inventory.tab": "purchasing" },
   "purchase-orders": { "bomcad.inventory.tab": "purchasing" },
+  "operations/issues": {},
+  "engineering/issues": {},
+  "issues": {},
+  "eng.eco": {},
+  "engineering/eco": {},
+  "engineering/ecos": {},
+  "ecm": {},
+  "ecm/eco": {},
+  "ecm/ecos": {},
+  "eco": {},
+  "ecos": {},
+  "quality/ncrs": { "bomcad.quality.tab": "ncrs" },
+  "quality/ncr": { "bomcad.quality.tab": "ncrs" },
+  "operations/quality/ncrs": { "bomcad.quality.tab": "ncrs" },
+  "operations/quality/ncr": { "bomcad.quality.tab": "ncrs" },
+  "ncrs": { "bomcad.quality.tab": "ncrs" },
+  "ncr": { "bomcad.quality.tab": "ncrs" },
+  "quality/capas": { "bomcad.quality.tab": "capas" },
+  "quality/capa": { "bomcad.quality.tab": "capas" },
+  "operations/quality/capas": { "bomcad.quality.tab": "capas" },
+  "operations/quality/capa": { "bomcad.quality.tab": "capas" },
+  "capas": { "bomcad.quality.tab": "capas" },
+  "capa": { "bomcad.quality.tab": "capas" },
 };
+
+const ECO_FOCUS_ALIASES = new Set([
+  "eng.eco",
+  "engineering/eco",
+  "engineering/ecos",
+  "ecm",
+  "ecm/eco",
+  "ecm/ecos",
+  "eco",
+  "ecos",
+]);
 
 function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string, string> | undefined {
   const base = ROUTE_NAV_HINTS[aliasKey];
@@ -190,10 +248,23 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   if (recordId && base["bomcad.inventory.tab"] === "purchasing") {
     return { ...base, "bomcad.inventory.focusPoId": recordId };
   }
-  return { ...base };
+  if (recordId && (aliasKey === "issues" || aliasKey === "operations/issues" || aliasKey === "engineering/issues")) {
+    return { "bomcad.issues.focusIssueKey": recordId };
+  }
+  if (recordId && ECO_FOCUS_ALIASES.has(aliasKey)) {
+    return { "bomcad.eco.focusEcoId": recordId };
+  }
+  if (recordId && base["bomcad.quality.tab"] === "ncrs") {
+    return { ...base, "bomcad.quality.focusNcrId": recordId };
+  }
+  if (recordId && base["bomcad.quality.tab"] === "capas") {
+    return { ...base, "bomcad.quality.focusCapaId": recordId };
+  }
+  return Object.keys(base).length > 0 ? { ...base } : undefined;
 }
 
 const KNOWN_TOP_AREAS = new Set(["engineering", "operations", "books"]);
+const KNOWN_TENANT_FOLLOWERS = new Set(["engineering", "operations", "books", "ecm", "quality"]);
 
 export function normalizeArea(raw?: string | null): BomcadArea | undefined {
   if (!raw) return undefined;
@@ -241,12 +312,14 @@ export function resolveRouteTarget(
   if (VALID_DESTINATIONS.has(lower)) {
     const dest = lower as DestinationId;
     const meta = DESTINATIONS.find((d) => d.id === dest);
+    const navHints = hintsForRouteAlias(lower, queryRecordId);
     return {
       destination: dest,
       area: meta?.area ?? areaHint,
       tenant: queryTenant,
       recordId: queryRecordId,
       rawPath: cleaned,
+      ...(navHints ? { navHints } : {}),
     };
   }
 
@@ -292,20 +365,20 @@ export function resolveRouteTarget(
   }
 
   // Multi-segment path parsing:
-  // Supports `tenants/<slug>/<area>/<dest>/<record?>`, `<slug>/<area>/<dest>/<record?>`,
-  // `<area>/<company>/proposals/<id>`, and `<area>/<dest>/<record?>`.
+  // Supports `tenants/<slug>/<area>/<dest>/<record?>`, `t/<slug>/<area>/<dest>/<record?>`,
+  // `<slug>/<area>/<dest>/<record?>`, `<area>/<company>/proposals/<id>`, and `<area>/<dest>/<record?>`.
   const parts = cleaned.split("/").filter(Boolean);
   let tenant: string | undefined = queryTenant;
   let cursor = 0;
 
-  if (parts[0]?.toLowerCase() === "tenants" && parts.length >= 2) {
+  if ((parts[0]?.toLowerCase() === "tenants" || parts[0]?.toLowerCase() === "t") && parts.length >= 2) {
     tenant = decodeURIComponent(parts[1]);
     cursor = 2;
   } else if (
     parts.length >= 2 &&
     !KNOWN_TOP_AREAS.has(parts[0].toLowerCase()) &&
     !ROUTE_ALIAS_MAP[parts[0].toLowerCase()] &&
-    KNOWN_TOP_AREAS.has(parts[1].toLowerCase())
+    KNOWN_TENANT_FOLLOWERS.has(parts[1].toLowerCase())
   ) {
     tenant = decodeURIComponent(parts[0]);
     cursor = 1;
@@ -326,6 +399,23 @@ export function resolveRouteTarget(
     };
   }
 
+  if (rest.length >= 3) {
+    const threeSeg = `${rest[0].toLowerCase()}/${rest[1].toLowerCase()}/${rest[2].toLowerCase()}`;
+    if (ROUTE_ALIAS_MAP[threeSeg]) {
+      const dest = ROUTE_ALIAS_MAP[threeSeg];
+      const meta = DESTINATIONS.find((d) => d.id === dest);
+      const recordId = rest.slice(3).map((s) => decodeURIComponent(s)).join("/") || queryRecordId;
+      const navHints = hintsForRouteAlias(threeSeg, recordId);
+      return {
+        destination: dest,
+        area: meta?.area ?? areaHint,
+        tenant,
+        recordId,
+        rawPath: cleaned,
+        ...(navHints ? { navHints } : {}),
+      };
+    }
+  }
   if (rest.length >= 2) {
     const twoSeg = `${rest[0].toLowerCase()}/${rest[1].toLowerCase()}`;
     if (ROUTE_ALIAS_MAP[twoSeg]) {
@@ -409,7 +499,7 @@ export function parseBomcadDeepLink(rawUrl: string): ResolvedNavigation | null {
     };
   }
 
-  const resolved = resolveRouteTarget(pathPart, queryParams.get("area"));
+  const resolved = resolveRouteTarget(beforeHash, queryParams.get("area"));
 
   return {
     ...resolved,
