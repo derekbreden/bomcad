@@ -859,13 +859,18 @@ dependencies = [
  "bomcad-escalations",
  "bomcad-integrations",
  "bomcad-issues",
+ "bomcad-ledger",
+ "bomcad-maintenance",
  "bomcad-master",
+ "bomcad-mes",
+ "bomcad-ops",
  "bomcad-platform-db",
  "bomcad-quality",
  "bomcad-sales",
  "bomcad-samples",
  "bomcad-sap-bridge",
  "bomcad-wire",
+ "bomcad-wms",
  "chrono",
  "futures-util",
  "http-body-util",
@@ -948,12 +953,15 @@ name = "bomcad-ledger"
 version = "0.1.0"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-master",
+ "bomcad-platform-db",
  "chrono",
  "proptest",
  "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -969,8 +977,11 @@ name = "bomcad-maintenance"
 version = "0.1.0"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-ledger",
+ "bomcad-master",
  "bomcad-mrp",
  "bomcad-ops",
+ "bomcad-platform-db",
  "chrono",
  "rust_decimal",
  "serde",
@@ -1022,7 +1033,9 @@ dependencies = [
  "bomcad-fit",
  "bomcad-ledger",
  "bomcad-manifold",
+ "bomcad-master",
  "bomcad-ops",
+ "bomcad-platform-db",
  "bomcad-quality",
  "bomcad-query",
  "bomcad-scene",
@@ -1054,11 +1067,16 @@ name = "bomcad-ops"
 version = "0.1.0"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-ledger",
+ "bomcad-master",
+ "bomcad-platform-db",
  "chrono",
  "proptest",
+ "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1554,6 +1572,8 @@ version = "0.1.0"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-ledger",
+ "bomcad-master",
+ "bomcad-platform-db",
  "chrono",
  "rust_decimal",
  "serde",

@@ -21,6 +21,7 @@ pub mod error;
 pub mod pack;
 pub mod putaway;
 pub mod scanner;
+pub mod service;
 pub mod wave;
 
 pub use bin::{

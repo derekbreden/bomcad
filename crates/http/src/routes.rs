@@ -3,7 +3,8 @@ use axum::Router;
 use crate::caller::Gate;
 use crate::handlers::{
     analyzers, auth, configurator, crm, docs, escalations, finance, hana, integrations, issues,
-    master, migrations, mrp, odata, proposals, quality, sales_workbench, system, tenants,
+    ledger, maintenance, master, mes, migrations, mrp, odata, ops, proposals, quality,
+    sales_workbench, system, tenants, wms,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -275,6 +276,28 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/ecm/ecos/{id}/packet.pdf", get(docs::get_eco_packet_pdf), Gate::tenant_read(), doc("docs", "get_eco_packet_pdf", "Render a hydrated ECO release package PDF"))
         .route("/api/tenants/{tenant}/quality/ncrs/{id}/report.pdf", get(docs::get_ncr_report_pdf), Gate::tenant_read(), doc("docs", "get_ncr_report_pdf", "Render a hydrated Non-Conformance Report PDF"))
         .route("/api/tenants/{tenant}/quality/capas/{id}/8d.pdf", get(docs::get_capa_8d_pdf), Gate::tenant_read(), doc("docs", "get_capa_8d_pdf", "Render a hydrated 8D CAPA problem-solving report PDF"))
+        // Stock Ledger & Discrete Bar-Stock Remnants
+        .route("/api/tenants/{tenant}/ledger/stock", get(ledger::get_ledger_stock), Gate::tenant_read(), doc("ledger", "get_ledger_stock", "Get live FIFO/standard stock ledger and bar-stock remnant positions"))
+        .route("/api/tenants/{tenant}/ledger/movements", get(ledger::get_ledger_movements), Gate::tenant_read(), doc("ledger", "list_ledger_movements", "List newest-first stock ledger movement history"))
+        .route("/api/tenants/{tenant}/ledger/movements", post(ledger::post_ledger_movement), Gate::tenant_human_any(bomcad_ledger::inventory_service::PERMS_POST_STOCK), doc("ledger", "post_ledger_movement", "Post a stock movement or reversal with GL journal posting"))
+        .route("/api/tenants/{tenant}/ledger/reconcile", get(ledger::get_ledger_reconcile), Gate::tenant_read(), doc("ledger", "reconcile_ledger", "Reconcile inventory subledger balances against GL accounts 1300-1390"))
+        .route("/api/tenants/{tenant}/ledger/remnants", get(ledger::get_ledger_remnants), Gate::tenant_read(), doc("ledger", "list_ledger_remnants", "List discrete bar-stock remnant inventory"))
+        .route("/api/tenants/{tenant}/ledger/remnants/receive", post(ledger::post_receive_remnant), Gate::tenant_human_any(bomcad_ledger::inventory_service::PERMS_POST_STOCK), doc("ledger", "receive_ledger_remnant", "Receive full-length bar stock into remnant inventory"))
+        .route("/api/tenants/{tenant}/ledger/remnants/cut", post(ledger::post_cut_remnant), Gate::tenant_human_any(bomcad_ledger::inventory_service::PERMS_POST_STOCK), doc("ledger", "cut_ledger_remnant", "Cut blanks from bar stock with saw kerf and stub scrap accounting"))
+        // Multi-Plant Stock Visibility & Inter-Plant STO Transfers
+        .route("/api/tenants/{tenant}/ops/multi-plant-stock", get(ops::get_multi_plant_stock_view), Gate::tenant_read(), doc("ops", "get_multi_plant_stock", "Inspect live multi-plant stock matrix, open transfers, and shortage recommendations"))
+        .route("/api/tenants/{tenant}/ops/transfers/expedite", post(ops::post_expedite_transfer), Gate::tenant_human_any(bomcad_ops::service::PERMS_EXPEDITE_TRANSFER), doc("ops", "expedite_inter_plant_transfer", "Create and optionally dispatch an expedited inter-plant Stock Transfer Order"))
+        .route("/api/tenants/{tenant}/ops/transfers/{id}/receive", post(ops::post_receive_transfer), Gate::tenant_human_any(bomcad_ops::service::PERMS_POST_STOCK), doc("ops", "receive_inter_plant_transfer", "Receive in-transit inter-plant stock into destination unrestricted inventory"))
+        // Warehouse Management (WMS Bins & Pick Waves)
+        .route("/api/tenants/{tenant}/wms/bins", get(wms::get_wms_bins), Gate::tenant_read(), doc("wms", "list_wms_bins", "List warehouse bins and stock slots from WMS projection or stock ledger"))
+        .route("/api/tenants/{tenant}/wms/waves/pick", post(wms::post_wms_wave_pick), Gate::tenant_human_any(bomcad_wms::service::PERMS_WMS_WRITE), doc("wms", "plan_wms_wave_pick", "Plan and optionally release a FEFO or FIFO warehouse pick wave"))
+        // Shop-Floor MES Execution & Labor Clocking
+        .route("/api/tenants/{tenant}/mes/executions", get(mes::get_mes_executions), Gate::tenant_read(), doc("mes", "list_mes_executions", "List live shop-floor MES operation executions and labor timers"))
+        .route("/api/tenants/{tenant}/mes/clock", post(mes::post_mes_clock), Gate::tenant_human_any(bomcad_mes::service::PERMS_MES_CLOCK), doc("mes", "record_mes_clock", "Record shop-floor setup, run, unattended spindle, pause, resume, or completion"))
+        // Plant Maintenance Breakdowns & Outages
+        .route("/api/tenants/{tenant}/maintenance/breakdowns", get(maintenance::get_maintenance_breakdowns), Gate::tenant_read(), doc("maintenance", "list_maintenance_breakdowns", "List persisted plant maintenance breakdowns and outages"))
+        .route("/api/tenants/{tenant}/maintenance/breakdowns", post(maintenance::post_report_breakdown), Gate::tenant_human_any(bomcad_maintenance::service::PERMS_MAINTENANCE_WRITE), doc("maintenance", "report_maintenance_breakdown", "Report a work-center equipment breakdown into PM and APS capacity"))
+        .route("/api/tenants/{tenant}/maintenance/breakdowns/{id}/resolve", post(maintenance::post_resolve_breakdown), Gate::tenant_human_any(bomcad_maintenance::service::PERMS_MAINTENANCE_WRITE), doc("maintenance", "resolve_maintenance_breakdown", "Resolve an active breakdown outage and restore work-center capacity"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

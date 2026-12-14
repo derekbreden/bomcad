@@ -13,7 +13,12 @@ serde.workspace = true
 serde_json.workspace = true
 rust_decimal.workspace = true
 chrono.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
 bomcad-erp-core.workspace = true
+bomcad-platform-db.workspace = true
+bomcad-master.workspace = true
+bomcad-ledger.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

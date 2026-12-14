@@ -16,6 +16,9 @@ rust_decimal.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 bomcad-erp-core.workspace = true
+bomcad-ledger.workspace = true
+bomcad-master.workspace = true
+bomcad-platform-db.workspace = true
 bomcad-ops.workspace = true
 bomcad-mrp.workspace = true
 

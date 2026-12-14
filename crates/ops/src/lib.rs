@@ -4,6 +4,7 @@
 pub mod costing;
 pub mod engine;
 pub mod routing;
+pub mod service;
 pub mod work_center;
 pub mod work_order;
 

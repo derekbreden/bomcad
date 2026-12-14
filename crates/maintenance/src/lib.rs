@@ -21,6 +21,7 @@ pub mod equipment;
 pub mod order;
 pub mod pm_plan;
 pub mod registry;
+pub mod service;
 
 pub use aps_bridge::{
     apply_outages_to_aps_config, simulate_breakdown_ctp_impact, BreakdownCtpImpact,

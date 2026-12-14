@@ -16,6 +16,7 @@ pub mod engine;
 pub mod execution;
 pub mod genealogy;
 pub mod in_process_qa;
+pub mod service;
 pub mod station;
 
 pub use engine::{

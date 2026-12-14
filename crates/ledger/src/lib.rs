@@ -15,6 +15,7 @@
 //!   reconciliation across `1300`+`1310`+`1320`+`1330`+`1340`+`1390`, plus full forward/backward
 //!   lot and serial genealogy ([`StockLedger::trace_lot`], [`StockLedger::trace_serial`]).
 
+pub mod inventory_service;
 pub mod projection;
 pub mod remnants;
 pub mod service;

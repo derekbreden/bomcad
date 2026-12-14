@@ -1,0 +1,988 @@
+//! Multi-plant stock visibility matrix and inter-plant Stock Transfer Order (STO) execution.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bomcad_erp_core::{
+    Actor, EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, StorageLocation,
+};
+use bomcad_ledger::inventory_service::{
+    FlexDec, apply_sto_receipt_to_row, build_tenant_ledger_policy, enforce_read, enforce_write,
+    enforce_write_any, is_sto_dest_sloc_valid_for_plant, list_all_master, parse_date_opt,
+    resolve_company_code, resolve_plant_primary_storage_location, trim_non_empty,
+};
+use bomcad_ledger::{LedgerService, MovementRequest, MovementType, StockBucket, StockLedger};
+use bomcad_master::{
+    ItemKind, ItemRecord, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
+    SalesOrderStatus as MasterSalesOrderStatus, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
+};
+use bomcad_platform_db::{StoRow, TenantDb};
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{OpsEngine, WorkOrderId};
+
+use super::hydration::{is_non_stock_po_line_category, map_ops_wo_status_to_master};
+use super::{OpsCaller, OpsOutcome, OpsServiceError, OpsServiceResult, PERMS_EXPEDITE_TRANSFER};
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MultiPlantStockQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub shortages_only: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PlantPartMetrics {
+    unrestricted: Decimal,
+    quarantined: Decimal,
+    reserved: Decimal,
+    ledger_in_transit_in: Decimal,
+    sto_in_transit_in: Decimal,
+    sto_in_transit_out: Decimal,
+    open_po_qty: Decimal,
+    open_demand_qty: Decimal,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExpediteTransferBody {
+    #[serde(default)]
+    pub company: Option<String>,
+    pub from_plant_id: String,
+    pub to_plant_id: String,
+    pub part_id: String,
+    pub qty: FlexDec,
+    #[serde(default)]
+    pub required_date: Option<String>,
+    #[serde(default)]
+    pub posting_date: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub linked_work_order_id: Option<String>,
+    #[serde(default)]
+    pub linked_sales_order_id: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub storage_location: Option<String>,
+    #[serde(default, alias = "to_storage_location")]
+    pub dest_storage_location: Option<String>,
+    #[serde(default)]
+    pub dispatch_now: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReceiveTransferBody {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default, alias = "dest_storage_location", alias = "to_storage_location")]
+    pub storage_location: Option<String>,
+    #[serde(default, alias = "quantity")]
+    pub qty: Option<FlexDec>,
+    #[serde(default)]
+    pub posting_date: Option<String>,
+}
+
+pub fn get_multi_plant_stock(
+    db: &TenantDb,
+    caller: OpsCaller<'_>,
+    query: &MultiPlantStockQuery,
+) -> OpsServiceResult<Value> {
+    let lcaller = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lcaller, &company)?;
+
+    let part_filter = trim_non_empty(query.part_id.as_deref());
+    let shortages_only = query.shortages_only.unwrap_or(false);
+
+    let plant_records = list_all_master::<PlantRecord>(db, &company)?;
+    let mut plant_names: BTreeMap<String, String> = BTreeMap::new();
+    for pl in &plant_records {
+        if caller.actor.can_access_scope(&company, Some(&pl.plant_id)) {
+            plant_names.insert(pl.plant_id.as_str().to_string(), pl.name.clone());
+        }
+    }
+
+    let items = list_all_master::<ItemRecord>(db, &company)?;
+    let mut item_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut part_ids: BTreeSet<String> = BTreeSet::new();
+    for item in &items {
+        let pid = item.id.as_str().to_string();
+        item_names.insert(pid.clone(), item.name.clone());
+        if part_filter.as_deref().is_none_or(|f| f == pid)
+            && !matches!(item.kind, ItemKind::Service | ItemKind::NonInventory)
+        {
+            part_ids.insert(pid);
+        }
+    }
+    if let Some(ref pf) = part_filter {
+        part_ids.insert(pf.clone());
+    }
+
+    let mut metrics: BTreeMap<(String, String), PlantPartMetrics> = BTreeMap::new();
+
+    let ledger = StockLedger::project(db, &company)?;
+    for pos in ledger.positions() {
+        if !caller
+            .actor
+            .can_access_scope(&pos.key.company, Some(&pos.key.plant))
+        {
+            continue;
+        }
+        let pid = pos.key.part_id.as_str().to_string();
+        if part_filter.as_deref().is_some_and(|f| f != pid) {
+            continue;
+        }
+        let pl_id = pos.key.plant.as_str().to_string();
+        plant_names
+            .entry(pl_id.clone())
+            .or_insert_with(|| pl_id.clone());
+        part_ids.insert(pid.clone());
+        let entry = metrics.entry((pid, pl_id)).or_default();
+        match &pos.key.bucket {
+            StockBucket::Unrestricted => {
+                entry.unrestricted += pos.on_hand;
+                entry.reserved += pos.reserved;
+            }
+            StockBucket::Quarantine => {
+                entry.quarantined += pos.on_hand;
+            }
+            StockBucket::InTransit => {
+                entry.ledger_in_transit_in += pos.on_hand;
+            }
+            _ => {}
+        }
+    }
+
+    let sto_rows = db.list_stos(&company, None, None)?;
+    let mut active_transfers = Vec::new();
+    for sto in &sto_rows {
+        let st_lower = sto.status.trim().to_ascii_lowercase();
+        if matches!(st_lower.as_str(), "received" | "closed" | "cancelled") {
+            continue;
+        }
+        if part_filter.as_deref().is_some_and(|f| f != sto.part_id) {
+            continue;
+        }
+        let sup_pid = PlantId::new(&sto.supplying_plant);
+        let rec_pid = PlantId::new(&sto.receiving_plant);
+        let sup_ok = caller.actor.can_access_scope(&company, Some(&sup_pid));
+        let rec_ok = caller.actor.can_access_scope(&company, Some(&rec_pid));
+        if !sup_ok && !rec_ok {
+            continue;
+        }
+        let qty_ordered = sto
+            .qty_ordered_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let qty_in_transit = sto
+            .qty_in_transit_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let qty_received = sto
+            .qty_received_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let open_qty = (qty_ordered - qty_received).max(Decimal::ZERO);
+        if open_qty <= Decimal::ZERO {
+            continue;
+        }
+        let effective_in_transit = qty_in_transit.min(open_qty);
+        let unshipped = (open_qty - effective_in_transit).max(Decimal::ZERO);
+        part_ids.insert(sto.part_id.clone());
+        if rec_ok {
+            plant_names
+                .entry(sto.receiving_plant.clone())
+                .or_insert_with(|| sto.receiving_plant.clone());
+            let rec_entry = metrics
+                .entry((sto.part_id.clone(), sto.receiving_plant.clone()))
+                .or_default();
+            rec_entry.sto_in_transit_in += effective_in_transit;
+            rec_entry.open_po_qty += unshipped;
+        }
+        if sup_ok {
+            plant_names
+                .entry(sto.supplying_plant.clone())
+                .or_insert_with(|| sto.supplying_plant.clone());
+            let sup_entry = metrics
+                .entry((sto.part_id.clone(), sto.supplying_plant.clone()))
+                .or_default();
+            sup_entry.sto_in_transit_out += effective_in_transit;
+            sup_entry.open_demand_qty += unshipped;
+        }
+
+        let extra: Value = serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
+        active_transfers.push(json!({
+            "sto_id": sto.sto_id,
+            "transfer_id": sto.sto_id,
+            "supplying_plant": sto.supplying_plant,
+            "from_plant_id": sto.supplying_plant,
+            "receiving_plant": sto.receiving_plant,
+            "to_plant_id": sto.receiving_plant,
+            "part_id": sto.part_id,
+            "qty_ordered": qty_ordered.normalize().to_string(),
+            "qty_in_transit": effective_in_transit.normalize().to_string(),
+            "qty_received": qty_received.normalize().to_string(),
+            "open_qty": open_qty.normalize().to_string(),
+            "due_date": sto.due_date,
+            "status": sto.status,
+            "priority": extra.get("priority").and_then(|v| v.as_str()).unwrap_or("normal"),
+            "dest_storage_location": extra.get("dest_storage_location").and_then(|v| v.as_str()),
+            "linked_work_order_id": extra.get("linked_work_order_id").and_then(|v| v.as_str()),
+            "linked_sales_order_id": extra.get("linked_sales_order_id").and_then(|v| v.as_str()),
+            "notes": extra.get("notes").and_then(|v| v.as_str()),
+            "updated_at": sto.updated_at,
+        }));
+    }
+
+    let pos = list_all_master::<PurchaseOrderRecord>(db, &company)?;
+    for po in &pos {
+        if !matches!(
+            po.status,
+            PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived
+        ) {
+            continue;
+        }
+        if !caller.actor.can_access_scope(&company, Some(&po.plant_id)) {
+            continue;
+        }
+        let pl_id = po.plant_id.as_str().to_string();
+        for line in &po.lines {
+            if is_non_stock_po_line_category(&line.item_category) {
+                continue;
+            }
+            let pid = line.item_id.as_str().to_string();
+            if part_filter.as_deref().is_some_and(|f| f != pid) {
+                continue;
+            }
+            let open_qty = (line.qty_ordered - line.qty_received).max(Decimal::ZERO);
+            if open_qty > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(pid.clone());
+                metrics.entry((pid, pl_id.clone())).or_default().open_po_qty += open_qty;
+            }
+        }
+    }
+
+    let mut ops_replay = OpsEngine::new("ops-multi-plant-stock");
+    let _ = ops_replay.replay_orders_from_store(db, Some(&company));
+    let wos = list_all_master::<WorkOrderRecord>(db, &company)?;
+    let mut seen_wos: BTreeSet<String> = BTreeSet::new();
+    for wo in &wos {
+        seen_wos.insert(wo.id.clone());
+        if !matches!(
+            wo.status,
+            MasterWorkOrderStatus::Planned
+                | MasterWorkOrderStatus::Released
+                | MasterWorkOrderStatus::InProgress
+                | MasterWorkOrderStatus::OnHold
+        ) {
+            continue;
+        }
+        if !caller.actor.can_access_scope(&company, Some(&wo.plant_id)) {
+            continue;
+        }
+        let pl_id = wo.plant_id.as_str().to_string();
+        if !wo.components.is_empty() {
+            for comp in &wo.components {
+                let pid = comp.part_id.as_str().to_string();
+                if part_filter.as_deref().is_some_and(|f| f != pid) {
+                    continue;
+                }
+                let open_req = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+                if open_req > Decimal::ZERO {
+                    plant_names
+                        .entry(pl_id.clone())
+                        .or_insert_with(|| pl_id.clone());
+                    part_ids.insert(pid.clone());
+                    metrics
+                        .entry((pid, pl_id.clone()))
+                        .or_default()
+                        .open_demand_qty += open_req;
+                }
+            }
+        } else if let Some(ops_wo) = ops_replay.work_orders().get(&WorkOrderId::new(&wo.id)) {
+            for res in &ops_wo.reservations {
+                let pid = res.part_id.as_str().to_string();
+                if part_filter.as_deref().is_some_and(|f| f != pid) {
+                    continue;
+                }
+                let open_req = res.remaining_qty();
+                if open_req > Decimal::ZERO {
+                    plant_names
+                        .entry(pl_id.clone())
+                        .or_insert_with(|| pl_id.clone());
+                    part_ids.insert(pid.clone());
+                    metrics
+                        .entry((pid, pl_id.clone()))
+                        .or_default()
+                        .open_demand_qty += open_req;
+                }
+            }
+        }
+    }
+    for ops_wo in ops_replay.work_orders().values() {
+        if seen_wos.contains(ops_wo.id.as_str()) {
+            continue;
+        }
+        if matches!(
+            map_ops_wo_status_to_master(&ops_replay, ops_wo),
+            MasterWorkOrderStatus::Completed
+                | MasterWorkOrderStatus::Closed
+                | MasterWorkOrderStatus::Cancelled
+        ) {
+            continue;
+        }
+        if !caller.actor.can_access_scope(&company, Some(&ops_wo.plant)) {
+            continue;
+        }
+        let pl_id = ops_wo.plant.as_str().to_string();
+        for res in &ops_wo.reservations {
+            let pid = res.part_id.as_str().to_string();
+            if part_filter.as_deref().is_some_and(|f| f != pid) {
+                continue;
+            }
+            let open_req = res.remaining_qty();
+            if open_req > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(pid.clone());
+                metrics
+                    .entry((pid, pl_id.clone()))
+                    .or_default()
+                    .open_demand_qty += open_req;
+            }
+        }
+    }
+
+    let sos = list_all_master::<SalesOrderRecord>(db, &company)?;
+    for so in &sos {
+        if !matches!(
+            so.status,
+            MasterSalesOrderStatus::Confirmed
+                | MasterSalesOrderStatus::InProduction
+                | MasterSalesOrderStatus::PartiallyShipped
+        ) {
+            continue;
+        }
+        if !caller.actor.can_access_scope(&company, Some(&so.plant_id)) {
+            continue;
+        }
+        let pl_id = so.plant_id.as_str().to_string();
+        for line in &so.lines {
+            let pid = line.item_id.as_str().to_string();
+            if part_filter.as_deref().is_some_and(|f| f != pid) {
+                continue;
+            }
+            let open_qty = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+            if open_qty > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(pid.clone());
+                metrics
+                    .entry((pid, pl_id.clone()))
+                    .or_default()
+                    .open_demand_qty += open_qty;
+            }
+        }
+    }
+
+    let plants_json: Vec<Value> = plant_names
+        .iter()
+        .map(|(plant_id, name)| json!({ "plant_id": plant_id, "name": name }))
+        .collect();
+
+    let mut parts_json = Vec::new();
+    for pid in &part_ids {
+        let mut total_unrestricted = Decimal::ZERO;
+        let mut total_quarantined = Decimal::ZERO;
+        let mut total_in_transit = Decimal::ZERO;
+        let mut by_plant = Vec::with_capacity(plant_names.len());
+        let mut deficits: Vec<(String, Decimal)> = Vec::new();
+        let mut surpluses: Vec<(String, Decimal)> = Vec::new();
+        let mut has_shortage = false;
+
+        for (pl_id, pl_name) in &plant_names {
+            let m = metrics
+                .get(&(pid.clone(), pl_id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let in_transit_in = m.ledger_in_transit_in.max(m.sto_in_transit_in);
+            let available = (m.unrestricted - m.reserved).max(Decimal::ZERO);
+            let net_atp = available + in_transit_in + m.open_po_qty - m.open_demand_qty;
+
+            total_unrestricted += m.unrestricted;
+            total_quarantined += m.quarantined;
+            total_in_transit += in_transit_in;
+
+            if net_atp < Decimal::ZERO {
+                has_shortage = true;
+                deficits.push((pl_id.clone(), -net_atp));
+            } else if available > Decimal::ZERO && net_atp > Decimal::ZERO {
+                let transferable = available.min(net_atp);
+                if transferable > Decimal::ZERO {
+                    surpluses.push((pl_id.clone(), transferable));
+                }
+            }
+
+            by_plant.push(json!({
+                "plant_id": pl_id,
+                "plant_name": pl_name,
+                "unrestricted": m.unrestricted.normalize().to_string(),
+                "quarantined": m.quarantined.normalize().to_string(),
+                "reserved": m.reserved.normalize().to_string(),
+                "in_transit_in": in_transit_in.normalize().to_string(),
+                "in_transit_out": m.sto_in_transit_out.normalize().to_string(),
+                "open_po_qty": m.open_po_qty.normalize().to_string(),
+                "open_demand_qty": m.open_demand_qty.normalize().to_string(),
+                "available": available.normalize().to_string(),
+                "net_atp": net_atp.normalize().to_string(),
+            }));
+        }
+
+        if shortages_only && !has_shortage {
+            continue;
+        }
+
+        deficits.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        surpluses.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        let mut transfer_recommendations = Vec::new();
+        for (to_plant_id, shortage_qty) in &deficits {
+            let mut remaining = *shortage_qty;
+            for (from_plant_id, donor_avail) in &mut surpluses {
+                if remaining <= Decimal::ZERO {
+                    break;
+                }
+                if *donor_avail <= Decimal::ZERO || from_plant_id == to_plant_id {
+                    continue;
+                }
+                let transferable_snapshot = *donor_avail;
+                let suggested = remaining.min(*donor_avail);
+                *donor_avail -= suggested;
+                remaining -= suggested;
+                transfer_recommendations.push(json!({
+                    "from_plant_id": from_plant_id,
+                    "to_plant_id": to_plant_id,
+                    "transferable_qty": transferable_snapshot.normalize().to_string(),
+                    "shortage_qty": shortage_qty.normalize().to_string(),
+                    "suggested_transfer_qty": suggested.normalize().to_string(),
+                }));
+            }
+        }
+
+        let name = item_names
+            .get(pid)
+            .cloned()
+            .unwrap_or_else(|| pid.clone());
+        parts_json.push(json!({
+            "part_id": pid,
+            "name": name,
+            "total_unrestricted": total_unrestricted.normalize().to_string(),
+            "total_quarantined": total_quarantined.normalize().to_string(),
+            "total_in_transit": total_in_transit.normalize().to_string(),
+            "by_plant": by_plant,
+            "transfer_recommendations": transfer_recommendations,
+        }));
+    }
+
+    Ok(json!({
+        "company": company.as_str(),
+        "plants": plants_json,
+        "parts": parts_json,
+        "active_transfers": active_transfers,
+    }))
+}
+
+pub fn expedite_transfer(
+    db: &TenantDb,
+    caller: OpsCaller<'_>,
+    req: ExpediteTransferBody,
+) -> OpsServiceResult<OpsOutcome> {
+    let lcaller = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write_any(lcaller, &company, None, PERMS_EXPEDITE_TRANSFER)?;
+
+    let from_plant_str = req.from_plant_id.trim().to_string();
+    let to_plant_str = req.to_plant_id.trim().to_string();
+    let part_id_str = req.part_id.trim().to_string();
+    if from_plant_str.is_empty() || to_plant_str.is_empty() {
+        return Err(OpsServiceError::Validation(
+            "Both from_plant_id and to_plant_id are required.".into(),
+        ));
+    }
+    if from_plant_str == to_plant_str {
+        return Err(OpsServiceError::Validation(
+            "Source plant and destination plant must be different.".into(),
+        ));
+    }
+    if part_id_str.is_empty() {
+        return Err(OpsServiceError::Validation("part_id is required.".into()));
+    }
+    let qty = req.qty.parse("qty")?;
+    if qty <= Decimal::ZERO {
+        return Err(OpsServiceError::Validation(
+            "Transfer quantity must be greater than zero.".into(),
+        ));
+    }
+    let priority = trim_non_empty(req.priority.as_deref())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "expedite".to_string());
+    if !matches!(priority.as_str(), "normal" | "expedite" | "critical") {
+        return Err(OpsServiceError::Validation(format!(
+            "Unsupported priority '{priority}'; expected 'normal', 'expedite', or 'critical'."
+        )));
+    }
+
+    let from_plant = PlantId::new(&from_plant_str);
+    let to_plant = PlantId::new(&to_plant_str);
+    let part_id = PartId::new(&part_id_str);
+    enforce_write_any(lcaller, &company, Some(&from_plant), PERMS_EXPEDITE_TRANSFER)?;
+    enforce_write_any(lcaller, &company, Some(&to_plant), PERMS_EXPEDITE_TRANSFER)?;
+
+    let plants = list_all_master::<PlantRecord>(db, &company)?;
+    let plant_id_set: BTreeSet<&str> = plants.iter().map(|p| p.plant_id.as_str()).collect();
+    if !plant_id_set.contains(from_plant_str.as_str()) {
+        return Err(OpsServiceError::Validation(format!(
+            "Source plant '{from_plant_str}' was not found in company '{}'.",
+            company.as_str()
+        )));
+    }
+    if !plant_id_set.contains(to_plant_str.as_str()) {
+        return Err(OpsServiceError::Validation(format!(
+            "Destination plant '{to_plant_str}' was not found in company '{}'.",
+            company.as_str()
+        )));
+    }
+
+    let today = Utc::now().date_naive();
+    let required_date = parse_date_opt(req.required_date.as_deref(), "required_date")?.unwrap_or(today);
+    let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+
+    let ledger = StockLedger::project(db, &company)?;
+    let sloc_hint = trim_non_empty(req.storage_location.as_deref());
+    let mut source_positions: Vec<_> = ledger
+        .positions()
+        .filter(|pos| {
+            pos.key.plant == from_plant
+                && pos.key.part_id == part_id
+                && pos.key.bucket == StockBucket::Unrestricted
+                && pos.available() > Decimal::ZERO
+                && sloc_hint
+                    .as_deref()
+                    .is_none_or(|sl| pos.key.storage_location.as_str() == sl)
+        })
+        .cloned()
+        .collect();
+    source_positions.sort_by(|a, b| {
+        a.key
+            .storage_location
+            .cmp(&b.key.storage_location)
+            .then(a.key.lot_id.cmp(&b.key.lot_id))
+            .then(a.key.serial_no.cmp(&b.key.serial_no))
+    });
+    let available_at_from: Decimal = source_positions.iter().map(|p| p.available()).sum();
+
+    let should_dispatch = match req.dispatch_now {
+        Some(true) => {
+            if available_at_from < qty {
+                return Err(OpsServiceError::Validation(format!(
+                    "Source plant '{from_plant_str}' has only {} unrestricted available units of '{part_id_str}'; cannot dispatch {}.",
+                    available_at_from.normalize(),
+                    qty.normalize()
+                )));
+            }
+            true
+        }
+        Some(false) => false,
+        None => available_at_from >= qty,
+    };
+
+    let seq = db.next_sequence(&format!("STO-EXP-{}", company.as_str()))?;
+    let transfer_id = format!("STO-EXP-{seq:04}");
+
+    let resolved_dest_sloc = trim_non_empty(req.dest_storage_location.as_deref())
+        .map(StorageLocation::new)
+        .unwrap_or_else(|| {
+            resolve_plant_primary_storage_location(&ledger, &to_plant, Some(&part_id))
+        });
+
+    let mut movement_ids: Vec<String> = Vec::new();
+    if should_dispatch {
+        let policy = build_tenant_ledger_policy(db, &company, "ops-transfer")?;
+        let ledger_actor = if caller.actor.has_permission(Permission::PostStock) {
+            caller.actor.clone()
+        } else {
+            Actor::system_admin(&caller.actor.id)
+        };
+        let mut remaining = qty;
+        for pos in &source_positions {
+            if remaining <= Decimal::ZERO {
+                break;
+            }
+            let take = remaining.min(pos.available());
+            if take <= Decimal::ZERO {
+                continue;
+            }
+            let mvt = MovementRequest {
+                movement_type: MovementType::StoShip,
+                company: company.clone(),
+                plant: from_plant.clone(),
+                storage_location: pos.key.storage_location.clone(),
+                part_id: part_id.clone(),
+                qty: Qty::new(take, pos.base_unit),
+                posting_date,
+                occurred_at: None,
+                bucket: StockBucket::Unrestricted,
+                dest_plant: Some(to_plant.clone()),
+                dest_storage_location: Some(resolved_dest_sloc.clone()),
+                dest_bucket: Some(StockBucket::InTransit),
+                unit_cost: None,
+                currency: None,
+                fx_rate: None,
+                lot_id: pos.key.lot_id.clone(),
+                serial_no: pos.key.serial_no.clone(),
+                reference: format!("STO:{transfer_id}"),
+                order_id: Some(transfer_id.clone()),
+                planned_qty: None,
+                wbs_id: None,
+                cost_center: None,
+                partner_company: None,
+                source_plant: None,
+                source_storage_location: None,
+                consume_reservation: false,
+                reason: Some(
+                    trim_non_empty(req.notes.as_deref())
+                        .unwrap_or_else(|| format!("Expedite transfer {transfer_id} ({priority})")),
+                ),
+                git_commit: None,
+                correlation_id: None,
+                reverses_event_id: None,
+                service_fee_total: None,
+                dest_inventory_class: None,
+                target_layer_id: None,
+            };
+            let res = LedgerService::post_movement(db, &ledger_actor, &policy, mvt)?;
+            movement_ids.push(res.stock_event_id.to_string());
+            remaining -= take;
+        }
+    }
+
+    let from_plant_remaining_stock = if should_dispatch {
+        (available_at_from - qty).max(Decimal::ZERO)
+    } else {
+        available_at_from
+    };
+    let status = if should_dispatch {
+        "in_transit"
+    } else {
+        "open"
+    };
+    let sto_payload = json!({
+        "sto_id": transfer_id,
+        "transfer_id": transfer_id,
+        "company": company.as_str(),
+        "supplying_plant": from_plant_str,
+        "receiving_plant": to_plant_str,
+        "part_id": part_id_str,
+        "qty_ordered": qty.normalize().to_string(),
+        "qty_in_transit": if should_dispatch { qty.normalize().to_string() } else { "0".to_string() },
+        "qty_received": "0",
+        "due_date": required_date.to_string(),
+        "status": status,
+        "priority": priority,
+        "dispatched": should_dispatch,
+        "dest_storage_location": resolved_dest_sloc.as_str(),
+        "linked_work_order_id": trim_non_empty(req.linked_work_order_id.as_deref()),
+        "linked_sales_order_id": trim_non_empty(req.linked_sales_order_id.as_deref()),
+        "notes": trim_non_empty(req.notes.as_deref()),
+        "movement_ids": movement_ids,
+        "created_by": caller.actor.id,
+    });
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(from_plant),
+        &caller.actor.id,
+        "ops-transfer",
+        "ops_transfer_expedite",
+        &transfer_id,
+        "ops.transfer_expedited",
+        sto_payload.clone(),
+    );
+    let appended = db.append(&[ev])?;
+    let seq_num = appended.first().and_then(|e| e.seq).unwrap_or(0);
+
+    let sto_row = StoRow {
+        sto_id: transfer_id.clone(),
+        company: company.clone(),
+        supplying_plant: from_plant_str,
+        receiving_plant: to_plant_str,
+        part_id: part_id_str,
+        qty_ordered_str: qty.normalize().to_string(),
+        qty_in_transit_str: if should_dispatch {
+            qty.normalize().to_string()
+        } else {
+            "0".to_string()
+        },
+        qty_received_str: "0".to_string(),
+        due_date: Some(required_date.to_string()),
+        status: status.to_string(),
+        segment: None,
+        payload_json: serde_json::to_string(&sto_payload).unwrap_or_else(|_| "{}".to_string()),
+        updated_seq: seq_num,
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    db.upsert_sto(&sto_row)?;
+
+    let movement_id = movement_ids.first().cloned();
+    Ok(OpsOutcome::with_event(
+        json!({
+            "transfer_id": transfer_id,
+            "sto": sto_row,
+            "dispatched": should_dispatch,
+            "dest_storage_location": resolved_dest_sloc.as_str(),
+            "from_plant_available_stock": available_at_from.normalize().to_string(),
+            "from_plant_remaining_stock": from_plant_remaining_stock.normalize().to_string(),
+            "movement_id": movement_id,
+            "movement_ids": movement_ids,
+        }),
+        json!({
+            "kind": "ops.transfer_expedited",
+            "company": company.as_str(),
+            "transfer_id": transfer_id,
+            "dispatched": should_dispatch,
+            "actor": caller.actor.id,
+        }),
+    ))
+}
+
+pub fn receive_transfer(
+    db: &TenantDb,
+    caller: OpsCaller<'_>,
+    transfer_id: &str,
+    req: ReceiveTransferBody,
+) -> OpsServiceResult<OpsOutcome> {
+    let lcaller = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write(lcaller, &company, None, Permission::PostStock)?;
+
+    let sto_id_trimmed = transfer_id.trim();
+    let mut sto = db
+        .get_sto(sto_id_trimmed)?
+        .filter(|row| row.company == company)
+        .ok_or_else(|| {
+            OpsServiceError::NotFound(format!(
+                "Stock Transfer Order '{sto_id_trimmed}' was not found."
+            ))
+        })?;
+
+    let recv_plant = PlantId::new(&sto.receiving_plant);
+    let sup_plant = PlantId::new(&sto.supplying_plant);
+    let part_id = PartId::new(&sto.part_id);
+    enforce_write(lcaller, &company, Some(&recv_plant), Permission::PostStock)?;
+
+    let status_lower = sto.status.trim().to_ascii_lowercase();
+    if matches!(status_lower.as_str(), "received" | "closed" | "cancelled") {
+        return Err(OpsServiceError::Conflict(format!(
+            "Stock Transfer Order '{}' is already '{}' and cannot be received again.",
+            sto.sto_id, sto.status
+        )));
+    }
+
+    let qty_ordered = sto
+        .qty_ordered_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_received = sto
+        .qty_received_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let remaining_open = (qty_ordered - qty_received).max(Decimal::ZERO);
+    if remaining_open <= Decimal::ZERO {
+        return Err(OpsServiceError::Conflict(format!(
+            "Stock Transfer Order '{}' has no remaining open quantity to receive.",
+            sto.sto_id
+        )));
+    }
+
+    let receive_qty = match req.qty {
+        Some(ref raw_qty) => raw_qty.parse("qty")?,
+        None => remaining_open,
+    };
+    if receive_qty <= Decimal::ZERO {
+        return Err(OpsServiceError::Validation(
+            "Receive quantity must be greater than zero.".into(),
+        ));
+    }
+    if receive_qty > remaining_open {
+        return Err(OpsServiceError::Validation(format!(
+            "Receive quantity ({}) exceeds remaining open transfer quantity ({}) for '{}'.",
+            receive_qty.normalize(),
+            remaining_open.normalize(),
+            sto.sto_id
+        )));
+    }
+
+    let today = Utc::now().date_naive();
+    let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+
+    let ledger = StockLedger::project(db, &company)?;
+    let mut in_transit_positions: Vec<_> = ledger
+        .positions()
+        .filter(|pos| {
+            pos.key.plant == recv_plant
+                && pos.key.part_id == part_id
+                && pos.key.bucket == StockBucket::InTransit
+                && pos.on_hand > Decimal::ZERO
+        })
+        .cloned()
+        .collect();
+    in_transit_positions.sort_by(|a, b| {
+        a.key
+            .storage_location
+            .cmp(&b.key.storage_location)
+            .then(a.key.lot_id.cmp(&b.key.lot_id))
+            .then(a.key.serial_no.cmp(&b.key.serial_no))
+    });
+    let available_in_transit: Decimal = in_transit_positions.iter().map(|p| p.on_hand).sum();
+    if available_in_transit < receive_qty {
+        return Err(OpsServiceError::Validation(format!(
+            "Plant '{}' has only {} in-transit units of '{}' ready to receive (requested {}). Ship the transfer first before posting receipt.",
+            recv_plant.as_str(),
+            available_in_transit.normalize(),
+            part_id.as_str(),
+            receive_qty.normalize()
+        )));
+    }
+
+    let extra_payload: Value =
+        serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
+    let dest_sloc = if let Some(explicit) = trim_non_empty(req.storage_location.as_deref()) {
+        StorageLocation::new(explicit)
+    } else if let Some(sto_sloc) = extra_payload
+        .get("dest_storage_location")
+        .and_then(|v| v.as_str())
+        .and_then(|s| trim_non_empty(Some(s)))
+        && is_sto_dest_sloc_valid_for_plant(&ledger, &recv_plant, &sup_plant, &sto_sloc)
+    {
+        StorageLocation::new(sto_sloc)
+    } else {
+        resolve_plant_primary_storage_location(&ledger, &recv_plant, Some(&part_id))
+    };
+
+    let policy = build_tenant_ledger_policy(db, &company, "ops-transfer-receive")?;
+    let mut movement_ids: Vec<String> = Vec::new();
+    let mut journal_entry_ids: Vec<String> = Vec::new();
+    let mut remaining = receive_qty;
+    for pos in &in_transit_positions {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        let take = remaining.min(pos.on_hand);
+        if take <= Decimal::ZERO {
+            continue;
+        }
+        let mut mvt = MovementRequest::sto_receive(
+            company.clone(),
+            recv_plant.clone(),
+            dest_sloc.clone(),
+            part_id.clone(),
+            Qty::new(take, pos.base_unit),
+            posting_date,
+            format!("STO:{}", sto.sto_id),
+        );
+        mvt.source_plant = Some(pos.key.plant.clone());
+        mvt.source_storage_location = Some(pos.key.storage_location.clone());
+        mvt.order_id = Some(sto.sto_id.clone());
+        mvt.lot_id = pos.key.lot_id.clone();
+        mvt.serial_no = pos.key.serial_no.clone();
+        mvt.reason = Some(format!(
+            "Receive inter-plant transfer {} into {}",
+            sto.sto_id,
+            dest_sloc.as_str()
+        ));
+        let res = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
+        movement_ids.push(res.stock_event_id.to_string());
+        if let Some(ref je) = res.journal_entry {
+            journal_entry_ids.push(je.id.clone());
+        } else if let Some(jev) = res.journal_events.first() {
+            journal_entry_ids.push(jev.id.to_string());
+        }
+        remaining -= take;
+    }
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(recv_plant.clone()),
+        &caller.actor.id,
+        "ops-transfer-receive",
+        "ops_transfer_expedite",
+        &sto.sto_id,
+        "ops.transfer_received",
+        json!({
+            "sto_id": sto.sto_id,
+            "transfer_id": sto.sto_id,
+            "company": company.as_str(),
+            "receiving_plant": recv_plant.as_str(),
+            "storage_location": dest_sloc.as_str(),
+            "part_id": part_id.as_str(),
+            "received_qty": receive_qty.normalize().to_string(),
+            "posting_date": posting_date.to_string(),
+            "movement_ids": movement_ids,
+            "journal_entry_ids": journal_entry_ids,
+        }),
+    );
+    let appended = db.append(&[ev])?;
+    let seq_num = appended
+        .first()
+        .and_then(|e| e.seq)
+        .unwrap_or(sto.updated_seq);
+
+    apply_sto_receipt_to_row(
+        &mut sto,
+        receive_qty,
+        Some(dest_sloc.as_str()),
+        &movement_ids,
+        &caller.actor.id,
+        seq_num,
+    );
+    db.upsert_sto(&sto)?;
+
+    Ok(OpsOutcome::with_event(
+        json!({
+            "transfer": sto,
+            "sto": sto,
+            "movement_id": movement_ids.first().cloned(),
+            "movement_ids": movement_ids,
+            "journal_entry_id": journal_entry_ids.first().cloned(),
+            "status": sto.status,
+            "storage_location": dest_sloc.as_str(),
+            "received_qty": receive_qty.normalize().to_string(),
+        }),
+        json!({
+            "kind": "ops.transfer_received",
+            "company": company.as_str(),
+            "transfer_id": sto.sto_id,
+            "status": sto.status,
+            "storage_location": dest_sloc.as_str(),
+            "received_qty": receive_qty.normalize().to_string(),
+            "actor": caller.actor.id,
+        }),
+    ))
+}
