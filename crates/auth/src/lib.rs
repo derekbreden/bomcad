@@ -18,8 +18,8 @@ pub use service::{
 pub use store::{
     AUTH_DB_FILENAME, ApiTokenRecord, AuthStore, MintedApiToken, MintedSession, SessionRecord,
     TOKEN_PREFIX_AGENT, TOKEN_PREFIX_API, TOKEN_PREFIX_LOOPBACK, TOKEN_PREFIX_SESSION,
-    TenantMembership, UserRecord, constant_time_eq, generate_random_token, hash_password,
-    normalize_email, sha256_hex, validate_tenant_slug, verify_password,
+    TenantMemberRecord, TenantMembership, UserRecord, constant_time_eq, generate_random_token,
+    hash_password, normalize_email, sha256_hex, validate_tenant_slug, verify_password,
 };
 
 #[cfg(test)]

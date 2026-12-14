@@ -766,7 +766,7 @@ fn json_null_clears_optional_fields_and_noop_patch_preserves_version() {
     assert_eq!(noop_issue.issue.version, 1);
     assert_eq!(noop_issue.activity.len(), before_act);
 
-    // Explicit JSON nulls clear nullable fields while updating the other 6 activity-tracked fields.
+    // Explicit JSON nulls clear nullable fields while updating the other activity-tracked fields.
     let patch: UpdateIssueRequest = serde_json::from_value(serde_json::json!({
         "expected_version": 1,
         "description": "Updated spec",
@@ -945,7 +945,7 @@ fn company_scope_blocks_cross_company_links_parents_and_child_visibility() {
         },
     )
     .expect("de child");
-    IssueEngine::add_link(
+    let cross_link = IssueEngine::add_link(
         &db,
         &admin,
         &us_epic.issue.key,
@@ -957,6 +957,28 @@ fn company_scope_blocks_cross_company_links_parents_and_child_visibility() {
         },
     )
     .expect("admin cross-company link");
+
+    // US-only user cannot unlink a cross-company link from either side (forward or inverse).
+    assert!(matches!(
+        IssueEngine::remove_link(&db, &us_eng, &us_epic.issue.key, &cross_link.id),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    let inv_cross_link = IssueEngine::add_link(
+        &db,
+        &admin,
+        &de_epic.issue.key,
+        AddLinkRequest {
+            target: LinkTarget::Issue {
+                target_key: us_epic.issue.key.clone(),
+                relation: IssueRelation::Blocks,
+            },
+        },
+    )
+    .expect("admin inverse cross-company link");
+    assert!(matches!(
+        IssueEngine::remove_link(&db, &us_eng, &us_epic.issue.key, &inv_cross_link.id),
+        Err(ErpError::Unauthorized { .. })
+    ));
 
     // US-only user cannot link a US issue to a DE issue.
     assert!(matches!(
@@ -1005,8 +1027,9 @@ fn company_scope_blocks_cross_company_links_parents_and_child_visibility() {
     assert!(us_view.children.is_empty());
     assert!(us_view.links.is_empty());
 
-    // Admin still sees both the DE child and DE link.
+    // Admin still sees both the DE child and both cross-company links, and can unlink cleanly.
     let admin_view = IssueEngine::get_issue(&db, &admin, &us_epic.issue.key).expect("admin view");
     assert_eq!(admin_view.children.len(), 1);
-    assert_eq!(admin_view.links.len(), 1);
+    assert_eq!(admin_view.links.len(), 2);
+    assert!(IssueEngine::remove_link(&db, &admin, &us_epic.issue.key, &inv_cross_link.id).expect("admin unlink"));
 }

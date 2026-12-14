@@ -81,6 +81,13 @@ pub struct TenantMembership {
     pub allowed_plants: Vec<PlantId>,
 }
 
+/// Combined user profile and RBAC membership for one member of a tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantMemberRecord {
+    pub user: UserRecord,
+    pub membership: TenantMembership,
+}
+
 /// Persisted session row (keyed solely by SHA-256 hex digest of the raw session token).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -567,6 +574,47 @@ impl AuthStore {
         let mut out = Vec::new();
         for row in rows {
             out.push(parse_raw_membership(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Lists every user assigned to `tenant_slug` alongside their RBAC membership.
+    pub fn list_tenant_members(&self, tenant_slug: &str) -> ErpResult<Vec<TenantMemberRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT u.user_id, u.email, u.display_name, u.password_hash, u.is_active, u.created_at, \
+                    m.user_id, m.tenant_slug, m.roles_json, m.allowed_companies_json, m.allowed_plants_json \
+             FROM memberships m \
+             INNER JOIN users u ON u.user_id = m.user_id \
+             WHERE m.tenant_slug = ?1 \
+             ORDER BY u.display_name ASC, u.email ASC",
+        )?;
+        let rows = stmt.query_map(params![tenant_slug], |row| {
+            Ok((
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ),
+                (
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                ),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw_user, raw_mem) = row?;
+            out.push(TenantMemberRecord {
+                user: parse_raw_user(raw_user)?,
+                membership: parse_raw_membership(raw_mem)?,
+            });
         }
         Ok(out)
     }

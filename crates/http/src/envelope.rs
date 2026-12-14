@@ -1,4 +1,5 @@
 use axum::Json;
+use axum::body::to_bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -350,6 +351,32 @@ where
             .await
             .map(|Json(v)| JsonBody(v))
             .map_err(|err: JsonRejection| ApiError::validation(err.body_text()))
+    }
+}
+
+/// Optional JSON body extractor yielding `T::default()` when the request body is empty.
+pub struct OptionalJsonBody<T>(pub T);
+
+const MAX_OPTIONAL_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+impl<S, T> FromRequest<S> for OptionalJsonBody<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Default,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = to_bytes(req.into_body(), MAX_OPTIONAL_JSON_BYTES)
+            .await
+            .map_err(|e| ApiError::validation(format!("failed reading request body: {e}")))?;
+        let trimmed = bytes.trim_ascii();
+        if trimmed.is_empty() {
+            return Ok(OptionalJsonBody(T::default()));
+        }
+        serde_json::from_slice(trimmed)
+            .map(OptionalJsonBody)
+            .map_err(|e| ApiError::validation(format!("invalid JSON body: {e}")))
     }
 }
 

@@ -13,7 +13,7 @@ use crate::model::{
     AddAttachmentRequest, AddCommentRequest, AddLinkRequest, IssueAttachment, IssueAttachmentMeta,
     IssueComment, IssueLink, LinkTarget, LinkedEntityKind, MAX_ATTACHMENT_BYTES,
 };
-use crate::schema::{ensure_issues_schema, has_issues_schema};
+use crate::schema::ensure_issues_schema;
 use crate::store::{
     emit_issue_event, format_utc, insert_comment_in_tx, load_attachment, load_issue,
     record_activity,
@@ -93,16 +93,33 @@ impl IssueEngine {
             let issue = load_issue(tx, issue_key)?;
             ensure_company_scope(actor, &issue.company, "unlink_issue")?;
 
-            let deleted = tx.execute(
-                "DELETE FROM issues_links WHERE id = ?1 AND (issue_key = ?2 OR target_key = ?2)",
-                params![link_id, &issue.key],
-            )?;
-            if deleted == 0 {
+            let link_row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT issue_key, target_kind, target_key \
+                     FROM issues_links \
+                     WHERE id = ?1 AND (issue_key = ?2 OR target_key = ?2)",
+                    params![link_id, &issue.key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((src_key, target_kind, target_key)) = link_row else {
                 return Err(ErpError::NotFound(format!(
                     "link '{link_id}' not found on issue '{}'",
                     issue.key
                 )));
+            };
+            if target_kind == "issue" {
+                let other_key = if src_key == issue.key {
+                    target_key.as_str()
+                } else {
+                    src_key.as_str()
+                };
+                if let Ok(other) = load_issue(tx, other_key) {
+                    ensure_company_scope(actor, &other.company, "unlink_issue")?;
+                }
             }
+
+            tx.execute("DELETE FROM issues_links WHERE id = ?1", params![link_id])?;
             record_activity(
                 tx,
                 &issue.key,
@@ -221,10 +238,6 @@ impl IssueEngine {
         attachment_id: &str,
     ) -> ErpResult<IssueAttachment> {
         db.with_reader(|conn| {
-            if !has_issues_schema(conn)? {
-                let normalized = issue_key.trim().to_ascii_uppercase();
-                return Err(ErpError::NotFound(format!("issue '{normalized}' not found")));
-            }
             let issue = load_issue(conn, issue_key)?;
             ensure_company_scope(actor, &issue.company, "read_issue_attachment")?;
             load_attachment(conn, &issue.key, attachment_id)
@@ -431,7 +444,6 @@ fn sanitize_filename(raw: &str) -> ErpResult<String> {
         || name.contains('\\')
         || name.contains('\0')
         || name == "."
-        || name == ".."
         || name.contains("..")
     {
         return Err(ErpError::Validation(format!(

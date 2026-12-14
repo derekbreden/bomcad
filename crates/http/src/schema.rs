@@ -4,11 +4,13 @@ use bomcad_auth::{ApiTokenRecord, AuthMethod, TenantMembership};
 use bomcad_erp_core::{CapabilityMap, CompanyCode, PlantId, Role};
 use bomcad_platform_db::TenantDescriptor;
 use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::caller::SessionCookie;
 use crate::envelope::{
-    ApiCreatedResult, ApiError, ApiResult, BinaryReply, JsonBody, PathParams, QueryParams, RawJson,
+    ApiCreatedResult, ApiError, ApiResult, BinaryReply, JsonBody, OptionalJsonBody, PathParams,
+    QueryParams, RawJson,
 };
 use crate::handlers::auth::{
     DeletedReply, LoginRequest, LogoutReply, LoopbackExchangeRequest, MeReply, MembershipView,
@@ -112,6 +114,12 @@ pub trait ContractInput {
 }
 
 impl<T: ApiSchema> ContractInput for JsonBody<T> {
+    fn describe_input(reg: &mut SchemaRegistry) -> Option<InputContract> {
+        Some(InputContract::Body(T::schema(reg)))
+    }
+}
+
+impl<T: ApiSchema> ContractInput for OptionalJsonBody<T> {
     fn describe_input(reg: &mut SchemaRegistry) -> Option<InputContract> {
         Some(InputContract::Body(T::schema(reg)))
     }
@@ -270,9 +278,21 @@ impl ApiSchema for usize {
     }
 }
 
+impl ApiSchema for i32 {
+    fn schema(_reg: &mut SchemaRegistry) -> JsonValue {
+        json!({ "type": "integer", "format": "int32" })
+    }
+}
+
 impl ApiSchema for i64 {
     fn schema(_reg: &mut SchemaRegistry) -> JsonValue {
         json!({ "type": "integer", "format": "int64" })
+    }
+}
+
+impl ApiSchema for Decimal {
+    fn schema(_reg: &mut SchemaRegistry) -> JsonValue {
+        json!({ "oneOf": [{ "type": "string" }, { "type": "number" }] })
     }
 }
 

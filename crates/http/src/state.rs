@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bomcad_auth::{AuthService, AuthenticatedPrincipal, CorsPolicy};
@@ -56,6 +56,14 @@ impl App {
         principal: &AuthenticatedPrincipal,
     ) -> ErpResult<Arc<TenantDb>> {
         self.inner.tenants.open_tenant(&principal.tenant_slug)
+    }
+
+    /// Returns the filesystem directory for a verified caller principal's tenant vault.
+    pub(crate) fn verified_tenant_dir(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> ErpResult<PathBuf> {
+        self.inner.tenants.tenant_dir(&principal.tenant_slug)
     }
 
     /// Lists vaults visible to the authenticated user.

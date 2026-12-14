@@ -1,0 +1,676 @@
+use std::collections::BTreeMap;
+
+use bomcad_books::{de_decimal_flex, de_opt_decimal_flex};
+use bomcad_erp_core::{
+    Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, PartId, Unit,
+};
+use bomcad_master::{
+    ListQuery, MasterStore, QuoteEstimateRecord, QuoteLineRecord, QuoteMode, QuoteStatus,
+    StoredEntity,
+};
+use bomcad_platform_db::TenantDb;
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::CrmEngine;
+use crate::shared::{
+    CRM_WRITER_ID, CrmContext, ensure_scope, fmt_2dp, parse_naive_date, round_2dp, today_utc,
+    trim_opt,
+};
+
+pub const AGG_QUOTE_LIFECYCLE: &str = "crm_quote_lifecycle";
+pub const EV_QUOTE_REVISED: &str = "crm.quote_revised";
+pub const EV_QUOTE_LIFECYCLE_CHANGED: &str = "crm.quote_lifecycle_changed";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuoteRevisedEventPayload {
+    base_quote_id: String,
+    previous_quote_id: String,
+    new_quote_id: String,
+    revision_number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    revised_by: String,
+    revised_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuoteLifecycleEventPayload {
+    quote_id: String,
+    from_status: String,
+    to_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<String>,
+    actor_id: String,
+    occurred_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct QuoteLifecycleMeta {
+    lifecycle_status: Option<String>,
+    revision_number: Option<u32>,
+    base_quote_id: Option<String>,
+    parent_quote_id: Option<String>,
+    superseded_by_quote_id: Option<String>,
+    sent_at: Option<DateTime<Utc>>,
+    recipient_email: Option<String>,
+    accepted_at: Option<DateTime<Utc>>,
+    expired_at: Option<DateTime<Utc>>,
+    superseded_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuoteLineOverrideInput {
+    #[serde(default)]
+    pub item_id: Option<String>,
+    pub description: String,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub qty: Decimal,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(deserialize_with = "de_decimal_flex")]
+    pub unit_price: Decimal,
+    #[serde(default)]
+    pub taxable: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReviseQuoteRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub tax_amount: Option<Decimal>,
+    #[serde(default)]
+    pub lines: Option<Vec<QuoteLineOverrideInput>>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QuoteActionRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub recipient_email: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl CrmEngine {
+    pub fn get_quote_revisions(
+        db: &TenantDb,
+        ctx: &CrmContext<'_>,
+        quote_id: &str,
+        company: Option<&str>,
+    ) -> ErpResult<Value> {
+        let target = load_quote_stored(db, ctx.actor, company, quote_id)?;
+        let company = target.data.company.clone();
+        ensure_scope(ctx.actor, &company, None, "read_quote_revisions")?;
+
+        let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
+        let (inferred_base, _) = split_quote_revision(&target.data.id);
+        let base_id = lifecycle_map
+            .get(&target.data.id)
+            .and_then(|m| m.base_quote_id.clone())
+            .unwrap_or(inferred_base);
+
+        let all_quotes = list_company_quotes(db, &company)?;
+        let mut chain: Vec<(u32, QuoteEstimateRecord)> = Vec::new();
+        for stored in all_quotes {
+            let q = stored.data;
+            let (q_base, q_rev) = split_quote_revision(&q.id);
+            let meta = lifecycle_map.get(&q.id);
+            let eff_base = meta
+                .and_then(|m| m.base_quote_id.as_deref())
+                .unwrap_or(q_base.as_str());
+            if eff_base == base_id {
+                let rev_no = meta.and_then(|m| m.revision_number).unwrap_or(q_rev);
+                chain.push((rev_no, q));
+            }
+        }
+        chain.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+
+        let latest_revision_id = chain.last().map(|(_, q)| q.id.clone());
+        let active_revision_id = chain
+            .iter()
+            .rev()
+            .find(|(_, q)| {
+                effective_quote_lifecycle_status(q, lifecycle_map.get(&q.id)) != "superseded"
+            })
+            .map(|(_, q)| q.id.clone());
+
+        let revisions: Vec<Value> = chain
+            .iter()
+            .map(|(rev_no, q)| {
+                let meta = lifecycle_map.get(&q.id);
+                let lc_status = effective_quote_lifecycle_status(q, meta);
+                let subtotal = quote_subtotal(q);
+                let grand_total = round_2dp(subtotal + q.tax_amount);
+                json!({
+                    "quote_id": q.id,
+                    "revision_number": rev_no,
+                    "title": q.title,
+                    "customer_id": q.customer_id.as_str(),
+                    "quote_date": q.quote_date,
+                    "valid_until": q.valid_until,
+                    "master_status": q.status.as_str(),
+                    "lifecycle_status": lc_status,
+                    "subtotal": fmt_2dp(subtotal),
+                    "tax_amount": fmt_2dp(q.tax_amount),
+                    "grand_total": fmt_2dp(grand_total),
+                    "parent_quote_id": meta.and_then(|m| m.parent_quote_id.as_deref()),
+                    "superseded_by_quote_id": meta.and_then(|m| m.superseded_by_quote_id.as_deref()),
+                    "sent_at": meta.and_then(|m| m.sent_at),
+                    "recipient_email": meta.and_then(|m| m.recipient_email.as_deref()),
+                    "accepted_at": meta.and_then(|m| m.accepted_at).or(q.approved_at),
+                    "expired_at": meta.and_then(|m| m.expired_at),
+                    "superseded_at": meta.and_then(|m| m.superseded_at),
+                    "notes": q.notes,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "company": company.as_str(),
+            "base_quote_id": base_id,
+            "requested_quote_id": target.data.id,
+            "latest_revision_id": latest_revision_id,
+            "active_revision_id": active_revision_id,
+            "total": revisions.len(),
+            "revisions": revisions,
+        }))
+    }
+
+    pub fn revise_quote(
+        db: &TenantDb,
+        ctx: &CrmContext<'_>,
+        quote_id: &str,
+        req: ReviseQuoteRequest,
+    ) -> ErpResult<Value> {
+        let source = load_quote_stored(db, ctx.actor, req.company.as_deref(), quote_id)?;
+        let company = source.data.company.clone();
+        ensure_scope(ctx.actor, &company, None, "revise_quote")?;
+
+        let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
+        let current_status =
+            effective_quote_lifecycle_status(&source.data, lifecycle_map.get(&source.data.id));
+        if current_status == "accepted" {
+            return Err(ErpError::Validation(
+                "accepted quotes are finalized and cannot be revised".into(),
+            ));
+        }
+        if current_status == "superseded" {
+            return Err(ErpError::Validation(
+                "this quote revision has already been superseded; revise the latest active revision"
+                    .into(),
+            ));
+        }
+
+        let (inferred_base, source_rev) = split_quote_revision(&source.data.id);
+        let base_id = lifecycle_map
+            .get(&source.data.id)
+            .and_then(|m| m.base_quote_id.clone())
+            .unwrap_or(inferred_base);
+
+        let all_quotes = list_company_quotes(db, &company)?;
+        let mut max_rev = source_rev;
+        for s in &all_quotes {
+            let (qb, qr) = split_quote_revision(&s.data.id);
+            let eff_base = lifecycle_map
+                .get(&s.data.id)
+                .and_then(|m| m.base_quote_id.as_deref())
+                .unwrap_or(qb.as_str());
+            if eff_base == base_id {
+                let r = lifecycle_map
+                    .get(&s.data.id)
+                    .and_then(|m| m.revision_number)
+                    .unwrap_or(qr);
+                if r > max_rev {
+                    max_rev = r;
+                }
+            }
+        }
+        let next_rev = max_rev + 1;
+        let new_quote_id = format!("{base_id}-R{next_rev}");
+
+        let mut new_quote = source.data.clone();
+        new_quote.id = new_quote_id;
+        new_quote.status = QuoteStatus::Draft;
+        new_quote.quote_date = today_utc();
+        new_quote.approved_at = None;
+        new_quote.converted_so_id = None;
+        new_quote.converted_invoice_ids.clear();
+
+        if let Some(title) = trim_opt(req.title.as_deref()) {
+            new_quote.title = title;
+        }
+        if let Some(notes) = req.notes {
+            new_quote.notes = trim_opt(Some(&notes));
+        }
+        if let Some(vu_raw) = trim_opt(req.valid_until.as_deref()) {
+            new_quote.valid_until = Some(parse_naive_date(&vu_raw, "valid_until")?);
+        }
+        if let Some(tax) = req.tax_amount {
+            if tax < Decimal::ZERO {
+                return Err(ErpError::Validation("tax_amount cannot be negative".into()));
+            }
+            new_quote.tax_amount = round_2dp(tax);
+        }
+        if let Some(line_overrides) = req.lines {
+            if line_overrides.is_empty() {
+                return Err(ErpError::Validation(
+                    "quote lines override must contain at least one line".into(),
+                ));
+            }
+            let mut rebuilt = Vec::with_capacity(line_overrides.len());
+            for (idx, l) in line_overrides.into_iter().enumerate() {
+                if l.qty <= Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "line {} qty must be greater than zero",
+                        idx + 1
+                    )));
+                }
+                if l.unit_price < Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "line {} unit_price cannot be negative",
+                        idx + 1
+                    )));
+                }
+                let unit = match trim_opt(l.unit.as_deref()) {
+                    Some(raw) => Unit::parse(&raw)?,
+                    None => Unit::Ea,
+                };
+                let line_total = round_2dp(l.qty * l.unit_price);
+                rebuilt.push(QuoteLineRecord {
+                    line_no: (idx as u32) + 1,
+                    item_id: trim_opt(l.item_id.as_deref()).map(PartId::new),
+                    description: l.description.trim().to_string(),
+                    qty: l.qty,
+                    unit,
+                    unit_price: round_2dp(l.unit_price),
+                    line_total,
+                    taxable: l.taxable,
+                    configuration_json: None,
+                    configured_sku: None,
+                    configured_file_id: None,
+                    is_configured_mto: false,
+                    configured_bom_json: None,
+                    configured_routing_json: None,
+                });
+            }
+            new_quote.lines = rebuilt;
+        }
+
+        let mut prior_quote = source.data.clone();
+        prior_quote.status = QuoteStatus::Declined;
+
+        let saved_new = db.with_writer_tx(|tx| {
+            MasterStore::update(tx, &prior_quote, source.version)?;
+            let created = MasterStore::create(tx, &new_quote)?;
+            Ok(created.data)
+        })?;
+
+        let rev_payload = QuoteRevisedEventPayload {
+            base_quote_id: base_id.clone(),
+            previous_quote_id: source.data.id.clone(),
+            new_quote_id: saved_new.id.clone(),
+            revision_number: next_rev,
+            reason: trim_opt(req.reason.as_deref()),
+            revised_by: ctx.actor.id.clone(),
+            revised_at: Utc::now(),
+        };
+
+        let ev = EventEnvelope::new(
+            company,
+            None,
+            &ctx.actor.id,
+            CRM_WRITER_ID,
+            AGG_QUOTE_LIFECYCLE,
+            &base_id,
+            EV_QUOTE_REVISED,
+            serde_json::to_value(&rev_payload)?,
+        );
+        db.append(&[ev])?;
+
+        Ok(json!({
+            "previous_quote_id": source.data.id,
+            "previous_lifecycle_status": "superseded",
+            "revision_number": next_rev,
+            "lifecycle_status": "draft",
+            "quote": saved_new,
+        }))
+    }
+
+    pub fn send_quote(
+        db: &TenantDb,
+        ctx: &CrmContext<'_>,
+        quote_id: &str,
+        req: QuoteActionRequest,
+    ) -> ErpResult<Value> {
+        let stored = load_quote_stored(db, ctx.actor, req.company.as_deref(), quote_id)?;
+        let company = stored.data.company.clone();
+        ensure_scope(ctx.actor, &company, None, "send_quote")?;
+
+        let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
+        let current =
+            effective_quote_lifecycle_status(&stored.data, lifecycle_map.get(&stored.data.id));
+        if current != "draft" {
+            return Err(ErpError::Validation(format!(
+                "only draft quotes can be sent (quote '{}' is currently '{}')",
+                stored.data.id, current
+            )));
+        }
+
+        let mut updated = stored.data.clone();
+        updated.status = QuoteStatus::Sent;
+        let saved = db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
+
+        let now = Utc::now();
+        let recipient_email = trim_opt(req.recipient_email.as_deref());
+        append_quote_lifecycle_event(
+            db,
+            &company,
+            &ctx.actor.id,
+            QuoteLifecycleEventPayload {
+                quote_id: saved.id.clone(),
+                from_status: current.to_string(),
+                to_status: "sent".to_string(),
+                recipient_email: recipient_email.clone(),
+                notes: trim_opt(req.notes.as_deref()),
+                actor_id: ctx.actor.id.clone(),
+                occurred_at: now,
+            },
+        )?;
+
+        Ok(json!({
+            "quote_id": saved.id,
+            "lifecycle_status": "sent",
+            "sent_at": now,
+            "recipient_email": recipient_email,
+            "quote": saved,
+        }))
+    }
+
+    pub fn accept_quote(
+        db: &TenantDb,
+        ctx: &CrmContext<'_>,
+        quote_id: &str,
+        req: QuoteActionRequest,
+    ) -> ErpResult<Value> {
+        let stored = load_quote_stored(db, ctx.actor, req.company.as_deref(), quote_id)?;
+        let company = stored.data.company.clone();
+        ensure_scope(ctx.actor, &company, None, "accept_quote")?;
+
+        let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
+        let current =
+            effective_quote_lifecycle_status(&stored.data, lifecycle_map.get(&stored.data.id));
+        if current != "sent" {
+            return Err(ErpError::Validation(format!(
+                "only sent quotes can be accepted (quote '{}' is currently '{}')",
+                stored.data.id, current
+            )));
+        }
+        if let Some(valid_until) = stored.data.valid_until
+            && valid_until < today_utc()
+        {
+            return Err(ErpError::Validation(format!(
+                "quote '{}' expired on {valid_until} and cannot be accepted; create a new revision instead",
+                stored.data.id
+            )));
+        }
+
+        let now = Utc::now();
+        let mut updated = stored.data.clone();
+        updated.status = QuoteStatus::Approved;
+        updated.approved_at = Some(now);
+        let saved = db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
+
+        append_quote_lifecycle_event(
+            db,
+            &company,
+            &ctx.actor.id,
+            QuoteLifecycleEventPayload {
+                quote_id: saved.id.clone(),
+                from_status: current.to_string(),
+                to_status: "accepted".to_string(),
+                recipient_email: None,
+                notes: trim_opt(req.notes.as_deref()),
+                actor_id: ctx.actor.id.clone(),
+                occurred_at: now,
+            },
+        )?;
+
+        Ok(json!({
+            "quote_id": saved.id,
+            "lifecycle_status": "accepted",
+            "accepted_at": now,
+            "quote": saved,
+        }))
+    }
+
+    pub fn expire_quote(
+        db: &TenantDb,
+        ctx: &CrmContext<'_>,
+        quote_id: &str,
+        req: QuoteActionRequest,
+    ) -> ErpResult<Value> {
+        let stored = load_quote_stored(db, ctx.actor, req.company.as_deref(), quote_id)?;
+        let company = stored.data.company.clone();
+        ensure_scope(ctx.actor, &company, None, "expire_quote")?;
+
+        let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
+        let current =
+            effective_quote_lifecycle_status(&stored.data, lifecycle_map.get(&stored.data.id));
+        if !matches!(current, "draft" | "sent") {
+            return Err(ErpError::Validation(format!(
+                "only draft or sent quotes can be expired (quote '{}' is currently '{}')",
+                stored.data.id, current
+            )));
+        }
+
+        let mut updated = stored.data.clone();
+        updated.status = QuoteStatus::Declined;
+        let saved = db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
+
+        let now = Utc::now();
+        append_quote_lifecycle_event(
+            db,
+            &company,
+            &ctx.actor.id,
+            QuoteLifecycleEventPayload {
+                quote_id: saved.id.clone(),
+                from_status: current.to_string(),
+                to_status: "expired".to_string(),
+                recipient_email: None,
+                notes: trim_opt(req.reason.as_deref()).or_else(|| trim_opt(req.notes.as_deref())),
+                actor_id: ctx.actor.id.clone(),
+                occurred_at: now,
+            },
+        )?;
+
+        Ok(json!({
+            "quote_id": saved.id,
+            "lifecycle_status": "expired",
+            "expired_at": now,
+            "quote": saved,
+        }))
+    }
+}
+
+fn append_quote_lifecycle_event(
+    db: &TenantDb,
+    company: &CompanyCode,
+    actor_id: &str,
+    payload: QuoteLifecycleEventPayload,
+) -> ErpResult<()> {
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        actor_id,
+        CRM_WRITER_ID,
+        AGG_QUOTE_LIFECYCLE,
+        &payload.quote_id,
+        EV_QUOTE_LIFECYCLE_CHANGED,
+        serde_json::to_value(&payload)?,
+    );
+    db.append(&[ev])?;
+    Ok(())
+}
+
+fn list_company_quotes(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> ErpResult<Vec<StoredEntity<QuoteEstimateRecord>>> {
+    db.with_reader(|conn| {
+        let page = MasterStore::list::<QuoteEstimateRecord>(
+            conn,
+            &ListQuery {
+                company: Some(company.as_str().to_string()),
+                include_archived: true,
+                limit: Some(500),
+                ..Default::default()
+            },
+        )?;
+        Ok(page.items)
+    })
+}
+
+fn split_quote_revision(id: &str) -> (String, u32) {
+    let trimmed = id.trim();
+    if let Some(pos) = trimmed.rfind("-R") {
+        let base = &trimmed[..pos];
+        let rev_part = &trimmed[pos + 2..];
+        if !base.is_empty()
+            && !rev_part.is_empty()
+            && rev_part.chars().all(|c| c.is_ascii_digit())
+            && let Ok(n) = rev_part.parse::<u32>()
+            && n >= 1
+        {
+            return (base.to_string(), n);
+        }
+    }
+    (trimmed.to_string(), 1)
+}
+
+fn fallback_lifecycle_status(status: QuoteStatus) -> &'static str {
+    match status {
+        QuoteStatus::Draft => "draft",
+        QuoteStatus::Sent => "sent",
+        QuoteStatus::Approved | QuoteStatus::Converted => "accepted",
+        QuoteStatus::Declined => "expired",
+    }
+}
+
+fn quote_subtotal(q: &QuoteEstimateRecord) -> Decimal {
+    match q.mode {
+        QuoteMode::MutuallyExclusiveQtyBreaks if !q.qty_options.is_empty() => q
+            .qty_options
+            .iter()
+            .find(|o| o.selected)
+            .or_else(|| q.qty_options.first())
+            .map(|o| round_2dp(o.total_price))
+            .unwrap_or(Decimal::ZERO),
+        _ => round_2dp(q.lines.iter().map(|l| l.line_total).sum()),
+    }
+}
+
+fn load_quote_lifecycle_map(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> ErpResult<BTreeMap<String, QuoteLifecycleMeta>> {
+    let events = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some(AGG_QUOTE_LIFECYCLE.to_string()),
+        ..Default::default()
+    })?;
+    let mut map: BTreeMap<String, QuoteLifecycleMeta> = BTreeMap::new();
+    for ev in events {
+        match ev.event_type.as_str() {
+            EV_QUOTE_REVISED => {
+                if let Ok(p) = serde_json::from_value::<QuoteRevisedEventPayload>(ev.payload) {
+                    let prev = map.entry(p.previous_quote_id.clone()).or_default();
+                    prev.lifecycle_status = Some("superseded".to_string());
+                    prev.superseded_by_quote_id = Some(p.new_quote_id.clone());
+                    prev.superseded_at = Some(p.revised_at);
+                    if prev.base_quote_id.is_none() {
+                        prev.base_quote_id = Some(p.base_quote_id.clone());
+                    }
+
+                    let next = map.entry(p.new_quote_id).or_default();
+                    next.lifecycle_status = Some("draft".to_string());
+                    next.revision_number = Some(p.revision_number);
+                    next.base_quote_id = Some(p.base_quote_id);
+                    next.parent_quote_id = Some(p.previous_quote_id);
+                }
+            }
+            EV_QUOTE_LIFECYCLE_CHANGED => {
+                if let Ok(p) = serde_json::from_value::<QuoteLifecycleEventPayload>(ev.payload) {
+                    let entry = map.entry(p.quote_id).or_default();
+                    entry.lifecycle_status = Some(p.to_status.clone());
+                    match p.to_status.as_str() {
+                        "sent" => {
+                            entry.sent_at = Some(p.occurred_at);
+                            if p.recipient_email.is_some() {
+                                entry.recipient_email = p.recipient_email;
+                            }
+                        }
+                        "accepted" => {
+                            entry.accepted_at = Some(p.occurred_at);
+                        }
+                        "expired" => {
+                            entry.expired_at = Some(p.occurred_at);
+                        }
+                        "superseded" => {
+                            entry.superseded_at = Some(p.occurred_at);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
+fn effective_quote_lifecycle_status<'a>(
+    q: &QuoteEstimateRecord,
+    meta: Option<&'a QuoteLifecycleMeta>,
+) -> &'a str {
+    meta.and_then(|m| m.lifecycle_status.as_deref())
+        .unwrap_or_else(|| fallback_lifecycle_status(q.status))
+}
+
+fn load_quote_stored(
+    db: &TenantDb,
+    actor: &Actor,
+    requested_company: Option<&str>,
+    quote_id: &str,
+) -> ErpResult<StoredEntity<QuoteEstimateRecord>> {
+    let trimmed = quote_id.trim();
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, trimmed))?
+        .ok_or_else(|| ErpError::NotFound(format!("quote '{trimmed}' was not found")))?;
+
+    if let Some(req_co) = trim_opt(requested_company)
+        && stored.data.company.as_str() != req_co
+    {
+        return Err(ErpError::NotFound(format!(
+            "quote '{trimmed}' was not found in company '{req_co}'"
+        )));
+    }
+    ensure_scope(actor, &stored.data.company, None, "read_quote")?;
+    Ok(stored)
+}

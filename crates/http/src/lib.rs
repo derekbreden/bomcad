@@ -73,8 +73,21 @@ impl ServerConfig {
 /// Handle returned when booting an [`App`] against a workspace directory.
 pub struct BootedServer {
     pub app: App,
-    pub loopback_token: Option<String>,
+    pub loopback_token: String,
     pub data_root: PathBuf,
+}
+
+impl BootedServer {
+    /// Binds the TCP listener and serves the single route table until shutdown.
+    pub async fn serve(self, host: &str, port: u16) -> ErpResult<()> {
+        let router = build_http_router(self.app);
+        let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
+            bomcad_erp_core::ErpError::Validation(format!("invalid bind address: {e}"))
+        })?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        axum::serve(listener, router).await?;
+        Ok(())
+    }
 }
 
 /// Returns the canonical Bomcad storage directory inside `workspace`.
@@ -97,21 +110,9 @@ pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
     );
     Ok(BootedServer {
         app,
-        loopback_token: Some(loopback_token),
+        loopback_token,
         data_root: root,
     })
-}
-
-/// Starts the TCP listener and serves the single route table until shutdown.
-pub async fn serve(config: ServerConfig) -> ErpResult<()> {
-    let booted = boot_local_workspace(&config)?;
-    let router = build_http_router(booted.app);
-    let addr: SocketAddr = format!("{}:{}", config.host, config.port)
-        .parse()
-        .map_err(|e| bomcad_erp_core::ErpError::Validation(format!("invalid bind address: {e}")))?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
-    Ok(())
 }
 
 /// Enforces strict CORS allowlisting and attaches an `X-Request-Id` header and JSON body
@@ -150,11 +151,11 @@ pub(crate) async fn cors_and_request_id(
                 return resp;
             }
 
-            if req.method() == Method::OPTIONS && origin.is_some() {
+            if req.method() == Method::OPTIONS
+                && let Some(ref origin_val) = origin
+            {
                 let mut resp = StatusCode::NO_CONTENT.into_response();
-                if let Some(ref origin_val) = origin {
-                    attach_cors_headers(&mut resp, origin_val);
-                }
+                attach_cors_headers(&mut resp, origin_val);
                 attach_request_id(&mut resp, &req_id);
                 return resp;
             }
@@ -180,7 +181,7 @@ fn attach_cors_headers(resp: &mut Response, origin: &str) {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,

@@ -83,10 +83,6 @@ impl IssueEngine {
     ) -> ErpResult<IssueDetail> {
         let is_agent = is_agent_actor(actor);
         db.with_reader(|conn| {
-            if !has_issues_schema(conn)? {
-                let normalized = issue_key.trim().to_ascii_uppercase();
-                return Err(ErpError::NotFound(format!("issue '{normalized}' not found")));
-            }
             let issue = load_issue(conn, issue_key)?;
             ensure_company_scope(actor, &issue.company, "read_issue")?;
             let project = load_project(conn, &issue.project_key)?;

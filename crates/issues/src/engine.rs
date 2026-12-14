@@ -1,20 +1,11 @@
 use std::collections::BTreeSet;
 
 use bomcad_erp_core::{Actor, CompanyCode, ErpError, ErpResult, Role};
-use bomcad_platform_db::TenantDb;
 
-use crate::schema::ensure_issues_schema;
 use crate::workflow::validate_slug;
 
-/// Stateless domain engine for issue tracking backed by a tenant's [`TenantDb`].
+/// Stateless domain engine for issue tracking backed by a tenant's [`bomcad_platform_db::TenantDb`].
 pub struct IssueEngine;
-
-impl IssueEngine {
-    /// Initializes issue-tracking tables on `db` if they do not exist yet.
-    pub fn ensure_schema(db: &TenantDb) -> ErpResult<()> {
-        db.with_writer_tx(|tx| ensure_issues_schema(tx))
-    }
-}
 
 pub(crate) fn ensure_company_scope(
     actor: &Actor,
@@ -80,10 +71,12 @@ pub(crate) fn validate_optional_points(points: Option<u32>) -> ErpResult<()> {
     Ok(())
 }
 
+pub(crate) fn trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
 pub(crate) fn clean_optional(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    trimmed(raw).map(ToString::to_string)
 }
 
 pub(crate) fn normalize_tags(values: &[String], label: &str) -> ErpResult<Vec<String>> {

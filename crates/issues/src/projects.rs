@@ -58,12 +58,6 @@ impl IssueEngine {
         project_key: &str,
     ) -> ErpResult<IssueProject> {
         db.with_reader(|conn| {
-            if !has_issues_schema(conn)? {
-                let normalized = project_key.trim().to_ascii_uppercase();
-                return Err(ErpError::NotFound(format!(
-                    "issue project '{normalized}' not found"
-                )));
-            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_issue_project")?;
             Ok(project)
@@ -268,12 +262,6 @@ impl IssueEngine {
         project_key: &str,
     ) -> ErpResult<Vec<Sprint>> {
         db.with_reader(|conn| {
-            if !has_issues_schema(conn)? {
-                let normalized = project_key.trim().to_ascii_uppercase();
-                return Err(ErpError::NotFound(format!(
-                    "issue project '{normalized}' not found"
-                )));
-            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_sprints")?;
             let sql = format!(

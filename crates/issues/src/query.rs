@@ -2,7 +2,9 @@ use bomcad_erp_core::{ErpError, ErpResult};
 use chrono::Utc;
 use rusqlite::types::Value as SqlValue;
 
+use crate::engine::trimmed;
 use crate::model::{IssueFilter, IssueType, LinkedEntityKind, Priority, StatusCategory};
+use crate::store::format_date;
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
@@ -92,7 +94,7 @@ pub fn compile_filter(
         push_linked_entity_clause("=", ek, eid, &mut clauses, &mut params);
     }
     if filter.overdue_only {
-        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+        let today = format_date(Utc::now().date_naive());
         clauses.push("i.due_date IS NOT NULL AND i.due_date < ? AND i.status_category != 'done'".into());
         params.push(SqlValue::Text(today));
     }
@@ -121,10 +123,6 @@ pub fn compile_filter(
         limit,
         offset: filter.offset,
     })
-}
-
-fn trimmed(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn push_text_cmp(

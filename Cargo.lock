@@ -629,6 +629,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bomcad-crm"
+version = "0.1.0"
+dependencies = [
+ "bomcad-books",
+ "bomcad-erp-core",
+ "bomcad-ledger",
+ "bomcad-master",
+ "bomcad-platform-db",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "bomcad-docs-pdf"
 version = "0.1.0"
 dependencies = [
@@ -678,6 +695,23 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "bomcad-escalations"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bomcad-erp-core",
+ "bomcad-master",
+ "bomcad-platform-db",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "uuid",
 ]
 
@@ -787,11 +821,17 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bomcad-auth",
+ "bomcad-books",
+ "bomcad-crm",
  "bomcad-erp-core",
+ "bomcad-escalations",
  "bomcad-issues",
+ "bomcad-master",
  "bomcad-platform-db",
  "chrono",
  "http-body-util",
+ "jsonschema",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",

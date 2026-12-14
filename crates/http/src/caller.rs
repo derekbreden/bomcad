@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -8,8 +9,8 @@ use axum::http::HeaderMap;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use bomcad_auth::{
-    AuthMethod, AuthenticatedPrincipal, TenantMembership, UserRecord, extract_bearer_token,
-    extract_session_cookie,
+    AuthMethod, AuthenticatedPrincipal, TenantMemberRecord, TenantMembership, UserRecord,
+    extract_bearer_token, extract_session_cookie,
 };
 use bomcad_erp_core::{
     Actor, CompanyCode, ErpError, ErpResult, Permission, PlantId, Role, capabilities_for_actor,
@@ -192,6 +193,14 @@ impl TenantContext {
     pub fn actor(&self) -> &Actor {
         &self.principal.actor
     }
+
+    pub fn tenant_dir(&self) -> ErpResult<PathBuf> {
+        self.app.verified_tenant_dir(&self.principal)
+    }
+
+    pub fn tenant_members(&self) -> ErpResult<Vec<TenantMemberRecord>> {
+        self.app.auth().store().list_tenant_members(self.tenant())
+    }
 }
 
 pub type GateFuture<'a, Ctx> = Pin<Box<dyn Future<Output = Result<Ctx, ApiError>> + Send + 'a>>;
@@ -321,6 +330,14 @@ impl Gate {
     pub fn tenant_human_write() -> TenantGate {
         TenantGate {
             permissions: WRITE_DRAFT,
+            allow_agent: false,
+        }
+    }
+
+    /// Human-only tenant access requiring at least one listed permission.
+    pub fn tenant_human_any(permissions: &'static [Permission]) -> TenantGate {
+        TenantGate {
+            permissions,
             allow_agent: false,
         }
     }

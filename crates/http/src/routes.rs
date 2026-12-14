@@ -12,7 +12,7 @@ use axum::routing::MethodRouter;
 
 use crate::caller::{Access, Gate, RouteGate};
 use crate::envelope::ApiError;
-use crate::handlers::{auth, issues, system, tenants};
+use crate::handlers::{auth, crm, escalations, issues, system, tenants};
 use crate::schema::{
     ContractInput, ContractReply, HandlerContract, InputContract, QueryParamSpec, SchemaRegistry,
 };
@@ -62,6 +62,13 @@ pub fn get<H>(handler: H) -> MethodHandler<H> {
 pub fn post<H>(handler: H) -> MethodHandler<H> {
     MethodHandler {
         method: Method::POST,
+        handler,
+    }
+}
+
+pub fn put<H>(handler: H) -> MethodHandler<H> {
+    MethodHandler {
+        method: Method::PUT,
         handler,
     }
 }
@@ -412,6 +419,7 @@ fn attach_method(
     match method {
         Method::GET => mr.get(run),
         Method::POST => mr.post(run),
+        Method::PUT => mr.put(run),
         Method::PATCH => mr.patch(run),
         Method::DELETE => mr.delete(run),
         other => panic!("unsupported HTTP method in RouteTable: {other}"),
@@ -681,6 +689,268 @@ pub fn route_table() -> RouteTable {
                 "issues",
                 "delete_issue_attachment",
                 "Delete an issue attachment",
+            ),
+        )
+        // Escalations
+        .route(
+            "/api/tenants/{tenant}/escalations",
+            get(escalations::list_escalations),
+            Gate::tenant_read(),
+            RouteDoc::new("escalations", "list_escalations", "List cross-department escalations"),
+        )
+        .route(
+            "/api/tenants/{tenant}/escalations",
+            post(escalations::create_escalation),
+            Gate::tenant_human_write(),
+            RouteDoc::new("escalations", "create_escalation", "Create an escalation ticket"),
+        )
+        .route(
+            "/api/tenants/{tenant}/escalations/{id}",
+            get(escalations::get_escalation),
+            Gate::tenant_read(),
+            RouteDoc::new("escalations", "get_escalation", "Get escalation detail"),
+        )
+        .route(
+            "/api/tenants/{tenant}/escalations/{id}",
+            patch(escalations::update_escalation),
+            Gate::tenant_human_write(),
+            RouteDoc::new("escalations", "update_escalation", "Update an escalation ticket"),
+        )
+        .route(
+            "/api/tenants/{tenant}/escalations/{id}/comments",
+            post(escalations::add_comment),
+            Gate::tenant_human_write(),
+            RouteDoc::new(
+                "escalations",
+                "add_escalation_comment",
+                "Post a comment on an escalation",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/escalations/{id}/attachments",
+            post(escalations::add_attachment),
+            Gate::tenant_human_write(),
+            RouteDoc::new(
+                "escalations",
+                "add_escalation_attachment",
+                "Attach a file to an escalation",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/escalations/{id}/resolve",
+            post(escalations::resolve_escalation),
+            Gate::tenant_human_write(),
+            RouteDoc::new("escalations", "resolve_escalation", "Resolve an escalation ticket"),
+        )
+        // CRM
+        .route(
+            "/api/tenants/{tenant}/crm/opportunities",
+            get(crm::list_opportunities),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "list_opportunities", "List CRM sales opportunities"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/opportunities",
+            post(crm::create_opportunity),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new("crm", "create_opportunity", "Create a CRM sales opportunity"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/opportunities/{id}",
+            get(crm::get_opportunity),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "get_opportunity", "Get one CRM sales opportunity"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/opportunities/{id}",
+            patch(crm::update_opportunity),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new("crm", "update_opportunity", "Update a CRM sales opportunity"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/forecast",
+            get(crm::pipeline_forecast),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "get_crm_forecast", "Get weighted CRM sales pipeline forecast"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/activities",
+            get(crm::list_customer_activities),
+            Gate::tenant_read(),
+            RouteDoc::new(
+                "crm",
+                "list_customer_activities",
+                "List CRM activities for a customer",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/activities",
+            post(crm::create_customer_activity),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new(
+                "crm",
+                "create_customer_activity",
+                "Log a CRM call, email, meeting, or note",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/activities/{id}",
+            patch(crm::update_activity),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new("crm", "update_crm_activity", "Update a CRM activity or follow-up"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/follow-ups",
+            get(crm::list_follow_ups),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "list_crm_follow_ups", "List CRM follow-up reminders"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/owner",
+            get(crm::get_customer_owner),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "get_customer_owner", "Get customer account owner"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/owner",
+            patch(crm::assign_customer_owner),
+            Gate::tenant_human_any(crm::PERMS_CUSTOMER_ADMIN),
+            RouteDoc::new("crm", "assign_customer_owner", "Assign a customer account owner"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/ship-to",
+            get(crm::list_customer_ship_to),
+            Gate::tenant_read(),
+            RouteDoc::new(
+                "crm",
+                "list_customer_ship_to",
+                "List customer ship-to locations",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/ship-to",
+            post(crm::create_customer_ship_to),
+            Gate::tenant_human_any(crm::PERMS_CUSTOMER_ADMIN),
+            RouteDoc::new(
+                "crm",
+                "create_customer_ship_to",
+                "Create a customer ship-to location",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/ship-to/{loc_id}",
+            put(crm::update_customer_ship_to),
+            Gate::tenant_human_any(crm::PERMS_CUSTOMER_ADMIN),
+            RouteDoc::new(
+                "crm",
+                "update_customer_ship_to",
+                "Update a customer ship-to location",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/customers/{id}/ship-to/{loc_id}",
+            delete(crm::delete_customer_ship_to),
+            Gate::tenant_human_any(crm::PERMS_CUSTOMER_ADMIN),
+            RouteDoc::new(
+                "crm",
+                "delete_customer_ship_to",
+                "Delete a customer ship-to location",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/blanket-orders",
+            get(crm::list_blanket_orders),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "list_blanket_orders", "List CRM blanket purchase orders"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/blanket-orders",
+            post(crm::create_blanket_order),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new("crm", "create_blanket_order", "Create a CRM blanket purchase order"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/blanket-orders/{id}",
+            get(crm::get_blanket_order),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "get_blanket_order", "Get one CRM blanket purchase order"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/blanket-orders/{id}/releases",
+            post(crm::create_blanket_release),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new(
+                "crm",
+                "create_blanket_release",
+                "Release a sales order against a blanket order",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/quotes/{id}/revisions",
+            get(crm::get_quote_revisions),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "get_quote_revisions", "Get quote revision chain"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/quotes/{id}/revise",
+            post(crm::revise_quote),
+            Gate::tenant_human_any(crm::PERMS_QUOTE_REVISE),
+            RouteDoc::new("crm", "revise_quote", "Create a new revision of a quote"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/quotes/{id}/send",
+            post(crm::send_quote),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new("crm", "send_quote", "Mark a quote revision as sent"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/quotes/{id}/accept",
+            post(crm::accept_quote),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new("crm", "accept_quote", "Mark a quote revision as accepted"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/quotes/{id}/expire",
+            post(crm::expire_quote),
+            Gate::tenant_human_any(crm::PERMS_SALES_WRITE),
+            RouteDoc::new("crm", "expire_quote", "Mark a quote revision as expired"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/rmas",
+            get(crm::list_rmas),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "list_rmas", "List customer return authorizations"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/rmas",
+            post(crm::create_rma),
+            Gate::tenant_human_any(crm::PERMS_RMA_CREATE),
+            RouteDoc::new("crm", "create_rma", "Authorize a customer return (RMA)"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/rmas/{id}",
+            get(crm::get_rma),
+            Gate::tenant_read(),
+            RouteDoc::new("crm", "get_rma", "Get one customer return authorization"),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/rmas/{id}/receive",
+            post(crm::receive_rma),
+            Gate::tenant_human_any(crm::PERMS_RMA_RECEIVE),
+            RouteDoc::new(
+                "crm",
+                "receive_rma",
+                "Receive returned stock for an RMA into inventory",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/crm/rmas/{id}/credit-memo",
+            post(crm::issue_rma_credit_memo),
+            Gate::tenant_human_any(crm::PERMS_RMA_CREDIT),
+            RouteDoc::new(
+                "crm",
+                "issue_rma_credit_memo",
+                "Post an AR credit memo journal entry for an RMA",
             ),
         )
 }

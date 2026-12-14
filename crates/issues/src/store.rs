@@ -12,6 +12,7 @@ use crate::model::{
     IssueProject, IssueRelation, IssueType, LinkTarget, LinkedEntityKind, Priority, Resolution,
     Sprint, SprintState, StatusCategory, Workflow,
 };
+use crate::schema::has_issues_schema;
 
 pub(crate) fn format_utc(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
@@ -104,6 +105,11 @@ pub(crate) fn read_project_row(row: &Row<'_>) -> rusqlite::Result<IssueProject> 
 
 pub(crate) fn load_project(conn: &Connection, project_key: &str) -> ErpResult<IssueProject> {
     let normalized = project_key.trim().to_ascii_uppercase();
+    if !has_issues_schema(conn)? {
+        return Err(ErpError::NotFound(format!(
+            "issue project '{normalized}' not found"
+        )));
+    }
     let sql = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM issues_projects WHERE project_key = ?1");
     conn.query_row(&sql, params![normalized], read_project_row)
         .optional()?
@@ -308,6 +314,9 @@ pub(crate) fn read_issue_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
 
 pub(crate) fn load_issue(conn: &Connection, issue_key: &str) -> ErpResult<Issue> {
     let key = issue_key.trim().to_ascii_uppercase();
+    if !has_issues_schema(conn)? {
+        return Err(ErpError::NotFound(format!("issue '{key}' not found")));
+    }
     let sql = format!("SELECT {ISSUE_SELECT_COLUMNS} FROM issues_items i WHERE i.issue_key = ?1");
     conn.query_row(&sql, params![key], read_issue_row)
         .optional()?

@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 
-use bomcad_erp_core::{Actor, ErpError, ErpResult};
+use bomcad_erp_core::{Actor, ErpResult};
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
 use rusqlite::params;
 
-use crate::engine::{IssueEngine, ensure_company_scope};
+use crate::engine::{IssueEngine, clean_optional, ensure_company_scope};
 use crate::model::{
     BoardColumn, BoardKind, BoardView, Issue, ProjectMetrics, Sprint, SprintState,
     SprintVelocityEntry, StatusCategory,
 };
-use crate::schema::has_issues_schema;
 use crate::store::{
     ISSUE_SELECT_COLUMNS, SPRINT_SELECT_COLUMNS, load_project, parse_utc, read_issue_row,
     read_sprint_row,
@@ -24,12 +23,6 @@ impl IssueEngine {
         sprint_id: Option<&str>,
     ) -> ErpResult<BoardView> {
         db.with_reader(|conn| {
-            if !has_issues_schema(conn)? {
-                let normalized = project_key.trim().to_ascii_uppercase();
-                return Err(ErpError::NotFound(format!(
-                    "issue project '{normalized}' not found"
-                )));
-            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_issue_board")?;
 
@@ -49,17 +42,13 @@ impl IssueEngine {
                 .filter(|s| s.state == SprintState::Planned)
                 .collect();
 
-            let filter_sprint = sprint_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    if project.board_kind == BoardKind::Scrum {
-                        active_sprint.as_ref().map(|s| s.id.clone())
-                    } else {
-                        None
-                    }
-                });
+            let filter_sprint = clean_optional(sprint_id).or_else(|| {
+                if project.board_kind == BoardKind::Scrum {
+                    active_sprint.as_ref().map(|s| s.id.clone())
+                } else {
+                    None
+                }
+            });
 
             let issues = if let Some(ref sid) = filter_sprint {
                 let sql = format!(
@@ -131,12 +120,6 @@ impl IssueEngine {
         let today = Utc::now().date_naive();
 
         db.with_reader(|conn| {
-            if !has_issues_schema(conn)? {
-                let normalized = project_key.trim().to_ascii_uppercase();
-                return Err(ErpError::NotFound(format!(
-                    "issue project '{normalized}' not found"
-                )));
-            }
             let project = load_project(conn, project_key)?;
             ensure_company_scope(actor, &project.company, "read_issue_metrics")?;
 

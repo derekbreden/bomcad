@@ -219,7 +219,7 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                 "cookieAuth": {
                     "type": "apiKey",
                     "in": "cookie",
-                    "name": "bomcad_session",
+                    "name": bomcad_auth::SESSION_COOKIE_NAME,
                 },
                 "bearerAuth": {
                     "type": "http",
@@ -232,7 +232,7 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
     })
 }
 
-pub fn extract_path_params(path: &str) -> Vec<&str> {
+pub(crate) fn extract_path_params(path: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = path;
     while let Some(open) = rest.find('{') {
