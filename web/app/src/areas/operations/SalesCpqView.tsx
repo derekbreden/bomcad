@@ -5663,7 +5663,30 @@ export function SalesCpqView() {
             const orderTotal = computeOrderTotal(activeSelectedOrder);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
-            const blockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
+            const rawBlockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
+            const blockers: ExtendedSalesOrderBlocker[] = rawBlockers.map((b) => {
+              const c = b.code.toUpperCase();
+              if (c !== "STOCK_SHORTAGE" && c !== "STOCK_PARTIAL_SHORTAGE") return b;
+              const matchedLine =
+                (activeSelectedOrder.lines ?? []).find((l) => l.item_id === b.target_id) ??
+                activeSelectedOrder.lines?.[0];
+              const matchedAvail = matchedLine
+                ? activeDiagnostics?.line_availability?.find((a) => a.line_no === matchedLine.line_no)
+                : undefined;
+              const rawShort = parseDecimal(matchedAvail?.shortfall ?? "0");
+              const woSupply = matchedLine
+                ? scheduledWoSupplyForLine(
+                    matchedLine.item_id,
+                    activeSelectedOrder.plant_id,
+                    matchedLine.requested_date || activeSelectedOrder.requested_date || undefined,
+                  ).qty
+                : 0;
+              const netShort = woSupply > 0 ? Math.max(0, rawShort - woSupply) : rawShort;
+              if (netShort > 0) {
+                return { ...b, severity: "error" };
+              }
+              return b;
+            });
             const detailErrCount = activeDiagnostics
               ? activeDiagnostics.blockers
                 ? blockers.filter((b) => b.severity === "error").length
@@ -6767,9 +6790,7 @@ export function SalesCpqView() {
                                       title={line.description}
                                       style={{
                                         fontSize: "11.5px",
-                                        overflow: "hidden",
-                                        textOverflow: "ellipsis",
-                                        whiteSpace: "nowrap",
+                                        lineHeight: 1.35,
                                       }}
                                     >
                                       {line.description}

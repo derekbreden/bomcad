@@ -2363,7 +2363,7 @@ export function ShopFloorMesView() {
                     </th>
                     <th>Work Order</th>
                     <th>Part</th>
-                    <th>ECO Rev</th>
+                    <th>Rev</th>
                     <th>Sales Order</th>
                     <th>Priority</th>
                     <th className="align-right">Qty</th>
@@ -2430,7 +2430,7 @@ export function ShopFloorMesView() {
                           {job.partId}
                         </td>
                         <td
-                          className="mono nowrap"
+                          className="num nowrap"
                           title={
                             activeEco
                               ? `Rev ${job.revision} · ${activeEco.ecoId}${activeEco.toRev ? ` → Rev ${activeEco.toRev}` : ""}`
@@ -2761,19 +2761,22 @@ export function ShopFloorMesView() {
                   </div>
                   <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                     Unit cost:{" "}
-                    {formatMoney(
-                      String(
-                        costingData?.actual_unit_cost ??
-                          (selectedJob.targetQty > 0
-                            ? (
-                                (parseDecimal(selectedJob.actualMaterial) +
-                                  parseDecimal(selectedJob.actualLabor) +
-                                  parseDecimal(selectedJob.actualOverhead)) /
-                                selectedJob.targetQty
-                              ).toFixed(2)
-                            : "0.00"),
-                      ),
-                    )}
+                    {selectedJob.goodQty <= 0 &&
+                    actualMaterialVal + actualLaborVal + actualOverheadVal + actualOutsideVal + actualScrapVal <= 0
+                      ? "—"
+                      : formatMoney(
+                          String(
+                            costingData?.actual_unit_cost ??
+                              (selectedJob.targetQty > 0
+                                ? (
+                                    (parseDecimal(selectedJob.actualMaterial) +
+                                      parseDecimal(selectedJob.actualLabor) +
+                                      parseDecimal(selectedJob.actualOverhead)) /
+                                    selectedJob.targetQty
+                                  ).toFixed(2)
+                                : "0.00"),
+                          ),
+                        )}
                     {costingData?.effective_shop_rate_per_hr
                       ? ` · ${formatMoney(String(costingData.effective_shop_rate_per_hr))}/hr`
                       : ""}

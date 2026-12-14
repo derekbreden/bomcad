@@ -3042,19 +3042,22 @@ export function PlanningApsView() {
           <h1 className="page-title">Planning</h1>
           {subtab !== "hana-mrp" && isLiveServerConnected && liveMd07Cockpit && (
             <div className="inline-metric num" data-testid="planning-summary-strip">
-              <span style={{ color: liveMd07Cockpit.criticalCount > 0 ? "var(--err-ink)" : undefined }}>
-                {liveMd07Cockpit.criticalCount} critical
-              </span>
-              <span aria-hidden="true">·</span>
-              <span style={{ color: liveMd07Cockpit.warningCount > 0 ? "var(--warn-ink)" : undefined }}>
-                {liveMd07Cockpit.warningCount} warning
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{liveMd07Cockpit.healthyCount} covered</span>
-              {(liveMd07Cockpit.totalConvertibleWo > 0 || liveMd07Cockpit.totalConvertiblePr > 0) && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
+              {[
+                liveMd07Cockpit.criticalCount > 0 ? (
+                  <span key="crit" style={{ color: "var(--err-ink)" }}>
+                    {liveMd07Cockpit.criticalCount} critical
+                  </span>
+                ) : null,
+                liveMd07Cockpit.warningCount > 0 ? (
+                  <span key="warn" style={{ color: "var(--warn-ink)" }}>
+                    {liveMd07Cockpit.warningCount} warning
+                  </span>
+                ) : null,
+                liveMd07Cockpit.healthyCount > 0 ? (
+                  <span key="cov">{liveMd07Cockpit.healthyCount} covered</span>
+                ) : null,
+                liveMd07Cockpit.totalConvertibleWo > 0 || liveMd07Cockpit.totalConvertiblePr > 0 ? (
+                  <span key="conv">
                     {liveMd07Cockpit.totalConvertibleWo + liveMd07Cockpit.totalConvertiblePr} suggested{" "}
                     {liveMd07Cockpit.totalConvertibleWo + liveMd07Cockpit.totalConvertiblePr === 1
                       ? "order"
@@ -3072,8 +3075,15 @@ export function PlanningApsView() {
                       .join(", ")}
                     )
                   </span>
-                </>
-              )}
+                ) : null,
+              ]
+                .filter(Boolean)
+                .map((node, idx) => (
+                  <span key={idx} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {idx > 0 && <span aria-hidden="true">·</span>}
+                    {node}
+                  </span>
+                ))}
             </div>
           )}
         </div>
@@ -3888,15 +3898,15 @@ export function PlanningApsView() {
               <div className="table-wrap">
                 <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
-                    <col style={{ width: 84 }} />
-                    <col style={{ width: 64 }} />
-                    <col style={{ width: 168 }} />
-                    <col style={{ width: 96 }} />
                     <col style={{ width: 82 }} />
-                    <col style={{ width: 80 }} />
-                    <col style={{ width: 128 }} />
+                    <col style={{ width: 54 }} />
+                    <col style={{ width: 158 }} />
+                    <col style={{ width: 92 }} />
+                    <col style={{ width: 84 }} />
+                    <col style={{ width: 102 }} />
+                    <col style={{ width: 124 }} />
                     <col />
-                    <col style={{ width: 106 }} />
+                    <col style={{ width: 104 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -4109,11 +4119,28 @@ export function PlanningApsView() {
                             <td className="nowrap cell-secondary" title={row.mrpController}>
                               {formatPlannerGroup(row.mrpController)}
                             </td>
-                            <td className="align-right num nowrap">
-                              {row.onHand} / {row.safetyStock}
+                            <td className="align-right num">
+                              <div className="nowrap">{row.onHand} ea</div>
+                              <div className="cell-muted nowrap" style={{ fontSize: 11 }}>
+                                Safety {row.safetyStock}
+                              </div>
                             </td>
-                            <td className="align-right num nowrap">
-                              {formatSupplyDays(row.daysOfSupply, row.receiptDaysOfSupply)}
+                            <td className="align-right num">
+                              {row.daysOfSupply === null && row.receiptDaysOfSupply === null ? (
+                                <span className="cell-muted">—</span>
+                              ) : (
+                                <>
+                                  <div className="nowrap">
+                                    {row.daysOfSupply !== null ? `${row.daysOfSupply}d cover` : "—"}
+                                  </div>
+                                  {row.receiptDaysOfSupply !== null &&
+                                    row.receiptDaysOfSupply !== row.daysOfSupply && (
+                                      <div className="cell-muted nowrap" style={{ fontSize: 11 }}>
+                                        {row.receiptDaysOfSupply}d w/ receipts
+                                      </div>
+                                    )}
+                                </>
+                              )}
                             </td>
                             <td className="align-right num" style={{ minWidth: 0 }} title={needPegSummary || undefined}>
                               <div className="nowrap">

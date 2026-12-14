@@ -911,6 +911,7 @@ export function PartsStageView() {
           targetGapRangeMm: null,
           heatLot: stock?.lotId ?? "—",
           colorHex: LIVE_PALETTE[idx % LIVE_PALETTE.length],
+          itemStatus: String(d.material_status ?? d.status ?? "").trim().toLowerCase(),
         };
       });
   }, [
@@ -1850,16 +1851,29 @@ export function PartsStageView() {
 
   const selectedPartSignal = useMemo(() => {
     if (!selectedPart) return { cls: "neutral", label: "No part" };
+    const partItemStatus = (
+      (selectedPart as { itemStatus?: string }).itemStatus ?? ""
+    ).toLowerCase();
+    const isPartUnreleased =
+      partItemStatus.includes("draft") ||
+      partItemStatus.includes("in_work") ||
+      partItemStatus.includes("block");
+    if (selectedPart.fitStatus === "interference") return { cls: "err", label: "Interference" };
     if (activeLinkedFile?.pdm_state) {
       const k = activeLinkedFile.pdm_state.toLowerCase();
-      return {
-        cls: k === "released" ? "ok" : k.includes("pending") || k.includes("review") ? "run" : "warn",
-        label: formatPdmState(activeLinkedFile.pdm_state),
-      };
+      if (k === "released") return { cls: "ok", label: "Released" };
+      if (k === "obsolete") return { cls: "err", label: "Obsolete" };
+      if (k.includes("pending") || k.includes("review")) {
+        return { cls: "run", label: formatPdmState(activeLinkedFile.pdm_state) };
+      }
+      if (!isPartUnreleased && selectedPart.revision) {
+        return { cls: "ok", label: "Released" };
+      }
+      return { cls: "warn", label: formatPdmState(activeLinkedFile.pdm_state) };
     }
-    if (selectedPart.fitStatus === "interference") return { cls: "err", label: "Interference" };
     if (selectedPart.fitStatus === "tight") return { cls: "warn", label: "Tight clearance" };
     if (selectedPart.fitStatus === "in_range") return { cls: "ok", label: "Fit verified" };
+    if (!isPartUnreleased && selectedPart.revision) return { cls: "ok", label: "Released" };
     return { cls: "neutral", label: "In work" };
   }, [activeLinkedFile?.pdm_state, selectedPart]);
 

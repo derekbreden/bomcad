@@ -62,6 +62,7 @@ import {
 } from "../../data/hanaSandboxData";
 import {
   formatMoney,
+  formatShortDate,
   normalizeZero,
   parseDecimal,
   todayIsoDate,
@@ -1019,6 +1020,8 @@ export function ReportsCpaView() {
   const [openItemsKind, setOpenItemsKind] = useState<"fbl1n" | "fbl5n">("fbl1n");
   const [coSliceFilter, setCoSliceFilter] = useState<string>("all");
   const [auditTableFilter, setAuditTableFilter] = useState<string>("");
+  const [showCustomDates, setShowCustomDates] = useState(false);
+  const [hideZeroScheduleFLines, setHideZeroScheduleFLines] = useState(false);
 
   useNavHintListener(() => {
     const raw = consumeNavHint("bomcad.books.reportsTab");
@@ -2623,22 +2626,22 @@ export function ReportsCpaView() {
               Accrual
             </button>
           </div>
-          <input
-            type="date"
-            className="input num"
-            style={{ width: 122, height: 28, padding: "2px 6px", fontSize: 12 }}
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
-            aria-label="Report start date"
-          />
-          <input
-            type="date"
-            className="input num"
-            style={{ width: 122, height: 28, padding: "2px 6px", fontSize: 12 }}
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
-            aria-label="Report end date"
-          />
+          <button
+            type="button"
+            className="btn num"
+            style={{
+              height: 28,
+              minHeight: 28,
+              padding: "0 10px",
+              fontSize: 12,
+              color: showCustomDates ? "var(--ink-primary)" : "var(--ink-secondary)",
+            }}
+            onClick={() => setShowCustomDates((v) => !v)}
+            aria-expanded={showCustomDates}
+            title="Choose custom report date range"
+          >
+            {formatShortDate(fromDate)} – {formatShortDate(toDate, true)}
+          </button>
           {caps.can_download_backup && (
             <button
               type="button"
@@ -2665,6 +2668,42 @@ export function ReportsCpaView() {
           )}
         </div>
       </div>
+
+      {showCustomDates && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: 10,
+            marginBottom: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--ink-muted)" }}>
+            <span>From</span>
+            <input
+              type="date"
+              className="input num"
+              style={{ width: 132, height: 28, padding: "2px 6px", fontSize: 12 }}
+              value={fromDate}
+              onChange={(e) => setFromDate(e.target.value)}
+              aria-label="Report start date"
+            />
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--ink-muted)" }}>
+            <span>To</span>
+            <input
+              type="date"
+              className="input num"
+              style={{ width: 132, height: 28, padding: "2px 6px", fontSize: 12 }}
+              value={toDate}
+              onChange={(e) => setToDate(e.target.value)}
+              aria-label="Report end date"
+            />
+          </label>
+        </div>
+      )}
 
       <div
         className="subtabs"
@@ -3049,7 +3088,29 @@ export function ReportsCpaView() {
         </div>
       )}
 
-      {reportTab === "schedule-f" && (
+      {reportTab === "schedule-f" && (() => {
+        const RECEIVED_ONLY_LINES = new Set(["1a", "1b", "3a", "4a", "5b", "6a"]);
+        const TAXABLE_SOURCE_PAIR: Record<string, string> = {
+          "3b": "3a",
+          "4b": "4a",
+          "5c": "5b",
+          "6b": "6a",
+        };
+        const partIAmountByLine = new Map<string, number>();
+        for (const l of scheduleFModel?.partIIncome ?? []) {
+          partIAmountByLine.set(l.line.trim().toLowerCase(), normalizeZero(l.amount));
+        }
+        const visiblePartI = (scheduleFModel?.partIIncome ?? []).filter((line) => {
+          if (!hideZeroScheduleFLines) return true;
+          const key = line.line.trim().toLowerCase();
+          const pairSrc = TAXABLE_SOURCE_PAIR[key];
+          const pairHasAmt = pairSrc ? Math.abs(partIAmountByLine.get(pairSrc) ?? 0) >= 0.005 : false;
+          return Math.abs(normalizeZero(line.amount)) >= 0.005 || pairHasAmt;
+        });
+        const visiblePartII = (scheduleFModel?.partIIExpenses ?? []).filter(
+          (line) => !hideZeroScheduleFLines || Math.abs(normalizeZero(line.amount)) >= 0.005,
+        );
+        return (
         <div data-testid="schedule-f-statement">
           <div
             style={{
@@ -3061,17 +3122,49 @@ export function ReportsCpaView() {
               padding: "2px 0 10px",
             }}
           >
-            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--ink-primary)" }}>
-              IRS Schedule F (Form 1040) — {basis === "cash" ? "Cash basis" : "Accrual basis"}
-            </h2>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
+              <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--ink-primary)" }}>
+                IRS Schedule F (Form 1040)
+              </h2>
+              {scheduleFModel && (
+                <div className="inline-metric num" style={{ fontSize: 12.5 }}>
+                  <span>
+                    Gross income{" "}
+                    <strong style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
+                      {formatMoney(scheduleFModel.grossFarmIncomeLine9)}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Expenses{" "}
+                    <strong style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
+                      {formatMoney(scheduleFModel.totalFarmExpensesLine33)}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Net profit{" "}
+                    <strong
+                      className={
+                        normalizeZero(scheduleFModel.netFarmProfitLine34) < 0 ? "money-neg" : "money-pos"
+                      }
+                      style={{ fontWeight: 600 }}
+                    >
+                      {formatMoney(scheduleFModel.netFarmProfitLine34)}
+                    </strong>
+                  </span>
+                </div>
+              )}
+            </div>
             <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <span className="badge badge-teal num">
-                {taxYearChoice === "ytd" && effectiveTaxYear
-                  ? `YTD ${effectiveTaxYear}`
-                  : effectiveTaxYear
-                    ? `Tax Year ${effectiveTaxYear}`
-                    : `${fromDate} – ${toDate}`}
-              </span>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setHideZeroScheduleFLines((v) => !v)}
+                data-testid="schedule-f-hide-empty-btn"
+              >
+                {hideZeroScheduleFLines ? "Show all lines" : "Hide empty lines"}
+              </button>
               <button
                 type="button"
                 className="btn"
@@ -3099,28 +3192,36 @@ export function ReportsCpaView() {
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th style={{ width: 68 }}>IRS Line</th>
+                    <th style={{ width: 64 }}>IRS Line</th>
                     <th>Description</th>
-                    <th style={{ width: 220 }}>Accounts</th>
-                    <th className="align-right" style={{ width: 140 }}>
-                      Amount
+                    <th style={{ width: 190 }}>Accounts</th>
+                    <th className="align-right" style={{ width: 118 }}>
+                      Received
+                    </th>
+                    <th className="align-right" style={{ width: 132 }}>
+                      Taxable
                     </th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr className="stmt-section-row">
-                    <td colSpan={4}>Part I — Farm income</td>
+                    <td colSpan={5}>Part I — Farm income</td>
                   </tr>
-                  {scheduleFModel.partIIncome.length === 0 ? (
+                  {visiblePartI.length === 0 ? (
                     <tr>
-                      <td colSpan={4} style={{ color: "var(--ink-muted)" }}>
+                      <td colSpan={5} style={{ color: "var(--ink-muted)" }}>
                         No farm income posted in this tax period.
                       </td>
                     </tr>
                   ) : (
-                    scheduleFModel.partIIncome.map((line) => {
+                    visiblePartI.map((line) => {
+                      const lineKey = line.line.trim().toLowerCase();
                       const isZero = Math.abs(normalizeZero(line.amount)) < 0.005;
-                      const isSubtotalLine = line.line.trim().toLowerCase() === "1c";
+                      const isSubtotalLine = lineKey === "1c";
+                      const isReceivedOnly = RECEIVED_ONLY_LINES.has(lineKey);
+                      const sourcePairKey = TAXABLE_SOURCE_PAIR[lineKey];
+                      const sourcePairAmount = sourcePairKey ? (partIAmountByLine.get(sourcePairKey) ?? 0) : 0;
+                      const needsTaxableReview = Boolean(sourcePairKey && isZero && Math.abs(sourcePairAmount) >= 0.005);
                       const accountNames = line.accounts
                         .map((a) => a.accountName || a.accountCode)
                         .join(", ");
@@ -3147,14 +3248,22 @@ export function ReportsCpaView() {
                           <td className="num" style={{ color: "var(--ink-muted)" }}>
                             {line.line}
                           </td>
-                          <td style={isSubtotalLine && !isZero ? { fontWeight: 550 } : isSubtotalLine ? { color: "var(--ink-secondary)" } : undefined}>
+                          <td
+                            style={
+                              isSubtotalLine && !isZero
+                                ? { fontWeight: 550 }
+                                : isSubtotalLine || isReceivedOnly
+                                  ? { color: "var(--ink-secondary)" }
+                                  : undefined
+                            }
+                          >
                             {line.label}
                           </td>
                           <td
                             style={{
                               fontSize: 12,
                               color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
-                              maxWidth: 220,
+                              maxWidth: 190,
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
@@ -3165,13 +3274,40 @@ export function ReportsCpaView() {
                           </td>
                           <td
                             className="align-right money num"
+                            style={{
+                              color: isReceivedOnly
+                                ? isZero
+                                  ? "var(--ink-faint)"
+                                  : "var(--ink-secondary)"
+                                : "var(--ink-faint)",
+                              fontWeight: 400,
+                            }}
+                          >
+                            {isReceivedOnly ? formatMoney(line.amount) : "—"}
+                          </td>
+                          <td
+                            className="align-right money num"
                             style={
-                              isZero
+                              isReceivedOnly
                                 ? { color: "var(--ink-faint)", fontWeight: 400 }
-                                : { color: "var(--ink-primary)", fontWeight: 550 }
+                                : isZero
+                                  ? { color: "var(--ink-faint)", fontWeight: 400 }
+                                  : { color: "var(--ink-primary)", fontWeight: 550 }
                             }
                           >
-                            {formatMoney(line.amount)}
+                            {isReceivedOnly ? (
+                              "—"
+                            ) : needsTaxableReview ? (
+                              <span
+                                className="status-signal warn"
+                                title={`Line ${sourcePairKey} shows ${formatMoney(sourcePairAmount)} received; confirm taxable portion on Line ${line.line}`}
+                              >
+                                <span className="dot" />
+                                <span>Needs review</span>
+                              </span>
+                            ) : (
+                              formatMoney(line.amount)
+                            )}
                           </td>
                         </tr>
                       );
@@ -3179,23 +3315,23 @@ export function ReportsCpaView() {
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-gross-income">
                     <td className="num">9</td>
-                    <td colSpan={2}>Gross farm income</td>
+                    <td colSpan={3}>Gross farm income</td>
                     <td className="align-right money num">
                       {formatMoney(scheduleFModel.grossFarmIncomeLine9)}
                     </td>
                   </tr>
 
                   <tr className="stmt-section-row">
-                    <td colSpan={4}>Part II — Farm expenses</td>
+                    <td colSpan={5}>Part II — Farm expenses</td>
                   </tr>
-                  {scheduleFModel.partIIExpenses.length === 0 ? (
+                  {visiblePartII.length === 0 ? (
                     <tr>
-                      <td colSpan={4} style={{ color: "var(--ink-muted)" }}>
+                      <td colSpan={5} style={{ color: "var(--ink-muted)" }}>
                         No farm expenses posted in this tax period.
                       </td>
                     </tr>
                   ) : (
-                    scheduleFModel.partIIExpenses.map((line) => {
+                    visiblePartII.map((line) => {
                       const isZero = Math.abs(normalizeZero(line.amount)) < 0.005;
                       const accountNames = line.accounts
                         .map((a) => a.accountName || a.accountCode)
@@ -3213,7 +3349,7 @@ export function ReportsCpaView() {
                             style={{
                               fontSize: 12,
                               color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
-                              maxWidth: 220,
+                              maxWidth: 190,
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
@@ -3221,6 +3357,9 @@ export function ReportsCpaView() {
                             title={accountTitle || undefined}
                           >
                             {accountNames || "—"}
+                          </td>
+                          <td className="align-right" style={{ color: "var(--ink-faint)" }}>
+                            —
                           </td>
                           <td
                             className="align-right money num"
@@ -3238,7 +3377,7 @@ export function ReportsCpaView() {
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-total-expenses">
                     <td className="num">33</td>
-                    <td colSpan={2}>Total farm expenses</td>
+                    <td colSpan={3}>Total farm expenses</td>
                     <td className="align-right money num">
                       {formatMoney(scheduleFModel.totalFarmExpensesLine33)}
                     </td>
@@ -3246,7 +3385,7 @@ export function ReportsCpaView() {
 
                   <tr className="stmt-grand-row" data-testid="schedule-f-net-profit">
                     <td className="num">34</td>
-                    <td colSpan={2}>Net farm profit or (loss) — Subject to Schedule SE</td>
+                    <td colSpan={3}>Net farm profit or (loss) — Subject to Schedule SE</td>
                     <td
                       className={`align-right money num ${
                         normalizeZero(scheduleFModel.netFarmProfitLine34) < 0 ? "money-neg" : "money-pos"
@@ -3257,13 +3396,13 @@ export function ReportsCpaView() {
                   </tr>
 
                   <tr className="stmt-section-row" data-testid="schedule-f-form-4797-section">
-                    <td colSpan={4}>
+                    <td colSpan={5}>
                       Form 4797 (Part I / Part III) — Breeding livestock &amp; machinery sales (not subject to SE tax)
                     </td>
                   </tr>
                   {scheduleFModel.form4797Dispositions.length === 0 ? (
                     <tr>
-                      <td colSpan={4} style={{ color: "var(--ink-muted)" }}>
+                      <td colSpan={5} style={{ color: "var(--ink-muted)" }}>
                         No Form 4797 capital asset or breeding livestock dispositions in this period.
                       </td>
                     </tr>
@@ -3278,6 +3417,9 @@ export function ReportsCpaView() {
                           <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{disp.taxLineHint}</div>
                         </td>
                         <td style={{ fontSize: 12, color: "var(--ink-muted)" }}>{disp.formPart}</td>
+                        <td className="align-right" style={{ color: "var(--ink-faint)" }}>
+                          —
+                        </td>
                         <td
                           className={`align-right money num ${
                             normalizeZero(disp.netAmount) < 0 ? "money-neg" : ""
@@ -3290,7 +3432,7 @@ export function ReportsCpaView() {
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-form-4797-total">
                     <td className="num">4797</td>
-                    <td colSpan={2}>Form 4797 net capital / Sec. 1231 / Sec. 1245 dispositions</td>
+                    <td colSpan={3}>Form 4797 net capital / Sec. 1231 / Sec. 1245 dispositions</td>
                     <td
                       className={`align-right money num ${
                         normalizeZero(scheduleFModel.form4797NetTotal) < 0 ? "money-neg" : ""
@@ -3301,7 +3443,7 @@ export function ReportsCpaView() {
                   </tr>
                   <tr className="stmt-grand-row" data-testid="schedule-f-comprehensive-net">
                     <td />
-                    <td colSpan={2}>Total comprehensive net income (Schedule F Line 34 + Form 4797)</td>
+                    <td colSpan={3}>Total comprehensive net income (Schedule F Line 34 + Form 4797)</td>
                     <td
                       className={`align-right money num ${
                         normalizeZero(scheduleFModel.totalComprehensiveNetIncome) < 0
@@ -3317,7 +3459,8 @@ export function ReportsCpaView() {
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* 1. Dynamic Line-by-Line Profit & Loss */}
       {reportTab === "pnl" && (

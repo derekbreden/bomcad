@@ -181,8 +181,8 @@ export function Sidebar({
         return !st.includes("closed") && !st.includes("verified");
       }).length
     : 0;
-  const totalQualityAttentionCount =
-    cocBlockedCount + (openQualityCount ?? (liveOpenNcrs + liveOpenCapas));
+  const totalQualityAttentionCount = openQualityCount ?? (liveOpenNcrs + liveOpenCapas);
+  void cocBlockedCount;
 
   const destinationsForArea = (targetArea: BomcadArea): DestinationDef[] => {
     const primaryIds = new Set<DestinationId>(profileConfig.primaryDestinationsByArea[targetArea]);

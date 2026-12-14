@@ -1818,7 +1818,7 @@ export function QualityCertsView() {
               }}
             >
               <Plus size={13} />
-              <span>Log NCR</span>
+              <span>Log non-conformance</span>
             </button>
           )}
           {canManageQuality && subtab === "capas" && (
@@ -1929,7 +1929,7 @@ export function QualityCertsView() {
           onClick={() => setSubtab("capas")}
         >
           <ShieldCheck size={13} />
-          <span>Corrective actions (8D)</span>
+          <span>Corrective actions</span>
           {openCapaCount > 0 && <span className="tab-count num">{openCapaCount}</span>}
         </button>
         <button
