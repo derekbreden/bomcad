@@ -1,0 +1,992 @@
+//! Quantity-break quote matrix evaluation, persisted sales quotes, quote awarding
+//! (with optional work-order creation and customer deposit), and PDF rendering.
+
+use bomcad_docs_pdf::{
+    PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing,
+    render_quote_pdf,
+};
+use bomcad_erp_core::{
+    CustomerId, EventEnvelope, EventStore, FiscalPeriod, JournalEntry, JournalLine, PartId,
+    Permission, PlantId, Qty, Revision, Unit,
+};
+use bomcad_ledger::inventory_service::{
+    FlexDec, append_journal_entries_to_db, company_currency, default_plant_for_company,
+    enforce_read, enforce_write, enforce_write_any, list_all_master, parse_date_opt,
+    resolve_company_code,
+};
+use bomcad_master::{
+    CustomerRecord, ItemRecord, MasterStore, QuoteEstimateRecord, QuoteLineRecord, QuoteMode,
+    QuoteQtyBreakOption, QuoteStatus, SalesOrderLineRecord, SalesOrderRecord,
+    SalesOrderStatus as MasterSalesOrderStatus, ServiceItemRecord, WorkOrderRecord,
+};
+use bomcad_ops::service::hydration::{
+    build_wo_components_and_reservations_from_configured_bom, build_wo_components_from_bom,
+    build_wo_reservations_from_bom, hydrate_ops_engine, map_ops_wo_status_to_master,
+    register_configured_routing_for_wo,
+};
+use bomcad_ops::{CreateWorkOrderInput, WorkOrderId};
+use bomcad_platform_db::TenantDb;
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    JobQuoteCostModel, JobQuoteCostModelV2, SalesOrder, SalesOrderLine,
+    evaluate_qty_break_matrix, evaluate_qty_break_matrix_v2,
+};
+
+use super::{
+    PERMS_CREATE_QUOTE, PERMS_WRITE_OR_CANCEL_SALES, SalesOrdersCaller, SalesOrdersError,
+    SalesOrdersOutcome, SalesOrdersResult, company_branding,
+};
+
+fn default_qty_breaks() -> Vec<u32> {
+    vec![1, 5, 10, 25]
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListSalesQuotesQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub customer_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSalesQuoteRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub company: Option<String>,
+    pub customer_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub quote_date: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default)]
+    pub mode: Option<QuoteMode>,
+    #[serde(default)]
+    pub lines: Vec<QuoteLineRecord>,
+    #[serde(default)]
+    pub qty_options: Vec<QuoteQtyBreakOption>,
+    #[serde(default)]
+    pub tax_amount: Option<FlexDec>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AwardSalesQuoteRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub plant: Option<String>,
+    pub selected_qty: FlexDec,
+    #[serde(default)]
+    pub customer_po: Option<String>,
+    #[serde(default)]
+    pub create_work_order: bool,
+    #[serde(default)]
+    pub deposit_pct: Option<FlexDec>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct QuotePdfQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+}
+
+/// Evaluates mutually exclusive quantity-break tiers (e.g. Qty 1 / 5 / 10 / 25) using either
+/// the extended cost model (FAI NRE, unattended spindle rates, tooling wear, and multi-step
+/// outside processing) or the standard job cost model without summing across tiers.
+pub fn evaluate_quote_matrix(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    mut payload: Value,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    let lc = caller.as_ledger_caller();
+    let req_co = payload
+        .get("company")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let company = resolve_company_code(db, caller.actor, req_co.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let quantities: Vec<u32> = payload
+        .get("quantities")
+        .and_then(|v| serde_json::from_value::<Vec<u32>>(v.clone()).ok())
+        .filter(|q| !q.is_empty())
+        .unwrap_or_else(default_qty_breaks);
+
+    let use_extended_model = payload.as_object().is_some_and(|obj| {
+        obj.contains_key("outside_process_min_lot_charge")
+            || obj.contains_key("material_scrap_factor")
+            || obj.contains_key("fai_nre_flat")
+            || obj.contains_key("unattended_spindle_minutes_per_pc")
+            || obj.contains_key("unattended_spindle_rate_per_hr")
+            || obj.contains_key("tooling_cost_per_part")
+            || obj.contains_key("extra_outside_processes")
+            || obj
+                .get("model_version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("v2"))
+    });
+
+    if use_extended_model {
+        if let Some(obj) = payload.as_object_mut() {
+            if !obj.contains_key("outside_process_min_lot_charge")
+                && let Some(v) = obj.get("outside_process_min_lot").cloned()
+            {
+                obj.insert("outside_process_min_lot_charge".to_string(), v);
+            }
+            if !obj.contains_key("material_scrap_factor") {
+                let pct = obj
+                    .get("scrap_allowance_pct")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<Decimal>().ok())
+                    .unwrap_or(Decimal::ZERO);
+                obj.insert(
+                    "material_scrap_factor".to_string(),
+                    Value::String((pct / Decimal::from(100)).to_string()),
+                );
+            }
+        }
+        let extended_model: JobQuoteCostModelV2 = serde_json::from_value(payload)
+            .map_err(|e| SalesOrdersError::Validation(format!("invalid extended quote cost model payload: {e}")))?;
+        let matrix = evaluate_qty_break_matrix_v2(&extended_model, &quantities)?;
+        let value = serde_json::to_value(matrix)
+            .map_err(|e| SalesOrdersError::Internal(format!("serializing quote matrix: {e}")))?;
+        return Ok(SalesOrdersOutcome::ok(value));
+    }
+
+    let basic_model: JobQuoteCostModel = serde_json::from_value(payload)
+        .map_err(|e| SalesOrdersError::Validation(format!("invalid JobQuoteCostModel payload: {e}")))?;
+    let matrix = evaluate_qty_break_matrix(&basic_model, &quantities)?;
+    let value = serde_json::to_value(matrix)
+        .map_err(|e| SalesOrdersError::Internal(format!("serializing quote matrix: {e}")))?;
+    Ok(SalesOrdersOutcome::ok(value))
+}
+
+/// Lists persisted sales quotes for a company, optionally filtered by customer ID.
+pub fn list_quotes(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    query: ListSalesQuotesQuery,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let cust_filter = query
+        .customer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let quotes: Vec<QuoteEstimateRecord> = list_all_master::<QuoteEstimateRecord>(db, &company)?
+        .into_iter()
+        .filter(|q| cust_filter.is_none_or(|cid| q.customer_id.as_str() == cid))
+        .collect();
+
+    Ok(SalesOrdersOutcome::ok(json!({
+        "company": company.as_str(),
+        "quotes": quotes,
+    })))
+}
+
+/// Persists a new sales quote in `MasterStore` and appends `quote.created`.
+pub fn create_quote(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    req: CreateSalesQuoteRequest,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write_any(lc, &company, None, PERMS_CREATE_QUOTE)?;
+
+    if req.customer_id.trim().is_empty() {
+        return Err(SalesOrdersError::Validation(
+            "customer_id must not be empty".into(),
+        ));
+    }
+    if req.title.trim().is_empty() {
+        return Err(SalesOrdersError::Validation(
+            "title must not be empty".into(),
+        ));
+    }
+
+    let today = Utc::now().date_naive();
+    let quote_date = parse_date_opt(req.quote_date.as_deref(), "quote_date")?.unwrap_or(today);
+    let valid_until = parse_date_opt(req.valid_until.as_deref(), "valid_until")?
+        .or_else(|| Some(quote_date + chrono::Duration::days(30)));
+    let quote_id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db.next_sequence(&format!("QT-{}", company.as_str()))?;
+            format!("QT-{}-{seq:04}", quote_date.format("%Y"))
+        }
+    };
+    let mode = req.mode.unwrap_or_else(|| {
+        if !req.qty_options.is_empty() {
+            QuoteMode::MutuallyExclusiveQtyBreaks
+        } else {
+            QuoteMode::StandardLines
+        }
+    });
+    let tax_amount = match req.tax_amount {
+        Some(v) => v.parse("tax_amount")?,
+        None => Decimal::ZERO,
+    };
+
+    let quote = QuoteEstimateRecord {
+        id: quote_id.clone(),
+        company: company.clone(),
+        customer_id: CustomerId::new(req.customer_id.trim()),
+        quote_date,
+        valid_until,
+        title: req.title.trim().to_string(),
+        mode,
+        lines: req.lines,
+        qty_options: req.qty_options,
+        tax_amount,
+        status: QuoteStatus::Sent,
+        converted_invoice_ids: Vec::new(),
+        converted_so_id: None,
+        approval_token: None,
+        approved_at: None,
+        notes: req.notes,
+    };
+
+    db.with_writer_tx(|tx| MasterStore::create(tx, &quote))?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &caller.actor.id,
+        "sales",
+        "quote",
+        &quote_id,
+        "quote.created",
+        serde_json::to_value(&quote)
+            .map_err(|e| SalesOrdersError::Internal(format!("serializing quote: {e}")))?,
+    );
+    db.append(&[ev])?;
+
+    let event = json!({
+        "kind": "quote.created",
+        "company": company.as_str(),
+        "quote_id": quote_id,
+        "actor": caller.actor.id,
+    });
+    Ok(SalesOrdersOutcome::with_event(
+        json!({ "quote": quote }),
+        event,
+    ))
+}
+
+/// Awards a persisted quote: creates a `SalesOrderRecord` (+ `so.created`), optionally
+/// launches a `WorkOrderRecord` (+ `wo.created` + `wo.quote_linked`), and optionally
+/// posts a customer deposit (`Dr 1100 Cash / Cr 2400 Unearned Revenue`).
+pub fn award_quote(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    quote_id: &str,
+    req: AwardSalesQuoteRequest,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(db, &company)?,
+    };
+    enforce_write_any(lc, &company, Some(&plant), PERMS_WRITE_OR_CANCEL_SALES)?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, quote_id))?
+        .ok_or_else(|| SalesOrdersError::NotFound(format!("quote '{quote_id}' not found")))?;
+    let mut quote = stored.data;
+    if quote.company != company {
+        return Err(SalesOrdersError::NotFound(format!(
+            "quote '{quote_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    if quote.status == QuoteStatus::Converted && quote.converted_so_id.is_some() {
+        return Err(SalesOrdersError::Conflict(format!(
+            "quote '{quote_id}' was already awarded to SO '{}'",
+            quote.converted_so_id.as_deref().unwrap_or("")
+        )));
+    }
+
+    let selected_qty = req.selected_qty.parse("selected_qty")?;
+    if selected_qty <= Decimal::ZERO {
+        return Err(SalesOrdersError::Validation(
+            "selected_qty must be positive".into(),
+        ));
+    }
+
+    let customer = db
+        .with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<CustomerRecord>(conn, quote.customer_id.as_str())?
+                && s.data.company == company
+                && !s.status.eq_ignore_ascii_case("archived")
+            {
+                return Ok(Some(s.data));
+            }
+            if let Some(s) = MasterStore::get_by_code::<CustomerRecord>(
+                conn,
+                company.as_str(),
+                quote.customer_id.as_str(),
+            )? && !s.status.eq_ignore_ascii_case("archived")
+            {
+                return Ok(Some(s.data));
+            }
+            Ok(None)
+        })?
+        .ok_or_else(|| {
+            SalesOrdersError::Validation(format!(
+                "Cannot award quote '{}': customer '{}' was not found in Master Data. Create or select a valid customer before awarding.",
+                quote.id,
+                quote.customer_id.as_str()
+            ))
+        })?;
+
+    let resolve_catalog_part = |raw_id: &str, line_label: &str| -> SalesOrdersResult<PartId> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(SalesOrdersError::Validation(format!(
+                "Cannot award quote '{quote_id}': {line_label} must reference a real item SKU from the item catalog."
+            )));
+        }
+        let resolved = db.with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<ItemRecord>(conn, trimmed)?
+                && s.data.company == company
+                && !s.status.eq_ignore_ascii_case("archived")
+            {
+                return Ok(Some(s.data.id));
+            }
+            if let Some(s) =
+                MasterStore::get_by_code::<ItemRecord>(conn, company.as_str(), trimmed)?
+                && !s.status.eq_ignore_ascii_case("archived")
+            {
+                return Ok(Some(s.data.id));
+            }
+            if let Some(s) = MasterStore::get::<ServiceItemRecord>(conn, trimmed)?
+                && s.data.company == company
+                && !s.status.eq_ignore_ascii_case("archived")
+            {
+                return Ok(Some(PartId::new(s.data.id)));
+            }
+            if let Some(s) =
+                MasterStore::get_by_code::<ServiceItemRecord>(conn, company.as_str(), trimmed)?
+                && !s.status.eq_ignore_ascii_case("archived")
+            {
+                return Ok(Some(PartId::new(s.data.id)));
+            }
+            Ok(None)
+        })?;
+        resolved.ok_or_else(|| {
+            SalesOrdersError::Validation(format!(
+                "Cannot award quote '{quote_id}': item '{}' on {line_label} does not exist in the item catalog. Create the item or select a valid SKU before awarding.",
+                trimmed
+            ))
+        })
+    };
+
+    let currency = company_currency(db, &company)?;
+    let today = Utc::now().date_naive();
+
+    let mut lead_days: i64 = 14;
+    let mut so_master_lines: Vec<SalesOrderLineRecord> = Vec::new();
+    let mut order_total = Decimal::ZERO;
+
+    if !quote.qty_options.is_empty() {
+        let opt = quote
+            .qty_options
+            .iter_mut()
+            .find(|o| o.qty == selected_qty)
+            .ok_or_else(|| {
+                SalesOrdersError::Validation(format!(
+                    "selected_qty '{selected_qty}' does not match any quantity break option on quote '{quote_id}'"
+                ))
+            })?;
+        opt.selected = true;
+        if let Some(ld) = opt.lead_time_days {
+            lead_days = ld.max(1) as i64;
+        }
+        let first_ql = quote.lines.first();
+        let is_mto = first_ql.is_some_and(|l| {
+            l.is_configured_mto
+                || l.configured_sku
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+        });
+        let raw_item_id = req
+            .part_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| first_ql.and_then(|l| l.item_id.as_ref().map(|p| p.as_str().to_string())))
+            .or_else(|| {
+                first_ql.and_then(|l| {
+                    l.configured_sku
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            })
+            .ok_or_else(|| {
+                SalesOrdersError::Validation(format!(
+                    "Cannot award quote '{}': a valid catalog part_id is required to convert quantity-break option '{}' into a sales order.",
+                    quote.id, opt.label
+                ))
+            })?;
+        let item_id = if is_mto {
+            resolve_catalog_part(&raw_item_id, "selected quantity-break option")
+                .unwrap_or_else(|_| PartId::new(&raw_item_id))
+        } else {
+            resolve_catalog_part(&raw_item_id, "selected quantity-break option")?
+        };
+        let eff_unit_price = if opt.total_price > Decimal::ZERO && selected_qty > Decimal::ZERO {
+            (opt.total_price / selected_qty).round_dp(6)
+        } else {
+            opt.unit_price
+        };
+        order_total = if opt.total_price > Decimal::ZERO {
+            opt.total_price
+        } else {
+            (selected_qty * opt.unit_price + opt.setup_fee).round_dp(2)
+        };
+        so_master_lines.push(SalesOrderLineRecord {
+            line_no: 10,
+            item_id: item_id.clone(),
+            description: format!("{} ({})", quote.title, opt.label),
+            qty_ordered: selected_qty,
+            qty_shipped: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: eff_unit_price,
+            requested_date: Some(today + chrono::Duration::days(lead_days)),
+            wbs_id: None,
+            configuration_json: first_ql.and_then(|l| l.configuration_json.clone()),
+            configured_sku: first_ql
+                .and_then(|l| l.configured_sku.clone())
+                .or_else(|| is_mto.then(|| item_id.as_str().to_string())),
+            configured_file_id: first_ql.and_then(|l| l.configured_file_id.clone()),
+            is_configured_mto: is_mto,
+            configured_bom_json: first_ql.and_then(|l| l.configured_bom_json.clone()),
+            configured_routing_json: first_ql.and_then(|l| l.configured_routing_json.clone()),
+        });
+    } else if !quote.lines.is_empty() {
+        for l in &quote.lines {
+            let is_mto = l.is_configured_mto
+                || l.configured_sku
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+            let raw_item_id = l
+                .item_id
+                .as_ref()
+                .map(|p| p.as_str().trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    l.configured_sku
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .or_else(|| {
+                    req.part_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .ok_or_else(|| {
+                    SalesOrdersError::Validation(format!(
+                        "Cannot award quote '{}': line {} is missing a valid catalog item SKU.",
+                        quote.id, l.line_no
+                    ))
+                })?;
+            let item_id = if is_mto {
+                resolve_catalog_part(&raw_item_id, &format!("line {}", l.line_no))
+                    .unwrap_or_else(|_| PartId::new(&raw_item_id))
+            } else {
+                resolve_catalog_part(&raw_item_id, &format!("line {}", l.line_no))?
+            };
+            let ext = (l.qty * l.unit_price).round_dp(2);
+            order_total += ext;
+            so_master_lines.push(SalesOrderLineRecord {
+                line_no: l.line_no,
+                item_id: item_id.clone(),
+                description: l.description.clone(),
+                qty_ordered: l.qty,
+                qty_shipped: Decimal::ZERO,
+                unit: l.unit,
+                unit_price: l.unit_price,
+                requested_date: Some(today + chrono::Duration::days(lead_days)),
+                wbs_id: None,
+                configuration_json: l.configuration_json.clone(),
+                configured_sku: l
+                    .configured_sku
+                    .clone()
+                    .or_else(|| is_mto.then(|| item_id.as_str().to_string())),
+                configured_file_id: l.configured_file_id.clone(),
+                is_configured_mto: is_mto,
+                configured_bom_json: l.configured_bom_json.clone(),
+                configured_routing_json: l.configured_routing_json.clone(),
+            });
+        }
+    } else {
+        return Err(SalesOrdersError::Validation(format!(
+            "quote '{quote_id}' has neither qty_options nor lines to award"
+        )));
+    }
+
+    let so_seq = db.next_sequence(&format!("SO-{}", company.as_str()))?;
+    let so_id = format!("SO-{}-{so_seq:04}", today.format("%Y"));
+
+    let canonical_customer_id = customer.id.clone();
+    let requested_date = today + chrono::Duration::days(lead_days);
+    let so_record = SalesOrderRecord {
+        id: so_id.clone(),
+        company: company.clone(),
+        plant_id: plant.clone(),
+        customer_id: canonical_customer_id.clone(),
+        customer_po: req.customer_po.clone(),
+        order_date: today,
+        requested_date: Some(requested_date),
+        currency,
+        payment_terms_days: if customer.payment_terms_days > 0 {
+            customer.payment_terms_days
+        } else {
+            30
+        },
+        bill_to: customer.billing_address.clone(),
+        ship_to: customer.shipping_address.clone(),
+        status: MasterSalesOrderStatus::Confirmed,
+        lines: so_master_lines.clone(),
+        delivery_block: customer.delivery_block.clone(),
+        billing_block: customer.billing_block.clone(),
+        credit_status: customer.credit_hold.then(|| "blocked".to_string()),
+        partners: None,
+        notes: Vec::new(),
+    };
+
+    let so_domain_lines: Vec<SalesOrderLine> = so_master_lines
+        .iter()
+        .map(|l| SalesOrderLine {
+            line_no: l.line_no,
+            part_id: l.item_id.clone(),
+            description: l.description.clone(),
+            ordered_qty: l.qty_ordered,
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: l.unit,
+            list_unit_price: l.unit_price,
+            discount_pct: Decimal::ZERO,
+            net_unit_price: l.unit_price,
+            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+            commodity_code: None,
+            wbs_id: None,
+            source_plant: Some(plant.clone()),
+            fulfillment_path: None,
+            promised_date: Some(requested_date),
+        })
+        .collect();
+
+    let domain_so = SalesOrder::create(
+        &so_id,
+        company.clone(),
+        plant.clone(),
+        canonical_customer_id,
+        Some(quote.id.clone()),
+        req.customer_po.clone(),
+        currency,
+        currency,
+        Decimal::ONE,
+        today,
+        requested_date,
+        so_domain_lines,
+        None,
+        caller.actor,
+        db,
+        "sales",
+    )?;
+
+    let mut created_wo_json = Value::Null;
+    if req.create_work_order
+        && let Some(first_line) = so_master_lines.first()
+    {
+        let wo_seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
+        let wo_id_str = format!("WO-{}-{wo_seq:04}", today.format("%Y"));
+        let wo_id = WorkOrderId::new(&wo_id_str);
+        let mut ops = hydrate_ops_engine(db, &company, "sales-award")?;
+        let rev = Revision::new("A");
+        let routing_id = register_configured_routing_for_wo(
+            db,
+            &mut ops,
+            &company,
+            &plant,
+            &first_line.item_id,
+            &rev,
+            first_line.configured_routing_json.as_ref(),
+        )?;
+        let (wo_components, reservations) =
+            if let Some(ref cfg_bom) = first_line.configured_bom_json {
+                let (c, r) = build_wo_components_and_reservations_from_configured_bom(
+                    db,
+                    &company,
+                    cfg_bom,
+                    first_line.qty_ordered,
+                )?;
+                if !c.is_empty() {
+                    (c, r)
+                } else {
+                    (
+                        build_wo_components_from_bom(
+                            db,
+                            &company,
+                            &first_line.item_id,
+                            None,
+                            first_line.qty_ordered,
+                        )?,
+                        build_wo_reservations_from_bom(
+                            db,
+                            &company,
+                            &first_line.item_id,
+                            None,
+                            first_line.qty_ordered,
+                        )?,
+                    )
+                }
+            } else {
+                (
+                    build_wo_components_from_bom(
+                        db,
+                        &company,
+                        &first_line.item_id,
+                        None,
+                        first_line.qty_ordered,
+                    )?,
+                    build_wo_reservations_from_bom(
+                        db,
+                        &company,
+                        &first_line.item_id,
+                        None,
+                        first_line.qty_ordered,
+                    )?,
+                )
+            };
+        let created = ops.create_work_order(
+            db,
+            caller.actor,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: first_line.item_id.clone(),
+                revision: rev.clone(),
+                planned_qty: Qty::new(first_line.qty_ordered, first_line.unit),
+                routing_id: routing_id.clone(),
+                wbs_id: None,
+                currency,
+                functional_currency: currency,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: None,
+                planned_start: today,
+                planned_due: requested_date,
+                git_commit: None,
+                reservations,
+            },
+        )?;
+        let can_release_wo =
+            enforce_write(lc, &company, Some(&plant), Permission::ReleaseProduction).is_ok();
+        let wo_order = if can_release_wo {
+            ops.release_work_order(db, caller.actor, &created.order.id, today)?
+                .order
+        } else {
+            created.order
+        };
+        let _ = ops.link_quoted_revenue(
+            db,
+            caller.actor,
+            &wo_order.id,
+            order_total,
+            None,
+            Some(quote.id.clone()),
+        );
+        let wo_rec = WorkOrderRecord {
+            id: wo_id_str.clone(),
+            company: company.clone(),
+            plant_id: plant.clone(),
+            item_id: first_line.item_id.clone(),
+            revision: rev,
+            qty_ordered: first_line.qty_ordered,
+            qty_completed: Decimal::ZERO,
+            qty_scrapped: Decimal::ZERO,
+            qty_remake: Decimal::ZERO,
+            sales_order_id: Some(so_id.clone()),
+            wbs_id: None,
+            bom_id: None,
+            routing_id: Some(routing_id.as_str().to_string()),
+            start_date: today,
+            due_date: requested_date,
+            status: map_ops_wo_status_to_master(&ops, &wo_order),
+            cad_commit: None,
+            quoted_total: Some(order_total),
+            actual_material_cost: Decimal::ZERO,
+            actual_labor_cost: Decimal::ZERO,
+            actual_overhead_cost: Decimal::ZERO,
+            actual_outside_cost: Decimal::ZERO,
+            actual_scrap_cost: Decimal::ZERO,
+            priority: "normal".to_string(),
+            is_rush: false,
+            components: wo_components,
+        };
+        db.with_writer_tx(|tx| MasterStore::create(tx, &wo_rec))?;
+        created_wo_json = json!(wo_rec);
+    }
+
+    let mut deposit_json = Value::Null;
+    if let Some(pct_flex) = req.deposit_pct {
+        let pct = pct_flex.parse("deposit_pct")?;
+        if pct < Decimal::ZERO || pct > Decimal::from(100) {
+            return Err(SalesOrdersError::Validation(
+                "deposit_pct must be between 0 and 100".into(),
+            ));
+        }
+        if pct > Decimal::ZERO && order_total > Decimal::ZERO {
+            let dep_amt = (order_total * pct / Decimal::from(100)).round_dp(2);
+            if dep_amt > Decimal::ZERO {
+                let dep_seq = db.next_sequence(&format!("DEP-{}", company.as_str()))?;
+                let dep_id = format!("DEP-{}-{dep_seq:04}", today.format("%Y"));
+                let je = JournalEntry {
+                    id: format!("JE-{dep_id}"),
+                    company: company.clone(),
+                    posting_date: today,
+                    document_date: today,
+                    period: FiscalPeriod::from_date(today),
+                    reference: format!("QUOTE-AWARD:{}:{}", quote.id, so_id),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    posted_by: caller.actor.id.clone(),
+                    lines: vec![
+                        JournalLine::debit(
+                            "1100",
+                            dep_amt,
+                            currency,
+                            format!("Customer deposit ({pct}%) on quote {} / SO {}", quote.id, so_id),
+                        ),
+                        JournalLine::credit(
+                            "2400",
+                            dep_amt,
+                            currency,
+                            format!("Unearned customer deposit ({pct}%) on SO {}", so_id),
+                        ),
+                    ],
+                };
+                append_journal_entries_to_db(
+                    db,
+                    &caller.actor.id,
+                    "sales-award",
+                    Some(&plant),
+                    std::slice::from_ref(&je),
+                )?;
+                deposit_json = json!({
+                    "deposit_id": dep_id,
+                    "amount": dep_amt.to_string(),
+                    "account": "2400",
+                    "journal_entry": je,
+                });
+            }
+        }
+    }
+
+    quote.status = QuoteStatus::Converted;
+    quote.converted_so_id = Some(so_id.clone());
+    quote.approved_at = Some(Utc::now());
+
+    db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &so_record)?;
+        MasterStore::update(tx, &quote, stored.version)?;
+        Ok(())
+    })?;
+
+    let event = json!({
+        "kind": "quote.awarded",
+        "company": company.as_str(),
+        "quote_id": quote.id,
+        "sales_order_id": so_id,
+        "actor": caller.actor.id,
+    });
+    Ok(SalesOrdersOutcome::with_event(
+        json!({
+            "quote": quote,
+            "sales_order": domain_so,
+            "sales_order_record": so_record,
+            "work_order": created_wo_json,
+            "deposit": deposit_json,
+        }),
+        event,
+    ))
+}
+
+/// Renders a persisted sales quote as a white-label PDF, returning `(pdf_bytes, filename)`.
+pub fn render_quote_pdf_bytes(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    quote_id: &str,
+    query: QuotePdfQuery,
+) -> SalesOrdersResult<(Vec<u8>, String)> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, quote_id))?
+        .ok_or_else(|| SalesOrdersError::NotFound(format!("quote '{quote_id}' not found")))?;
+    let quote = stored.data;
+    if quote.company != company {
+        return Err(SalesOrdersError::NotFound(format!(
+            "quote '{quote_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+
+    let branding = company_branding(db, &company)?;
+    let currency = company_currency(db, &company)?;
+    let customer = db
+        .with_reader(|conn| {
+            Ok(
+                MasterStore::get::<CustomerRecord>(conn, quote.customer_id.as_str())?
+                    .map(|s| s.data),
+            )
+        })?
+        .map(|c| {
+            let addr = c.billing_address.as_ref().or(c.shipping_address.as_ref());
+            PartyAddress {
+                name: c.name,
+                attention: None,
+                street: addr.map(|a| a.street.clone()).unwrap_or_default(),
+                city: addr.map(|a| a.city.clone()).unwrap_or_default(),
+                state: addr.map(|a| a.state.clone()).unwrap_or_default(),
+                postal_code: addr.map(|a| a.postal_code.clone()).unwrap_or_default(),
+                country_iso2: addr
+                    .map(|a| a.country_iso2.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "US".to_string()),
+                tax_id: c.exemption_cert_no,
+                email: c.email,
+                phone: c.phone,
+            }
+        })
+        .unwrap_or_else(|| PartyAddress {
+            name: quote.customer_id.as_str().to_string(),
+            attention: None,
+            street: String::new(),
+            city: String::new(),
+            state: String::new(),
+            postal_code: String::new(),
+            country_iso2: "US".to_string(),
+            tax_id: None,
+            email: None,
+            phone: None,
+        });
+
+    let pricing = if !quote.qty_options.is_empty() {
+        let part_num = quote
+            .lines
+            .first()
+            .and_then(|l| l.item_id.as_ref())
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| quote.id.clone());
+        let tiers: Vec<PdfQtyBreakTier> = quote
+            .qty_options
+            .iter()
+            .map(|o| PdfQtyBreakTier {
+                quantity: o.qty,
+                unit_price: o.unit_price,
+                setup_nre_fee: o.setup_fee,
+                lead_time: o
+                    .lead_time_days
+                    .map(|d| format!("{d} business days"))
+                    .unwrap_or_else(|| "10 business days".to_string()),
+                notes: Some(o.label.clone()),
+            })
+            .collect();
+        QuotePricing::QtyBreakMatrix {
+            part_number: part_num,
+            part_description: quote.title.clone(),
+            revision: None,
+            material_spec: None,
+            finish_spec: None,
+            setup_nre_amount: quote.qty_options.first().map(|o| o.setup_fee),
+            setup_nre_note: None,
+            tiers,
+        }
+    } else {
+        let lines: Vec<QuoteLineItem> = quote
+            .lines
+            .iter()
+            .map(|l| QuoteLineItem {
+                line_no: l.line_no,
+                item_code: l.item_id.as_ref().map(|p| p.as_str().to_string()),
+                description: l.description.clone(),
+                quantity: l.qty,
+                unit: l.unit.to_string(),
+                unit_price: l.unit_price,
+                taxable: l.taxable,
+            })
+            .collect();
+        QuotePricing::LineItems {
+            lines,
+            tax_rate_pct: None,
+            tax_amount: quote.tax_amount,
+            discount_amount: Decimal::ZERO,
+        }
+    };
+
+    let doc = QuotePdfDoc {
+        quote_number: quote.id.clone(),
+        quote_date: quote.quote_date,
+        valid_until: quote
+            .valid_until
+            .unwrap_or(quote.quote_date + chrono::Duration::days(30)),
+        currency,
+        branding,
+        customer,
+        service_or_property_address: None,
+        project_title: Some(quote.title.clone()),
+        payment_terms: Some("Net 30".to_string()),
+        pricing,
+        scope_notes: quote.notes.into_iter().collect(),
+        terms_and_conditions: Vec::new(),
+        include_acceptance_signature: true,
+        page_size_a4: false,
+    };
+
+    let bytes = render_quote_pdf(&doc)
+        .map_err(|e| SalesOrdersError::Validation(format!("quote PDF rendering failed: {e}")))?;
+    let stem = format!("quote-{}", quote.id);
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let filename = format!("{}.pdf", safe_stem.trim_matches('-'));
+    Ok((bytes, filename))
+}

@@ -23,6 +23,7 @@ bomcad-ledger.workspace = true
 bomcad-finance.workspace = true
 bomcad-mrp.workspace = true
 bomcad-ops.workspace = true
+bomcad-docs-pdf.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

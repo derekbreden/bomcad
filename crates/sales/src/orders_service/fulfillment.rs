@@ -1,0 +1,624 @@
+//! Sales order fulfillment execution: multi-plant shipment with diagnostic guards,
+//! rescheduling, and cancellation.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bomcad_erp_core::{
+    EventEnvelope, EventFilter, EventStore, InMemoryEventStore, LotId, PartId, Permission, PlantId,
+    SerialNo, StorageLocation,
+};
+use bomcad_ledger::inventory_service::{
+    FlexDec, build_tenant_ledger_policy, enforce_write, enforce_write_any, parse_date_opt,
+    resolve_company_code,
+};
+use bomcad_ledger::{StockBucket, StockLedger};
+use bomcad_master::{
+    MasterStore, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus as MasterSalesOrderStatus,
+};
+use bomcad_platform_db::TenantDb;
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::workbench::diagnostics::evaluate_sales_order_diagnostics;
+use crate::{SalesOrderStatus, ShipmentLineInput, ShipmentRequest, ship_sales_order};
+
+use super::{
+    PERMS_RESCHEDULE_SALES, PERMS_WRITE_OR_CANCEL_SALES, SalesOrdersCaller, SalesOrdersError,
+    SalesOrdersOutcome, SalesOrdersResult, effective_so_line_plant, ensure_so_in_event_store,
+    lookup_so_scope_readonly,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct ShipSalesOrderLineInput {
+    #[serde(alias = "so_line_no")]
+    pub line_no: u32,
+    #[serde(alias = "quantity")]
+    pub quantity_shipped: FlexDec,
+    #[serde(default)]
+    pub storage_location: Option<String>,
+    #[serde(default)]
+    pub lot_id: Option<String>,
+    #[serde(default)]
+    pub serial_nos: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShipSalesOrderRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub shipment_id: Option<String>,
+    #[serde(default)]
+    pub posting_date: Option<String>,
+    #[serde(default)]
+    pub storage_location: Option<String>,
+    #[serde(default)]
+    pub carrier: Option<String>,
+    #[serde(default)]
+    pub tracking_no: Option<String>,
+    pub lines: Vec<ShipSalesOrderLineInput>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RescheduleSalesOrderRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub requested_date: Option<String>,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CancelSalesOrderRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Posts a `601` Goods Issue + COGS shipment against a Sales Order, honoring per-line
+/// fulfillment plants, auto-selecting stocked storage locations, running unified diagnostic
+/// guards, validating multi-plant shipments atomically, and syncing `MasterStore`.
+pub fn ship_order(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    so_id: &str,
+    req: ShipSalesOrderRequest,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    if caller.is_agent || !caller.actor.has_permission(Permission::PostStock) {
+        return Err(SalesOrdersError::Forbidden(
+            "Shipping a sales order requires human PostStock permission".into(),
+        ));
+    }
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let (scope_company, scope_plant, scope_master_opt) =
+        lookup_so_scope_readonly(db, &company, so_id)?;
+    if req.lines.is_empty() {
+        enforce_write(lc, &scope_company, scope_plant.as_ref(), Permission::PostStock)?;
+    } else {
+        let mut checked_plants: BTreeSet<PlantId> = BTreeSet::new();
+        for l in &req.lines {
+            let Some(ref fallback) = scope_plant else {
+                enforce_write(lc, &scope_company, None, Permission::PostStock)?;
+                break;
+            };
+            let line_plant =
+                effective_so_line_plant(scope_master_opt.as_ref(), fallback, l.line_no);
+            if checked_plants.insert(line_plant.clone()) {
+                enforce_write(lc, &scope_company, Some(&line_plant), Permission::PostStock)?;
+            }
+        }
+    }
+
+    let (mut so, master_so_opt) = ensure_so_in_event_store(db, caller.actor, &company, so_id)?;
+    if req.lines.is_empty() {
+        enforce_write(lc, &so.company, Some(&so.plant), Permission::PostStock)?;
+    } else {
+        let mut verified_plants: BTreeSet<PlantId> = BTreeSet::new();
+        for l in &req.lines {
+            let line_plant = effective_so_line_plant(master_so_opt.as_ref(), &so.plant, l.line_no);
+            if verified_plants.insert(line_plant.clone()) {
+                enforce_write(lc, &so.company, Some(&line_plant), Permission::PostStock)?;
+            }
+        }
+    }
+
+    let so_record_for_diag = master_so_opt.clone().unwrap_or_else(|| SalesOrderRecord {
+        id: so.id.clone(),
+        company: so.company.clone(),
+        plant_id: so.plant.clone(),
+        customer_id: so.customer_id.clone(),
+        customer_po: so.customer_po.clone(),
+        order_date: so.order_date,
+        requested_date: Some(so.requested_delivery_date),
+        currency: so.currency,
+        payment_terms_days: 30,
+        bill_to: None,
+        ship_to: None,
+        status: match so.status {
+            SalesOrderStatus::Created | SalesOrderStatus::Allocated => {
+                MasterSalesOrderStatus::Confirmed
+            }
+            SalesOrderStatus::PartiallyShipped => MasterSalesOrderStatus::PartiallyShipped,
+            SalesOrderStatus::Shipped => MasterSalesOrderStatus::Shipped,
+            SalesOrderStatus::Invoiced => MasterSalesOrderStatus::Invoiced,
+            SalesOrderStatus::Closed => MasterSalesOrderStatus::Closed,
+            SalesOrderStatus::Cancelled => MasterSalesOrderStatus::Cancelled,
+        },
+        lines: so
+            .lines
+            .iter()
+            .map(|l| SalesOrderLineRecord {
+                line_no: l.line_no,
+                item_id: l.part_id.clone(),
+                description: l.description.clone(),
+                qty_ordered: l.ordered_qty,
+                qty_shipped: l.shipped_qty,
+                unit: l.unit,
+                unit_price: l.net_unit_price,
+                requested_date: l.promised_date,
+                wbs_id: l.wbs_id.clone(),
+                configuration_json: None,
+                configured_sku: None,
+                configured_file_id: None,
+                is_configured_mto: false,
+                configured_bom_json: None,
+                configured_routing_json: None,
+            })
+            .collect(),
+        delivery_block: None,
+        billing_block: None,
+        credit_status: None,
+        partners: None,
+        notes: Vec::new(),
+    });
+    let diag = evaluate_sales_order_diagnostics(db, company.as_str(), &so_record_for_diag)?;
+    if !diag.can_ship {
+        let error_summaries: Vec<String> = diag
+            .blockers
+            .iter()
+            .filter(|b| b.severity.eq_ignore_ascii_case("error"))
+            .map(|b| format!("[{}] {}: {}", b.department, b.title, b.detail))
+            .collect();
+        let message = if error_summaries.is_empty() {
+            format!(
+                "Shipment blocked for sales order '{}': active order blockers must be resolved before shipping.",
+                so.id
+            )
+        } else {
+            format!(
+                "Shipment blocked for sales order '{}': {}",
+                so.id,
+                error_summaries.join(" | ")
+            )
+        };
+        return Err(SalesOrdersError::Unprocessable {
+            code: "SHIPMENT_BLOCKED",
+            message,
+            details: json!({
+                "sales_order_id": so.id,
+                "can_ship": false,
+                "blockers": diag.blockers,
+            }),
+        });
+    }
+
+    let ship_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let shipment_id = match req
+        .shipment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db.next_sequence(&format!("SHP-{}", company.as_str()))?;
+            format!("SHP-{}-{seq:04}", ship_date.format("%Y"))
+        }
+    };
+
+    if req.lines.is_empty() {
+        return Err(SalesOrdersError::Validation(
+            "shipment must contain at least one line".into(),
+        ));
+    }
+
+    let ledger = StockLedger::project(db, &so.company)?;
+    let mut avail_by_plant_part_bucket: BTreeMap<
+        (PlantId, PartId, StockBucket, Option<LotId>),
+        BTreeMap<StorageLocation, Decimal>,
+    > = BTreeMap::new();
+    for pos in ledger.positions() {
+        let avail = pos.available();
+        if avail <= Decimal::ZERO {
+            continue;
+        }
+        *avail_by_plant_part_bucket
+            .entry((
+                pos.key.plant.clone(),
+                pos.key.part_id.clone(),
+                pos.key.bucket.clone(),
+                None,
+            ))
+            .or_default()
+            .entry(pos.key.storage_location.clone())
+            .or_insert(Decimal::ZERO) += avail;
+        if let Some(ref lot) = pos.key.lot_id {
+            *avail_by_plant_part_bucket
+                .entry((
+                    pos.key.plant.clone(),
+                    pos.key.part_id.clone(),
+                    pos.key.bucket.clone(),
+                    Some(lot.clone()),
+                ))
+                .or_default()
+                .entry(pos.key.storage_location.clone())
+                .or_insert(Decimal::ZERO) += avail;
+        }
+    }
+
+    let header_sloc = req
+        .storage_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(StorageLocation::new);
+
+    let mut plant_groups: Vec<(PlantId, Vec<ShipmentLineInput>)> = Vec::new();
+    for l in &req.lines {
+        let line_plant = effective_so_line_plant(master_so_opt.as_ref(), &so.plant, l.line_no);
+        let ship_qty = l.quantity_shipped.parse("quantity_shipped")?;
+        let line_lot = l
+            .lot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(LotId::new);
+        let explicit_line_sloc = l
+            .storage_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(StorageLocation::new);
+
+        let so_line_opt = so.lines.iter().find(|sl| sl.line_no == l.line_no);
+        let resolved_sloc = if let Some(explicit) = explicit_line_sloc {
+            explicit
+        } else if let Some(so_line) = so_line_opt {
+            let bucket = match &so_line.wbs_id {
+                Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+                None => StockBucket::Unrestricted,
+            };
+            let key = (
+                line_plant.clone(),
+                so_line.part_id.clone(),
+                bucket,
+                line_lot.clone(),
+            );
+            let sloc_map = avail_by_plant_part_bucket.get(&key);
+            let best_stocked = |require_full_qty: bool| -> Option<StorageLocation> {
+                sloc_map.and_then(|m| {
+                    m.iter()
+                        .filter(|(_, avail)| {
+                            if require_full_qty {
+                                **avail >= ship_qty
+                            } else {
+                                **avail > Decimal::ZERO
+                            }
+                        })
+                        .max_by(|(sl_a, qty_a), (sl_b, qty_b)| {
+                            qty_a.cmp(qty_b).then_with(|| sl_b.cmp(sl_a))
+                        })
+                        .map(|(sl, _)| sl.clone())
+                })
+            };
+            if let Some(ref hdr) = header_sloc {
+                let hdr_avail = sloc_map
+                    .and_then(|m| m.get(hdr))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                if hdr_avail > Decimal::ZERO {
+                    hdr.clone()
+                } else {
+                    best_stocked(true).unwrap_or_else(|| hdr.clone())
+                }
+            } else {
+                best_stocked(true)
+                    .or_else(|| best_stocked(false))
+                    .unwrap_or_else(|| StorageLocation::new("MAIN"))
+            }
+        } else {
+            header_sloc
+                .clone()
+                .unwrap_or_else(|| StorageLocation::new("MAIN"))
+        };
+
+        if let Some(so_line) = so_line_opt {
+            let bucket = match &so_line.wbs_id {
+                Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+                None => StockBucket::Unrestricted,
+            };
+            for lot_key in [None, line_lot.clone()] {
+                if let Some(m) = avail_by_plant_part_bucket.get_mut(&(
+                    line_plant.clone(),
+                    so_line.part_id.clone(),
+                    bucket.clone(),
+                    lot_key,
+                )) && let Some(bal) = m.get_mut(&resolved_sloc)
+                {
+                    *bal = (*bal - ship_qty).max(Decimal::ZERO);
+                }
+            }
+        }
+
+        let input = ShipmentLineInput {
+            so_line_no: l.line_no,
+            quantity: ship_qty,
+            storage_location: resolved_sloc,
+            lot_id: line_lot,
+            serial_nos: l.serial_nos.iter().map(SerialNo::new).collect(),
+            source_bucket: None,
+            consume_reservation: false,
+        };
+        if let Some((_, group_lines)) = plant_groups.iter_mut().find(|(p, _)| *p == line_plant) {
+            group_lines.push(input);
+        } else {
+            plant_groups.push((line_plant, vec![input]));
+        }
+    }
+
+    let policy = build_tenant_ledger_policy(db, &so.company, "sales")?;
+    let carrier = req
+        .carrier
+        .unwrap_or_else(|| "Standard Freight".to_string());
+    let tracking_no = req.tracking_no;
+    let total_groups = plant_groups.len();
+    let group_shipment_id = |idx: usize| -> String {
+        if total_groups == 1 || idx == 0 {
+            shipment_id.clone()
+        } else {
+            format!("{shipment_id}-{}", idx + 1)
+        }
+    };
+
+    // Validate multi-plant shipments against a company snapshot before committing any plant group.
+    if total_groups > 1 {
+        let company_snapshot = db.query(&EventFilter {
+            company: Some(so.company.clone()),
+            ..Default::default()
+        })?;
+        let sandbox = InMemoryEventStore::new();
+        sandbox.append(&company_snapshot)?;
+        let mut sandbox_so = so.clone();
+        for (idx, (ship_plant, ship_lines)) in plant_groups.iter().enumerate() {
+            ship_sales_order(
+                &mut sandbox_so,
+                ShipmentRequest {
+                    shipment_id: group_shipment_id(idx),
+                    ship_date,
+                    ship_from_plant: Some(ship_plant.clone()),
+                    carrier: carrier.clone(),
+                    tracking_no: tracking_no.clone(),
+                    lines: ship_lines.clone(),
+                },
+                &policy,
+                caller.actor,
+                &sandbox,
+                "sales",
+            )?;
+        }
+    }
+
+    let mut shipments = Vec::with_capacity(total_groups);
+    for (idx, (ship_plant, ship_lines)) in plant_groups.into_iter().enumerate() {
+        let shp = ship_sales_order(
+            &mut so,
+            ShipmentRequest {
+                shipment_id: group_shipment_id(idx),
+                ship_date,
+                ship_from_plant: Some(ship_plant),
+                carrier: carrier.clone(),
+                tracking_no: tracking_no.clone(),
+                lines: ship_lines,
+            },
+            &policy,
+            caller.actor,
+            db,
+            "sales",
+        )?;
+        shipments.push(shp);
+    }
+
+    let master_status = match so.status {
+        SalesOrderStatus::Created | SalesOrderStatus::Allocated => {
+            MasterSalesOrderStatus::Confirmed
+        }
+        SalesOrderStatus::PartiallyShipped => MasterSalesOrderStatus::PartiallyShipped,
+        SalesOrderStatus::Shipped => MasterSalesOrderStatus::Shipped,
+        SalesOrderStatus::Invoiced => MasterSalesOrderStatus::Invoiced,
+        SalesOrderStatus::Closed => MasterSalesOrderStatus::Closed,
+        SalesOrderStatus::Cancelled => MasterSalesOrderStatus::Cancelled,
+    };
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<SalesOrderRecord>(tx, &so.id)? {
+            for sl in &mut stored.data.lines {
+                if let Some(updated) = so.lines.iter().find(|l| l.line_no == sl.line_no) {
+                    sl.qty_shipped = updated.shipped_qty;
+                }
+            }
+            stored.data.status = master_status;
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+
+    let primary_shipment = shipments.first().cloned().ok_or_else(|| {
+        SalesOrdersError::Internal("shipment execution produced no shipment record".into())
+    })?;
+    let mut payload = json!({
+        "sales_order": so,
+        "shipment": primary_shipment,
+    });
+    if shipments.len() > 1
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "shipments".to_string(),
+            serde_json::to_value(&shipments).unwrap_or(Value::Null),
+        );
+    }
+
+    let event = json!({
+        "kind": "so.shipped",
+        "company": company.as_str(),
+        "sales_order_id": so.id,
+        "shipment_id": shipment_id,
+        "status": master_status,
+        "actor": caller.actor.id,
+    });
+    Ok(SalesOrdersOutcome::with_event(payload, event))
+}
+
+/// Reschedules the requested delivery date across a sales order and its lines.
+pub fn reschedule_order(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    so_id: &str,
+    req: RescheduleSalesOrderRequest,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, so_id))?
+        .ok_or_else(|| SalesOrdersError::NotFound(format!("sales order '{so_id}' not found")))?;
+    if stored.data.company != company {
+        return Err(SalesOrdersError::NotFound(format!(
+            "sales order '{so_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    enforce_write_any(
+        lc,
+        &company,
+        Some(&stored.data.plant_id),
+        PERMS_RESCHEDULE_SALES,
+    )?;
+
+    let new_date = parse_date_opt(
+        req.requested_date.as_deref().or(req.due_date.as_deref()),
+        "requested_date",
+    )?
+    .ok_or_else(|| SalesOrdersError::Validation("requested_date or due_date is required".into()))?;
+
+    let mut updated = stored.data;
+    updated.requested_date = Some(new_date);
+    for l in &mut updated.lines {
+        l.requested_date = Some(new_date);
+    }
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &caller.actor.id,
+        "sales",
+        "so",
+        so_id,
+        "so.rescheduled",
+        json!({
+            "sales_order_id": so_id,
+            "new_requested_date": new_date.to_string(),
+            "reason": req.reason.unwrap_or_else(|| "Rescheduled via API".to_string()),
+        }),
+    );
+    db.append(&[ev])?;
+
+    let event = json!({
+        "kind": "so.rescheduled",
+        "company": company.as_str(),
+        "sales_order_id": updated.id,
+        "requested_date": new_date.to_string(),
+        "actor": caller.actor.id,
+    });
+    Ok(SalesOrdersOutcome::with_event(
+        json!({ "sales_order": updated }),
+        event,
+    ))
+}
+
+/// Cancels an unshipped sales order and appends `so.cancelled`.
+pub fn cancel_order(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    so_id: &str,
+    req: CancelSalesOrderRequest,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, so_id))?
+        .ok_or_else(|| SalesOrdersError::NotFound(format!("sales order '{so_id}' not found")))?;
+    if stored.data.company != company {
+        return Err(SalesOrdersError::NotFound(format!(
+            "sales order '{so_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    enforce_write_any(
+        lc,
+        &company,
+        Some(&stored.data.plant_id),
+        PERMS_WRITE_OR_CANCEL_SALES,
+    )?;
+
+    if stored
+        .data
+        .lines
+        .iter()
+        .any(|l| l.qty_shipped > Decimal::ZERO)
+    {
+        return Err(SalesOrdersError::Validation(format!(
+            "sales order '{so_id}' already has shipped quantities and cannot be cancelled"
+        )));
+    }
+
+    let mut updated = stored.data;
+    updated.status = MasterSalesOrderStatus::Cancelled;
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &caller.actor.id,
+        "sales",
+        "so",
+        so_id,
+        "so.cancelled",
+        json!({
+            "sales_order_id": so_id,
+            "reason": req.reason.unwrap_or_else(|| "Cancelled via API".to_string()),
+        }),
+    );
+    db.append(&[ev])?;
+
+    let event = json!({
+        "kind": "so.cancelled",
+        "company": company.as_str(),
+        "sales_order_id": updated.id,
+        "actor": caller.actor.id,
+    });
+    Ok(SalesOrdersOutcome::with_event(
+        json!({ "sales_order": updated }),
+        event,
+    ))
+}

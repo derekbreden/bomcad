@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rust_decimal.workspace = true
@@ -16,12 +17,15 @@ chrono.workspace = true
 csv.workspace = true
 regex.workspace = true
 bomcad-erp-core.workspace = true
+bomcad-platform-db.workspace = true
+bomcad-master.workspace = true
+bomcad-ledger.workspace = true
+bomcad-ops.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
 flate2.workspace = true
 bomcad-mrp.workspace = true
-bomcad-ops.workspace = true
 bomcad-quality.workspace = true
 bomcad-docs-pdf.workspace = true

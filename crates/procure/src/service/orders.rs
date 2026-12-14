@@ -1,0 +1,951 @@
+//! Purchase order lifecycle operations: create, line patch, issue, expedite,
+//! reschedule, and cancel.
+
+use bomcad_erp_core::{Currency, ErpError, PartId, Permission, PlantId, Unit, VendorId, WbsId};
+use bomcad_ledger::inventory_service::{
+    FlexDec, company_currency, default_plant_for_company, enforce_write, enforce_write_any,
+    parse_date_opt, resolve_company_code,
+};
+use bomcad_master::{
+    MasterStore, PoExpediteNoteRecord, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    VendorRecord,
+};
+use bomcad_ops::service::hydration::{check_item_mmsta_block_db, is_non_stock_po_line_category};
+use bomcad_platform_db::TenantDb;
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{PoLine, PoLineUpdate, PoStatus, PurchaseOrder, PurchaseOrderUpdate};
+
+use super::{
+    PERMS_PO_DRAFT_OR_EXPEDITE, ProcureCaller, ProcureOutcome, ProcureServiceError,
+    ProcureServiceResult, default_unit_ea, ensure_po_in_event_store, lookup_po_scope_readonly,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct CreatePoLineInput {
+    #[serde(default)]
+    pub line_no: Option<u32>,
+    #[serde(alias = "part_id")]
+    pub item_id: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(alias = "unit_price")]
+    pub unit_cost: FlexDec,
+    #[serde(default = "default_unit_ea")]
+    pub unit: String,
+    #[serde(alias = "ordered_qty", alias = "qty")]
+    pub qty_ordered: FlexDec,
+    #[serde(default)]
+    pub require_mtr_cert: bool,
+    #[serde(default)]
+    pub item_category: Option<String>,
+    #[serde(default)]
+    pub expense_account: Option<String>,
+    #[serde(default)]
+    pub cost_center: Option<String>,
+    #[serde(default)]
+    pub vendor_promise_date: Option<String>,
+    #[serde(default)]
+    pub work_order_id: Option<String>,
+    #[serde(default)]
+    pub wbs_id: Option<String>,
+    #[serde(default)]
+    pub required_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreatePoRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default, alias = "plant")]
+    pub plant_id: Option<String>,
+    pub vendor_id: String,
+    #[serde(default)]
+    pub order_date: Option<String>,
+    #[serde(default)]
+    pub expected_date: Option<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub is_subcontract: bool,
+    #[serde(default)]
+    pub parent_wo_id: Option<String>,
+    pub lines: Vec<CreatePoLineInput>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PatchPoLineRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default, alias = "unit_price")]
+    pub unit_cost: Option<FlexDec>,
+    #[serde(default, alias = "ordered_qty", alias = "qty")]
+    pub qty_ordered: Option<FlexDec>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub cost_center: Option<String>,
+    #[serde(default)]
+    pub expense_account: Option<String>,
+    #[serde(default)]
+    pub work_order_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct IssuePoRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ExpeditePoRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub required_date: Option<String>,
+    #[serde(default, alias = "confirmed_date", alias = "expected_date")]
+    pub vendor_confirmed_date: Option<String>,
+    #[serde(default, alias = "status")]
+    pub vendor_ack_status: Option<String>,
+    #[serde(default)]
+    pub carrier: Option<String>,
+    #[serde(default, alias = "tracking_no")]
+    pub tracking_number: Option<String>,
+    #[serde(default, alias = "reason")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReschedulePoRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub expected_date: Option<String>,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CancelPoRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Creates a Purchase Order (Draft or Issued), enforcing plant material status blocks
+/// on stock lines, deriving currency from request, vendor, or company, and syncing both
+/// `MasterStore` and `EventStore`.
+pub fn create_po(
+    db: &TenantDb,
+    caller: ProcureCaller<'_>,
+    req: CreatePoRequest,
+) -> ProcureServiceResult<ProcureOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    let plant = match req
+        .plant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(db, &company)?,
+    };
+    let status_norm = req
+        .status
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("issued")
+        .to_ascii_lowercase();
+    let is_draft = status_norm == "draft";
+    if is_draft {
+        enforce_write_any(lc, &company, Some(&plant), PERMS_PO_DRAFT_OR_EXPEDITE)?;
+    } else {
+        enforce_write(lc, &company, Some(&plant), Permission::ApprovePo)?;
+    }
+
+    let vendor_trim = req.vendor_id.trim();
+    if vendor_trim.is_empty() {
+        return Err(ProcureServiceError::Validation(
+            "vendor_id must not be empty".into(),
+        ));
+    }
+    if req.lines.is_empty() {
+        return Err(ProcureServiceError::Validation(
+            "purchase order must contain at least one line".into(),
+        ));
+    }
+    let vendor_id = VendorId::new(vendor_trim);
+    let functional_currency = company_currency(db, &company)?;
+    let vendor_currency = db.with_reader(|conn| {
+        if let Some(s) = MasterStore::get::<VendorRecord>(conn, vendor_id.as_str())?
+            && s.data.company == company
+        {
+            return Ok(Some(s.data.currency));
+        }
+        if let Some(s) =
+            MasterStore::get_by_code::<VendorRecord>(conn, company.as_str(), vendor_id.as_str())?
+        {
+            return Ok(Some(s.data.currency));
+        }
+        Ok(None)
+    })?;
+    let po_currency = match req
+        .currency
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(code) => Currency::new(code)?,
+        None => vendor_currency.unwrap_or(functional_currency),
+    };
+
+    let order_date = parse_date_opt(req.order_date.as_deref(), "order_date")?
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let expected_date = parse_date_opt(req.expected_date.as_deref(), "expected_date")?;
+    let po_id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => {
+            let seq = db.next_sequence(&format!("PO-{}", company.as_str()))?;
+            format!("PO-{}-{seq:04}", order_date.format("%Y"))
+        }
+    };
+
+    let mut po_lines = Vec::with_capacity(req.lines.len());
+    let mut master_lines = Vec::with_capacity(req.lines.len());
+    for (idx, line) in req.lines.iter().enumerate() {
+        let item_trim = line.item_id.trim();
+        let cat = line
+            .item_category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "stock".to_string());
+        let is_non_stock = is_non_stock_po_line_category(&cat);
+        if !is_non_stock {
+            if item_trim.is_empty() {
+                return Err(ProcureServiceError::Validation(format!(
+                    "stock PO line {} must specify an item_id",
+                    idx + 1
+                )));
+            }
+            check_item_mmsta_block_db(db, item_trim, plant.as_str(), "PO")?;
+        }
+        let qty_ordered = line.qty_ordered.parse("qty_ordered")?;
+        if qty_ordered <= Decimal::ZERO {
+            return Err(ProcureServiceError::Validation(format!(
+                "PO line {} qty_ordered must be positive",
+                idx + 1
+            )));
+        }
+        let unit_cost = line.unit_cost.parse("unit_cost")?;
+        if unit_cost < Decimal::ZERO {
+            return Err(ProcureServiceError::Validation(format!(
+                "PO line {} unit_cost cannot be negative",
+                idx + 1
+            )));
+        }
+        let unit = Unit::parse(&line.unit)?;
+        let line_no = line.line_no.unwrap_or(((idx + 1) * 10) as u32);
+        let promise_dt =
+            parse_date_opt(line.vendor_promise_date.as_deref(), "vendor_promise_date")?;
+        let req_dt = parse_date_opt(line.required_date.as_deref(), "required_date")?;
+        let part_id = PartId::new(if item_trim.is_empty() {
+            "NON-STOCK"
+        } else {
+            item_trim
+        });
+        let desc = line
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| part_id.as_str().to_string());
+        let wbs_id = line
+            .wbs_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(WbsId::new);
+
+        po_lines.push(PoLine {
+            line_no,
+            part_id: part_id.clone(),
+            description: desc.clone(),
+            ordered_qty: qty_ordered,
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit,
+            unit_price: unit_cost,
+            weight_kg_per_unit: None,
+            wbs_id: wbs_id.clone(),
+            expected_delivery: promise_dt.or(expected_date),
+        });
+        master_lines.push(PoLineRecord {
+            line_no,
+            item_id: part_id,
+            description: desc,
+            unit_cost,
+            unit,
+            qty_ordered,
+            qty_received: Decimal::ZERO,
+            require_mtr_cert: line.require_mtr_cert,
+            item_category: cat,
+            expense_account: line
+                .expense_account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            cost_center: line
+                .cost_center
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            vendor_promise_date: promise_dt.or(expected_date),
+            work_order_id: line
+                .work_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            wbs_id,
+            required_date: req_dt,
+            vendor_confirmed_date: None,
+        });
+    }
+
+    let mut po = PurchaseOrder::draft(
+        &po_id,
+        company.clone(),
+        plant.clone(),
+        vendor_id.clone(),
+        po_currency,
+        functional_currency,
+        Decimal::ONE,
+        None,
+        po_lines,
+        caller.actor,
+        db,
+        "procure",
+    )?;
+    if !is_draft {
+        po.approve(caller.actor, db, "procure")?;
+    }
+
+    let master_po = PurchaseOrderRecord {
+        id: po_id.clone(),
+        company: company.clone(),
+        plant_id: plant,
+        vendor_id,
+        order_date,
+        expected_date,
+        currency: po_currency,
+        is_subcontract: req.is_subcontract,
+        parent_wo_id: req
+            .parent_wo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        status: if is_draft {
+            PurchaseOrderStatus::Draft
+        } else {
+            PurchaseOrderStatus::Issued
+        },
+        lines: master_lines,
+        landed_cost_charges: Vec::new(),
+        required_date: expected_date,
+        vendor_confirmed_date: None,
+        vendor_ack_status: None,
+        carrier: None,
+        tracking_number: None,
+        expedite_notes: Vec::new(),
+    };
+    db.with_writer_tx(|tx| MasterStore::create(tx, &master_po))?;
+
+    let event = json!({
+        "kind": "po.created",
+        "company": company.as_str(),
+        "po_id": po_id,
+        "status": master_po.status.as_str(),
+        "actor": caller.actor.id,
+    });
+    Ok(ProcureOutcome::with_event(
+        json!({
+            "purchase_order": po,
+            "record": master_po,
+        }),
+        event,
+    ))
+}
+
+/// Updates price, quantity, description, or account assignment fields on an open PO line,
+/// syncing both `EventStore` and `MasterStore`.
+pub fn patch_po_line(
+    db: &TenantDb,
+    caller: ProcureCaller<'_>,
+    po_id: &str,
+    line_no: u32,
+    req: PatchPoLineRequest,
+) -> ProcureServiceResult<ProcureOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let stored = db
+        .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, po_id))?
+        .ok_or_else(|| ProcureServiceError::NotFound(format!("purchase order '{po_id}' not found")))?;
+    if stored.data.company != company {
+        return Err(ProcureServiceError::NotFound(format!(
+            "purchase order '{po_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    if stored.data.status == PurchaseOrderStatus::Draft {
+        enforce_write_any(
+            lc,
+            &company,
+            Some(&stored.data.plant_id),
+            PERMS_PO_DRAFT_OR_EXPEDITE,
+        )?;
+    } else {
+        enforce_write(
+            lc,
+            &company,
+            Some(&stored.data.plant_id),
+            Permission::ApprovePo,
+        )?;
+    }
+
+    if matches!(
+        stored.data.status,
+        PurchaseOrderStatus::Received | PurchaseOrderStatus::Closed | PurchaseOrderStatus::Cancelled
+    ) {
+        return Err(ProcureServiceError::Validation(format!(
+            "Purchase order '{}' cannot be edited because its status is '{}'.",
+            po_id,
+            stored.data.status.as_str()
+        )));
+    }
+
+    let existing_line = stored
+        .data
+        .lines
+        .iter()
+        .find(|l| l.line_no == line_no)
+        .ok_or_else(|| {
+            ProcureServiceError::NotFound(format!(
+                "Line {line_no} not found on purchase order '{po_id}'"
+            ))
+        })?;
+
+    let next_unit_cost = match &req.unit_cost {
+        Some(v) => {
+            let parsed = v.parse("unit_cost")?;
+            if parsed < Decimal::ZERO {
+                return Err(ProcureServiceError::Validation(
+                    "unit_cost cannot be negative".into(),
+                ));
+            }
+            if existing_line.qty_received > Decimal::ZERO && parsed != existing_line.unit_cost {
+                return Err(ProcureServiceError::Validation(format!(
+                    "PO '{}' line {} already has goods receipts ({} received); unit_cost cannot be changed retroactively.",
+                    po_id, line_no, existing_line.qty_received
+                )));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let next_qty_ordered = match &req.qty_ordered {
+        Some(v) => {
+            let parsed = v.parse("qty_ordered")?;
+            if parsed <= Decimal::ZERO {
+                return Err(ProcureServiceError::Validation(
+                    "qty_ordered must be positive".into(),
+                ));
+            }
+            if parsed < existing_line.qty_received {
+                return Err(ProcureServiceError::Validation(format!(
+                    "qty_ordered ({parsed}) cannot be less than already received quantity ({}) on PO '{}' line {}.",
+                    existing_line.qty_received, po_id, line_no
+                )));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let next_description = req
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if next_unit_cost.is_none()
+        && next_qty_ordered.is_none()
+        && next_description.is_none()
+        && req.cost_center.is_none()
+        && req.expense_account.is_none()
+        && req.work_order_id.is_none()
+    {
+        return Err(ProcureServiceError::Validation(
+            "provide at least one line field to update (unit_cost, qty_ordered, description, cost_center, expense_account, or work_order_id)".into(),
+        ));
+    }
+
+    let (mut po, _) = ensure_po_in_event_store(db, caller.actor, &company, po_id)?;
+    if next_unit_cost.is_some() || next_qty_ordered.is_some() || next_description.is_some() {
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PO line updated before receipt")
+            .to_string();
+        po.update(
+            PurchaseOrderUpdate {
+                line_updates: vec![PoLineUpdate {
+                    line_no,
+                    ordered_qty: next_qty_ordered,
+                    unit_price: next_unit_cost,
+                    expected_delivery: None,
+                    description: next_description.clone(),
+                    wbs_id: None,
+                }],
+                add_lines: Vec::new(),
+                remove_line_nos: Vec::new(),
+                fx_rate_to_functional: None,
+                reason,
+            },
+            caller.actor,
+            db,
+            "procure",
+        )?;
+    }
+
+    let (updated_master, updated_line) = db.with_writer_tx(|tx| {
+        let mut cur = MasterStore::get::<PurchaseOrderRecord>(tx, po_id)?
+            .ok_or_else(|| ErpError::NotFound(format!("PO '{po_id}'")))?;
+        let line = cur
+            .data
+            .lines
+            .iter_mut()
+            .find(|l| l.line_no == line_no)
+            .ok_or_else(|| ErpError::NotFound(format!("PO '{po_id}' line {line_no}")))?;
+        if let Some(uc) = next_unit_cost {
+            line.unit_cost = uc;
+        }
+        if let Some(q) = next_qty_ordered {
+            line.qty_ordered = q;
+        }
+        if let Some(ref desc) = next_description {
+            line.description = desc.clone();
+        }
+        if let Some(ref cc) = req.cost_center {
+            let t = cc.trim();
+            line.cost_center = (!t.is_empty()).then(|| t.to_string());
+        }
+        if let Some(ref ea) = req.expense_account {
+            let t = ea.trim();
+            line.expense_account = (!t.is_empty()).then(|| t.to_string());
+        }
+        if let Some(ref wo) = req.work_order_id {
+            let t = wo.trim();
+            line.work_order_id = (!t.is_empty()).then(|| t.to_string());
+        }
+        let updated_line_clone = line.clone();
+        MasterStore::update(tx, &cur.data, cur.version)?;
+        Ok((cur.data, updated_line_clone))
+    })?;
+
+    let event = json!({
+        "kind": "po.line_updated",
+        "company": company.as_str(),
+        "po_id": po_id,
+        "line_no": line_no,
+        "unit_cost": updated_line.unit_cost.to_string(),
+        "qty_ordered": updated_line.qty_ordered.to_string(),
+        "actor": caller.actor.id,
+    });
+    Ok(ProcureOutcome::with_event(
+        json!({
+            "purchase_order": po,
+            "record": updated_master,
+            "line": updated_line,
+        }),
+        event,
+    ))
+}
+
+/// Transitions a `Draft` Purchase Order to `Issued` (`Approved` in EventStore) so draft
+/// purchase orders enter live MRP supply.
+pub fn issue_po(
+    db: &TenantDb,
+    caller: ProcureCaller<'_>,
+    po_id: &str,
+    req: IssuePoRequest,
+) -> ProcureServiceResult<ProcureOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(db, &company, po_id)?;
+    enforce_write(lc, &scope_company, scope_plant.as_ref(), Permission::ApprovePo)?;
+
+    let (mut po, master_opt) = ensure_po_in_event_store(db, caller.actor, &company, po_id)?;
+    enforce_write(lc, &po.company, Some(&po.plant), Permission::ApprovePo)?;
+
+    let master_is_draft = master_opt
+        .as_ref()
+        .map(|m| m.status == PurchaseOrderStatus::Draft)
+        .unwrap_or(false);
+    let event_is_draft = po.status == PoStatus::Draft;
+    if !master_is_draft && !event_is_draft {
+        let cur = master_opt
+            .as_ref()
+            .map(|m| m.status.as_str())
+            .unwrap_or("issued");
+        return Err(ProcureServiceError::Validation(format!(
+            "Purchase order '{}' cannot be issued from status '{}' — only draft purchase orders can be issued.",
+            po.id, cur
+        )));
+    }
+
+    if let Some(ref mpo) = master_opt {
+        for ml in &mpo.lines {
+            if !is_non_stock_po_line_category(&ml.item_category) {
+                check_item_mmsta_block_db(db, ml.item_id.as_str(), mpo.plant_id.as_str(), "PO")?;
+            }
+        }
+    } else {
+        for pl in &po.lines {
+            check_item_mmsta_block_db(db, pl.part_id.as_str(), po.plant.as_str(), "PO")?;
+        }
+    }
+
+    if event_is_draft {
+        po.approve(caller.actor, db, "procure")?;
+    }
+
+    let updated_master = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+            stored.data.status = PurchaseOrderStatus::Issued;
+            MasterStore::update(tx, &stored.data, stored.version)?;
+            return Ok(Some(stored.data));
+        }
+        Ok(None)
+    })?;
+
+    let event = json!({
+        "kind": "po.issued",
+        "company": company.as_str(),
+        "po_id": po.id,
+        "status": "issued",
+        "actor": caller.actor.id,
+    });
+    Ok(ProcureOutcome::with_event(
+        json!({
+            "purchase_order": po,
+            "record": updated_master,
+            "status": "issued",
+        }),
+        event,
+    ))
+}
+
+/// Records vendor confirmation/expedite dates, acknowledgment status, carrier/tracking
+/// metadata, and appends a timestamped expedite note onto the purchase order.
+pub fn expedite_po(
+    db: &TenantDb,
+    caller: ProcureCaller<'_>,
+    po_id: &str,
+    req: ExpeditePoRequest,
+) -> ProcureServiceResult<ProcureOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(db, &company, po_id)?;
+    enforce_write_any(
+        lc,
+        &scope_company,
+        scope_plant.as_ref(),
+        PERMS_PO_DRAFT_OR_EXPEDITE,
+    )?;
+
+    let (mut po, _) = ensure_po_in_event_store(db, caller.actor, &company, po_id)?;
+    enforce_write_any(lc, &po.company, Some(&po.plant), PERMS_PO_DRAFT_OR_EXPEDITE)?;
+
+    if matches!(po.status, PoStatus::Closed | PoStatus::Cancelled) {
+        return Err(ProcureServiceError::Validation(format!(
+            "Purchase order '{}' cannot be expedited because it is already closed or cancelled.",
+            po.id
+        )));
+    }
+
+    let required_dt = parse_date_opt(req.required_date.as_deref(), "required_date")?;
+    let confirmed_dt =
+        parse_date_opt(req.vendor_confirmed_date.as_deref(), "vendor_confirmed_date")?;
+    let ack_status = match req
+        .vendor_ack_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let norm = raw.to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "unconfirmed"
+                    | "confirmed"
+                    | "expedited"
+                    | "expedite_requested"
+                    | "in_transit"
+                    | "at_risk"
+            ) {
+                return Err(ProcureServiceError::Validation(format!(
+                    "Invalid vendor acknowledgment status '{raw}'. Expected one of: unconfirmed, confirmed, expedited, expedite_requested, in_transit, at_risk."
+                )));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+
+    if let Some(conf_dt) = confirmed_dt
+        && po.lines.iter().any(|l| l.open_qty() > Decimal::ZERO)
+    {
+        let resched_reason = req
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Vendor expedite confirmation")
+            .to_string();
+        po.reschedule_all_lines(conf_dt, resched_reason, caller.actor, db, "procure")?;
+    }
+
+    let author = if !caller.display_name.trim().is_empty() {
+        caller.display_name.trim().to_string()
+    } else {
+        caller.actor.id.clone()
+    };
+
+    let (updated_master, created_note) = db.with_writer_tx(|tx| {
+        let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? else {
+            return Ok((None, None));
+        };
+        if let Some(req_dt) = required_dt {
+            stored.data.required_date = Some(req_dt);
+            for line in &mut stored.data.lines {
+                if line.qty_ordered > line.qty_received {
+                    line.required_date = Some(req_dt);
+                }
+            }
+        }
+        if let Some(conf_dt) = confirmed_dt {
+            stored.data.vendor_confirmed_date = Some(conf_dt);
+            stored.data.expected_date = Some(conf_dt);
+            for line in &mut stored.data.lines {
+                if line.qty_ordered > line.qty_received {
+                    line.vendor_promise_date = Some(conf_dt);
+                    line.vendor_confirmed_date = Some(conf_dt);
+                }
+            }
+        }
+        if let Some(ref ack) = ack_status {
+            stored.data.vendor_ack_status = Some(ack.clone());
+        }
+        if let Some(ref c) = req.carrier {
+            let trimmed = c.trim();
+            stored.data.carrier = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(ref t) = req.tracking_number {
+            let trimmed = t.trim();
+            stored.data.tracking_number = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+
+        let note_text = req
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let mut parts = Vec::new();
+                if let Some(ref st) = ack_status {
+                    parts.push(format!("Status: {st}"));
+                }
+                if let Some(dt) = confirmed_dt {
+                    parts.push(format!("Vendor confirmed date: {dt}"));
+                }
+                if let Some(dt) = required_dt {
+                    parts.push(format!("Required date: {dt}"));
+                }
+                if let Some(ref c) = stored.data.carrier {
+                    parts.push(format!("Carrier: {c}"));
+                }
+                if let Some(ref t) = stored.data.tracking_number {
+                    parts.push(format!("Tracking: {t}"));
+                }
+                if parts.is_empty() {
+                    "Expedite update recorded".to_string()
+                } else {
+                    parts.join(" · ")
+                }
+            });
+        let note_seq = stored.data.expedite_notes.len() + 1;
+        let exp_note = PoExpediteNoteRecord {
+            id: format!("EXP-{}-{note_seq:03}", stored.data.id),
+            created_at: Utc::now().to_rfc3339(),
+            author: author.clone(),
+            note: note_text,
+            confirmed_date: confirmed_dt,
+            status: ack_status.clone(),
+        };
+        stored.data.expedite_notes.push(exp_note.clone());
+        MasterStore::update(tx, &stored.data, stored.version)?;
+        Ok((Some(stored.data), Some(exp_note)))
+    })?;
+
+    let event = json!({
+        "kind": "po.expedited",
+        "company": company.as_str(),
+        "po_id": po.id,
+        "vendor_confirmed_date": confirmed_dt.map(|d| d.to_string()),
+        "vendor_ack_status": ack_status,
+        "actor": caller.actor.id,
+    });
+    Ok(ProcureOutcome::with_event(
+        json!({
+            "purchase_order": po,
+            "record": updated_master,
+            "expedite_note": created_note,
+        }),
+        event,
+    ))
+}
+
+/// Reschedules all open lines on a Purchase Order to a new expected delivery date.
+pub fn reschedule_po(
+    db: &TenantDb,
+    caller: ProcureCaller<'_>,
+    po_id: &str,
+    req: ReschedulePoRequest,
+) -> ProcureServiceResult<ProcureOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(db, &company, po_id)?;
+    enforce_write_any(
+        lc,
+        &scope_company,
+        scope_plant.as_ref(),
+        PERMS_PO_DRAFT_OR_EXPEDITE,
+    )?;
+
+    let (mut po, _) = ensure_po_in_event_store(db, caller.actor, &company, po_id)?;
+    enforce_write_any(lc, &po.company, Some(&po.plant), PERMS_PO_DRAFT_OR_EXPEDITE)?;
+
+    let new_date = parse_date_opt(
+        req.expected_date.as_deref().or(req.due_date.as_deref()),
+        "expected_date",
+    )?
+    .ok_or_else(|| ProcureServiceError::Validation("expected_date or due_date is required".into()))?;
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Rescheduled via API")
+        .to_string();
+
+    po.reschedule_all_lines(new_date, reason, caller.actor, db, "procure")?;
+
+    let updated_master = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+            stored.data.expected_date = Some(new_date);
+            stored.data.vendor_confirmed_date = Some(new_date);
+            for line in &mut stored.data.lines {
+                if line.qty_ordered > line.qty_received {
+                    line.vendor_promise_date = Some(new_date);
+                    line.vendor_confirmed_date = Some(new_date);
+                }
+            }
+            MasterStore::update(tx, &stored.data, stored.version)?;
+            return Ok(Some(stored.data));
+        }
+        Ok(None)
+    })?;
+
+    let event = json!({
+        "kind": "po.rescheduled",
+        "company": company.as_str(),
+        "po_id": po.id,
+        "expected_date": new_date.to_string(),
+        "actor": caller.actor.id,
+    });
+    Ok(ProcureOutcome::with_event(
+        json!({ "purchase_order": po, "record": updated_master }),
+        event,
+    ))
+}
+
+/// Cancels an open Purchase Order and mirrors the cancelled status to `MasterStore`.
+pub fn cancel_po(
+    db: &TenantDb,
+    caller: ProcureCaller<'_>,
+    po_id: &str,
+    req: CancelPoRequest,
+) -> ProcureServiceResult<ProcureOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+
+    let (scope_company, scope_plant, _) = lookup_po_scope_readonly(db, &company, po_id)?;
+    enforce_write(lc, &scope_company, scope_plant.as_ref(), Permission::ApprovePo)?;
+
+    let (mut po, _) = ensure_po_in_event_store(db, caller.actor, &company, po_id)?;
+    enforce_write(lc, &po.company, Some(&po.plant), Permission::ApprovePo)?;
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Cancelled via API")
+        .to_string();
+    po.cancel(reason, caller.actor, db, "procure")?;
+
+    let _ = db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
+            stored.data.status = PurchaseOrderStatus::Cancelled;
+            let _ = MasterStore::update(tx, &stored.data, stored.version);
+        }
+        Ok(())
+    });
+
+    let event = json!({
+        "kind": "po.cancelled",
+        "company": company.as_str(),
+        "po_id": po.id,
+        "actor": caller.actor.id,
+    });
+    Ok(ProcureOutcome::with_event(
+        json!({ "purchase_order": po }),
+        event,
+    ))
+}

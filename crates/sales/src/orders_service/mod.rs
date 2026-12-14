@@ -1,0 +1,294 @@
+//! Tenant-scoped sales order fulfillment, quantity-break quoting, quote awarding,
+//! quote PDF rendering, and Books estimate conversion workflows.
+
+pub mod estimate_convert;
+pub mod fulfillment;
+pub mod quotes;
+
+use bomcad_erp_core::{Actor, CompanyBranding, CompanyCode, ErpError, Permission, PlantId};
+use bomcad_ledger::inventory_service::{LedgerCaller, LedgerServiceError};
+use bomcad_master::{CompanyRecord, MasterStore, SalesOrderLineRecord, SalesOrderRecord};
+use bomcad_ops::service::OpsServiceError;
+use bomcad_platform_db::TenantDb;
+use rust_decimal::Decimal;
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::{SalesOrder, SalesOrderLine, workbench::WorkbenchError};
+
+pub const PERMS_SHIP_SALES: &[Permission] = &[Permission::PostStock];
+pub const PERMS_RESCHEDULE_SALES: &[Permission] = &[
+    Permission::WriteSales,
+    Permission::EditPlanningParams,
+    Permission::ManageFinanceMaster,
+    Permission::ManageMasterData,
+];
+pub const PERMS_WRITE_OR_CANCEL_SALES: &[Permission] = &[
+    Permission::WriteSales,
+    Permission::ManageFinanceMaster,
+    Permission::ManageMasterData,
+];
+pub const PERMS_CREATE_QUOTE: &[Permission] = &[
+    Permission::WriteSales,
+    Permission::ConfigureQuote,
+    Permission::ManageFinanceMaster,
+    Permission::ManageMasterData,
+];
+
+/// Verified tenant caller context for sales order and quoting workflows.
+#[derive(Clone, Copy)]
+pub struct SalesOrdersCaller<'a> {
+    pub actor: &'a Actor,
+    pub is_agent: bool,
+}
+
+impl<'a> SalesOrdersCaller<'a> {
+    pub fn as_ledger_caller(self) -> LedgerCaller<'a> {
+        LedgerCaller {
+            actor: self.actor,
+            is_agent: self.is_agent,
+        }
+    }
+}
+
+/// Successful sales order workflow outcome paired with an optional tenant SSE event payload.
+#[derive(Debug, Clone)]
+pub struct SalesOrdersOutcome {
+    pub data: Value,
+    pub notify_event: Option<Value>,
+}
+
+impl SalesOrdersOutcome {
+    pub fn ok(data: Value) -> Self {
+        Self {
+            data,
+            notify_event: None,
+        }
+    }
+
+    pub fn with_event(data: Value, event: Value) -> Self {
+        Self {
+            data,
+            notify_event: Some(event),
+        }
+    }
+}
+
+/// Domain errors returned by sales order fulfillment, quoting, and estimate conversion.
+#[derive(Debug, Error)]
+pub enum SalesOrdersError {
+    #[error("{0}")]
+    Validation(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{message}")]
+    Unprocessable {
+        code: &'static str,
+        message: String,
+        details: Value,
+    },
+    #[error("{0}")]
+    Internal(String),
+    #[error(transparent)]
+    Erp(#[from] ErpError),
+}
+
+impl From<LedgerServiceError> for SalesOrdersError {
+    fn from(err: LedgerServiceError) -> Self {
+        match err {
+            LedgerServiceError::Validation(m) => Self::Validation(m),
+            LedgerServiceError::NotFound(m) => Self::NotFound(m),
+            LedgerServiceError::Forbidden(m) => Self::Forbidden(m),
+            LedgerServiceError::Conflict(m) => Self::Conflict(m),
+            LedgerServiceError::Erp(e) => Self::Erp(e),
+        }
+    }
+}
+
+impl From<OpsServiceError> for SalesOrdersError {
+    fn from(err: OpsServiceError) -> Self {
+        match err {
+            OpsServiceError::Validation(m) => Self::Validation(m),
+            OpsServiceError::NotFound(m) => Self::NotFound(m),
+            OpsServiceError::Forbidden(m) => Self::Forbidden(m),
+            OpsServiceError::Conflict(m) => Self::Conflict(m),
+            OpsServiceError::Unprocessable {
+                code,
+                message,
+                details,
+            } => Self::Unprocessable {
+                code,
+                message,
+                details: details.unwrap_or(Value::Null),
+            },
+            OpsServiceError::Erp(e) => Self::Erp(e),
+        }
+    }
+}
+
+impl From<WorkbenchError> for SalesOrdersError {
+    fn from(err: WorkbenchError) -> Self {
+        match err {
+            WorkbenchError::Validation(m) => Self::Validation(m),
+            WorkbenchError::ValidationWithDetails { message, .. } => Self::Validation(message),
+            WorkbenchError::NotFound(m) => Self::NotFound(m),
+            WorkbenchError::Forbidden(m) => Self::Forbidden(m),
+            WorkbenchError::Internal(m) => Self::Internal(m),
+            WorkbenchError::Erp(e) => Self::Erp(e),
+        }
+    }
+}
+
+pub type SalesOrdersResult<T> = Result<T, SalesOrdersError>;
+
+pub fn so_line_fulfillment_plant(line: &SalesOrderLineRecord, fallback_plant: &PlantId) -> PlantId {
+    line.configuration_json
+        .as_ref()
+        .and_then(|v| v.get("fulfillment_plant_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new)
+        .unwrap_or_else(|| fallback_plant.clone())
+}
+
+pub fn effective_so_line_plant(
+    master_so: Option<&SalesOrderRecord>,
+    fallback_plant: &PlantId,
+    line_no: u32,
+) -> PlantId {
+    master_so
+        .and_then(|so| so.lines.iter().find(|l| l.line_no == line_no))
+        .map(|line| so_line_fulfillment_plant(line, fallback_plant))
+        .unwrap_or_else(|| fallback_plant.clone())
+}
+
+/// Read-only SO scope lookup performed before event-store sync so unauthorized callers
+/// fail closed with `403 FORBIDDEN` without writing events.
+pub fn lookup_so_scope_readonly(
+    db: &TenantDb,
+    company: &CompanyCode,
+    so_id: &str,
+) -> SalesOrdersResult<(CompanyCode, Option<PlantId>, Option<SalesOrderRecord>)> {
+    let master_opt = db.with_reader(|conn| {
+        Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data))
+    })?;
+    if let Some(ref m) = master_opt {
+        return Ok((m.company.clone(), Some(m.plant_id.clone()), master_opt));
+    }
+    if let Ok(so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
+        return Ok((so.company, Some(so.plant), None));
+    }
+    Ok((company.clone(), None, None))
+}
+
+/// Ensures a Sales Order exists in the EventStore, hydrating from MasterStore when needed.
+pub fn ensure_so_in_event_store(
+    db: &TenantDb,
+    actor: &Actor,
+    company: &CompanyCode,
+    so_id: &str,
+) -> SalesOrdersResult<(SalesOrder, Option<SalesOrderRecord>)> {
+    let master_opt = db.with_reader(|conn| {
+        Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data))
+    })?;
+
+    if let Ok(so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
+        return Ok((so, master_opt));
+    }
+
+    let Some(rec) = master_opt.clone() else {
+        return Err(SalesOrdersError::NotFound(format!(
+            "sales order '{so_id}' not found"
+        )));
+    };
+    if &rec.company != company {
+        return Err(SalesOrdersError::NotFound(format!(
+            "sales order '{so_id}' not found in company '{}'",
+            company.as_str()
+        )));
+    }
+    let lines: Vec<SalesOrderLine> = rec
+        .lines
+        .iter()
+        .map(|l| SalesOrderLine {
+            line_no: l.line_no,
+            part_id: l.item_id.clone(),
+            description: if l.description.trim().is_empty() {
+                l.item_id.as_str().to_string()
+            } else {
+                l.description.clone()
+            },
+            ordered_qty: l.qty_ordered,
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: l.unit,
+            list_unit_price: l.unit_price,
+            discount_pct: Decimal::ZERO,
+            net_unit_price: l.unit_price,
+            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+            commodity_code: None,
+            wbs_id: l.wbs_id.clone(),
+            source_plant: Some(so_line_fulfillment_plant(l, &rec.plant_id)),
+            fulfillment_path: None,
+            promised_date: l.requested_date.or(rec.requested_date),
+        })
+        .collect();
+    let sync_actor = Actor::system_admin(&actor.id);
+    let so = SalesOrder::create(
+        &rec.id,
+        rec.company.clone(),
+        rec.plant_id.clone(),
+        rec.customer_id.clone(),
+        None,
+        rec.customer_po.clone(),
+        rec.currency,
+        rec.currency,
+        Decimal::ONE,
+        rec.order_date,
+        rec.requested_date.unwrap_or(rec.order_date),
+        lines,
+        None,
+        &sync_actor,
+        db,
+        "sales",
+    )?;
+    Ok((so, master_opt))
+}
+
+pub fn company_branding(db: &TenantDb, company: &CompanyCode) -> SalesOrdersResult<CompanyBranding> {
+    let rec = db.with_reader(|conn| {
+        Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?.map(|s| s.data))
+    })?;
+    Ok(match rec {
+        Some(c) => CompanyBranding {
+            legal_name: if c.legal_name.trim().is_empty() {
+                c.company_code.as_str().to_string()
+            } else {
+                c.legal_name
+            },
+            street: c.street,
+            city: c.city,
+            state: c.state,
+            postal_code: c.postal_code,
+            country_iso2: if c.country_iso2.trim().is_empty() {
+                "US".to_string()
+            } else {
+                c.country_iso2
+            },
+            phone: c.phone.unwrap_or_default(),
+            email: c.email.unwrap_or_default(),
+            website: c.website.unwrap_or_default(),
+            tax_id: c.tax_id,
+            remit_to_note: c.remit_to_note.unwrap_or_default(),
+            logo_png_base64: c.logo_base64,
+            show_barcode: c.show_barcode,
+        },
+        None => CompanyBranding::minimal(company.as_str()),
+    })
+}

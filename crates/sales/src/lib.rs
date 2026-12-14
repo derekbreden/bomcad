@@ -15,6 +15,7 @@ pub mod atp;
 pub mod job_quote;
 pub mod master;
 pub mod order;
+pub mod orders_service;
 pub mod sap_sd;
 pub mod workbench;
 

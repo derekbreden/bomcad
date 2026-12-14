@@ -25,6 +25,7 @@ bomcad-master.workspace = true
 bomcad-mes.workspace = true
 bomcad-ops.workspace = true
 bomcad-platform-db.workspace = true
+bomcad-procure.workspace = true
 bomcad-quality.workspace = true
 bomcad-sales.workspace = true
 bomcad-samples.workspace = true

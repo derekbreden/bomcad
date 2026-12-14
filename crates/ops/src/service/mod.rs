@@ -1,7 +1,10 @@
-//! Tenant-scoped shop-floor operations hydration, material status rules, and inter-plant transfers.
+//! Tenant-scoped shop-floor operations, work-order execution, and inter-plant transfers.
 
+pub mod execution;
 pub mod hydration;
+pub mod split_mto;
 pub mod transfers;
+pub mod work_orders;
 
 use bomcad_erp_core::{Actor, ErpError, Permission};
 use bomcad_ledger::inventory_service::{LedgerCaller, LedgerServiceError};
@@ -10,6 +13,12 @@ use thiserror::Error;
 
 pub const PERMS_POST_STOCK: &[Permission] = &[Permission::PostStock];
 pub const PERMS_RELEASE_PRODUCTION: &[Permission] = &[Permission::ReleaseProduction];
+pub const PERMS_WO_PLAN_OR_RELEASE: &[Permission] = &[
+    Permission::ReleaseProduction,
+    Permission::EditPlanningParams,
+];
+pub const PERMS_RELEASE_MTO_WO: &[Permission] =
+    &[Permission::ReleaseProduction, Permission::WriteSales];
 pub const PERMS_EXPEDITE_TRANSFER: &[Permission] = &[
     Permission::EditPlanningParams,
     Permission::PostStock,
