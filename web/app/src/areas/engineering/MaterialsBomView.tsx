@@ -34,45 +34,28 @@ interface BomExplosionLine {
   moqRoundedOrderQty: number;
   unitCost: number;
   extendedCost: number;
+  rollupExtendedCost?: number;
+  includedInRollup?: boolean;
   material: string;
   parentBomId?: string;
 }
 
+function isDraftRevisionLabel(rev: string): boolean {
+  const upper = rev.trim().toUpperCase();
+  return (
+    !upper ||
+    ["0", "00", "DRAFT", "WIP", "PRELIM", "PRELIMINARY"].includes(upper) ||
+    /^(DRAFT|WIP)[-_]|[-_](DRAFT|WIP)$/.test(upper)
+  );
+}
+
 const VALID_RUST_UNITS = new Set([
-  "ea",
-  "pair",
-  "set",
-  "pack",
-  "roll",
-  "mm",
-  "cm",
-  "m",
-  "km",
-  "in",
-  "ft",
-  "mg",
-  "g",
-  "kg",
-  "lb",
-  "oz",
-  "mm3",
-  "cm3",
-  "ml",
-  "l",
-  "m3",
-  "gal",
-  "mm2",
-  "cm2",
-  "m2",
-  "ft2",
-  "sec",
-  "min",
-  "hr",
-  "day",
-  "amp",
-  "volt",
-  "watt",
-  "kw",
+  "ea", "pair", "set", "pack", "roll",
+  "mm", "cm", "m", "km", "in", "ft",
+  "mg", "g", "kg", "lb", "oz",
+  "mm3", "cm3", "ml", "l", "m3", "gal",
+  "mm2", "cm2", "m2", "ft2",
+  "sec", "min", "hr", "day", "amp", "volt", "watt", "kw",
 ]);
 
 function normalizeRustUnit(raw: string | undefined): string {
@@ -343,6 +326,21 @@ export function MaterialsBomView() {
   );
   const activeBom = activeBomEntry?.data ?? null;
 
+  const isActiveBomReleased = useMemo(() => {
+    if (!activeBom) return false;
+    const rev = (activeBom.revision ?? "").trim();
+    if (isDraftRevisionLabel(rev)) return false;
+    const parentItem = itemById.get(activeBom.parent_item_id) as
+      | (ItemRecord & { revision?: string | null })
+      | undefined;
+    const parentRev = typeof parentItem?.revision === "string" ? parentItem.revision.trim() : "";
+    if (parentRev && parentRev.toLowerCase() === rev.toLowerCase()) {
+      return true;
+    }
+    const today = todayIsoDate();
+    return Boolean(activeBom.valid_to) || Boolean(activeBom.valid_from && activeBom.valid_from <= today);
+  }, [activeBom, itemById]);
+
   const { lines, inactiveDatuvCount } = useMemo<{
     lines: BomExplosionLine[];
     inactiveDatuvCount: number;
@@ -402,6 +400,7 @@ export function MaterialsBomView() {
         multiplier: number,
         level: number,
         visited: Set<string>,
+        ancestorHasCost: boolean,
       ) => {
         const bBase = Math.max(0.0001, parseDecimal(bom.base_qty) || 1);
         for (const line of bom.lines) {
@@ -418,12 +417,13 @@ export function MaterialsBomView() {
             : rawQtyPer * (1 + scrapPct / 100) * multiplier;
           const compId = line.component_item_id;
           const subBom = bomByParent.get(compId);
+          const canRecurse = Boolean(subBom && !visited.has(compId) && level < 6);
 
-          if ((line.is_phantom || subBom) && subBom && !visited.has(compId) && level < 6) {
+          if (line.is_phantom && canRecurse && subBom) {
             const nextVisited = new Set(visited);
             nextVisited.add(compId);
-            explode(subBom, effectivePer, level + 1, nextVisited);
-            if (line.is_phantom) continue;
+            explode(subBom, effectivePer, level + 1, nextVisited, ancestorHasCost);
+            continue;
           }
 
           const item = itemById.get(compId);
@@ -448,6 +448,10 @@ export function MaterialsBomView() {
 
           const isBuy =
             item?.kind === "purchased" || item?.kind === "raw_bar_stock" || item?.kind === "service";
+          const occurrenceContributesCost = !ancestorHasCost && (!canRecurse || unitCost > 0);
+          const rollupExtendedCost =
+            (existing?.rollupExtendedCost ?? 0) + (occurrenceContributesCost ? unitCost * reqRounded : 0);
+          const includedInRollup = (existing?.includedInRollup ?? false) || occurrenceContributesCost;
 
           aggregated.set(compId, {
             id: compId,
@@ -464,14 +468,22 @@ export function MaterialsBomView() {
             moqRoundedOrderQty: Math.round(orderQty * 1000) / 1000,
             unitCost,
             extendedCost: unitCost * totalReq,
+            rollupExtendedCost,
+            includedInRollup,
             material: item?.description || (item?.kind ? formatEnumLabel(item.kind) : "Component"),
             parentBomId: bom.id,
           });
+
+          if (canRecurse && subBom) {
+            const nextVisited = new Set(visited);
+            nextVisited.add(compId);
+            explode(subBom, effectivePer, level + 1, nextVisited, ancestorHasCost || unitCost > 0);
+          }
         }
       };
 
       const visited = new Set<string>([activeBom.parent_item_id]);
-      explode(activeBom, 1 / (baseQty / baseQty), 1, visited);
+      explode(activeBom, 1 / (baseQty / baseQty), 1, visited, false);
       return { lines: Array.from(aggregated.values()), inactiveDatuvCount: inactiveCount };
     }
 
@@ -559,7 +571,8 @@ export function MaterialsBomView() {
     onOrderByPart,
   ]);
 
-  const totalCost = lines.reduce((sum, l) => sum + l.extendedCost, 0);
+  const totalCost = lines.reduce((sum, l) => sum + (l.rollupExtendedCost ?? l.extendedCost), 0);
+  const hasNestedRollupLines = lines.some((l) => l.includedInRollup === false);
   const shortageLines = lines.filter((l) => l.shortageQty > 0);
   const buyShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Buy");
   const makeShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Make");
@@ -747,6 +760,18 @@ export function MaterialsBomView() {
     } finally {
       setCreatingPo(false);
     }
+  };
+
+  const handleReviseViaEco = () => {
+    const part = activeBom?.parent_item_id || ctxSelectedPartId || "";
+    if (part) setSelectedPartId(part);
+    emitNavHints({
+      "bomcad.eco.tab": "queue",
+      ...(part ? { "bomcad.eco.revisePartId": part } : {}),
+      ...(activeBom?.revision ? { "bomcad.eco.reviseFromRev": activeBom.revision } : {}),
+    });
+    setWhereUsedOpen(false);
+    navigate("eng.eco");
   };
 
   const handleOpenMasterBom = () => {
@@ -1001,6 +1026,14 @@ export function MaterialsBomView() {
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h1 className="view-title">Materials &amp; Bill of Materials</h1>
           <span className="badge badge-neutral mono">{activeAssemblySubtitle}</span>
+          {activeBom && (
+            <span
+              className={`badge ${isActiveBomReleased ? "badge-green" : "badge-neutral"}`}
+              data-testid="bom-lifecycle-badge"
+            >
+              {isActiveBomReleased ? "● Released" : "○ Draft"}
+            </span>
+          )}
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           {isLiveServerConnected && liveBoms.length > 0 && (
@@ -1107,17 +1140,29 @@ export function MaterialsBomView() {
             <span>{showSapCodes ? "Where Used (CS15)" : "Where Used"}</span>
           </button>
 
-          {canEditBom && (
-            <button
-              type="button"
-              className="btn"
-              data-testid="bom-edit-btn"
-              onClick={handleOpenEditBom}
-            >
-              <Pencil size={13} />
-              <span>Edit BOM</span>
-            </button>
-          )}
+          {canEditBom &&
+            (isActiveBomReleased ? (
+              <button
+                type="button"
+                className="btn"
+                data-testid="bom-revise-eco-btn"
+                title="Released BOM revisions are controlled through Engineering Change Orders"
+                onClick={handleReviseViaEco}
+              >
+                <GitBranch size={13} />
+                <span>Revise via ECO</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn"
+                data-testid="bom-edit-btn"
+                onClick={handleOpenEditBom}
+              >
+                <Pencil size={13} />
+                <span>Edit BOM</span>
+              </button>
+            ))}
         </div>
       </div>
 
@@ -1177,6 +1222,7 @@ export function MaterialsBomView() {
           <span className="kpi-value">{formatMoney(totalCost)}</span>
           <span className="kpi-sub">
             {formatMoney(buildQty > 0 ? totalCost / buildQty : 0)} / unit
+            {hasNestedRollupLines ? " · Level-1 rollup" : ""}
           </span>
         </div>
         <div className="kpi-card">
@@ -1252,7 +1298,23 @@ export function MaterialsBomView() {
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table" data-testid="bom-explosion-table">
+            <table
+              className="data-table"
+              data-testid="bom-explosion-table"
+              style={{ tableLayout: "fixed", width: "100%", minWidth: 960 }}
+            >
+              <colgroup>
+                <col style={{ width: 148 }} />
+                <col />
+                <col style={{ width: 64 }} />
+                <col style={{ width: 78 }} />
+                <col style={{ width: 74 }} />
+                <col style={{ width: 86 }} />
+                <col style={{ width: 86 }} />
+                <col style={{ width: 82 }} />
+                <col style={{ width: 90 }} />
+                <col style={{ width: 138 }} />
+              </colgroup>
               <thead>
                 <tr>
                   <th>Component</th>
@@ -1280,6 +1342,8 @@ export function MaterialsBomView() {
                       style={{
                         fontWeight: 650,
                         whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
                         paddingLeft: 10 + (line.level - 1) * 14,
                       }}
                     >
@@ -1288,7 +1352,6 @@ export function MaterialsBomView() {
                     <td
                       title={line.name}
                       style={{
-                        maxWidth: 220,
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -1337,7 +1400,17 @@ export function MaterialsBomView() {
                       )}
                     </td>
                     <td className="align-right money nowrap">{formatMoney(line.unitCost)}</td>
-                    <td className="align-right money nowrap">{formatMoney(line.extendedCost)}</td>
+                    <td
+                      className="align-right money nowrap"
+                      style={line.includedInRollup === false ? { color: "var(--text-muted)" } : undefined}
+                      title={
+                        line.includedInRollup === false
+                          ? "Included in parent subassembly standard cost"
+                          : undefined
+                      }
+                    >
+                      {formatMoney(line.extendedCost)}
+                    </td>
                     <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
                       <RowActionMenu
                         menuLabel={`Actions for ${line.id}`}
@@ -1734,10 +1807,17 @@ export function MaterialsBomView() {
         footer={
           <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center", gap: 8 }}>
             {canEditBom ? (
-              <button type="button" className="btn" onClick={handleOpenEditBom}>
-                <Pencil size={13} />
-                <span>Edit BOM</span>
-              </button>
+              isActiveBomReleased ? (
+                <button type="button" className="btn" onClick={handleReviseViaEco}>
+                  <GitBranch size={13} />
+                  <span>Revise via ECO</span>
+                </button>
+              ) : (
+                <button type="button" className="btn" onClick={handleOpenEditBom}>
+                  <Pencil size={13} />
+                  <span>Edit BOM</span>
+                </button>
+              )
             ) : (
               <span />
             )}

@@ -6,6 +6,7 @@ export interface ResolvedNavigation {
   tenant?: string;
   recordId?: string;
   rawPath?: string;
+  navHints?: Record<string, string>;
 }
 
 const VALID_DESTINATIONS = new Set<string>(DESTINATIONS.map((d) => d.id));
@@ -33,7 +34,10 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "bom": "eng.materials",
   "eng.fit": "eng.fit",
   "engineering/fit": "eng.fit",
+  "engineering/fit-checks": "eng.fit",
+  "engineering/fit_checks": "eng.fit",
   "fit": "eng.fit",
+  "fit-checks": "eng.fit",
   "checks": "eng.fit",
   "eng.eco": "eng.eco",
   "engineering/eco": "eng.eco",
@@ -102,7 +106,10 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "configurator": "ops.sales",
   "ops.master": "ops.master",
   "operations/master": "ops.master",
+  "operations/master-data": "ops.master",
+  "operations/master_data": "ops.master",
   "master": "ops.master",
+  "master-data": "ops.master",
   "ops.integrations": "ops.integrations",
   "operations/integrations": "ops.integrations",
   "integrations": "ops.integrations",
@@ -158,10 +165,29 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "books/builds-close": "books.assets-tax",
   "books/builds_close": "books.assets-tax",
   "books/assets": "books.assets-tax",
+  "books/assets-loans": "books.assets-tax",
+  "books/assets_loans": "books.assets-tax",
   "books/loans": "books.assets-tax",
   "assets-tax": "books.assets-tax",
+  "assets-loans": "books.assets-tax",
   "builds-close": "books.assets-tax",
 };
+
+const ROUTE_NAV_HINTS: Record<string, Record<string, string>> = {
+  "operations/purchasing": { "bomcad.inventory.tab": "purchasing" },
+  "operations/purchase-orders": { "bomcad.inventory.tab": "purchasing" },
+  "purchasing": { "bomcad.inventory.tab": "purchasing" },
+  "purchase-orders": { "bomcad.inventory.tab": "purchasing" },
+};
+
+function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string, string> | undefined {
+  const base = ROUTE_NAV_HINTS[aliasKey];
+  if (!base) return undefined;
+  if (recordId && base["bomcad.inventory.tab"] === "purchasing") {
+    return { ...base, "bomcad.inventory.focusPoId": recordId };
+  }
+  return { ...base };
+}
 
 const KNOWN_TOP_AREAS = new Set(["engineering", "operations", "books"]);
 
@@ -233,25 +259,30 @@ export function resolveRouteTarget(
       };
     }
     const meta = DESTINATIONS.find((d) => d.id === direct);
+    const navHints = hintsForRouteAlias(lower, queryRecordId);
     return {
       destination: direct,
       area: meta?.area ?? areaHint,
       tenant: queryTenant,
       recordId: queryRecordId,
       rawPath: cleaned,
+      ...(navHints ? { navHints } : {}),
     };
   }
 
   // Area-prefixed alias match (e.g. area="books", route="review" -> books.reports)
   if (areaHint) {
-    const combined = ROUTE_ALIAS_MAP[`${areaHint}/${lower}`];
+    const combinedKey = `${areaHint}/${lower}`;
+    const combined = ROUTE_ALIAS_MAP[combinedKey];
     if (combined) {
+      const navHints = hintsForRouteAlias(combinedKey, queryRecordId) ?? hintsForRouteAlias(lower, queryRecordId);
       return {
         destination: combined,
         area: areaHint,
         tenant: queryTenant,
         recordId: queryRecordId,
         rawPath: cleaned,
+        ...(navHints ? { navHints } : {}),
       };
     }
   }
@@ -297,7 +328,15 @@ export function resolveRouteTarget(
       const dest = ROUTE_ALIAS_MAP[twoSeg];
       const meta = DESTINATIONS.find((d) => d.id === dest);
       const recordId = rest.slice(2).map((s) => decodeURIComponent(s)).join("/") || queryRecordId;
-      return { destination: dest, area: meta?.area ?? areaHint, tenant, recordId, rawPath: cleaned };
+      const navHints = hintsForRouteAlias(twoSeg, recordId);
+      return {
+        destination: dest,
+        area: meta?.area ?? areaHint,
+        tenant,
+        recordId,
+        rawPath: cleaned,
+        ...(navHints ? { navHints } : {}),
+      };
     }
   }
   if (rest.length >= 1) {
@@ -306,7 +345,15 @@ export function resolveRouteTarget(
       const dest = ROUTE_ALIAS_MAP[oneSeg];
       const meta = DESTINATIONS.find((d) => d.id === dest);
       const recordId = rest.slice(1).map((s) => decodeURIComponent(s)).join("/") || queryRecordId;
-      return { destination: dest, area: meta?.area ?? areaHint, tenant, recordId, rawPath: cleaned };
+      const navHints = hintsForRouteAlias(oneSeg, recordId);
+      return {
+        destination: dest,
+        area: meta?.area ?? areaHint,
+        tenant,
+        recordId,
+        rawPath: cleaned,
+        ...(navHints ? { navHints } : {}),
+      };
     }
   }
 

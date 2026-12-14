@@ -204,8 +204,29 @@ function mapLiveGauges(rows: QualityGaugeDto[]): GaugeRow[] {
   }));
 }
 
+const UUID_LIKE_PATTERN =
+  /^(?:usr[-_])?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatQualityActor(
+  displayName?: string | null,
+  rawId?: string | null,
+  memberLookup?: Map<string, string>,
+): string {
+  const cleanName = typeof displayName === "string" ? displayName.trim() : "";
+  if (cleanName && !UUID_LIKE_PATTERN.test(cleanName)) {
+    return cleanName;
+  }
+  const cleanId = typeof rawId === "string" ? rawId.trim() : "";
+  if (!cleanId) return "—";
+  const resolved = memberLookup?.get(cleanId.toLowerCase());
+  if (resolved) return resolved;
+  if (UUID_LIKE_PATTERN.test(cleanId)) return "Team member";
+  return cleanId;
+}
+
 export function QualityCertsView() {
   const {
+    activeRoles,
     activeTenant,
     activeTenantObj,
     authUser,
@@ -218,6 +239,27 @@ export function QualityCertsView() {
   } = useAppState();
   const caps = useCapabilities();
   const canManageQuality = !isLiveServerConnected || caps.can_manage_quality;
+  const canVerifyCloseCapa = useMemo(() => {
+    if (!isLiveServerConnected) return true;
+    if (caps.is_agent) return false;
+    if (caps.is_admin) return true;
+    const normalizedRoles = activeRoles
+      .map((r) => r.trim().toLowerCase().replace(/[\s-]+/g, "_"))
+      .filter(Boolean);
+    if (normalizedRoles.length > 0) {
+      return normalizedRoles.some(
+        (r) => r === "qualityinspector" || r === "quality_inspector" || r === "admin",
+      );
+    }
+    return caps.can_manage_quality && !caps.can_edit_engineering_master;
+  }, [
+    isLiveServerConnected,
+    caps.is_agent,
+    caps.is_admin,
+    caps.can_manage_quality,
+    caps.can_edit_engineering_master,
+    activeRoles,
+  ]);
   const queryClient = useQueryClient();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
@@ -549,6 +591,36 @@ export function QualityCertsView() {
         : null,
     [detailNcrId, liveNcrs],
   );
+  const needsMemberLookupForNcr = Boolean(
+    liveAuthenticated &&
+      detailNcr &&
+      !detailNcr.opened_by_name &&
+      detailNcr.opened_by &&
+      UUID_LIKE_PATTERN.test(detailNcr.opened_by.trim()),
+  );
+  const membersQuery = useQuery({
+    queryKey: ["tenant-members-quality", activeTenant],
+    queryFn: async () => {
+      try {
+        return await bomcadApi.listTenantMembers(activeTenant);
+      } catch {
+        return { tenant: activeTenant, members: [] };
+      }
+    },
+    enabled: needsMemberLookupForNcr,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const memberDisplayById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of membersQuery.data?.members ?? []) {
+      const label = (m.display_name || m.email || "").trim();
+      if (!label) continue;
+      if (m.user_id) map.set(m.user_id.trim().toLowerCase(), label);
+      if (m.email) map.set(m.email.trim().toLowerCase(), label);
+    }
+    return map;
+  }, [membersQuery.data]);
   const liveTenantFiles: TenantFileMeta[] = filesQuery.data?.files ?? [];
   const pdfDrawingFiles = useMemo<TenantFileMeta[]>(
     () =>
@@ -1133,6 +1205,7 @@ export function QualityCertsView() {
   };
 
   const openVerifyCloseDrawer = (capa: QualityCapaDto) => {
+    if (!canVerifyCloseCapa) return;
     setVerifyCapaTarget(capa);
     setVerifyEffective(false);
     setVerifyNotes("");
@@ -2478,7 +2551,7 @@ export function QualityCertsView() {
                         onClick: () => void handleDownloadCapa8dPdf(capa),
                       };
                 const secondary: RowActionItem | undefined =
-                  !isClosed && canManageQuality
+                  !isClosed && canVerifyCloseCapa
                     ? {
                         label: "Verify & Close",
                         disabled: isBusy,
@@ -2719,7 +2792,11 @@ export function QualityCertsView() {
                     {capa.verification && (
                       <div className="banner banner-ok" style={{ padding: "6px 10px", fontSize: "var(--text-xs)" }}>
                         <span>
-                          <strong>Verified by {capa.verification.verified_by}</strong> on{" "}
+                          <strong>
+                            Verified by{" "}
+                            {formatQualityActor(undefined, capa.verification.verified_by, memberDisplayById)}
+                          </strong>{" "}
+                          on{" "}
                           <span className="mono">{capa.verification.verified_at}</span> · {capa.verification.method}
                           {capa.verification.notes ? ` — ${capa.verification.notes}` : ""}
                         </span>
@@ -3955,7 +4032,7 @@ export function QualityCertsView() {
               type="submit"
               form="capa-verify-close-form"
               className="btn btn-primary"
-              disabled={submittingVerifyCapa}
+              disabled={submittingVerifyCapa || !canVerifyCloseCapa}
               data-testid="capa-verify-close-submit-btn"
             >
               <CheckCircle2 size={13} />
@@ -4298,7 +4375,9 @@ export function QualityCertsView() {
                 </div>
                 <div>
                   <div style={{ color: "var(--text-muted)" }}>Opened By</div>
-                  <div>{detailNcr.opened_by || "—"}</div>
+                  <div>
+                    {formatQualityActor(detailNcr.opened_by_name, detailNcr.opened_by, memberDisplayById)}
+                  </div>
                 </div>
               </div>
 

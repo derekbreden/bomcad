@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Camera,
+  ExternalLink,
   FileText,
   FileUp,
   Plus,
@@ -15,8 +16,11 @@ import { RowActionMenu } from "../../../components/RowActionMenu";
 import { bomcadApi } from "../../../api/client";
 import { formatStatusLabel } from "../../../lib/enumLabels";
 import { fileToBase64, formatMoney, normalizeZero, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { emitNavHints } from "../../../lib/navHints";
 import { captureReceiptNative, hasNativeReceiptCamera } from "../../../lib/nativeBridge";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
+import type { JournalEntryView } from "../../../types/domain";
+import { getHumanEntryDescription, type JournalEntryWithHumanDesc } from "./booksExportUtils";
 
 export interface LiveReceiptRecord {
   receipt_id: string;
@@ -28,6 +32,9 @@ export interface LiveReceiptRecord {
   status: string;
   linked_journal_id?: string | null;
   linked_statement_line_id?: string | null;
+  approved_total?: string | null;
+  approved_vendor?: string | null;
+  approved_date?: string | null;
   extracted: {
     extractor_mode?: string;
     vendor?: string | null;
@@ -102,6 +109,60 @@ const CORE_PAID_FROM_OPTIONS: Array<{ code: string; label: string }> = [
   { code: "2050", label: "2050 — Business Credit Card" },
 ];
 
+function isSettlementCreditAccount(accountCode: string, memo: string): boolean {
+  const code = accountCode.trim();
+  if (
+    code === "2100" ||
+    code.startsWith("11") ||
+    code === "2050" ||
+    code === "2055" ||
+    code === "2310" ||
+    code === "2510" ||
+    code === "3000" ||
+    code === "3100"
+  ) {
+    return true;
+  }
+  const lower = memo.trim().toLowerCase();
+  return (
+    lower.startsWith("paid receipt") ||
+    lower.startsWith("operating loc draw") ||
+    lower.startsWith("owner contribution")
+  );
+}
+
+function computePostedReceiptTotal(entry: JournalEntryView): string | null {
+  const creditLines = entry.lines.filter((l) => parseDecimal(l.credit) > 0);
+  const settlementCredits = creditLines.filter((l) =>
+    isSettlementCreditAccount(l.account, l.memo || ""),
+  );
+  if (settlementCredits.length > 0) {
+    const sum = settlementCredits.reduce((acc, l) => acc + parseDecimal(l.credit), 0);
+    if (normalizeZero(sum) > 0) return sum.toFixed(2);
+  }
+  if (creditLines.length === 1) {
+    const val = parseDecimal(creditLines[0].credit);
+    if (normalizeZero(val) > 0) return val.toFixed(2);
+  }
+  const debitTotal = parseDecimal(entry.total_debit);
+  return normalizeZero(debitTotal) > 0 ? debitTotal.toFixed(2) : null;
+}
+
+function extractApprovedTotal(r: Record<string, unknown>): string | null {
+  for (const key of ["approved_total", "posted_total", "net_total", "split_total"]) {
+    const raw = r[key];
+    if (raw != null && String(raw).trim() !== "") return String(raw);
+  }
+  if (Array.isArray(r.approved_splits) && r.approved_splits.length > 0) {
+    const sum = (r.approved_splits as Array<Record<string, unknown>>).reduce(
+      (acc, s) => acc + parseDecimal(s?.amount as string | number | undefined),
+      0,
+    );
+    if (normalizeZero(sum) > 0) return sum.toFixed(2);
+  }
+  return null;
+}
+
 function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
   const list = Array.isArray(raw)
     ? raw
@@ -128,6 +189,9 @@ function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
           typeof r.linked_journal_id === "string" ? r.linked_journal_id : null,
         linked_statement_line_id:
           typeof r.linked_statement_line_id === "string" ? r.linked_statement_line_id : null,
+        approved_total: extractApprovedTotal(r),
+        approved_vendor: typeof r.approved_vendor === "string" ? r.approved_vendor : null,
+        approved_date: typeof r.approved_date === "string" ? r.approved_date : null,
         extracted: {
           extractor_mode: typeof ext.extractor_mode === "string" ? ext.extractor_mode : undefined,
           vendor: typeof ext.vendor === "string" ? ext.vendor : null,
@@ -162,6 +226,8 @@ export function ReceiptInboxPanel({
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
+    inspect,
+    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -216,6 +282,40 @@ export function ReceiptInboxPanel({
     () => extractLiveReceipts(receiptsQuery.data),
     [receiptsQuery.data],
   );
+
+  const approvedJournalIds = useMemo(
+    () =>
+      liveReceipts
+        .filter((r) => r.status === "approved" && Boolean(r.linked_journal_id))
+        .map((r) => r.linked_journal_id as string),
+    [liveReceipts],
+  );
+
+  const approvedJournalsQuery = useQuery({
+    queryKey: ["receipt-posted-journals", activeTenant, approvedJournalIds.join(",")],
+    queryFn: () =>
+      bomcadApi.getFinanceJournal(activeTenant, {
+        include_reversed: true,
+        order: "desc",
+        limit: 200,
+      }),
+    enabled: liveAuthenticated && approvedJournalIds.length > 0,
+    retry: false,
+  });
+
+  const postedJournalById = useMemo(() => {
+    const map = new Map<string, JournalEntryWithHumanDesc>();
+    const entries = (approvedJournalsQuery.data?.entries ?? []) as JournalEntryWithHumanDesc[];
+    for (const entry of entries) {
+      map.set(entry.id, entry);
+    }
+    return map;
+  }, [approvedJournalsQuery.data]);
+
+  const [approvedMetaById, setApprovedMetaById] = useState<
+    Record<string, { total: string; vendor: string; date: string; journalId?: string }>
+  >({});
+  const [loadingEntryId, setLoadingEntryId] = useState<string | null>(null);
 
   const [capturingNative, setCapturingNative] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -403,21 +503,41 @@ export function ReceiptInboxPanel({
 
     setApproving(true);
     try {
-      await bomcadApi.booksOp(activeTenant, "books.receipts.approve", {
-        receipt_id: reviewReceipt.receipt_id,
-        date: approveDate,
-        vendor: approveVendor.trim(),
-        paid_from_account: paidFromAccount,
-        ...(attachOnlyJournalId.trim()
-          ? { attach_only_to_journal_id: attachOnlyJournalId.trim() }
-          : {}),
-        ...(linkStatementLineId.trim()
-          ? { link_statement_line_id: linkStatementLineId.trim() }
-          : {}),
-        splits: attachOnlyJournalId.trim() ? [] : cleanedSplits,
-      });
+      const approvalRes = await bomcadApi.booksOp<Record<string, unknown>>(
+        activeTenant,
+        "books.receipts.approve",
+        {
+          receipt_id: reviewReceipt.receipt_id,
+          date: approveDate,
+          vendor: approveVendor.trim(),
+          paid_from_account: paidFromAccount,
+          ...(attachOnlyJournalId.trim()
+            ? { attach_only_to_journal_id: attachOnlyJournalId.trim() }
+            : {}),
+          ...(linkStatementLineId.trim()
+            ? { link_statement_line_id: linkStatementLineId.trim() }
+            : {}),
+          splits: attachOnlyJournalId.trim() ? [] : cleanedSplits,
+        },
+      );
+      if (!attachOnlyJournalId.trim()) {
+        setApprovedMetaById((prev) => ({
+          ...prev,
+          [reviewReceipt.receipt_id]: {
+            total: netSplitTotal.toFixed(2),
+            vendor: approveVendor.trim(),
+            date: approveDate,
+            journalId:
+              typeof approvalRes?.journal_entry_id === "string"
+                ? approvalRes.journal_entry_id
+                : undefined,
+          },
+        }));
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["receipt-posted-journals", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
@@ -436,6 +556,104 @@ export function ReceiptInboxPanel({
     } finally {
       setApproving(false);
     }
+  };
+
+  const handleViewPostedEntry = async (rec: LiveReceiptRecord) => {
+    const localMeta = approvedMetaById[rec.receipt_id];
+    const journalId = rec.linked_journal_id || localMeta?.journalId;
+    if (!journalId) {
+      emitNavHints({ "bomcad.books.reportsTab": "general-ledger" });
+      navigate("books.reports");
+      return;
+    }
+
+    let entry = postedJournalById.get(journalId);
+    if (!entry && liveAuthenticated) {
+      setLoadingEntryId(rec.receipt_id);
+      try {
+        const res = await bomcadApi.getFinanceJournal(activeTenant, {
+          q: journalId,
+          include_reversed: true,
+          limit: 10,
+        });
+        const entries = (res.entries ?? []) as JournalEntryWithHumanDesc[];
+        entry = entries.find((e) => e.id === journalId) ?? entries[0];
+      } catch (err) {
+        reportApiError(`Load posted entry ${journalId}`, err);
+      } finally {
+        setLoadingEntryId(null);
+      }
+    }
+
+    const postedTotal =
+      rec.approved_total ??
+      localMeta?.total ??
+      (entry ? computePostedReceiptTotal(entry) : null) ??
+      rec.extracted.total;
+
+    if (entry) {
+      inspect({
+        id: entry.id,
+        kind: "Posted Receipt Entry",
+        area: "books",
+        title: getHumanEntryDescription(entry) || rec.approved_vendor || rec.extracted.vendor || rec.filename,
+        subtitle: rec.receipt_id,
+        status: entry.is_reversed
+          ? { label: "Reversed", tone: "orange" }
+          : { label: "Approved & Posted", tone: "green" },
+        deepLink: `bomcad://${activeTenant}/books/reports/general-ledger?entry=${entry.id}`,
+        sections: [
+          {
+            title: "Posted Entry",
+            items: [
+              { label: "Entry ID", value: entry.id, mono: true },
+              { label: "Posting Date", value: entry.date, mono: true },
+              ...(postedTotal
+                ? [{ label: "Approved Total", value: formatMoney(postedTotal), mono: true }]
+                : []),
+              { label: "Receipt File", value: rec.filename },
+              { label: "Total Debits", value: formatMoney(entry.total_debit), mono: true },
+              { label: "Total Credits", value: formatMoney(entry.total_credit), mono: true },
+            ],
+          },
+          {
+            title: `Debit / Credit Lines (${entry.lines.length})`,
+            items: entry.lines.map((l) => {
+              const dr = parseDecimal(l.debit);
+              const cr = parseDecimal(l.credit);
+              const amt = dr > 0 ? `Dr ${formatMoney(dr)}` : `Cr ${formatMoney(cr)}`;
+              return {
+                label: `${l.account} ${l.account_name}`,
+                value: l.memo ? `${amt} · ${l.memo}` : amt,
+                mono: true,
+              };
+            }),
+          },
+        ],
+      });
+      return;
+    }
+
+    inspect({
+      id: journalId,
+      kind: "Posted Receipt Entry",
+      area: "books",
+      title: rec.approved_vendor || localMeta?.vendor || rec.extracted.vendor || rec.filename,
+      subtitle: rec.receipt_id,
+      status: { label: "Approved & Posted", tone: "green" },
+      deepLink: `bomcad://${activeTenant}/books/reports/general-ledger?entry=${journalId}`,
+      sections: [
+        {
+          title: "Posted Entry",
+          items: [
+            { label: "Entry ID", value: journalId, mono: true },
+            { label: "Date", value: rec.approved_date || localMeta?.date || rec.extracted.date || "—", mono: true },
+            { label: "Approved Total", value: postedTotal ? formatMoney(postedTotal) : "—", mono: true },
+            { label: "Receipt File", value: rec.filename },
+          ],
+        },
+      ],
+    });
   };
 
   const pendingCount = liveReceipts.filter((r) => r.status !== "approved").length;
@@ -560,7 +778,7 @@ export function ReceiptInboxPanel({
                   <th>File</th>
                   <th>Extracted Vendor & Date</th>
                   <th>Suggested GL</th>
-                  <th className="align-right">Extracted Total</th>
+                  <th className="align-right">Total</th>
                   <th>Status</th>
                   <th className="align-right">Action</th>
                 </tr>
@@ -578,7 +796,34 @@ export function ReceiptInboxPanel({
                     </td>
                   </tr>
                 ) : (
-                  liveReceipts.map((rec) => (
+                  liveReceipts.map((rec) => {
+                    const localMeta = approvedMetaById[rec.receipt_id];
+                    const postedEntry = rec.linked_journal_id
+                      ? postedJournalById.get(rec.linked_journal_id)
+                      : undefined;
+                    const postedTotal =
+                      rec.status === "approved"
+                        ? (rec.approved_total ??
+                            localMeta?.total ??
+                            (postedEntry ? computePostedReceiptTotal(postedEntry) : null))
+                        : null;
+                    const displayTotal = postedTotal ?? rec.extracted.total;
+                    const displayVendor =
+                      (rec.status === "approved" ? (rec.approved_vendor || localMeta?.vendor) : null) ||
+                      rec.extracted.vendor ||
+                      "Ready for coding";
+                    const displayDate =
+                      (rec.status === "approved"
+                        ? (rec.approved_date || localMeta?.date || postedEntry?.date)
+                        : null) ||
+                      rec.extracted.date ||
+                      (hasOcrExtraction(rec)
+                        ? "Date not detected"
+                        : "Photo attached — review side-by-side and enter vendor & total");
+                    const ocrDiffers =
+                      Boolean(postedTotal && rec.extracted.total) &&
+                      Math.abs(parseDecimal(postedTotal) - parseDecimal(rec.extracted.total)) >= 0.005;
+                    return (
                     <tr key={rec.receipt_id}>
                       <td className="mono" style={{ fontWeight: 700 }}>
                         {rec.receipt_id}
@@ -590,12 +835,9 @@ export function ReceiptInboxPanel({
                         </div>
                       </td>
                       <td>
-                        <div>{rec.extracted.vendor || "Ready for coding"}</div>
+                        <div>{displayVendor}</div>
                         <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {rec.extracted.date ||
-                            (hasOcrExtraction(rec)
-                              ? "Date not detected"
-                              : "Photo attached — review side-by-side and enter vendor & total")}
+                          {displayDate}
                         </div>
                       </td>
                       <td data-testid={`receipt-suggested-gl-${rec.receipt_id}`}>
@@ -612,8 +854,18 @@ export function ReceiptInboxPanel({
                           );
                         })()}
                       </td>
-                      <td className="align-right money">
-                        {rec.extracted.total ? formatMoney(rec.extracted.total) : "—"}
+                      <td
+                        className="align-right money"
+                        data-testid={`receipt-total-${rec.receipt_id}`}
+                        title={
+                          ocrDiffers && rec.extracted.total
+                            ? `Approved split total (OCR read ${formatMoney(rec.extracted.total)})`
+                            : postedTotal
+                              ? "Approved split total"
+                              : undefined
+                        }
+                      >
+                        {displayTotal ? formatMoney(displayTotal) : "—"}
                       </td>
                       <td>
                         <span
@@ -626,9 +878,29 @@ export function ReceiptInboxPanel({
                       </td>
                       <td className="align-right">
                         {rec.status === "approved" ? (
-                          <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                            {rec.linked_journal_id || "Posted"}
-                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{
+                              height: 26,
+                              minHeight: 26,
+                              padding: "0 8px",
+                              fontSize: 12,
+                              color: "var(--accent-ink)",
+                              fontWeight: 500,
+                            }}
+                            disabled={loadingEntryId === rec.receipt_id}
+                            title={
+                              rec.linked_journal_id
+                                ? `Inspect posted journal entry ${rec.linked_journal_id}`
+                                : "Inspect posted journal entry"
+                            }
+                            data-testid={`view-receipt-entry-${rec.receipt_id}`}
+                            onClick={() => void handleViewPostedEntry(rec)}
+                          >
+                            <span>{loadingEntryId === rec.receipt_id ? "Loading…" : "View entry"}</span>
+                            <ExternalLink size={11} />
+                          </button>
                         ) : (
                           <RowActionMenu
                             menuLabel={`Actions for receipt ${rec.receipt_id}`}
@@ -642,7 +914,8 @@ export function ReceiptInboxPanel({
                         )}
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

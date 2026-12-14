@@ -23,10 +23,12 @@ import {
   Wrench,
 } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
+import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { MrpShortageAnalyzerModal } from "./MrpShortageAnalyzerModal";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import type { ExecuteMrpExceptionRequest } from "../../types/domain";
 import {
   DEMO_CM25_GANTT,
   DEMO_MD04_ROWS,
@@ -46,6 +48,15 @@ import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 
 type PlannedOrderKindNorm = "make" | "buy" | "subcontract" | "transfer";
+
+const PLANNING_ESCALATION_DEPARTMENTS = [
+  "operations",
+  "planning",
+  "purchasing",
+  "warehouse",
+  "manufacturing",
+  "production",
+];
 
 interface PlanningMd04Row {
   id: string;
@@ -88,6 +99,8 @@ interface Md07CockpitRow {
   firmedOrdersCount: number;
   convertiblePrOrderIds: string[];
   convertibleWoOrderIds: string[];
+  convertibleStoOrderIds: string[];
+  transferOrderCount: number;
   actionPriority: "critical" | "warning" | "healthy";
 }
 
@@ -113,6 +126,7 @@ interface Cm25Bar {
   detail: string;
   workOrderId?: string;
   plannedOrderId?: string;
+  plant?: string;
   opSeq?: number;
   startDate?: string;
   dueDate?: string;
@@ -355,19 +369,38 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
     .replace(/^\s*planned order/i, "Planned order");
 }
 
+type OmduActionVerb = "expedite" | "defer" | "cancel" | "create_order";
+
 function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
   badgeClass: string;
   badgeLabel: string;
   primaryLabel: string;
-  primaryVerb: "expedite" | "defer" | "cancel";
+  primaryVerb: OmduActionVerb;
 } {
   const k = exc.kind.toLowerCase();
+  const isBucketRef = /^BUCKET-/i.test(exc.referenceId.trim());
   if (isNegativeProjectedStockException(exc)) {
     return {
       badgeClass: "badge-red",
       badgeLabel: "Shortage",
       primaryLabel: "Create order",
-      primaryVerb: "expedite",
+      primaryVerb: "create_order",
+    };
+  }
+  if (k.includes("safety")) {
+    return {
+      badgeClass: "badge-amber",
+      badgeLabel: formatEnumLabel(exc.kind),
+      primaryLabel: "Create order",
+      primaryVerb: "create_order",
+    };
+  }
+  if (isBucketRef) {
+    return {
+      badgeClass: "badge-red",
+      badgeLabel: "Shortage",
+      primaryLabel: "Create order",
+      primaryVerb: "create_order",
     };
   }
   if (k.includes("defer") || k.includes("reschedule_out") || k.includes("push")) {
@@ -386,14 +419,6 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
       primaryVerb: "cancel",
     };
   }
-  if (k.includes("safety")) {
-    return {
-      badgeClass: "badge-amber",
-      badgeLabel: formatEnumLabel(exc.kind),
-      primaryLabel: "Create order",
-      primaryVerb: "expedite",
-    };
-  }
   if (k.includes("past_due")) {
     return {
       badgeClass: "badge-red",
@@ -408,6 +433,30 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
     primaryLabel: "Expedite",
     primaryVerb: "expedite",
   };
+}
+
+function resolveOmduTargetDate(
+  exc: LiveMrpExceptionRow,
+  action: OmduActionVerb,
+  planningDate: string,
+): string | undefined {
+  const isIso = (v?: string): v is string => Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
+  const planDate = isIso(planningDate) ? planningDate : todayIsoDate();
+  const needDate = isIso(exc.date) ? exc.date : undefined;
+  const recDate = isIso(exc.recommendedDate) ? exc.recommendedDate : undefined;
+
+  if (action === "cancel") return undefined;
+  if (action === "defer") return recDate || needDate || planDate;
+  if (action === "create_order") return needDate || planDate;
+
+  // Expediting moves the target date earlier or holds it at min(needDate, planDate).
+  if (recDate && (!needDate || recDate <= needDate)) {
+    return recDate;
+  }
+  if (needDate) {
+    return needDate <= planDate ? needDate : planDate;
+  }
+  return planDate;
 }
 
 function addDaysIso(isoDate: string, days: number): string {
@@ -812,6 +861,7 @@ function extractLiveMd07Cockpit(raw: Record<string, unknown> | undefined): {
   totalPlannedOrders: number;
   totalConvertiblePr: number;
   totalConvertibleWo: number;
+  totalConvertibleSto: number;
 } | null {
   if (!raw || typeof raw !== "object") return null;
   const cockpit = (raw.cockpit && typeof raw.cockpit === "object" ? raw.cockpit : raw) as Record<
@@ -846,6 +896,18 @@ function extractLiveMd07Cockpit(raw: Record<string, unknown> | undefined): {
         ? Number(row.total_exceptions)
         : Object.values(groupCounts).reduce((a, b) => a + b, 0);
 
+    const rawStoIds = Array.isArray(row.convertible_sto_order_ids)
+      ? (row.convertible_sto_order_ids as unknown[]).map(String)
+      : [];
+    const stoIdSet = new Set(rawStoIds);
+    const rawPrIds = Array.isArray(row.convertible_pr_order_ids)
+      ? (row.convertible_pr_order_ids as unknown[]).map(String).filter((id) => !stoIdSet.has(id))
+      : [];
+    const transferOrderCount =
+      row.transfer_order_count !== undefined && row.transfer_order_count !== null
+        ? Number(row.transfer_order_count)
+        : rawStoIds.length;
+
     return {
       id: `md07-${plantId}-${partId}-${segment}-${idx}`,
       partId,
@@ -870,12 +932,12 @@ function extractLiveMd07Cockpit(raw: Record<string, unknown> | undefined): {
       totalExceptions,
       plannedOrdersCount: Number(row.planned_orders_count ?? row.open_planned_orders ?? 0),
       firmedOrdersCount: Number(row.firmed_orders_count ?? 0),
-      convertiblePrOrderIds: Array.isArray(row.convertible_pr_order_ids)
-        ? (row.convertible_pr_order_ids as unknown[]).map(String)
-        : [],
+      convertiblePrOrderIds: rawPrIds,
       convertibleWoOrderIds: Array.isArray(row.convertible_wo_order_ids)
         ? (row.convertible_wo_order_ids as unknown[]).map(String)
         : [],
+      convertibleStoOrderIds: rawStoIds,
+      transferOrderCount,
       actionPriority,
     };
   });
@@ -903,6 +965,11 @@ function extractLiveMd07Cockpit(raw: Record<string, unknown> | undefined): {
       cockpit.total_convertible_wo_orders ??
         rows.reduce((acc, r) => acc + r.convertibleWoOrderIds.length, 0),
     ),
+    totalConvertibleSto: Number(
+      cockpit.total_convertible_sto_orders ??
+        cockpit.transfer_order_count ??
+        rows.reduce((acc, r) => acc + Math.max(r.convertibleStoOrderIds.length, r.transferOrderCount), 0),
+    ),
   };
 }
 
@@ -928,6 +995,9 @@ function extractLiveCm25Board(
   const ensureWc = (wcId: string, name?: string, plant?: string, utilPct?: number, capMin?: number) => {
     const existing = byWc.get(wcId);
     if (existing) {
+      if (plant && plant.trim() && existing.plant === "PLANT") {
+        existing.plant = plant.trim();
+      }
       if (utilPct !== undefined && utilPct > existing.utilizationPct) {
         existing.utilizationPct = Math.round(utilPct);
       }
@@ -1039,6 +1109,7 @@ function extractLiveCm25Board(
       }`,
       workOrderId: woId,
       plannedOrderId: ploId,
+      plant: String(op.plant_id ?? op.plant ?? wc.plant ?? "").trim() || undefined,
       opSeq,
       startDate,
       dueDate,
@@ -1293,6 +1364,7 @@ export function PlanningApsView() {
     plannedOrderId?: string;
     opSeq: number;
     currentWc: string;
+    plantId: string;
     startDate: string;
     dueDate: string;
   } | null>(null);
@@ -1676,12 +1748,70 @@ export function PlanningApsView() {
     });
   }, [rawLiveExceptions, negativeStockPartPlants]);
 
+  const transferPartPlants = useMemo(() => {
+    const set = new Set<string>();
+    const items = itemsQuery.data?.items ?? [];
+    for (const entry of items) {
+      const data = (entry.data ?? {}) as Record<string, unknown>;
+      const partId = String(data.id ?? entry.id ?? "").trim();
+      const plantMrp =
+        data.plant_mrp && typeof data.plant_mrp === "object"
+          ? (data.plant_mrp as Record<string, Record<string, unknown>>)
+          : null;
+      if (!partId || !plantMrp) continue;
+      for (const [plantId, cfg] of Object.entries(plantMrp)) {
+        const spec = String(cfg?.special_procurement ?? "").trim().toLowerCase();
+        if (spec === "40" || spec === "sto_transfer40" || spec.includes("transfer")) {
+          set.add(`${plantId}::${partId}`);
+        }
+      }
+    }
+    return set;
+  }, [itemsQuery.data]);
+
+  const transferPloIdsByPartPlant = useMemo(() => {
+    const allIds = new Set<string>();
+    const byKey = new Map<string, string[]>();
+    for (const r of allMd04Rows) {
+      if (r.mrpElement === "PlannedOrder" && r.plannedOrderKind === "transfer" && r.docRef) {
+        allIds.add(r.docRef);
+        const key = `${r.plant}::${r.partId}`;
+        const list = byKey.get(key) ?? [];
+        if (!list.includes(r.docRef)) list.push(r.docRef);
+        byKey.set(key, list);
+      }
+    }
+    return { allIds, byKey };
+  }, [allMd04Rows]);
+
   const liveMd07Cockpit = useMemo(() => {
     if (!isLiveServerConnected) return null;
     const base = extractLiveMd07Cockpit(md07Query.data);
     if (!base) return null;
     const adjustedRows = base.rows.map((row) => {
-      if (!negativeStockPartPlants.has(`${row.plantId}::${row.partId}`)) return row;
+      const partPlantKey = `${row.plantId}::${row.partId}`;
+      const isTransferSpec = transferPartPlants.has(partPlantKey);
+      const stoSet = new Set<string>(row.convertibleStoOrderIds);
+      for (const id of transferPloIdsByPartPlant.byKey.get(partPlantKey) ?? []) {
+        stoSet.add(id);
+      }
+      const remainingPrIds: string[] = [];
+      for (const id of row.convertiblePrOrderIds) {
+        if (stoSet.has(id) || transferPloIdsByPartPlant.allIds.has(id) || isTransferSpec) {
+          stoSet.add(id);
+        } else {
+          remainingPrIds.push(id);
+        }
+      }
+      const convertibleStoOrderIds = Array.from(stoSet);
+      const transferOrderCount = Math.max(row.transferOrderCount, convertibleStoOrderIds.length);
+      const baseWithSto = {
+        ...row,
+        convertiblePrOrderIds: remainingPrIds,
+        convertibleStoOrderIds,
+        transferOrderCount,
+      };
+      if (!negativeStockPartPlants.has(partPlantKey)) return baseWithSto;
       const nextGroups: Record<number, number> = { ...row.exceptionGroupCounts };
       if (nextGroups[8]) {
         nextGroups[7] = (nextGroups[7] ?? 0) + nextGroups[8];
@@ -1691,19 +1821,28 @@ export function PlanningApsView() {
         delete nextGroups[5];
       }
       return {
-        ...row,
+        ...baseWithSto,
         actionPriority: "critical" as const,
         exceptionGroupCounts: nextGroups,
       };
     });
+    const totalConvertibleWo = adjustedRows.reduce((acc, r) => acc + r.convertibleWoOrderIds.length, 0);
+    const totalConvertiblePr = adjustedRows.reduce((acc, r) => acc + r.convertiblePrOrderIds.length, 0);
+    const totalConvertibleSto = adjustedRows.reduce(
+      (acc, r) => acc + Math.max(r.convertibleStoOrderIds.length, r.transferOrderCount),
+      0,
+    );
     return {
       ...base,
       rows: adjustedRows,
       criticalCount: adjustedRows.filter((r) => r.actionPriority === "critical").length,
       warningCount: adjustedRows.filter((r) => r.actionPriority === "warning").length,
       healthyCount: adjustedRows.filter((r) => r.actionPriority === "healthy").length,
+      totalConvertibleWo,
+      totalConvertiblePr,
+      totalConvertibleSto,
     };
-  }, [md07Query.data, isLiveServerConnected, negativeStockPartPlants]);
+  }, [md07Query.data, isLiveServerConnected, negativeStockPartPlants, transferPartPlants, transferPloIdsByPartPlant]);
 
   const triageByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -1745,6 +1884,16 @@ export function PlanningApsView() {
     () => ganttRows.map((w) => w.workCenterId),
     [ganttRows],
   );
+
+  const dispatchAltWorkCenterOptions = useMemo(() => {
+    if (!dispatchTarget) return [] as Cm25WorkCenterRow[];
+    const targetPlant = dispatchTarget.plantId.trim().toLowerCase();
+    return ganttRows.filter((row) => {
+      if (row.workCenterId === dispatchTarget.currentWc) return false;
+      if (!targetPlant || targetPlant === "plant") return true;
+      return row.plant.trim().toLowerCase() === targetPlant;
+    });
+  }, [dispatchTarget, ganttRows]);
 
   useEffect(() => {
     if (!whatIfPartId && livePartIds.length > 0) setWhatIfPartId(livePartIds[0]);
@@ -2280,7 +2429,7 @@ export function PlanningApsView() {
     }
   };
 
-  const handleCollectiveMd07Convert = async (ids: string[], target: "wo" | "pr") => {
+  const handleCollectiveMd07Convert = async (ids: string[], target: "wo" | "pr" | "sto") => {
     if (ids.length === 0) return;
     if (!isLiveServerConnected) return;
     try {
@@ -2288,9 +2437,15 @@ export function PlanningApsView() {
         conversions: ids.map((id) => ({ planned_order_id: id, target })),
       });
       await invalidatePlanningQueries();
+      const targetLabel =
+        target === "wo"
+          ? "work orders"
+          : target === "sto"
+            ? "stock transfer orders"
+            : "purchase requisitions";
       pushToast({
         tone: "ok",
-        title: `Converted ${ids.length} planned ${ids.length === 1 ? "order" : "orders"} to ${target === "wo" ? "work orders" : "purchase requisitions"}`,
+        title: `Converted ${ids.length} planned ${ids.length === 1 ? "order" : "orders"} to ${targetLabel}`,
       });
     } catch (err) {
       reportApiError(`Collective ${target.toUpperCase()} convert`, err);
@@ -2317,23 +2472,42 @@ export function PlanningApsView() {
 
   const handleExecuteOmdu = async (
     exc: LiveMrpExceptionRow,
-    action: "expedite" | "defer" | "cancel",
+    action: OmduActionVerb,
   ) => {
     if (!isLiveServerConnected) return;
     try {
-      const res = (await bomcadApi.executeMrpException(activeTenant, {
+      const targetDate = resolveOmduTargetDate(exc, action, planningDate);
+      const parsedQty = Math.abs(parseDecimal(exc.qty));
+      const fallbackProj = extractProjectedStockFromMessage(exc.message);
+      const resolvedQty =
+        parsedQty > 0 ? parsedQty : fallbackProj !== null && fallbackProj < 0 ? Math.abs(fallbackProj) : 0;
+      const resolvedPlant = exc.plant || plantFilter || undefined;
+      const payload: ExecuteMrpExceptionRequest = {
         exception_code: exc.kind,
         reference_id: exc.referenceId,
         action,
-        target_date: exc.recommendedDate || (action === "expedite" ? planningDate : undefined),
-      })) as Record<string, unknown>;
+        ...(targetDate ? { target_date: targetDate } : {}),
+        ...(exc.partId ? { part_id: exc.partId } : {}),
+        ...(resolvedPlant ? { plant: resolvedPlant } : {}),
+        ...(resolvedQty > 0 ? { quantity: String(resolvedQty) } : {}),
+        company: activeCompany,
+      };
+      const res = (await bomcadApi.executeMrpException(activeTenant, payload)) as Record<string, unknown>;
       const docObj =
         res.document && typeof res.document === "object"
           ? (res.document as Record<string, unknown>)
           : undefined;
       const vendorAck = String(res.vendor_ack_status ?? docObj?.vendor_ack_status ?? "").toLowerCase();
       await invalidatePlanningQueries();
-      if (action === "expedite" && (vendorAck === "expedite_requested" || exc.referenceId.toUpperCase().startsWith("PO-"))) {
+      if (action === "create_order") {
+        const createdId = String(res.created_id ?? res.order_id ?? docObj?.id ?? "");
+        setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: "order_created" }));
+        pushToast({
+          tone: "ok",
+          title: createdId ? `Created order ${createdId}` : `Created replenishment order for ${exc.partId}`,
+          detail: `${exc.partId}${resolvedPlant ? ` (${resolvedPlant})` : ""} scheduled for ${targetDate ?? planningDate}.`,
+        });
+      } else if (action === "expedite" && (vendorAck === "expedite_requested" || exc.referenceId.toUpperCase().startsWith("PO-"))) {
         const statusKey = vendorAck || "expedite_requested";
         setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: statusKey }));
         pushToast({
@@ -2416,9 +2590,17 @@ export function PlanningApsView() {
 
   const handleDispatchCm25 = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!dispatchTarget || !dispatchAltWc.trim()) return;
+    const chosenWc = dispatchAltWc.trim();
+    if (!dispatchTarget || !chosenWc) return;
+    if (!dispatchAltWorkCenterOptions.some((w) => w.workCenterId === chosenWc)) {
+      pushToast({
+        tone: "error",
+        title: `Select an alternate work center in plant ${dispatchTarget.plantId || "for this order"}`,
+      });
+      return;
+    }
     if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `Preview dispatch to ${dispatchAltWc}` });
+      pushToast({ tone: "info", title: `Preview dispatch to ${chosenWc}` });
       setDispatchTarget(null);
       return;
     }
@@ -2427,7 +2609,7 @@ export function PlanningApsView() {
       await bomcadApi.dispatchMrpCm25(activeTenant, {
         work_order_id: dispatchTarget.workOrderId,
         planned_order_id: dispatchTarget.plannedOrderId,
-        work_center_id: dispatchAltWc.trim(),
+        work_center_id: chosenWc,
         op_seq: dispatchTarget.opSeq,
         start_date: dispatchTarget.startDate || undefined,
         due_date: dispatchTarget.dueDate || undefined,
@@ -2435,7 +2617,7 @@ export function PlanningApsView() {
       await invalidatePlanningQueries();
       pushToast({
         tone: "ok",
-        title: `Dispatched to alternate work center ${dispatchAltWc.trim()}`,
+        title: `Dispatched to alternate work center ${chosenWc}`,
         detail: `${dispatchTarget.workOrderId ?? dispatchTarget.plannedOrderId ?? "Operation"} Op${dispatchTarget.opSeq} releveled.`,
       });
       setDispatchTarget(null);
@@ -3055,26 +3237,32 @@ export function PlanningApsView() {
                     {liveMd07Cockpit.warningCount} warning
                   </span>
                 ) : null,
-                liveMd07Cockpit.totalConvertibleWo > 0 || liveMd07Cockpit.totalConvertiblePr > 0 ? (
-                  <span key="conv">
-                    {liveMd07Cockpit.totalConvertibleWo + liveMd07Cockpit.totalConvertiblePr} suggested{" "}
-                    {liveMd07Cockpit.totalConvertibleWo + liveMd07Cockpit.totalConvertiblePr === 1
-                      ? "order"
-                      : "orders"}{" "}
-                    ready (
-                    {[
-                      liveMd07Cockpit.totalConvertibleWo > 0
-                        ? `${liveMd07Cockpit.totalConvertibleWo} to build`
-                        : "",
-                      liveMd07Cockpit.totalConvertiblePr > 0
-                        ? `${liveMd07Cockpit.totalConvertiblePr} to buy`
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(", ")}
-                    )
-                  </span>
-                ) : null,
+                (() => {
+                  const totalSuggested =
+                    liveMd07Cockpit.totalConvertibleWo +
+                    liveMd07Cockpit.totalConvertiblePr +
+                    liveMd07Cockpit.totalConvertibleSto;
+                  if (totalSuggested <= 0) return null;
+                  return (
+                    <span key="conv">
+                      {totalSuggested} suggested {totalSuggested === 1 ? "order" : "orders"} ready (
+                      {[
+                        liveMd07Cockpit.totalConvertibleWo > 0
+                          ? `${liveMd07Cockpit.totalConvertibleWo} to build`
+                          : "",
+                        liveMd07Cockpit.totalConvertiblePr > 0
+                          ? `${liveMd07Cockpit.totalConvertiblePr} to buy`
+                          : "",
+                        liveMd07Cockpit.totalConvertibleSto > 0
+                          ? `${liveMd07Cockpit.totalConvertibleSto} to transfer`
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(", ")}
+                      )
+                    </span>
+                  );
+                })(),
               ]
                 .filter(Boolean)
                 .map((node, idx) => (
@@ -3088,6 +3276,10 @@ export function PlanningApsView() {
         </div>
         {subtab !== "hana-mrp" && (
           <div className="page-actions" style={{ flexWrap: "wrap" }}>
+            <OpenEscalationsChip
+              departments={PLANNING_ESCALATION_DEPARTMENTS}
+              defaultFilterDepartment="operations"
+            />
             <button
               type="button"
               className="btn"
@@ -3579,16 +3771,26 @@ export function PlanningApsView() {
                               style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                const targetPlant = (bar.plant || wc.plant || "").trim();
+                                const targetPlantLower = targetPlant.toLowerCase();
+                                const samePlantAlt =
+                                  ganttRows.find(
+                                    (row) =>
+                                      row.workCenterId !== wc.workCenterId &&
+                                      (!targetPlantLower ||
+                                        targetPlantLower === "plant" ||
+                                        row.plant.trim().toLowerCase() === targetPlantLower),
+                                  )?.workCenterId ?? "";
                                 setDispatchTarget({
                                   workOrderId: bar.workOrderId,
                                   plannedOrderId: bar.plannedOrderId,
                                   opSeq: bar.opSeq ?? 10,
                                   currentWc: wc.workCenterId,
+                                  plantId: targetPlant,
                                   startDate: bar.startDate ?? planningDate,
                                   dueDate: bar.dueDate ?? planningDate,
                                 });
-                                const alt = liveWorkCenterIds.find((id) => id !== wc.workCenterId) ?? "";
-                                setDispatchAltWc(alt);
+                                setDispatchAltWc(samePlantAlt);
                               }}
                             >
                               Dispatch Alt WC
@@ -4013,6 +4215,16 @@ export function PlanningApsView() {
                             onClick: () => void handleCollectiveMd07Convert(row.convertiblePrOrderIds, "pr"),
                           });
                         }
+                        if (row.convertibleStoOrderIds.length > 0 && canPlan) {
+                          overflow.push({
+                            label:
+                              row.convertibleStoOrderIds.length > 1
+                                ? `Convert to STO (${row.convertibleStoOrderIds.length})`
+                                : "Convert to STO",
+                            title: "Convert planned stock transfers to stock transfer orders",
+                            onClick: () => void handleCollectiveMd07Convert(row.convertibleStoOrderIds, "sto"),
+                          });
+                        }
 
                         return (
                           <tr
@@ -4272,6 +4484,7 @@ export function PlanningApsView() {
                           const partName = partNameById.get(exc.partId);
                           const docPeg = peggedByDocRef.get(exc.referenceId);
                           const isPoRef = /^PO-/i.test(exc.referenceId.trim());
+                          const isBucketRef = /^BUCKET-/i.test(exc.referenceId.trim());
                           const canRescheduleExc = isPoRef
                             ? canPlan || canApprovePo || canCreatePo
                             : canPlan || canReleaseProd;
@@ -4281,8 +4494,13 @@ export function PlanningApsView() {
                           const canPrimaryVerb =
                             triageMeta.primaryVerb === "cancel" ? canCancelExc : canRescheduleExc;
                           const fallbackTracePrimary = !canPrimaryVerb && isPoRef && triageMeta.primaryVerb === "cancel";
+                          const displayTargetDate = resolveOmduTargetDate(
+                            exc,
+                            triageMeta.primaryVerb,
+                            planningDate,
+                          );
                           const overflowActions: RowActionItem[] = [
-                            ...(canRescheduleExc && triageMeta.primaryVerb !== "expedite"
+                            ...(!isBucketRef && canRescheduleExc && triageMeta.primaryVerb !== "expedite" && triageMeta.primaryVerb !== "create_order"
                               ? [
                                   {
                                     label: "Expedite",
@@ -4290,7 +4508,7 @@ export function PlanningApsView() {
                                   },
                                 ]
                               : []),
-                            ...(canRescheduleExc && triageMeta.primaryVerb !== "defer"
+                            ...(!isBucketRef && canRescheduleExc && triageMeta.primaryVerb !== "defer" && triageMeta.primaryVerb !== "create_order"
                               ? [
                                   {
                                     label: "Defer",
@@ -4298,7 +4516,7 @@ export function PlanningApsView() {
                                   },
                                 ]
                               : []),
-                            ...(!fallbackTracePrimary
+                            ...(!fallbackTracePrimary && !isBucketRef
                               ? [
                                   {
                                     label: "Trace pegging",
@@ -4306,7 +4524,7 @@ export function PlanningApsView() {
                                   },
                                 ]
                               : []),
-                            ...(canCancelExc && triageMeta.primaryVerb !== "cancel"
+                            ...(!isBucketRef && canCancelExc && triageMeta.primaryVerb !== "cancel" && triageMeta.primaryVerb !== "create_order"
                               ? [
                                   {
                                     label: "Cancel order",
@@ -4397,7 +4615,9 @@ export function PlanningApsView() {
                               </td>
                               <td className="num date-cell">
                                 {formatShortDate(exc.date)}
-                                {exc.recommendedDate ? ` → ${formatShortDate(exc.recommendedDate)}` : ""}
+                                {displayTargetDate && displayTargetDate !== exc.date
+                                  ? ` → ${formatShortDate(displayTargetDate)}`
+                                  : ""}
                               </td>
                               <td className="align-right num nowrap">{exc.qty}</td>
                               <td>
@@ -5406,7 +5626,7 @@ export function PlanningApsView() {
         title="Dispatch Operation to Alternate Work Center"
         subtitle={
           dispatchTarget
-            ? `${dispatchTarget.workOrderId ?? dispatchTarget.plannedOrderId ?? ""} · Op${dispatchTarget.opSeq} (currently ${dispatchTarget.currentWc})`
+            ? `${dispatchTarget.workOrderId ?? dispatchTarget.plannedOrderId ?? ""} · Op${dispatchTarget.opSeq} (currently ${dispatchTarget.currentWc}${dispatchTarget.plantId ? ` · Plant ${dispatchTarget.plantId}` : ""})`
             : undefined
         }
         width="sm"
@@ -5420,7 +5640,11 @@ export function PlanningApsView() {
               type="submit"
               form="cm25-dispatch-form"
               className="btn btn-primary"
-              disabled={submittingDispatch || !dispatchAltWc.trim()}
+              disabled={
+                submittingDispatch ||
+                !dispatchAltWc.trim() ||
+                dispatchAltWorkCenterOptions.length === 0
+              }
             >
               <ArrowRightLeft size={13} />
               <span>{submittingDispatch ? "Dispatching…" : "Dispatch Operation"}</span>
@@ -5430,16 +5654,32 @@ export function PlanningApsView() {
       >
         <form id="cm25-dispatch-form" onSubmit={(e) => void handleDispatchCm25(e)} className="form-grid">
           <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="dispatch-alt-wc">Target Alternate Work Center ID</label>
-            <input
-              id="dispatch-alt-wc"
-              list="whatif-wc-options"
-              className="input mono"
-              required
-              value={dispatchAltWc}
-              onChange={(e) => setDispatchAltWc(e.target.value)}
-              placeholder="e.g. WC-HAAS-VF2"
-            />
+            <label htmlFor="dispatch-alt-wc">
+              Target Alternate Work Center{dispatchTarget?.plantId ? ` (Plant ${dispatchTarget.plantId})` : ""}
+            </label>
+            {dispatchAltWorkCenterOptions.length > 0 ? (
+              <select
+                id="dispatch-alt-wc"
+                data-testid="dispatch-alt-wc-select"
+                className="select mono"
+                required
+                value={dispatchAltWc}
+                onChange={(e) => setDispatchAltWc(e.target.value)}
+              >
+                {dispatchAltWorkCenterOptions.map((altWc) => (
+                  <option key={altWc.workCenterId} value={altWc.workCenterId}>
+                    {altWc.workCenterId} — {altWc.name} ({altWc.plant})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div
+                data-testid="dispatch-alt-wc-empty"
+                style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", padding: "6px 0" }}
+              >
+                No other work centers are available in plant {dispatchTarget?.plantId || "this plant"}.
+              </div>
+            )}
           </div>
         </form>
       </DrawerModal>

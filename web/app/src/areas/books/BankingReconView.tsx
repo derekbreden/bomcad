@@ -568,7 +568,7 @@ export function BankingReconView() {
         order: "desc",
         limit: 200,
       }),
-    enabled: liveAuthenticated && activeTab === "register",
+    enabled: liveAuthenticated && (activeTab === "register" || activeTab === "paper"),
     retry: false,
   });
 
@@ -2063,6 +2063,27 @@ export function BankingReconView() {
     return false;
   }, [filteredRegisterEntries]);
 
+  const todayDate = todayIsoDate();
+  const latestRegisterEntryDate = useMemo(() => {
+    let latest = "";
+    for (const entry of registerModel.entries) {
+      if (entry.date && entry.date > latest) latest = entry.date;
+    }
+    return latest;
+  }, [registerModel.entries]);
+
+  const hasPostDatedEntries = Boolean(
+    !regTo && latestRegisterEntryDate && latestRegisterEntryDate > todayDate,
+  );
+
+  const registerBalanceAsOfToday = useMemo(() => {
+    if (!hasPostDatedEntries) return null;
+    const onOrBeforeToday = registerModel.entries.find(
+      (entry) => entry.date && entry.date <= todayDate && entry.running_balance !== undefined,
+    );
+    return onOrBeforeToday?.running_balance ?? null;
+  }, [hasPostDatedEntries, registerModel.entries, todayDate]);
+
   const hasVisibleOpeningRow = useMemo(
     () =>
       filteredRegisterEntries.some(
@@ -2134,7 +2155,20 @@ export function BankingReconView() {
               </option>
             ))}
           </select>
-          <div className="hero-balance" data-testid="checkbook-current-balance">
+          <div
+            className="hero-balance"
+            data-testid="checkbook-current-balance"
+            style={{ alignItems: "center", gap: 8 }}
+            title={
+              hasPostDatedEntries
+                ? `Full register balance through ${latestRegisterEntryDate} (includes post-dated entries).${
+                    registerBalanceAsOfToday !== null
+                      ? ` Balance as of ${todayDate}: ${formatMoney(registerBalanceAsOfToday)}.`
+                      : ""
+                  }`
+                : `Register balance as of ${regTo || todayDate}`
+            }
+          >
             <strong
               className={`money ${
                 normalizeZero(parseDecimal(registerModel.closing)) < 0 ? "money-neg" : ""
@@ -2142,7 +2176,25 @@ export function BankingReconView() {
             >
               {formatMoney(registerModel.closing)}
             </strong>
-            <span>register balance</span>
+            {hasPostDatedEntries ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  flexDirection: "column",
+                  lineHeight: 1.22,
+                  fontSize: 11.5,
+                }}
+              >
+                <span>full register (incl. post-dated)</span>
+                {registerBalanceAsOfToday !== null && (
+                  <span className="num" style={{ color: "var(--ink-secondary)" }}>
+                    {formatMoney(registerBalanceAsOfToday)} as of {todayDate}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span>as of {regTo || todayDate}</span>
+            )}
           </div>
         </div>
         <div className="page-actions" style={{ flexWrap: "nowrap" }}>
@@ -2504,13 +2556,13 @@ export function BankingReconView() {
           <div className="table-wrap" data-testid="checkbook-register-table">
             <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
               <colgroup>
-                <col style={{ width: registerIncludeYear ? 96 : 74 }} />
-                <col style={{ width: 94 }} />
-                <col style={{ width: "32%" }} />
-                <col style={{ width: "22%" }} />
-                <col style={{ width: 118 }} />
-                <col style={{ width: 108 }} />
-                <col style={{ width: 62 }} />
+                <col style={{ width: showQuickEntry ? 146 : registerIncludeYear ? 104 : 76 }} />
+                <col style={{ width: 86 }} />
+                <col />
+                <col style={{ width: 188 }} />
+                <col style={{ width: 114 }} />
+                <col style={{ width: 106 }} />
+                <col style={{ width: 60 }} />
               </colgroup>
               <thead>
                 <tr>
@@ -2537,43 +2589,26 @@ export function BankingReconView() {
                       }
                     }}
                   >
-                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
-                      <label
+                    <td style={{ padding: "7px 6px 7px 8px", verticalAlign: "top" }}>
+                      <input
+                        type="date"
                         className="input num"
+                        value={qeDate}
+                        onChange={(e) => setQeDate(e.target.value)}
+                        aria-label="Quick entry date"
+                        data-testid="quick-entry-date"
+                        title={`Entry date (${qeDate})`}
+                        disabled={!caps.can_post_journal}
                         style={{
-                          position: "relative",
-                          display: "inline-flex",
-                          alignItems: "center",
                           width: "100%",
                           height: 28,
                           padding: "2px 6px",
                           fontSize: 12,
                           color: "var(--ink-primary)",
-                          cursor: caps.can_post_journal ? "pointer" : "default",
-                          overflow: "hidden",
-                          whiteSpace: "nowrap",
                         }}
-                        title={`Entry date (${qeDate})`}
-                      >
-                        <span>{formatShortDate(qeDate, registerIncludeYear)}</span>
-                        <input
-                          type="date"
-                          value={qeDate}
-                          onChange={(e) => setQeDate(e.target.value)}
-                          aria-label="Quick entry date"
-                          disabled={!caps.can_post_journal}
-                          style={{
-                            position: "absolute",
-                            inset: 0,
-                            opacity: 0,
-                            width: "100%",
-                            height: "100%",
-                            cursor: "pointer",
-                          }}
-                        />
-                      </label>
+                      />
                     </td>
-                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
+                    <td style={{ padding: "7px 5px", verticalAlign: "top" }}>
                       <input
                         className="input num"
                         style={{ width: "100%", height: 28, padding: "2px 6px", fontSize: 12 }}

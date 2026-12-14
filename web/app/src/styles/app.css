@@ -689,6 +689,11 @@ textarea {
   background: var(--bg-ground);
 }
 
+.main-pane:focus,
+.main-pane:focus-visible {
+  outline: none;
+}
+
 .main-pane > * {
   flex-shrink: 0;
 }

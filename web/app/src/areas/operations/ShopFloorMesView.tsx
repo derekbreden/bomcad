@@ -45,6 +45,7 @@ import type {
   ItemRecord,
   MesExecutionDto,
   PlantRecord,
+  RoutingRecord,
   WorkOrderComponentAvailability,
   WorkOrderComponentRecord,
 } from "../../types/domain";
@@ -230,10 +231,79 @@ function normalizeJobStatus(woStatus: unknown, execStatus?: unknown): MesJob["st
   return "Idle";
 }
 
+function resolveWorkOrderStation(
+  d: Record<string, unknown>,
+  exec: MesExecutionDto | undefined,
+  routingStepSeq: number,
+  routings: RoutingRecord[],
+): string {
+  const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  const execStation = clean(exec?.station_id);
+  if (execStation) return execStation;
+
+  const overrides =
+    d.work_center_overrides && typeof d.work_center_overrides === "object"
+      ? (d.work_center_overrides as Record<string, unknown>)
+      : d.op_work_center_overrides && typeof d.op_work_center_overrides === "object"
+        ? (d.op_work_center_overrides as Record<string, unknown>)
+        : null;
+  if (overrides) {
+    const bySeq = clean(overrides[String(routingStepSeq)]);
+    if (bySeq) return bySeq;
+    const firstOverride = Object.values(overrides).map(clean).find(Boolean);
+    if (firstOverride) return firstOverride;
+  }
+
+  const directWc =
+    clean(d.dispatched_work_center_id) ||
+    clean(d.work_center_id) ||
+    clean(d.station_id);
+  if (directWc) return directWc;
+
+  const rawOps = Array.isArray(d.operations)
+    ? (d.operations as Array<Record<string, unknown>>)
+    : Array.isArray(d.routing_ops)
+      ? (d.routing_ops as Array<Record<string, unknown>>)
+      : [];
+  if (rawOps.length > 0) {
+    const matchingOp =
+      rawOps.find((o) => Number(o.op_seq ?? o.seq) === routingStepSeq) ?? rawOps[0];
+    const opWc = clean(matchingOp?.work_center_id) || clean(matchingOp?.station_id);
+    if (opWc) return opWc;
+  }
+
+  const routingId = clean(d.routing_id);
+  const partId = clean(d.item_id) || clean(d.part_id);
+  const plantId = clean(d.plant_id) || clean(d.plant);
+  const revision = clean(d.revision);
+
+  const matchedRouting =
+    (routingId ? routings.find((r) => r.id === routingId) : undefined) ??
+    (partId && plantId && revision
+      ? routings.find(
+          (r) => r.item_id === partId && r.plant_id === plantId && r.revision === revision,
+        )
+      : undefined) ??
+    (partId && plantId
+      ? routings.find((r) => r.item_id === partId && r.plant_id === plantId)
+      : undefined) ??
+    (partId ? routings.find((r) => r.item_id === partId) : undefined);
+
+  if (matchedRouting && Array.isArray(matchedRouting.ops) && matchedRouting.ops.length > 0) {
+    const op =
+      matchedRouting.ops.find((o) => o.op_seq === routingStepSeq) ?? matchedRouting.ops[0];
+    const rtWc = clean(op?.work_center_id);
+    if (rtWc) return rtWc;
+  }
+
+  return "";
+}
+
 function mapLiveWorkOrdersToJobs(
   items: Array<{ id: string; version: number; archived: boolean; data: Record<string, unknown> }>,
   executions: MesExecutionDto[],
   operatorFallback: string,
+  routings: RoutingRecord[] = [],
 ): MesJob[] {
   const execByWo = new Map<string, MesExecutionDto>();
   for (const ex of executions) {
@@ -250,7 +320,7 @@ function mapLiveWorkOrdersToJobs(
       const exec = execByWo.get(woId);
       const plantId = String(d.plant_id ?? d.plant ?? "US01-01");
       const routingStepSeq = Number(exec?.routing_step_seq ?? 10) || 10;
-      const station = String(exec?.station_id ?? `WC-${plantId}-SHOP`);
+      const station = resolveWorkOrderStation(d, exec, routingStepSeq, routings);
       const phase = normalizePhase(exec?.phase ?? (d.status === "in_progress" ? "run" : "setup"));
       const rawStatus = String(d.status ?? "released").toLowerCase();
       const status = normalizeJobStatus(rawStatus, exec?.status);
@@ -464,6 +534,13 @@ export function ShopFloorMesView() {
     retry: false,
   });
 
+  const routingsQuery = useQuery({
+    queryKey: ["master", activeTenant, "routings"],
+    queryFn: () => bomcadApi.listMaster<RoutingRecord>(activeTenant, "routings", { include_archived: false }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
   const ecosQuery = useQuery({
     queryKey: ["ecm-ecos", activeTenant],
     queryFn: () => bomcadApi.listEcos(activeTenant),
@@ -503,6 +580,10 @@ export function ShopFloorMesView() {
   const plantsList = useMemo<PlantRecord[]>(
     () => (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data),
     [plantsQuery.data],
+  );
+  const routingsList = useMemo<RoutingRecord[]>(
+    () => (routingsQuery.data?.items ?? []).filter((r) => !r.archived).map((r) => r.data),
+    [routingsQuery.data],
   );
   const defaultPlantId = plantsList[0]?.plant_id ?? `${activeCompany}-01`;
 
@@ -544,7 +625,7 @@ export function ShopFloorMesView() {
     }
 
     const execs = Array.isArray(executionsQuery.data?.executions) ? executionsQuery.data.executions : [];
-    return mapLiveWorkOrdersToJobs(mergedItems, execs, operatorLabel).map((job) => ({
+    return mapLiveWorkOrdersToJobs(mergedItems, execs, operatorLabel, routingsList).map((job) => ({
       ...job,
       ...(liveOverrides[job.workOrderId] ?? {}),
     }));
@@ -554,6 +635,7 @@ export function ShopFloorMesView() {
     workOrdersQuery.data,
     opsWorkOrdersQuery.data,
     executionsQuery.data,
+    routingsList,
     operatorLabel,
     liveOverrides,
   ]);
@@ -1663,7 +1745,7 @@ export function ShopFloorMesView() {
     pushToast({
       tone: "ok",
       title: toastTitle,
-      detail: `${job.station} · Op ${job.routingStepSeq} (${job.operator})`,
+      detail: `${job.station ? `${job.station} · ` : ""}Op ${job.routingStepSeq} (${job.operator})`,
     });
   };
 
@@ -1874,7 +1956,7 @@ export function ShopFloorMesView() {
         {
           title: "Job costing",
           items: [
-            { label: "Station", value: job.station, mono: true },
+            { label: "Station", value: job.station || "—", mono: Boolean(job.station) },
             { label: "Clock phase", value: formatPhaseLabel(job.phase) },
             { label: "Operator", value: job.operator },
             {
@@ -2329,18 +2411,18 @@ export function ShopFloorMesView() {
             <div className="table-wrap">
               <table className="data-table data-table--compact" style={{ width: "100%", tableLayout: "fixed" }}>
                 <colgroup>
-                  <col style={{ width: 28 }} />
-                  <col style={{ width: 108 }} />
+                  <col style={{ width: 26 }} />
+                  <col style={{ width: 100 }} />
                   <col />
-                  <col style={{ width: 58 }} />
-                  <col style={{ width: 102 }} />
-                  <col style={{ width: 60 }} />
-                  <col style={{ width: 46 }} />
-                  <col style={{ width: 62 }} />
                   <col style={{ width: 84 }} />
-                  <col style={{ width: 72 }} />
-                  <col style={{ width: 110 }} />
-                  <col style={{ width: 142 }} />
+                  <col style={{ width: 96 }} />
+                  <col style={{ width: 54 }} />
+                  <col style={{ width: 44 }} />
+                  <col style={{ width: 56 }} />
+                  <col style={{ width: 78 }} />
+                  <col style={{ width: 64 }} />
+                  <col style={{ width: 96 }} />
+                  <col style={{ width: 176 }} />
                 </colgroup>
                 <thead>
                   <tr>
@@ -2431,21 +2513,24 @@ export function ShopFloorMesView() {
                         </td>
                         <td
                           className="num nowrap"
+                          style={{ overflow: "hidden" }}
                           title={
                             activeEco
                               ? `Rev ${job.revision} · ${activeEco.ecoId}${activeEco.toRev ? ` → Rev ${activeEco.toRev}` : ""}`
                               : `Rev ${job.revision}`
                           }
                         >
-                          <span>Rev {job.revision}</span>
-                          {activeEco && (
-                            <span
-                              className="badge badge-amber"
-                              style={{ marginLeft: 4, fontSize: 9.5, padding: "0 4px" }}
-                            >
-                              ECO
-                            </span>
-                          )}
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, maxWidth: "100%" }}>
+                            <span>Rev {job.revision}</span>
+                            {activeEco && (
+                              <span
+                                className="badge badge-amber"
+                                style={{ fontSize: 9.5, padding: "0 4px", flexShrink: 0 }}
+                              >
+                                ECO
+                              </span>
+                            )}
+                          </span>
                         </td>
                         <td
                           className="mono"
@@ -2494,15 +2579,15 @@ export function ShopFloorMesView() {
                           <span className={`badge ${readiness.badgeClass} num`}>{readiness.label}</span>
                         </td>
                         <td
-                          className="mono"
+                          className={job.station ? "mono" : "cell-muted"}
                           style={{
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
                           }}
-                          title={job.station}
+                          title={job.station || "Unassigned"}
                         >
-                          {job.station}
+                          {job.station || "—"}
                         </td>
                         <td className="align-right" onClick={(e) => e.stopPropagation()}>
                           <RowActionMenu
@@ -2648,7 +2733,9 @@ export function ShopFloorMesView() {
                   <div className="kpi-grid">
                     <div>
                       <div className="kpi-label">Station / Op</div>
-                      <div className="mono" style={{ fontWeight: 600 }}>{job.station}</div>
+                      <div className={job.station ? "mono" : "cell-muted"} style={{ fontWeight: 600 }}>
+                        {job.station || "—"}
+                      </div>
                       <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                         {job.opSeq}
                       </div>

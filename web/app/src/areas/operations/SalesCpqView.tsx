@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -1409,6 +1409,23 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
   });
 }
 
+function resolveLineFulfillmentPlant(
+  line: Pick<SalesOrderLineRecord, "configuration_json"> | undefined | null,
+  orderPlantId: string,
+): string {
+  const raw = line?.configuration_json?.fulfillment_plant_id;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : orderPlantId;
+}
+
+function normalizeSalesRoleKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
 // ============================================================================
 // Main View Component
 // ============================================================================
@@ -1418,6 +1435,7 @@ export function SalesCpqView() {
     activeTenant,
     activeTenantObj,
     activeTenantProfile,
+    activeRoles,
     hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
@@ -1431,21 +1449,45 @@ export function SalesCpqView() {
     simulateHanaOrderReleasePreview,
   } = useAppState();
   const caps = useCapabilities();
+  const normalizedUserRoles = useMemo(
+    () => activeRoles.map(normalizeSalesRoleKey).filter(Boolean),
+    [activeRoles],
+  );
+  const isAuditor =
+    !caps.is_admin &&
+    ((normalizedUserRoles.length > 0 && normalizedUserRoles.every((r) => r === "auditor")) ||
+      (!caps.is_agent && !caps.can_write_draft));
+  const isReadOnlySalesUser =
+    caps.is_agent ||
+    isAuditor ||
+    (!caps.can_write_sales &&
+      !caps.can_write_draft &&
+      !caps.can_manage_credit_and_blocks &&
+      !caps.can_post_stock &&
+      !caps.is_admin);
   const canRequestRelease =
     !caps.is_agent &&
+    !isAuditor &&
     (caps.can_write_sales || caps.can_write_draft || caps.can_manage_credit_and_blocks || caps.is_admin);
   const canLogEscalation =
     !caps.is_agent &&
+    !isAuditor &&
     (caps.can_write_sales ||
       caps.can_write_draft ||
       caps.can_manage_credit_and_blocks ||
       caps.can_edit_engineering_master ||
+      caps.can_edit_planning_params ||
+      caps.can_manage_procurement ||
+      caps.can_post_stock ||
+      caps.can_release_production ||
       caps.can_manage_quality ||
+      caps.can_manage_finance_master ||
       caps.is_admin);
   const canRequestMarginApproval =
-    !caps.is_agent && (caps.can_write_sales || caps.can_write_draft || caps.is_admin);
+    !caps.is_agent && !isAuditor && (caps.can_write_sales || caps.can_write_draft || caps.is_admin);
   const canRequestEtoException =
     !caps.is_agent &&
+    !isAuditor &&
     (caps.can_write_sales || caps.can_write_draft || caps.can_configure_quote || caps.is_admin);
   const queryClient = useQueryClient();
 
@@ -1509,9 +1551,10 @@ export function SalesCpqView() {
 
   // Ship Sales Order Drawer
   const [shipOrderTarget, setShipOrderTarget] = useState<ExtendedSalesOrderRecord | null>(null);
-  const [shipSloc, setShipSloc] = useState("MAIN");
+  const [shipSloc, setShipSloc] = useState("");
   const [shipDate, setShipDate] = useState(todayIsoDate);
   const [shipLineQtys, setShipLineQtys] = useState<Record<number, string>>({});
+  const [shipLineSlocs, setShipLineSlocs] = useState<Record<number, string>>({});
   const [submittingShip, setSubmittingShip] = useState(false);
   const [shipErrorBanner, setShipErrorBanner] = useState<string | null>(null);
 
@@ -1551,6 +1594,7 @@ export function SalesCpqView() {
   const [stagedApprovalBanner, setStagedApprovalBanner] = useState<{
     orderId: string;
     proposalId: string;
+    proposalIds?: string[];
     message: string;
   } | null>(null);
   const [requestingPricingApproval, setRequestingPricingApproval] = useState(false);
@@ -1706,6 +1750,26 @@ export function SalesCpqView() {
   const [savingConfigQuote, setSavingConfigQuote] = useState(false);
   const [savedConfigQuote, setSavedConfigQuote] = useState<{ quoteId: string; sku: string } | null>(null);
   const autoConfiguredFamilyRef = useRef<string | null>(null);
+  const subtabRef = useRef<SalesSubtab>(subtab);
+  const configuratorReqSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  subtabRef.current = subtab;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      configuratorReqSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    subtabRef.current = subtab;
+    if (subtab !== "configurator") {
+      configuratorReqSeqRef.current += 1;
+      setConfiguringVariant(false);
+    }
+  }, [subtab]);
 
   // --------------------------------------------------------------------------
   // Tab 4: SAP SD Sandbox state (including selectedHanaLinePosnr fix!)
@@ -1895,6 +1959,110 @@ export function SalesCpqView() {
     }
     return map;
   }, [stockLedgerQuery.data]);
+
+  const plantWarehouseIndex = useMemo(() => {
+    const byPlant = new Map<string, Map<string, number>>();
+    const byPlantPart = new Map<string, Map<string, number>>();
+    const allSlocs = new Map<string, number>();
+    const raw = stockLedgerQuery.data;
+    if (raw && Array.isArray(raw.positions)) {
+      for (const pos of raw.positions as Array<Record<string, unknown>>) {
+        const plant = String(pos.plant ?? pos.plant_id ?? "").trim();
+        const sloc = String(pos.storage_location ?? pos.sloc ?? "").trim();
+        const pid = String(pos.part_id ?? "").trim();
+        if (!sloc) continue;
+        const bucketRaw = pos.bucket;
+        const bucketStr =
+          typeof bucketRaw === "string"
+            ? bucketRaw.toLowerCase()
+            : bucketRaw && typeof bucketRaw === "object"
+              ? String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted").toLowerCase()
+              : "unrestricted";
+        if (bucketStr !== "unrestricted") continue;
+        const oh = parseDecimal(String(pos.on_hand ?? "0"));
+        const res = parseDecimal(String(pos.reserved ?? "0"));
+        const av =
+          pos.available !== undefined
+            ? Math.max(0, parseDecimal(String(pos.available)))
+            : Math.max(0, oh - res);
+        allSlocs.set(sloc, (allSlocs.get(sloc) ?? 0) + av);
+        if (plant) {
+          let plantMap = byPlant.get(plant);
+          if (!plantMap) {
+            plantMap = new Map<string, number>();
+            byPlant.set(plant, plantMap);
+          }
+          plantMap.set(sloc, (plantMap.get(sloc) ?? 0) + av);
+          if (pid) {
+            const pk = `${plant}::${pid}`;
+            let ppMap = byPlantPart.get(pk);
+            if (!ppMap) {
+              ppMap = new Map<string, number>();
+              byPlantPart.set(pk, ppMap);
+            }
+            ppMap.set(sloc, (ppMap.get(sloc) ?? 0) + av);
+          }
+        }
+      }
+    }
+    const sortSlocs = (m: Map<string, number> | undefined): string[] =>
+      m
+        ? Array.from(m.entries())
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .map(([s]) => s)
+        : [];
+    const warehousesByPlant = new Map<string, string[]>();
+    for (const [plant, m] of byPlant.entries()) {
+      warehousesByPlant.set(plant, sortSlocs(m));
+    }
+    const warehousesByPlantPart = new Map<string, string[]>();
+    for (const [key, m] of byPlantPart.entries()) {
+      warehousesByPlantPart.set(key, sortSlocs(m));
+    }
+    return {
+      warehousesByPlant,
+      warehousesByPlantPart,
+      allWarehouses: sortSlocs(allSlocs),
+    };
+  }, [stockLedgerQuery.data]);
+
+  const defaultWarehouseForLine = useCallback(
+    (plantId: string, itemId?: string): string => {
+      if (plantId && itemId) {
+        const partSlocs = plantWarehouseIndex.warehousesByPlantPart.get(`${plantId}::${itemId}`);
+        if (partSlocs && partSlocs.length > 0) return partSlocs[0];
+      }
+      if (plantId) {
+        const plantSlocs = plantWarehouseIndex.warehousesByPlant.get(plantId);
+        if (plantSlocs && plantSlocs.length > 0) return plantSlocs[0];
+      }
+      return plantWarehouseIndex.allWarehouses[0] || "MAIN";
+    },
+    [plantWarehouseIndex],
+  );
+
+  useEffect(() => {
+    if (!shipOrderTarget) return;
+    setShipLineSlocs((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const l of shipOrderTarget.lines ?? []) {
+        const linePlant = resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id);
+        const preferred = defaultWarehouseForLine(linePlant, l.item_id);
+        const current = (next[l.line_no] ?? "").trim();
+        if (!current || (current === "MAIN" && preferred !== "MAIN")) {
+          next[l.line_no] = preferred;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    const headerPreferred = defaultWarehouseForLine(
+      shipOrderTarget.plant_id,
+      shipOrderTarget.lines?.[0]?.item_id,
+    );
+    setShipSloc((prev) => (!prev.trim() || (prev === "MAIN" && headerPreferred !== "MAIN") ? headerPreferred : prev));
+  }, [shipOrderTarget, defaultWarehouseForLine]);
 
   const scheduledWoSupplyForLine = (
     itemId: string,
@@ -2250,11 +2418,7 @@ export function SalesCpqView() {
         const shippedQty = parseDecimal(line.qty_shipped ?? "0");
         const openQty = Math.max(0, orderedQty - shippedQty);
         if (openQty <= 0) continue;
-        const linePlant =
-          (line.configuration_json &&
-          typeof line.configuration_json.fulfillment_plant_id === "string"
-            ? line.configuration_json.fulfillment_plant_id
-            : "") || ord.plant_id;
+        const linePlant = resolveLineFulfillmentPlant(line, ord.plant_id);
         const availAtPlant =
           unrestrictedAvailByPlantPart.get(`${linePlant}::${line.item_id}`) ??
           unrestrictedAvailByPlantPart.get(`*::${line.item_id}`) ??
@@ -2300,6 +2464,31 @@ export function SalesCpqView() {
             : dateInvalid
               ? "Sales"
               : null);
+    const blockerDepts = new Set<string>();
+    for (const d of rowReadiness?.blocker_departments ?? []) {
+      const normalized = d.trim().toLowerCase();
+      if (normalized) blockerDepts.add(normalized);
+    }
+    if (topBlockerDept) {
+      blockerDepts.add(topBlockerDept.toLowerCase());
+    }
+    if (!closed) {
+      if (netShortLines > 0) blockerDepts.add("operations");
+      if (
+        ord.credit_status?.toLowerCase() === "blocked" ||
+        cust?.credit_hold ||
+        ord.billing_block?.trim() ||
+        cust?.billing_block?.trim()
+      ) {
+        blockerDepts.add("finance");
+      }
+      if (ord.delivery_block?.toLowerCase().includes("eng")) {
+        blockerDepts.add("engineering");
+      } else if (ord.delivery_block?.trim() || cust?.delivery_block?.trim()) {
+        blockerDepts.add("operations");
+      }
+      if (dateInvalid) blockerDepts.add("sales");
+    }
     const needsReview =
       !closed &&
       !blocked &&
@@ -2321,6 +2510,7 @@ export function SalesCpqView() {
       statusLower,
       dateInvalid,
       topBlockerDept,
+      blockerDepts,
       sortBucket,
       totalNetShortQty,
     };
@@ -2338,7 +2528,7 @@ export function SalesCpqView() {
       if (ordersPlantFilter !== "all" && entry.data.plant_id !== ordersPlantFilter) continue;
       const cls = classifyOrderRow(entry);
       if (ordersDeptFilter !== "all") {
-        const matchesTop = (cls.topBlockerDept ?? "").toLowerCase() === deptNeedle;
+        const matchesBlockerDept = cls.blockerDepts.has(deptNeedle);
         const matchesHub = allHubEscalations.some(
           (t) =>
             t.entity_id === entry.data.id &&
@@ -2346,7 +2536,7 @@ export function SalesCpqView() {
             t.status !== "closed" &&
             t.department.toLowerCase() === deptNeedle,
         );
-        if (!matchesTop && !matchesHub) continue;
+        if (!matchesBlockerDept && !matchesHub) continue;
       }
       all += 1;
       if (cls.closed) closed += 1;
@@ -2355,7 +2545,18 @@ export function SalesCpqView() {
       else if (cls.ready) ready += 1;
     }
     return { all, blocked, needsReview, ready, closed };
-  }, [salesOrderEntries, ordersPlantFilter, ordersDeptFilter, customerMap, readinessByOrder, openHubEscCountByOrder, allHubEscalations]);
+  }, [
+    salesOrderEntries,
+    ordersPlantFilter,
+    ordersDeptFilter,
+    customerMap,
+    readinessByOrder,
+    openHubEscCountByOrder,
+    allHubEscalations,
+    stockLedgerQuery.data,
+    openWorkOrdersQuery.data,
+    unrestrictedAvailByPlantPart,
+  ]);
 
   const toggleOrdersSort = (col: OrderSortColumn) => {
     setOrdersSort((prev) => {
@@ -2378,7 +2579,7 @@ export function SalesCpqView() {
       const cls = classifyOrderRow(entry);
 
       if (ordersDeptFilter !== "all") {
-        const matchesTop = (cls.topBlockerDept ?? "").toLowerCase() === deptNeedle;
+        const matchesBlockerDept = cls.blockerDepts.has(deptNeedle);
         const matchesHub = allHubEscalations.some(
           (t) =>
             t.entity_id === ord.id &&
@@ -2386,7 +2587,7 @@ export function SalesCpqView() {
             t.status !== "closed" &&
             t.department.toLowerCase() === deptNeedle,
         );
-        if (!matchesTop && !matchesHub) return false;
+        if (!matchesBlockerDept && !matchesHub) return false;
       }
 
       if (ordersFilter === "open" && cls.closed) return false;
@@ -2403,6 +2604,7 @@ export function SalesCpqView() {
         (ord.customer_po ?? "").toLowerCase().includes(q) ||
         (ord.plant_id ?? "").toLowerCase().includes(q) ||
         (cls.topBlockerDept ?? "").toLowerCase().includes(q) ||
+        Array.from(cls.blockerDepts).some((d) => d.includes(q)) ||
         (cls.rowReadiness?.top_blocker_title ?? "").toLowerCase().includes(q) ||
         (ord.lines ?? []).some(
           (l) =>
@@ -2465,6 +2667,9 @@ export function SalesCpqView() {
     readinessByOrder,
     openHubEscCountByOrder,
     allHubEscalations,
+    stockLedgerQuery.data,
+    openWorkOrdersQuery.data,
+    unrestrictedAvailByPlantPart,
   ]);
 
   // Open slide-over Order & Blocker Drawer
@@ -2657,6 +2862,11 @@ export function SalesCpqView() {
           title: "Line Pricing & Quantities",
           items: [
             { label: "Part", value: line.item_id, mono: true },
+            {
+              label: "Fulfillment Plant",
+              value: resolveLineFulfillmentPlant(line, order.plant_id),
+              mono: true,
+            },
             { label: "Ordered", value: `${line.qty_ordered} ${line.unit.toUpperCase()}`, mono: true },
             { label: "Shipped", value: `${line.qty_shipped ?? "0"} ${line.unit.toUpperCase()}`, mono: true },
             { label: "Unit Price", value: formatMoney(line.unit_price, order.currency), mono: true },
@@ -2692,11 +2902,20 @@ export function SalesCpqView() {
     setShipErrorBanner(null);
     setShipDate(todayIsoDate());
     const initQtys: Record<number, string> = {};
+    const initSlocs: Record<number, string> = {};
     for (const l of so.lines ?? []) {
       const rem = Math.max(0, parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"));
       initQtys[l.line_no] = String(rem);
+      const linePlant = resolveLineFulfillmentPlant(l, so.plant_id);
+      initSlocs[l.line_no] = defaultWarehouseForLine(linePlant, l.item_id);
     }
     setShipLineQtys(initQtys);
+    setShipLineSlocs(initSlocs);
+    const firstLine = so.lines?.[0];
+    setShipSloc(
+      (firstLine ? initSlocs[firstLine.line_no] : "") ||
+        defaultWarehouseForLine(so.plant_id, firstLine?.item_id),
+    );
   };
 
   const handleShipSalesOrder = async (e: React.FormEvent) => {
@@ -2705,10 +2924,19 @@ export function SalesCpqView() {
     setShipErrorBanner(null);
 
     const linesToShip = (shipOrderTarget.lines ?? [])
-      .map((l) => ({
-        line_no: l.line_no,
-        quantity_shipped: (shipLineQtys[l.line_no] ?? "0").trim(),
-      }))
+      .map((l) => {
+        const linePlant = resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id);
+        const lineSloc =
+          (shipLineSlocs[l.line_no] ?? "").trim() ||
+          defaultWarehouseForLine(linePlant, l.item_id) ||
+          shipSloc.trim() ||
+          "MAIN";
+        return {
+          line_no: l.line_no,
+          quantity_shipped: (shipLineQtys[l.line_no] ?? "0").trim(),
+          storage_location: lineSloc,
+        };
+      })
       .filter((l) => parseDecimal(l.quantity_shipped) > 0);
 
     if (linesToShip.length === 0) {
@@ -2753,9 +2981,14 @@ export function SalesCpqView() {
 
     setSubmittingShip(true);
     try {
+      const defaultHeaderSloc =
+        shipSloc.trim() ||
+        linesToShip[0]?.storage_location ||
+        defaultWarehouseForLine(shipOrderTarget.plant_id) ||
+        "MAIN";
       await bomcadApi.shipSalesOrder(activeTenant, shipOrderTarget.id, {
         posting_date: shipDate || todayIsoDate(),
-        storage_location: shipSloc.trim() || "MAIN",
+        storage_location: defaultHeaderSloc,
         lines: linesToShip,
       });
       await Promise.all([
@@ -2909,28 +3142,37 @@ export function SalesCpqView() {
       ]);
       const resObj = (res ?? {}) as unknown as Record<string, unknown>;
       const isStaged = Boolean(resObj.staged_for_approval ?? resObj.approval_required);
-      const proposalIds = Array.isArray(resObj.proposal_ids)
-        ? (resObj.proposal_ids as unknown[]).map((v) => String(v ?? "")).filter(Boolean)
-        : [];
-      const proposalId = String(
+      const rawProposalIds = Array.isArray(resObj.proposal_ids)
+        ? (resObj.proposal_ids as unknown[]).map((v) => String(v ?? "").trim()).filter(Boolean)
+        : Array.isArray(resObj.proposalIds)
+          ? (resObj.proposalIds as unknown[]).map((v) => String(v ?? "").trim()).filter(Boolean)
+          : [];
+      const singleProposalId = String(
         resObj.proposal_id ??
           resObj.staged_proposal_id ??
-          proposalIds[0] ??
           (resObj.proposal as Record<string, unknown> | undefined)?.id ??
           "",
+      ).trim();
+      const allProposalIds = Array.from(
+        new Set([...rawProposalIds, ...(singleProposalId ? [singleProposalId] : [])]),
       );
-      if (isStaged && proposalId) {
+      const proposalId = allProposalIds[0] ?? "";
+      if (isStaged && allProposalIds.length > 0) {
         const msg = String(
           resObj.message ?? "Release request routed to Operations → Pending Review for sign-off.",
         );
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
           proposalId,
+          proposalIds: allProposalIds,
           message: msg,
         });
         pushToast({
           tone: "info",
-          title: `Approval Request ${proposalId} Staged`,
+          title:
+            allProposalIds.length > 1
+              ? `${allProposalIds.length} Approval Requests Staged (${allProposalIds.join(", ")})`
+              : `Approval Request ${proposalId} Staged`,
           detail: `${msg} Open Pending Review to approve and execute.`,
         });
         setBlocksTarget(null);
@@ -3307,13 +3549,10 @@ export function SalesCpqView() {
     setRescueBackorderDate(addDaysIso(line.requested_date || order.requested_date || todayIsoDate(), 14));
     setRescueSplitNewOrder(false);
     setRescueSwapItemId("");
-    setRescueSwapPrice(line.unit_price || "");
+    setRescueSwapPrice(mode === "swap" ? "" : line.unit_price || "");
     setRescueSwapDesc("");
-    const linePlantOverride =
-      line.configuration_json && typeof line.configuration_json.fulfillment_plant_id === "string"
-        ? line.configuration_json.fulfillment_plant_id
-        : "";
-    setRescuePlantId(linePlantOverride || order.plant_id || livePlants[0]?.data?.plant_id || "MAIN");
+    const linePlantOverride = resolveLineFulfillmentPlant(line, order.plant_id);
+    setRescuePlantId(linePlantOverride || livePlants[0]?.data?.plant_id || "MAIN");
     setRescueReconfigQty(line.qty_ordered);
 
     if (mode === "reconfigure") {
@@ -4472,6 +4711,8 @@ export function SalesCpqView() {
       }
       return;
     }
+    const isExplicit = !opts?.silent;
+    const reqSeq = ++configuratorReqSeqRef.current;
     const selectionsToUse = opts?.overrideSelections ?? configSelections;
     const customerIdToUse =
       opts?.overrideCustomerId !== undefined ? opts.overrideCustomerId : configCustomerId;
@@ -4484,10 +4725,20 @@ export function SalesCpqView() {
         qty: Math.max(1, configQty),
         customer_id: customerIdToUse || undefined,
       });
+      if (
+        !isMountedRef.current ||
+        reqSeq !== configuratorReqSeqRef.current ||
+        subtabRef.current !== "configurator"
+      ) {
+        if (opts?.silent) {
+          autoConfiguredFamilyRef.current = null;
+        }
+        return;
+      }
       setConfigResult(res);
       setSelectedConfigSolid(null);
 
-      if (!opts?.silent) {
+      if (isExplicit) {
         if (res.status === "verified") {
           pushToast({
             tone: "ok",
@@ -4507,46 +4758,53 @@ export function SalesCpqView() {
             detail: res.error ?? "Review the rule messages below and adjust selections.",
           });
         }
-      }
 
-      inspect({
-        id: res.configured_sku ?? family.family_id,
-        kind: "3D Configured Variant",
-        area: "operations",
-        title: `${family.name} (${res.configured_sku ?? "Unverified"})`,
-        status:
-          res.status === "verified"
-            ? { label: "3D Fit Verified", tone: "green" }
-            : res.status === "blocked_by_geometry"
-              ? { label: "3D Fit Issue", tone: "red" }
-              : { label: "Rule Conflict", tone: "amber" },
-        deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${family.family_id}`,
-        sections: [
-          {
-            title: "Configuration Pricing & Delivery",
-            items: [
-              { label: "SKU", value: res.configured_sku ?? "—", mono: true },
-              { label: "Unit Price", value: res.unit_price ? fmtCcy(res.unit_price, res.currency) : "—", mono: true },
-              { label: "Extended Price", value: res.extended_price ? fmtCcy(res.extended_price, res.currency) : "—", mono: true },
-              { label: "Gross Margin", value: res.margin_pct ? `${parseDecimal(res.margin_pct).toFixed(1)}%` : "—", mono: true },
-              { label: "Lead Time", value: res.lead_days != null ? `${res.lead_days} days` : "—", mono: true },
-              {
-                label: "3D Geometry",
-                value:
-                  res.solid_count != null
-                    ? `${res.solid_count} solids · ${res.triangle_count ?? 0} triangles`
-                    : "Not generated",
-              },
-            ],
-          },
-        ],
-      });
+        inspect({
+          id: res.configured_sku ?? family.family_id,
+          kind: "3D Configured Variant",
+          area: "operations",
+          title: `${family.name} (${res.configured_sku ?? "Unverified"})`,
+          status:
+            res.status === "verified"
+              ? { label: "3D Fit Verified", tone: "green" }
+              : res.status === "blocked_by_geometry"
+                ? { label: "3D Fit Issue", tone: "red" }
+                : { label: "Rule Conflict", tone: "amber" },
+          deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${family.family_id}`,
+          sections: [
+            {
+              title: "Configuration Pricing & Delivery",
+              items: [
+                { label: "SKU", value: res.configured_sku ?? "—", mono: true },
+                { label: "Unit Price", value: res.unit_price ? fmtCcy(res.unit_price, res.currency) : "—", mono: true },
+                { label: "Extended Price", value: res.extended_price ? fmtCcy(res.extended_price, res.currency) : "—", mono: true },
+                { label: "Gross Margin", value: res.margin_pct ? `${parseDecimal(res.margin_pct).toFixed(1)}%` : "—", mono: true },
+                { label: "Lead Time", value: res.lead_days != null ? `${res.lead_days} days` : "—", mono: true },
+                {
+                  label: "3D Geometry",
+                  value:
+                    res.solid_count != null
+                      ? `${res.solid_count} solids · ${res.triangle_count ?? 0} triangles`
+                      : "Not generated",
+                },
+              ],
+            },
+          ],
+        });
+      }
     } catch (err) {
-      if (!opts?.silent) {
+      if (
+        isExplicit &&
+        isMountedRef.current &&
+        reqSeq === configuratorReqSeqRef.current &&
+        subtabRef.current === "configurator"
+      ) {
         reportApiError("Configure 3D variant", err);
       }
     } finally {
-      setConfiguringVariant(false);
+      if (isMountedRef.current && reqSeq === configuratorReqSeqRef.current) {
+        setConfiguringVariant(false);
+      }
     }
   };
 
@@ -5176,7 +5434,10 @@ export function SalesCpqView() {
                   ? {
                       partId: activeSelectedOrder.lines[0].item_id,
                       description: activeSelectedOrder.lines[0].description,
-                      requestedPlant: activeSelectedOrder.plant_id,
+                      requestedPlant: resolveLineFulfillmentPlant(
+                        activeSelectedOrder.lines[0],
+                        activeSelectedOrder.plant_id,
+                      ),
                       qtyRequested: activeSelectedOrder.lines[0].qty_ordered,
                       requestedDate: activeSelectedOrder.requested_date,
                       salesOrderId: activeSelectedOrder.id,
@@ -5346,7 +5607,7 @@ export function SalesCpqView() {
                     <col style={{ width: 96 }} />
                     <col style={{ width: 178 }} />
                     <col style={{ width: 100 }} />
-                    <col style={{ width: 94 }} />
+                    <col style={{ width: 118 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -5423,7 +5684,9 @@ export function SalesCpqView() {
                         .join(" · ");
                       const rowBlockerTip = topBlocker
                         ? `${cls.rowReadiness?.top_blocker_department ? `${cls.rowReadiness.top_blocker_department}: ` : ""}${topBlocker}`
-                        : "Order has active blockers — click row to inspect and resolve.";
+                        : isReadOnlySalesUser
+                          ? "Order has active blockers — click row to inspect."
+                          : "Order has active blockers — click row to inspect and resolve.";
                       const rowReviewTip = cls.dateInvalid
                         ? `Requested ship (${formatShortDate(ord.requested_date)}) precedes order date (${formatShortDate(ord.order_date)})`
                         : topBlocker
@@ -5625,7 +5888,7 @@ export function SalesCpqView() {
                               primary={
                                 cls.blocked
                                   ? {
-                                      label: "Resolve",
+                                      label: isReadOnlySalesUser ? "Inspect" : "Resolve",
                                       onClick: () => openOrderDrawer(ord),
                                     }
                                   : cls.ready && !cls.closed && caps.can_post_stock
@@ -5647,7 +5910,10 @@ export function SalesCpqView() {
                               }
                               overflow={[
                                 {
-                                  label: cls.blocked ? "Inspect / Resolve" : "Inspect Order",
+                                  label:
+                                    cls.blocked && !isReadOnlySalesUser
+                                      ? "Inspect / Resolve"
+                                      : "Inspect Order",
                                   onClick: () => openOrderDrawer(ord),
                                 },
                                 {
@@ -5662,7 +5928,7 @@ export function SalesCpqView() {
                                     setAtpInitial({
                                       partId: firstLine?.item_id ?? "",
                                       description: firstLine?.description,
-                                      requestedPlant: ord.plant_id,
+                                      requestedPlant: resolveLineFulfillmentPlant(firstLine, ord.plant_id),
                                       qtyRequested: firstLine?.qty_ordered ?? "1",
                                       requestedDate: firstLine?.requested_date || ord.requested_date,
                                       salesOrderId: ord.id,
@@ -5761,10 +6027,14 @@ export function SalesCpqView() {
                 ? activeDiagnostics?.line_availability?.find((a) => a.line_no === matchedLine.line_no)
                 : undefined;
               const rawShort = parseDecimal(matchedAvail?.shortfall ?? "0");
+              const matchedLinePlant = resolveLineFulfillmentPlant(
+                matchedLine,
+                activeSelectedOrder.plant_id,
+              );
               const woSupply = matchedLine
                 ? scheduledWoSupplyForLine(
                     matchedLine.item_id,
-                    activeSelectedOrder.plant_id,
+                    matchedLinePlant,
                     matchedLine.requested_date || activeSelectedOrder.requested_date || undefined,
                   ).qty
                 : 0;
@@ -5966,7 +6236,10 @@ export function SalesCpqView() {
                         activeSelectedOrder.lines?.[0]?.item_id ||
                         "",
                       description: matchedLine?.description,
-                      requestedPlant: activeSelectedOrder.plant_id,
+                      requestedPlant: resolveLineFulfillmentPlant(
+                        matchedLine,
+                        activeSelectedOrder.plant_id,
+                      ),
                       qtyRequested: matchedAvail?.qty_open || matchedLine?.qty_ordered || "1",
                       requestedDate:
                         matchedLine?.requested_date || activeSelectedOrder.requested_date,
@@ -6296,35 +6569,58 @@ export function SalesCpqView() {
 
                     {/* Staged Approval / ECO / MTO WO Feedback */}
                     {stagedApprovalBanner &&
-                      stagedApprovalBanner.orderId === activeSelectedOrder.id && (
-                        <div className="issue-row warn" data-testid="so-staged-approval-banner">
-                          <div className="issue-head">
-                            <span>
-                              Approval Request Staged
-                              {stagedApprovalBanner.proposalId
-                                ? ` · ${stagedApprovalBanner.proposalId}`
-                                : ""}
-                            </span>
-                            <span className="issue-tag">Pending Review</span>
+                      stagedApprovalBanner.orderId === activeSelectedOrder.id && (() => {
+                        const stagedIds =
+                          stagedApprovalBanner.proposalIds &&
+                          stagedApprovalBanner.proposalIds.length > 0
+                            ? stagedApprovalBanner.proposalIds
+                            : stagedApprovalBanner.proposalId
+                              ? [stagedApprovalBanner.proposalId]
+                              : [];
+                        return (
+                          <div className="issue-row warn" data-testid="so-staged-approval-banner">
+                            <div className="issue-head">
+                              <span>
+                                {stagedIds.length > 1
+                                  ? `${stagedIds.length} Approval Requests Staged · ${stagedIds.join(", ")}`
+                                  : `Approval Request Staged${stagedIds[0] ? ` · ${stagedIds[0]}` : ""}`}
+                              </span>
+                              <span className="issue-tag">Pending Review</span>
+                            </div>
+                            <div className="issue-desc">{stagedApprovalBanner.message}</div>
+                            <div className="issue-acts">
+                              <button
+                                type="button"
+                                className="btn-link"
+                                data-testid="so-open-pending-review-btn"
+                                onClick={() => {
+                                  if (stagedIds[0]) {
+                                    setFocusedProposalId(stagedIds[0]);
+                                  }
+                                  navigate("ops.review");
+                                }}
+                              >
+                                {stagedIds.length > 1
+                                  ? `Open ${stagedIds[0]} →`
+                                  : "Open Pending Review →"}
+                              </button>
+                              {stagedIds.slice(1).map((pid) => (
+                                <button
+                                  key={pid}
+                                  type="button"
+                                  className="btn-link"
+                                  onClick={() => {
+                                    setFocusedProposalId(pid);
+                                    navigate("ops.review");
+                                  }}
+                                >
+                                  Open {pid} →
+                                </button>
+                              ))}
+                            </div>
                           </div>
-                          <div className="issue-desc">{stagedApprovalBanner.message}</div>
-                          <div className="issue-acts">
-                            <button
-                              type="button"
-                              className="btn-link"
-                              data-testid="so-open-pending-review-btn"
-                              onClick={() => {
-                                if (stagedApprovalBanner.proposalId) {
-                                  setFocusedProposalId(stagedApprovalBanner.proposalId);
-                                }
-                                navigate("ops.review");
-                              }}
-                            >
-                              Open Pending Review →
-                            </button>
-                          </div>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                     {createdEcoBanner && createdEcoBanner.context === "order" && (
                       <div className="issue-row warn" data-testid="so-created-eco-banner">
@@ -6530,7 +6826,10 @@ export function SalesCpqView() {
                                               activeSelectedOrder.lines?.[0]?.item_id ||
                                               "",
                                             description: matchedLine?.description,
-                                            requestedPlant: activeSelectedOrder.plant_id,
+                                            requestedPlant: resolveLineFulfillmentPlant(
+                                              matchedLine,
+                                              activeSelectedOrder.plant_id,
+                                            ),
                                             qtyRequested:
                                               matchedAvail?.qty_open ||
                                               matchedLine?.qty_ordered ||
@@ -6663,10 +6962,14 @@ export function SalesCpqView() {
                                         (a) => a.line_no === stockLineForBlocker.line_no,
                                       )
                                     : undefined;
+                                  const stockLinePlant = resolveLineFulfillmentPlant(
+                                    stockLineForBlocker,
+                                    activeSelectedOrder.plant_id,
+                                  );
                                   const woSupplyForBlocker = stockLineForBlocker
                                     ? scheduledWoSupplyForLine(
                                         stockLineForBlocker.item_id,
-                                        activeSelectedOrder.plant_id,
+                                        stockLinePlant,
                                         stockLineForBlocker.requested_date ||
                                           activeSelectedOrder.requested_date ||
                                           undefined,
@@ -6708,8 +7011,8 @@ export function SalesCpqView() {
                                     woSupplyForBlocker &&
                                     woSupplyForBlocker.qty > 0
                                       ? netShortfallNum > 0
-                                        ? `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""} at plant ${activeSelectedOrder.plant_id}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) leaves a net shortfall of ${netShortfallNum} ea. Split this line, check other plants, or expedite ${netShortfallNum} ea.`
-                                        : `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) covers the order.`
+                                        ? `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""} at plant ${stockLinePlant}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) leaves a net shortfall of ${netShortfallNum} ea. Split this line, check other plants, or expedite ${netShortfallNum} ea.`
+                                        : `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""} at plant ${stockLinePlant}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) covers the order.`
                                       : null;
 
                                   return (
@@ -6822,11 +7125,15 @@ export function SalesCpqView() {
                               const avail = activeDiagnostics?.line_availability?.find(
                                 (a) => a.line_no === line.line_no,
                               );
+                              const linePlant = resolveLineFulfillmentPlant(
+                                line,
+                                activeSelectedOrder.plant_id,
+                              );
                               const ext =
                                 parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
                               const woSupply = scheduledWoSupplyForLine(
                                 line.item_id,
-                                activeSelectedOrder.plant_id,
+                                linePlant,
                                 line.requested_date || activeSelectedOrder.requested_date || undefined,
                               );
                               const rawShortfall = parseDecimal(avail?.shortfall ?? "0");
@@ -6867,10 +7174,8 @@ export function SalesCpqView() {
                                     >
                                       {line.item_id}
                                       {isConfiguredMto && " · 3D MTO"}
-                                      {line.configuration_json &&
-                                        typeof line.configuration_json.fulfillment_plant_id === "string" &&
-                                        line.configuration_json.fulfillment_plant_id !== activeSelectedOrder.plant_id &&
-                                        ` · ${line.configuration_json.fulfillment_plant_id}`}
+                                      {linePlant !== activeSelectedOrder.plant_id &&
+                                        ` · ${linePlant}`}
                                     </div>
                                     <div
                                       className="cell-muted"
@@ -6928,7 +7233,7 @@ export function SalesCpqView() {
                                             setAtpInitial({
                                               partId: line.item_id,
                                               description: line.description,
-                                              requestedPlant: activeSelectedOrder.plant_id,
+                                              requestedPlant: linePlant,
                                               qtyRequested: avail?.qty_open || line.qty_ordered,
                                               requestedDate:
                                                 line.requested_date ||
@@ -7236,7 +7541,10 @@ export function SalesCpqView() {
                                   }}
                                 >
                                   <span>
-                                    {ticket.assignee_user_name || ticket.assignee_role || "Unassigned"}
+                                    {ticket.assignee_user_name ||
+                                      (ticket.assignee_role
+                                        ? formatEnumLabel(ticket.assignee_role)
+                                        : "Unassigned")}
                                     {slaText ? ` · ${slaText}` : ""}
                                     {(ticket.comment_count ?? 0) > 0
                                       ? ` · ${ticket.comment_count} comment${ticket.comment_count === 1 ? "" : "s"}`
@@ -10863,22 +11171,53 @@ export function SalesCpqView() {
             </div>
           )}
 
-          <div className="field">
-            <label htmlFor="so-block-dept">Route To Department</label>
-            <select
-              id="so-block-dept"
-              className="select"
-              value={blockDepartment}
-              onChange={(e) => setBlockDepartment(e.target.value)}
-            >
-              <option value="Finance">Finance</option>
-              <option value="Operations">Operations</option>
-              <option value="Sales">Sales</option>
-              <option value="Engineering">Engineering</option>
-              <option value="Master Data">Master Data</option>
-              <option value="Pricing">Pricing</option>
-            </select>
-          </div>
+          {(() => {
+            const blocksCust = blocksTarget ? customerMap.get(blocksTarget.customer_id) : undefined;
+            const blocksCreditLower = (blocksTarget?.credit_status ?? "").trim().toLowerCase();
+            const blocksDiag =
+              blocksTarget && activeDiagnostics?.order?.id === blocksTarget.id
+                ? activeDiagnostics
+                : null;
+            const liveHoldsGovernRouting = Boolean(
+              blocksTarget &&
+                (Boolean(blocksTarget.delivery_block?.trim()) ||
+                  Boolean(blocksTarget.billing_block?.trim()) ||
+                  blocksCreditLower === "blocked" ||
+                  Boolean(blocksCust?.credit_hold && blocksCreditLower !== "released") ||
+                  Boolean(blocksCust?.delivery_block?.trim()) ||
+                  Boolean(blocksCust?.billing_block?.trim()) ||
+                  (blocksDiag?.blockers ?? []).some((b) =>
+                    [
+                      "CREDIT_BLOCKED",
+                      "CUSTOMER_CREDIT_HOLD",
+                      "CREDIT_LIMIT_EXCEEDED",
+                      "ORDER_DELIVERY_BLOCK",
+                      "ORDER_BILLING_BLOCK",
+                      "CUSTOMER_DELIVERY_BLOCK",
+                      "CUSTOMER_BILLING_BLOCK",
+                    ].includes(b.code.toUpperCase()),
+                  )),
+            );
+            if (liveHoldsGovernRouting) return null;
+            return (
+              <div className="field">
+                <label htmlFor="so-block-dept">Route To Department</label>
+                <select
+                  id="so-block-dept"
+                  className="select"
+                  value={blockDepartment}
+                  onChange={(e) => setBlockDepartment(e.target.value)}
+                >
+                  <option value="Finance">Finance</option>
+                  <option value="Operations">Operations</option>
+                  <option value="Sales">Sales</option>
+                  <option value="Engineering">Engineering</option>
+                  <option value="Master Data">Master Data</option>
+                  <option value="Pricing">Pricing</option>
+                </select>
+              </div>
+            );
+          })()}
 
           <div className="field">
             <label htmlFor="so-block-reason">Reason / Supporting Notes</label>
@@ -11113,7 +11452,7 @@ export function SalesCpqView() {
         }}
         title={`Ship Sales Order ${shipOrderTarget?.id ?? ""}`}
         subtitle="Posts outbound shipment, reduces on-hand inventory, and records cost of goods sold."
-        width="md"
+        width="lg"
         testId="ship-sales-order-drawer"
         footer={
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
@@ -11173,50 +11512,165 @@ export function SalesCpqView() {
             />
           </div>
           <div className="field">
-            <label htmlFor="ship-sloc">Storage Location</label>
+            <label htmlFor="ship-sloc">Default Storage Location</label>
             <input
               id="ship-sloc"
+              list="ship-sloc-options"
               className="input mono"
               value={shipSloc}
-              onChange={(e) => setShipSloc(e.target.value)}
-            />
-          </div>
-          <div style={{ gridColumn: "1 / -1" }}>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Line</th>
-                  <th>Part</th>
-                  <th className="align-right">Ordered</th>
-                  <th className="align-right">Shipped</th>
-                  <th className="align-right">Ship Now</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(shipOrderTarget?.lines ?? []).map((l) => (
-                  <tr key={l.line_no} style={{ cursor: "default" }}>
-                    <td className="mono">{l.line_no}</td>
-                    <td className="mono">{l.item_id}</td>
-                    <td className="align-right mono num">{l.qty_ordered}</td>
-                    <td className="align-right mono num">{l.qty_shipped ?? "0"}</td>
-                    <td className="align-right">
-                      <input
-                        type="number"
-                        min={0}
-                        step="any"
-                        className="input mono num"
-                        style={{ width: 88 }}
-                        value={shipLineQtys[l.line_no] ?? "0"}
-                        onChange={(e) =>
-                          setShipLineQtys((prev) => ({ ...prev, [l.line_no]: e.target.value }))
+              onChange={(e) => {
+                const nextSloc = e.target.value;
+                const prevSloc = shipSloc;
+                setShipSloc(nextSloc);
+                if (shipOrderTarget) {
+                  const uniquePlants = new Set(
+                    (shipOrderTarget.lines ?? []).map((l) =>
+                      resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id),
+                    ),
+                  );
+                  if (uniquePlants.size <= 1) {
+                    setShipLineSlocs((prev) => {
+                      const next = { ...prev };
+                      for (const l of shipOrderTarget.lines ?? []) {
+                        if (!next[l.line_no] || next[l.line_no] === prevSloc) {
+                          next[l.line_no] = nextSloc;
                         }
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                      }
+                      return next;
+                    });
+                  }
+                }
+              }}
+            />
+            <datalist id="ship-sloc-options">
+              {plantWarehouseIndex.allWarehouses.map((wh) => (
+                <option key={wh} value={wh} />
+              ))}
+            </datalist>
           </div>
+          {shipOrderTarget &&
+            (() => {
+              const shipLines = shipOrderTarget.lines ?? [];
+              const distinctPlants = Array.from(
+                new Set(
+                  shipLines.map((l) => resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id)),
+                ),
+              );
+              return (
+                <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 8 }}>
+                  {distinctPlants.length > 1 && (
+                    <div
+                      className="banner banner-info"
+                      data-testid="ship-mixed-plant-banner"
+                      style={{ fontSize: "12px" }}
+                    >
+                      Mixed-plant shipment ({distinctPlants.join(", ")}): each line ships from its
+                      assigned fulfillment plant warehouse.
+                    </div>
+                  )}
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Line</th>
+                        <th>Part</th>
+                        <th>Plant</th>
+                        <th>Warehouse</th>
+                        <th className="align-right">Ordered</th>
+                        <th className="align-right">Shipped</th>
+                        <th className="align-right">Ship Now</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {shipLines.map((l) => {
+                        const linePlant = resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id);
+                        const plantWarehouses =
+                          plantWarehouseIndex.warehousesByPlant.get(linePlant) ?? [];
+                        const currentLineSloc =
+                          shipLineSlocs[l.line_no] ?? defaultWarehouseForLine(linePlant, l.item_id);
+                        const slocOptions = Array.from(
+                          new Set([
+                            ...plantWarehouses,
+                            ...(currentLineSloc ? [currentLineSloc] : []),
+                          ]),
+                        );
+                        return (
+                          <tr key={l.line_no} style={{ cursor: "default" }}>
+                            <td className="mono">{l.line_no}</td>
+                            <td className="mono">{l.item_id}</td>
+                            <td className="mono" data-testid={`ship-line-plant-${l.line_no}`}>
+                              <span
+                                className={
+                                  linePlant !== shipOrderTarget.plant_id
+                                    ? "badge badge-teal mono"
+                                    : "mono"
+                                }
+                              >
+                                {linePlant}
+                              </span>
+                            </td>
+                            <td>
+                              {slocOptions.length > 0 ? (
+                                <select
+                                  className="select mono"
+                                  data-testid={`ship-line-sloc-${l.line_no}`}
+                                  aria-label={`Warehouse for line ${l.line_no} (${linePlant})`}
+                                  style={{ minWidth: 112 }}
+                                  value={currentLineSloc}
+                                  onChange={(e) =>
+                                    setShipLineSlocs((prev) => ({
+                                      ...prev,
+                                      [l.line_no]: e.target.value,
+                                    }))
+                                  }
+                                >
+                                  {slocOptions.map((wh) => (
+                                    <option key={wh} value={wh}>
+                                      {wh}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  className="input mono"
+                                  data-testid={`ship-line-sloc-${l.line_no}`}
+                                  aria-label={`Warehouse for line ${l.line_no} (${linePlant})`}
+                                  style={{ width: 112 }}
+                                  value={currentLineSloc}
+                                  onChange={(e) =>
+                                    setShipLineSlocs((prev) => ({
+                                      ...prev,
+                                      [l.line_no]: e.target.value,
+                                    }))
+                                  }
+                                />
+                              )}
+                            </td>
+                            <td className="align-right mono num">{l.qty_ordered}</td>
+                            <td className="align-right mono num">{l.qty_shipped ?? "0"}</td>
+                            <td className="align-right">
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                className="input mono num"
+                                style={{ width: 88 }}
+                                value={shipLineQtys[l.line_no] ?? "0"}
+                                onChange={(e) =>
+                                  setShipLineQtys((prev) => ({
+                                    ...prev,
+                                    [l.line_no]: e.target.value,
+                                  }))
+                                }
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
         </form>
       </DrawerModal>
 
@@ -11476,8 +11930,11 @@ export function SalesCpqView() {
                       const found = liveItems.find((it) => it.id === nextId);
                       if (found) {
                         setRescueSwapDesc(found.data.name || "");
-                        if (found.data.standard_unit_cost_6dp && !rescueSwapPrice) {
-                          setRescueSwapPrice(parseDecimal(found.data.standard_unit_cost_6dp).toFixed(2));
+                        const sellPrice = parseDecimal(found.data.default_sell_price);
+                        if (sellPrice > 0) {
+                          setRescueSwapPrice(sellPrice.toFixed(2));
+                        } else {
+                          setRescueSwapPrice("");
                         }
                       }
                     }}

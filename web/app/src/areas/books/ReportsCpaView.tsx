@@ -2642,7 +2642,7 @@ export function ReportsCpaView() {
           >
             {formatShortDate(fromDate)} – {formatShortDate(toDate, true)}
           </button>
-          {caps.can_download_backup && (
+          {reportTab !== "cpa-close" && caps.can_download_backup && (
             <button
               type="button"
               className="btn"
@@ -2654,7 +2654,7 @@ export function ReportsCpaView() {
               {downloadingBackup ? "Saving backup…" : "Back up"}
             </button>
           )}
-          {caps.can_export_financials && (
+          {reportTab !== "cpa-close" && caps.can_export_financials && (
             <button
               type="button"
               className="btn btn-primary"
@@ -3008,6 +3008,7 @@ export function ReportsCpaView() {
                       className="btn btn-primary"
                       onClick={() => void handleDownloadCpaZip()}
                       disabled={downloadingZip}
+                      data-testid="books-download-cpa-zip-btn"
                     >
                       <Download size={13} />
                       <span>{downloadingZip ? "Preparing package…" : "Send to CPA"}</span>
@@ -3040,24 +3041,37 @@ export function ReportsCpaView() {
               <div className="card-header">
                 <h2 className="card-title">
                   <Archive size={14} />
-                  <span>Complete Local Backup &amp; Restore</span>
+                  <span>
+                    {caps.can_restore_backup ? "Complete Local Backup & Restore" : "Complete Local Backup"}
+                  </span>
                 </h2>
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive of your company ledger and attached receipts, or restore a saved backup archive (a safety snapshot is saved automatically before restoring).
+                  {caps.can_restore_backup ? (
+                    <>
+                      Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive
+                      of your company ledger and attached receipts, or restore a saved backup archive (a
+                      safety snapshot is saved automatically before restoring).
+                    </>
+                  ) : (
+                    <>
+                      Download a portable, SHA-256 verified <span className="mono">.tar.gz</span> archive
+                      of your company ledger and attached receipts for offline safekeeping.
+                    </>
+                  )}
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   {caps.can_download_backup && (
                     <button
                       type="button"
-                      className="btn"
+                      className="btn btn-primary"
                       onClick={() => void handleDownloadBackup()}
                       disabled={downloadingBackup}
                       data-testid="cpa-download-backup-btn"
                     >
                       <Archive size={13} />
-                      <span>{downloadingBackup ? "Saving backup…" : "Back up"}</span>
+                      <span>{downloadingBackup ? "Saving backup…" : "Download backup"}</span>
                     </button>
                   )}
                   {caps.can_restore_backup && (

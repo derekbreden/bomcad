@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import {
   DEMO_CM25_GANTT,
@@ -90,6 +91,7 @@ export function OpsOverviewView() {
     return legal;
   })();
   const workspaceName = activeTenantObj?.legal_name?.trim() || liveCompanyLegalName || "this workspace";
+  const workspaceNameSentenceEnd = workspaceName.replace(/\.+$/, "");
 
   useQueryErrorToast("Operations overview", overviewQuery.error, liveAuthenticated);
 
@@ -343,6 +345,7 @@ export function OpsOverviewView() {
               </span>
             )}
           </div>
+          <OpenEscalationsChip />
           {isLiveServerConnected && (
             <button
               type="button"
@@ -426,8 +429,8 @@ export function OpsOverviewView() {
             <CheckCircle2 size={15} style={{ color: "var(--ok-dot)", flexShrink: 0 }} />
             <span>
               {isNonMfg
-                ? `All clear — no active operational alerts in ${workspaceName}.`
-                : `No active CoC holds, planning exceptions, or work-center outages in ${workspaceName}.`}
+                ? `All clear — no active operational alerts in ${workspaceNameSentenceEnd}.`
+                : `No active CoC holds, planning exceptions, or work-center outages in ${workspaceNameSentenceEnd}.`}
             </span>
           </div>
         ) : (

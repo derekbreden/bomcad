@@ -134,6 +134,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   const liveOverview = overviewQuery.data;
   const liveBooks = (liveOverview?.books ?? {}) as Record<string, unknown>;
   const liveProposals = (liveOverview?.proposals ?? {}) as Record<string, unknown>;
+  const balanceAsOfDate =
+    (typeof liveOverview?.as_of === "string" && liveOverview.as_of.trim()) || todayIsoDate();
 
   const liveBs = (liveStatements?.balance_sheet ?? {}) as Record<string, unknown>;
   const liveIs = (liveStatements?.income_statement ?? {}) as Record<string, unknown>;
@@ -768,7 +770,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                         title: "Ledger Balance",
                         items: [
                           { label: "GL Code", value: "1100", mono: true },
-                          { label: "Current Balance", value: formatMoney(checking), mono: true },
+                          { label: `Balance as of ${balanceAsOfDate}`, value: formatMoney(checking), mono: true },
                           { label: "Reserve (1110)", value: formatMoney(reserve), mono: true },
                           { label: "Undeposited (1120)", value: formatMoney(undeposited), mono: true },
                           {
@@ -783,7 +785,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                   })
                 }
               >
-                <span className="kpi-label">Checking</span>
+                <span className="kpi-label">Checking (as of {balanceAsOfDate})</span>
                 <span className={`kpi-value money ${normalizeZero(checking) < 0 ? "money-neg" : ""}`}>
                   {formatMoney(checking)}
                 </span>

@@ -160,6 +160,25 @@ export function PoNewRequisitionModal({
     retry: false,
   });
 
+  const allCoaAccountOptions = useMemo<CoaAccountOption[]>(() => {
+    const raw = coaAccounts ?? accountsQuery.data?.accounts;
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return isLiveServerConnected ? [] : PREVIEW_EXPENSE_ACCOUNTS;
+    }
+    const active: CoaAccountOption[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      if (item.is_active === false || item.active === false) continue;
+      const code = String(item.code ?? "").trim();
+      if (!code) continue;
+      const name = String(item.name ?? code).trim();
+      const accountType = String(item.account_type ?? item.kind ?? "").trim().toLowerCase();
+      const role = String(item.role ?? "").trim().toLowerCase();
+      active.push({ code, name, accountType, role });
+    }
+    return active;
+  }, [coaAccounts, accountsQuery.data, isLiveServerConnected]);
+
   const expenseAccountOptions = useMemo<CoaAccountOption[]>(() => {
     const raw = coaAccounts ?? accountsQuery.data?.accounts;
     const derived = extractCoaExpenseOptions(raw);
@@ -233,6 +252,17 @@ export function PoNewRequisitionModal({
 
   const isNonStockMode = prMode === "non_stock";
   const isExpense = isNonStockMode || category === "non_stock" || category === "service";
+
+  const selectedExpenseAccountOption = useMemo(() => {
+    const code = expenseAccount.trim();
+    if (!code) return null;
+    const lower = code.toLowerCase();
+    return (
+      expenseAccountOptions.find((opt) => opt.code.toLowerCase() === lower) ??
+      allCoaAccountOptions.find((opt) => opt.code.toLowerCase() === lower) ??
+      null
+    );
+  }, [expenseAccount, expenseAccountOptions, allCoaAccountOptions]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -634,6 +664,18 @@ export function PoNewRequisitionModal({
                   }}
                   placeholder={defaultExpenseAccount || "Select expense account"}
                 />
+                {selectedExpenseAccountOption && (
+                  <span
+                    data-testid="new-req-expense-account-name"
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--text-secondary)",
+                      marginTop: 2,
+                    }}
+                  >
+                    {selectedExpenseAccountOption.code} — {selectedExpenseAccountOption.name}
+                  </span>
+                )}
               </div>
               <div className="field">
                 <label htmlFor="new-req-cc">Cost Center (optional)</label>

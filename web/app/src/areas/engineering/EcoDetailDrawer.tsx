@@ -22,6 +22,7 @@ import {
   MessageSquare,
   Play,
   Plus,
+  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -30,7 +31,7 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import { BomcadApiError, bomcadApi } from "../../api/client";
+import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import {
   BomcadViewer3D,
   isLocalDirectCadFormat,
@@ -443,6 +444,59 @@ function isPdfDrawingFile(f: TenantFileMeta): boolean {
   const name = (f.filename ?? "").toLowerCase();
   const mime = (f.mime_type ?? "").toLowerCase();
   return name.endsWith(".pdf") || mime.includes("pdf");
+}
+
+interface EcoVolumetricDiffSummary {
+  addedMm3: number;
+  removedMm3: number;
+  netDeltaMm3: number;
+  movedMm: number;
+  sizeBefore: [number, number, number] | null;
+  sizeAfter: [number, number, number] | null;
+  summaryText: string;
+  compareMs: number;
+}
+
+function parseBoundingTriplet(val: unknown): [number, number, number] | null {
+  if (!Array.isArray(val) || val.length < 3) return null;
+  const nums = val.slice(0, 3).map((v) => Number(v));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  return [nums[0], nums[1], nums[2]];
+}
+
+function formatBoundingTriplet(dims: [number, number, number]): string {
+  return `${dims[0].toFixed(1)} × ${dims[1].toFixed(1)} × ${dims[2].toFixed(1)} mm`;
+}
+
+function parseVolumetricDiff(res: Record<string, unknown>): EcoVolumetricDiffSummary {
+  const summary = (
+    res.compare_summary && typeof res.compare_summary === "object" ? res.compare_summary : {}
+  ) as Record<string, unknown>;
+  const br = (
+    res.blast_radius && typeof res.blast_radius === "object" ? res.blast_radius : {}
+  ) as Record<string, unknown>;
+  const geom = (
+    br.geometry && typeof br.geometry === "object" ? br.geometry : {}
+  ) as Record<string, unknown>;
+
+  const addedRaw = Number(geom.added_mm3 ?? summary.added_mm3 ?? 0);
+  const removedRaw = Number(geom.removed_mm3 ?? summary.removed_mm3 ?? 0);
+  const movedRaw = Number(geom.moved_mm ?? summary.moved_mm ?? 0);
+  const addedMm3 = Number.isFinite(addedRaw) ? addedRaw : 0;
+  const removedMm3 = Number.isFinite(removedRaw) ? removedRaw : 0;
+  const movedMm = Number.isFinite(movedRaw) ? movedRaw : 0;
+  const compareMsRaw = Number(res.compare_ms ?? geom.compare_ms ?? 0);
+
+  return {
+    addedMm3,
+    removedMm3,
+    netDeltaMm3: addedMm3 - removedMm3,
+    movedMm,
+    sizeBefore: parseBoundingTriplet(summary.size_before ?? geom.size_before),
+    sizeAfter: parseBoundingTriplet(summary.size_after ?? geom.size_after),
+    summaryText: String(summary.words ?? geom.summary_text ?? "").trim(),
+    compareMs: Number.isFinite(compareMsRaw) ? compareMsRaw : 0,
+  };
 }
 
 export interface EcoDetailDrawerProps {
@@ -1353,6 +1407,41 @@ export function EcoDetailDrawer({
   const selectedBeforeCad = ecoCadFiles.find((f) => f.file_id === cadBeforeFileId) ?? ecoCadFiles[0] ?? null;
   const selectedAfterCad = ecoCadFiles.find((f) => f.file_id === cadAfterFileId) ?? ecoCadFiles[1] ?? selectedBeforeCad;
 
+  const hasDistinctCadPair = Boolean(
+    eco &&
+      liveAuthenticated &&
+      ecoCadFiles.length >= 2 &&
+      selectedBeforeCad &&
+      selectedAfterCad &&
+      selectedBeforeCad.file_id !== selectedAfterCad.file_id,
+  );
+
+  const eco3dDiffQuery = useQuery({
+    queryKey: [
+      "eco-drawer-3d-diff",
+      activeTenant,
+      eco?.eco_id,
+      selectedBeforeCad?.file_id,
+      selectedAfterCad?.file_id,
+    ],
+    queryFn: async () => {
+      const res = await bomcadApi.cadCompareEco(activeTenant, {
+        company: activeCompany,
+        eco_id: eco!.eco_id,
+        part_id: eco!.part_id,
+        from_rev: eco!.from_rev || "A",
+        to_rev: eco!.to_rev || "B",
+        process_kind: "subtractive_cnc",
+        before_file_id: selectedBeforeCad!.file_id,
+        after_file_id: selectedAfterCad!.file_id,
+      });
+      return parseVolumetricDiff(res);
+    },
+    enabled: hasDistinctCadPair,
+    staleTime: 60_000,
+    retry: false,
+  });
+
   const workflowVersion = useMemo(() => {
     const wfRec = detail?.workflow as ({ version?: number } & Record<string, unknown>) | null | undefined;
     const raw = eco?.workflow_version ?? detailRecord?.workflow_version ?? wfRec?.version;
@@ -1578,22 +1667,37 @@ export function EcoDetailDrawer({
                 <span>{busyAction === "submit" ? "Submitting…" : "Submit for Review"}</span>
               </button>
             )}
-            {canApproveEco &&
-              (statusLower === "draft" ||
-                statusLower === "in_review" ||
-                statusLower === "changes_requested") && (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleApprove(false)}
-                  data-testid="eco-detail-approve-btn"
-                >
-                  <CheckCircle2 size={12} />
-                  <span>{busyAction === "approve" ? "Approving…" : "Approve"}</span>
-                </button>
-              )}
-            {canReviewEco && statusLower !== "implemented" && statusLower !== "rejected" && (
+            {statusLower === "draft" && !canEditEng && (
+              <span
+                className="badge badge-neutral"
+                data-testid="eco-detail-draft-awaiting-pill"
+                style={{ alignSelf: "center" }}
+              >
+                Draft — awaiting submission
+              </span>
+            )}
+            {statusLower === "changes_requested" && !canEditEng && (
+              <span
+                className="badge badge-neutral"
+                data-testid="eco-detail-changes-awaiting-pill"
+                style={{ alignSelf: "center" }}
+              >
+                Changes requested — awaiting resubmission
+              </span>
+            )}
+            {canApproveEco && statusLower === "in_review" && (
+              <button
+                type="button"
+                className="btn"
+                disabled={busyAction !== null}
+                onClick={() => void handleApprove(false)}
+                data-testid="eco-detail-approve-btn"
+              >
+                <CheckCircle2 size={12} />
+                <span>{busyAction === "approve" ? "Approving…" : "Approve"}</span>
+              </button>
+            )}
+            {canReviewEco && statusLower === "in_review" && (
               <>
                 <button
                   type="button"
@@ -1722,7 +1826,7 @@ export function EcoDetailDrawer({
           )}
 
           {/* Inline Request Changes Form */}
-          {showRequestChanges && (
+          {showRequestChanges && statusLower === "in_review" && (
             <div className="card" style={{ padding: 10 }}>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <label className="form-field">
@@ -1755,7 +1859,7 @@ export function EcoDetailDrawer({
           )}
 
           {/* Inline Reject Form */}
-          {showRejectForm && (
+          {showRejectForm && statusLower === "in_review" && (
             <div className="card" style={{ padding: 10 }}>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <label className="form-field">
@@ -2300,14 +2404,45 @@ export function EcoDetailDrawer({
                     <span>{detail.workflow.sla_hours}h SLA</span>
                   </span>
                 )}
-                <span className={`badge ${approvalProgress.ready_to_approve ? "badge-green" : "badge-amber"}`}>
-                  {approvalProgress.ready_to_approve
-                    ? "All Stages Satisfied"
-                    : `${approvalProgress.remaining_stages.length} stage(s) pending`}
+                <span
+                  className={`badge ${
+                    statusLower === "draft"
+                      ? "badge-neutral"
+                      : approvalProgress.ready_to_approve
+                        ? "badge-green"
+                        : "badge-amber"
+                  }`}
+                >
+                  {statusLower === "draft"
+                    ? "Draft — awaiting submission"
+                    : approvalProgress.ready_to_approve
+                      ? "All Stages Satisfied"
+                      : `${approvalProgress.remaining_stages.length} stage(s) pending`}
                 </span>
               </div>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {statusLower === "draft" && (
+                <div
+                  data-testid="eco-ccb-draft-pill"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    fontSize: "var(--text-xs)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <span className="badge badge-neutral">Draft — awaiting submission</span>
+                  <span>
+                    {canEditEng
+                      ? "Submit this ECO for review before recording CCB sign-offs."
+                      : "CCB sign-offs open after Engineering submits this ECO for review."}
+                  </span>
+                </div>
+              )}
               {(!detail.workflow || !Array.isArray(detail.workflow.stages) || detail.workflow.stages.length === 0) ? (
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                   No multi-stage workflow linked yet. Submit for review or assign a workflow to enable stage sign-offs.
@@ -2333,8 +2468,7 @@ export function EcoDetailDrawer({
                     const stageRoleMatch = userMatchesCcbStage(activeRoles, caps, stageRoles);
                     const canActOnStage =
                       stageRoleMatch.allowed &&
-                      statusLower !== "implemented" &&
-                      statusLower !== "rejected";
+                      statusLower === "in_review";
                     return (
                       <div
                         key={stage.stage_id}
@@ -2673,6 +2807,128 @@ export function EcoDetailDrawer({
                         />
                       </div>
                     ))}
+                  </div>
+                  <div
+                    data-testid="eco-drawer-3d-diff-summary"
+                    style={{
+                      border: "1px solid var(--border-hairline)",
+                      borderRadius: "var(--radius-sm)",
+                      padding: "8px 10px",
+                      background: "var(--bg-panel)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <strong style={{ fontSize: "var(--text-xs)" }}>Volumetric 3D Diff</strong>
+                        {eco3dDiffQuery.data && eco3dDiffQuery.data.compareMs > 0 && (
+                          <span className="badge badge-neutral mono">
+                            {Math.round(eco3dDiffQuery.data.compareMs)} ms
+                          </span>
+                        )}
+                      </div>
+                      {hasDistinctCadPair && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                          disabled={eco3dDiffQuery.isFetching}
+                          onClick={() => void eco3dDiffQuery.refetch()}
+                          data-testid="eco-drawer-rerun-3d-diff-btn"
+                        >
+                          <RefreshCw size={11} />
+                          <span>{eco3dDiffQuery.isFetching ? "Comparing…" : "Run 3D diff"}</span>
+                        </button>
+                      )}
+                    </div>
+                    {!hasDistinctCadPair ? (
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        Select two distinct CAD files above to compute added and removed volume.
+                      </div>
+                    ) : eco3dDiffQuery.isLoading ? (
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        Computing volumetric 3D diff between baseline and proposed revisions…
+                      </div>
+                    ) : eco3dDiffQuery.isError ? (
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        3D volumetric diff unavailable: {formatApiError(eco3dDiffQuery.error).message}
+                      </div>
+                    ) : eco3dDiffQuery.data ? (
+                      <>
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                            gap: 8,
+                            fontSize: "var(--text-xs)",
+                          }}
+                        >
+                          <div>
+                            <div style={{ color: "var(--text-muted)" }}>Added Volume</div>
+                            <div
+                              className="mono"
+                              style={{
+                                fontWeight: 650,
+                                color:
+                                  eco3dDiffQuery.data.addedMm3 > 0.1
+                                    ? "var(--status-red)"
+                                    : "var(--text-primary)",
+                              }}
+                            >
+                              +{eco3dDiffQuery.data.addedMm3.toFixed(1)} mm³
+                            </div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--text-muted)" }}>Removed Volume</div>
+                            <div className="mono" style={{ fontWeight: 650 }}>
+                              -{eco3dDiffQuery.data.removedMm3.toFixed(1)} mm³
+                            </div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--text-muted)" }}>Net Delta</div>
+                            <div className="mono" style={{ fontWeight: 650 }}>
+                              {eco3dDiffQuery.data.netDeltaMm3 >= 0 ? "+" : ""}
+                              {eco3dDiffQuery.data.netDeltaMm3.toFixed(1)} mm³
+                            </div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--text-muted)" }}>Max Shift</div>
+                            <div className="mono" style={{ fontWeight: 650 }}>
+                              {eco3dDiffQuery.data.movedMm.toFixed(2)} mm
+                            </div>
+                          </div>
+                        </div>
+                        {(eco3dDiffQuery.data.sizeBefore || eco3dDiffQuery.data.sizeAfter) && (
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                            <strong>Bounding Box:</strong>{" "}
+                            <span className="mono">
+                              {eco3dDiffQuery.data.sizeBefore
+                                ? formatBoundingTriplet(eco3dDiffQuery.data.sizeBefore)
+                                : "—"}
+                              {" → "}
+                              {eco3dDiffQuery.data.sizeAfter
+                                ? formatBoundingTriplet(eco3dDiffQuery.data.sizeAfter)
+                                : "—"}
+                            </span>
+                          </div>
+                        )}
+                        {eco3dDiffQuery.data.summaryText && (
+                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                            {eco3dDiffQuery.data.summaryText}
+                          </div>
+                        )}
+                      </>
+                    ) : null}
                   </div>
                 </div>
               ) : selectedBeforeCad ? (

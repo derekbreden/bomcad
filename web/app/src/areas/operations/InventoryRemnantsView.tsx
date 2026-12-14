@@ -912,17 +912,28 @@ export function InventoryRemnantsView() {
   const [reqVendorOverride, setReqVendorOverride] = useState<Record<string, string>>({});
   const [convertingReqId, setConvertingReqId] = useState<string | null>(null);
 
+  const lastAppliedNavHintAtRef = useRef<number>(0);
+
   const applyInventoryNavHints = (): boolean => {
     let hintedTab: InvSubtab | null = null;
     const rawTab = consumeNavHint("bomcad.inventory.tab");
     if (rawTab) {
-      if (rawTab === "purchasing") hintedTab = "purchasing";
-      else if (rawTab === "buyer-queue" || rawTab === "buyer_queue") hintedTab = "buyer-queue";
-      else if (rawTab === "shelf") hintedTab = "shelf";
-      else if (rawTab === "stock" || rawTab === "movements") hintedTab = "movements";
-      else if (rawTab === "remnants") hintedTab = "remnants";
-      else if (rawTab === "reconcile") hintedTab = "reconcile";
-      else if (rawTab === "hana-mmbe") hintedTab = "hana-mmbe";
+      const normalized = rawTab.trim().toLowerCase();
+      if (normalized === "purchasing" || normalized === "purchase-orders" || normalized === "pos") {
+        hintedTab = "purchasing";
+      } else if (normalized === "buyer-queue" || normalized === "buyer_queue") {
+        hintedTab = "buyer-queue";
+      } else if (normalized === "shelf") {
+        hintedTab = "shelf";
+      } else if (normalized === "stock" || normalized === "movements") {
+        hintedTab = "movements";
+      } else if (normalized === "remnants") {
+        hintedTab = "remnants";
+      } else if (normalized === "reconcile") {
+        hintedTab = "reconcile";
+      } else if (normalized === "hana-mmbe") {
+        hintedTab = "hana-mmbe";
+      }
     }
     const focusPo = consumeNavHint("bomcad.inventory.focusPoId");
     if (focusPo) {
@@ -969,6 +980,7 @@ export function InventoryRemnantsView() {
       }
     }
     if (hintedTab) {
+      lastAppliedNavHintAtRef.current = Date.now();
       setSubtab(hintedTab);
       return true;
     }
@@ -978,6 +990,15 @@ export function InventoryRemnantsView() {
   useNavHintListener(() => {
     applyInventoryNavHints();
   });
+
+  useEffect(() => {
+    const onHashChange = () => {
+      applyInventoryNavHints();
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const mountedTenantKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -993,7 +1014,7 @@ export function InventoryRemnantsView() {
     mountedTenantKeyRef.current = key;
 
     const consumed = applyInventoryNavHints();
-    if (!consumed) {
+    if (!consumed && Date.now() - lastAppliedNavHintAtRef.current > 2000) {
       setSubtab(wantHana ? "hana-mmbe" : "shelf");
     }
     setMmbeFilter("all");
@@ -3479,11 +3500,11 @@ export function InventoryRemnantsView() {
                 <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
                     <col />
-                    <col style={{ width: 128 }} />
-                    <col style={{ width: 88 }} />
-                    <col style={{ width: 82 }} />
-                    <col style={{ width: 164 }} />
-                    <col style={{ width: 206 }} />
+                    <col style={{ width: 116 }} />
+                    <col style={{ width: 76 }} />
+                    <col style={{ width: 70 }} />
+                    <col style={{ width: 228 }} />
+                    <col style={{ width: 236 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -3622,8 +3643,8 @@ export function InventoryRemnantsView() {
                           <td className="align-right mono num" style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
                             {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
                           </td>
-                          <td>
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                          <td style={{ minWidth: 0, overflow: "hidden" }}>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center", minWidth: 0 }}>
                               {row.status === "out_of_stock" ? (
                                 <span className="badge badge-red">Out of Stock</span>
                               ) : row.status === "low_stock" ? (
@@ -3634,7 +3655,11 @@ export function InventoryRemnantsView() {
                               {row.positions
                                 .filter((p) => p.bucket !== "Unrestricted")
                                 .map((p) => (
-                                  <span key={p.id} className={`badge ${BUCKET_META[p.bucket].badgeClass}`}>
+                                  <span
+                                    key={p.id}
+                                    className={`badge ${BUCKET_META[p.bucket].badgeClass}`}
+                                    style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
+                                  >
                                     {BUCKET_META[p.bucket].label}
                                     {p.bucketQualifier ? ` · ${p.bucketQualifier}` : ""}
                                   </span>
@@ -3644,8 +3669,10 @@ export function InventoryRemnantsView() {
                                   key={warn}
                                   className="badge badge-orange"
                                   data-testid={`shelf-eco-warning-${row.partId}`}
+                                  title={warn}
+                                  style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
                                 >
-                                  <AlertTriangle size={10} />
+                                  <AlertTriangle size={10} style={{ flexShrink: 0 }} />
                                   <span>{warn}</span>
                                 </span>
                               ))}
@@ -3653,13 +3680,14 @@ export function InventoryRemnantsView() {
                                 <span
                                   className="badge badge-teal mono"
                                   data-testid={`shelf-rescue-badge-${row.partId}`}
+                                  style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
                                 >
                                   Sibling rescue: {topTransferRec.suggested_transfer_qty} ({topTransferRec.from_plant_id} → {topTransferRec.to_plant_id})
                                 </span>
                               )}
                             </div>
                           </td>
-                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                          <td className="align-right" style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
                             <RowActionMenu
                               primary={primary}
                               secondary={secondary}

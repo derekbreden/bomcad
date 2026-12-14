@@ -64,7 +64,7 @@ interface CrmBlanketOrderDto {
 interface CrmRmaDto {
   id: string; customer_id: string; sales_order_id?: string | null; plant_id: string; currency: string;
   status: string; reason: string; authorized_total: string; credit_memo_id?: string | null;
-  lines: Array<{ line_no: number; item_id: string; qty_remaining: string }>;
+  lines: Array<{ line_no: number; item_id: string; qty_remaining: string; qty_received?: string }>;
 }
 
 const OPP_STAGES = [
@@ -128,7 +128,7 @@ export function SalesCustomer360Panel({
   const canManageOwner = !caps.is_agent && (caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin);
   const canCreateRma = !caps.is_agent && (caps.can_write_sales || caps.can_manage_quality || caps.is_admin);
   const canReceiveRma = !caps.is_agent && (caps.can_post_stock || caps.can_manage_quality || caps.is_admin);
-  const canCreditRma = !caps.is_agent && (caps.can_post_invoice || caps.can_post_journal || caps.is_admin);
+  const canCreditRma = !caps.is_agent && (caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin);
   const queryClient = useQueryClient();
 
   const invalidate = (...keys: Array<readonly unknown[]>) =>
@@ -187,6 +187,7 @@ export function SalesCustomer360Panel({
   const [receiveNotes, setReceiveNotes] = useState("");
   const [receivingRma, setReceivingRma] = useState(false);
   const [creditingRmaId, setCreditingRmaId] = useState<string | null>(null);
+  const [escalatingRmaId, setEscalatingRmaId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!focusCustomerId) return;
@@ -215,6 +216,14 @@ export function SalesCustomer360Panel({
     enabled: isLiveServerConnected && Boolean(selectedCustomerId),
     retry: false,
   });
+
+  const ordersReadinessQuery = useQuery({
+    queryKey: ["sales-orders-readiness", tenant, company],
+    queryFn: () => bomcadApi.getSalesOrdersReadinessSummary(tenant, company),
+    enabled: isLiveServerConnected && innerTab === "overview",
+    retry: false,
+  });
+  const readinessByOrder = ordersReadinessQuery.data?.by_order ?? {};
 
   const opportunitiesQuery = useQuery({
     queryKey: ["crm-opportunities", tenant, company, oppScopeAll ? "all" : selectedCustomerId],
@@ -394,7 +403,13 @@ export function SalesCustomer360Panel({
     try {
       if (editingEntry) await bomcadApi.updateMaster(tenant, "customers", editingEntry.id, editingEntry.version, payload as unknown as Record<string, unknown>);
       else await bomcadApi.createMaster(tenant, "customers", payload as unknown as Record<string, unknown>);
-      await invalidate(["master-customers-cpq", tenant], ["sales-customer-360", tenant], ["sales-orders-readiness", tenant], ["sales-order-diagnostics", tenant]);
+      await invalidate(
+        ["master-customers-cpq", tenant],
+        ["master-sales-orders", tenant],
+        ["sales-customer-360", tenant],
+        ["sales-orders-readiness", tenant],
+        ["sales-order-diagnostics", tenant],
+      );
       setSelectedCustomerId(payload.id);
       setEditorOpen(false);
       onToast({ tone: "ok", title: editingEntry ? `Updated Customer ${payload.name}` : `Created Customer ${payload.name}`, detail: `${validContacts.length} contact(s) saved.` });
@@ -478,7 +493,14 @@ export function SalesCustomer360Panel({
         state: stForm.state.trim(), postal_code: stForm.zip.trim(), country_iso2: stForm.country.trim().toUpperCase() || "US",
         delivery_instructions: stForm.instr.trim() || undefined, is_default: stForm.isDefault,
       });
-      await invalidate(["crm-ship-to", tenant, selectedCustomerId], ["sales-customer-360", tenant], ["master-customers-cpq", tenant]);
+      await invalidate(
+        ["crm-ship-to", tenant, selectedCustomerId],
+        ["sales-customer-360", tenant],
+        ["master-customers-cpq", tenant],
+        ["master-sales-orders", tenant],
+        ["sales-orders-readiness", tenant],
+        ["sales-order-diagnostics", tenant],
+      );
       setStForm({ label: "", recipient: "", phone: "", street: "", city: "", state: "", zip: "", country: "US", instr: "", isDefault: false });
       setNewShipToOpen(false);
       onToast({ tone: "ok", title: "Ship-to location saved" });
@@ -489,7 +511,14 @@ export function SalesCustomer360Panel({
     if (!selectedCustomerId) return;
     try {
       await bomcadApi.deleteCustomerShipTo(tenant, selectedCustomerId, locId);
-      await invalidate(["crm-ship-to", tenant, selectedCustomerId], ["sales-customer-360", tenant]);
+      await invalidate(
+        ["crm-ship-to", tenant, selectedCustomerId],
+        ["sales-customer-360", tenant],
+        ["master-customers-cpq", tenant],
+        ["master-sales-orders", tenant],
+        ["sales-orders-readiness", tenant],
+        ["sales-order-diagnostics", tenant],
+      );
       onToast({ tone: "ok", title: "Ship-to location removed" });
     } catch (err) { onError("Delete ship-to location", err); }
   };
@@ -623,10 +652,47 @@ export function SalesCustomer360Panel({
     setCreditingRmaId(rma.id);
     try {
       const res = (await bomcadApi.issueCrmRmaCreditMemo(tenant, rma.id, { company })) as Record<string, unknown>;
-      await invalidate(["crm-rmas", tenant], ["sales-customer-360", tenant]);
+      await invalidate(
+        ["crm-rmas", tenant],
+        ["sales-customer-360", tenant],
+        ["sales-orders-readiness", tenant],
+        ["sales-order-diagnostics", tenant],
+      );
       const cmId = typeof res.credit_memo_id === "string" ? res.credit_memo_id : "";
       onToast({ tone: "ok", title: cmId ? `Issued Credit Memo ${cmId}` : `Issued credit memo for ${rma.id}` });
     } catch (err) { onError("Issue RMA credit memo", err); } finally { setCreditingRmaId(null); }
+  };
+
+  const handleEscalateRmaToFinance = async (rma: CrmRmaDto) => {
+    setEscalatingRmaId(rma.id);
+    try {
+      const custName = c360?.customer.name ?? selectedEntry?.data.name ?? rma.customer_id;
+      const res = await bomcadApi.createHubEscalation(tenant, {
+        company,
+        department: "finance",
+        title: `Credit memo requested for RMA ${rma.id}`,
+        summary: `Requesting Finance to issue AR credit memo (${formatMoney(rma.authorized_total, rma.currency)}) for RMA ${rma.id}${rma.sales_order_id ? ` (SO ${rma.sales_order_id})` : ""} — ${rma.reason}. Status: ${formatStatusLabel(rma.status)}.`,
+        priority: "normal",
+        pre_order: false,
+        entity_kind: rma.sales_order_id ? "sales_order" : "customer",
+        entity_id: rma.sales_order_id || rma.customer_id,
+        customer_id: rma.customer_id,
+        customer_name: custName,
+      });
+      const ticketId = String(
+        res.id ?? (res.escalation as Record<string, unknown> | undefined)?.id ?? "",
+      );
+      await invalidate(["hub-escalations-summary", tenant], ["hub-escalations", tenant]);
+      onToast({
+        tone: "ok",
+        title: ticketId ? `Escalated ${rma.id} to Finance (${ticketId})` : `Escalated ${rma.id} to Finance`,
+        detail: "Logged in Escalations Hub for Finance credit memo review.",
+      });
+    } catch (err) {
+      onError("Escalate RMA to Finance", err);
+    } finally {
+      setEscalatingRmaId(null);
+    }
   };
 
   const utilPct = c360?.credit?.utilization_pct != null ? Math.max(0, parseDecimal(String(c360.credit.utilization_pct))) : null;
@@ -848,12 +914,42 @@ export function SalesCustomer360Panel({
                           <tbody>
                             {c360.orders.slice(0, 12).map((o) => {
                               const tot = (o.lines ?? []).reduce((sum, l) => sum + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_price), 0);
+                              const ordStatusLower = (o.status ?? "confirmed").toLowerCase();
+                              const isClosedOrder = ["shipped", "invoiced", "completed", "closed", "cancelled", "canceled"].includes(ordStatusLower);
+                              const readiness = readinessByOrder[o.id];
+                              const ordCreditLower = (o.credit_status ?? "").toLowerCase();
+                              const isBlockedOrder =
+                                !isClosedOrder &&
+                                (readiness
+                                  ? !readiness.can_ship || readiness.error_count > 0
+                                  : ordCreditLower === "blocked" ||
+                                    Boolean(o.delivery_block?.trim()) ||
+                                    Boolean(o.billing_block?.trim()) ||
+                                    Boolean(c360.credit.credit_hold && ordCreditLower !== "released"));
+                              const blockerCount = readiness?.error_count ?? (isBlockedOrder ? 1 : 0);
+                              const blockerTip = readiness?.top_blocker_title
+                                ? `${readiness.top_blocker_department ? `${readiness.top_blocker_department}: ` : ""}${readiness.top_blocker_title}`
+                                : "Order has active blockers";
                               return (
                                 <tr key={o.id} onClick={() => onOpenOrder(o.id)}>
                                   <td className="mono" style={{ fontWeight: 650 }}>{o.id}</td>
                                   <td className="mono date-cell">{o.order_date}</td>
                                   <td className="align-right money">{formatMoney(tot, o.currency)}</td>
-                                  <td><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(o.status ?? "confirmed")}</span></span></td>
+                                  <td>
+                                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                      <span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(o.status ?? "confirmed")}</span></span>
+                                      {isBlockedOrder && (
+                                        <span
+                                          className="status-signal err"
+                                          data-testid={`c360-order-blocker-${o.id}`}
+                                          title={blockerTip}
+                                        >
+                                          <span className="dot" />
+                                          <span>{blockerCount > 1 ? `Blocked · ${blockerCount}` : "Blocked"}</span>
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
                                   <td className="align-right"><ArrowRight size={12} /></td>
                                 </tr>
                               );
@@ -1223,7 +1319,14 @@ export function SalesCustomer360Panel({
                                 ...(!loc.is_default ? [{
                                   label: "Set as Default",
                                   onClick: () => void bomcadApi.updateCustomerShipTo(tenant, selectedCustomerId, loc.id, { company, label: loc.label, address: loc.address, is_default: true })
-                                    .then(() => invalidate(["crm-ship-to", tenant, selectedCustomerId]))
+                                    .then(() => invalidate(
+                                      ["crm-ship-to", tenant, selectedCustomerId],
+                                      ["sales-customer-360", tenant],
+                                      ["master-customers-cpq", tenant],
+                                      ["master-sales-orders", tenant],
+                                      ["sales-orders-readiness", tenant],
+                                      ["sales-order-diagnostics", tenant],
+                                    ))
                                     .then(() => onToast({ tone: "ok", title: `${loc.label} set as default` }))
                                     .catch((err) => onError("Set default ship-to", err)),
                                 }] : []),
@@ -1632,6 +1735,34 @@ export function SalesCustomer360Panel({
                     ) : (
                       customerRmas.map((r) => {
                         const hasRemaining = r.lines.some((l) => parseDecimal(l.qty_remaining) > 0);
+                        const statusLower = (r.status ?? "").toLowerCase();
+                        const isReceivedOrInspected =
+                          statusLower === "received" ||
+                          statusLower === "partially_received" ||
+                          statusLower === "inspected" ||
+                          r.lines.some((l) => parseDecimal(l.qty_received ?? "0") > 0);
+                        const canOfferCredit = canCreditRma && !r.credit_memo_id && statusLower !== "closed";
+                        const canOfferEscalate = !canCreditRma && canRequestRelease && !r.credit_memo_id && statusLower !== "closed";
+                        const showReceivePrimary =
+                          canReceiveRma && hasRemaining && statusLower !== "credited" && statusLower !== "closed";
+                        const creditAction = {
+                          label: creditingRmaId === r.id ? "Issuing…" : "Issue Credit Memo",
+                          disabled: creditingRmaId === r.id || !isReceivedOrInspected,
+                          title: !isReceivedOrInspected
+                            ? "Receive RMA return before issuing credit"
+                            : "Issue AR credit memo for received return",
+                          testId: `rma-credit-btn-${r.id}`,
+                          onClick: () => void handleIssueRmaCredit(r),
+                        };
+                        const escalateAction = {
+                          label: escalatingRmaId === r.id ? "Escalating…" : "Escalate to Finance",
+                          disabled: escalatingRmaId === r.id,
+                          title: !isReceivedOrInspected
+                            ? "Receive RMA return before issuing credit; escalates request to Finance"
+                            : "Create a Finance escalation to issue an AR credit memo",
+                          testId: `rma-escalate-finance-btn-${r.id}`,
+                          onClick: () => void handleEscalateRmaToFinance(r),
+                        };
                         return (
                           <tr key={r.id} style={{ cursor: "default" }}>
                             <td className="mono" style={{ fontWeight: 700 }}>{r.id}</td>
@@ -1641,12 +1772,31 @@ export function SalesCustomer360Panel({
                             </td>
                             <td className="r num money">{formatMoney(r.authorized_total, r.currency)}</td>
                             <td><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(r.status)}</span></span></td>
-                            <td className="mono" style={{ fontSize: "11.5px" }}>{r.credit_memo_id || "—"}</td>
+                            <td className="mono" style={{ fontSize: "11.5px" }}>
+                              {r.credit_memo_id ? (
+                                r.credit_memo_id
+                              ) : !isReceivedOrInspected && statusLower !== "closed" ? (
+                                <span className="cell-muted" style={{ fontFamily: "inherit" }}>
+                                  Receive RMA return before issuing credit
+                                </span>
+                              ) : (
+                                "—"
+                              )}
+                            </td>
                             <td className="r">
                               <RowActionMenu
-                                primary={canReceiveRma && hasRemaining && r.status !== "credited" && r.status !== "closed" ? { label: "Receive", onClick: () => setReceiveTarget(r) } : undefined}
+                                primary={
+                                  showReceivePrimary
+                                    ? { label: "Receive", onClick: () => setReceiveTarget(r) }
+                                    : canOfferCredit
+                                      ? creditAction
+                                      : canOfferEscalate
+                                        ? escalateAction
+                                        : undefined
+                                }
                                 overflow={[
-                                  ...(canCreditRma && !r.credit_memo_id ? [{ label: creditingRmaId === r.id ? "Issuing…" : "Issue Credit Memo", disabled: creditingRmaId === r.id, onClick: () => void handleIssueRmaCredit(r) }] : []),
+                                  ...(showReceivePrimary && canOfferCredit ? [creditAction] : []),
+                                  ...(showReceivePrimary && canOfferEscalate ? [escalateAction] : []),
                                   ...(r.sales_order_id ? [{ label: `Open Order ${r.sales_order_id}`, onClick: () => onOpenOrder(r.sales_order_id!) }] : []),
                                 ]}
                                 menuLabel={`Actions for RMA ${r.id}`}

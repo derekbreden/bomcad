@@ -257,6 +257,13 @@ export function MrpItemMasterModal({
   onSubmitPayload,
   pushToast,
 }: MrpItemMasterModalProps) {
+  const caps = useCapabilities();
+  const canEditEngineering = caps.can_edit_engineering_master || caps.is_admin;
+  const canEditFinance = caps.can_manage_finance_master || caps.is_admin;
+  const canSaveMaterial = canEditEngineering || caps.can_edit_planning_params;
+  const lockEngineeringFields = !canEditEngineering;
+  const lockFinanceFields = !canEditFinance;
+
   const [activeTab, setActiveTab] = useState<Mm02Tab>("basic");
   const [jsonMode, setJsonMode] = useState(false);
   const [jsonText, setJsonText] = useState("");
@@ -483,29 +490,40 @@ export function MrpItemMasterModal({
       serializedPlantMrp[pk] = plantPayload;
     }
 
+    const preserveEngineering = mode === "edit" && lockEngineeringFields;
+    const preserveFinance = mode === "edit" && lockFinanceFields;
+
     const payload: Record<string, unknown> = {
       ...existingBase,
       id: finalId,
       company: String(existingBase.company ?? activeCompany),
-      sku: finalSku,
-      name: name.trim(),
-      description: description.trim(),
-      kind,
-      base_unit: baseUnit.toLowerCase(),
-      standard_unit_cost_6dp: cleanDecDefault(standardCost, "0.000000"),
-      default_sell_price: cleanDecDefault(sellPrice, "0.00"),
+      sku: preserveEngineering ? String(existingBase.sku ?? finalSku) : finalSku,
+      name: preserveEngineering ? String(existingBase.name ?? name.trim()) : name.trim(),
+      description: preserveEngineering ? String(existingBase.description ?? description.trim()) : description.trim(),
+      kind: preserveEngineering ? ((existingBase.kind as ItemKind | undefined) ?? kind) : kind,
+      base_unit: preserveEngineering ? String(existingBase.base_unit ?? baseUnit.toLowerCase()) : baseUnit.toLowerCase(),
+      ...(preserveFinance
+        ? {}
+        : {
+            standard_unit_cost_6dp: cleanDecDefault(standardCost, "0.000000"),
+            default_sell_price: cleanDecDefault(sellPrice, "0.00"),
+          }),
       plant_mrp: serializedPlantMrp,
     };
 
     const optTopStr: Array<[string, string | undefined]> = [
-      ["revision", cleanOptStr(revision)],
+      ...(preserveEngineering ? [] : ([["revision", cleanOptStr(revision)]] as Array<[string, string | undefined]>)),
       ["material_status", cleanOptStr(materialStatus)],
-      ["valuation_method", cleanOptStr(valuationMethod)],
       ["purchasing_group", firstPurchasingGroup],
       ["procurement_type", firstProcurementType],
-      ["inventory_account", cleanOptStr(inventoryAcct)],
-      ["cogs_account", cleanOptStr(cogsAcct)],
-      ["revenue_account", cleanOptStr(revenueAcct)],
+      ...(preserveFinance
+        ? []
+        : ([
+            ["valuation_method", cleanOptStr(valuationMethod)],
+            ["inventory_account", cleanOptStr(inventoryAcct)],
+            ["cogs_account", cleanOptStr(cogsAcct)],
+            ["revenue_account", cleanOptStr(revenueAcct)],
+          ] as Array<[string, string | undefined]>)),
     ];
     for (const [k, v] of optTopStr) {
       if (v !== undefined) payload[k] = v;
@@ -574,8 +592,6 @@ export function MrpItemMasterModal({
     }
   };
 
-  const caps = useCapabilities();
-  const canSaveMaterial = caps.can_edit_engineering_master || caps.can_edit_planning_params;
   const unusedPlants = plantsList.filter((p) => !plantMrpById[p.plant_id]);
 
   return (
@@ -792,12 +808,33 @@ export function MrpItemMasterModal({
             {/* TAB 1: BASIC */}
             {activeTab === "basic" && (
               <div className="form-grid" data-testid="mm02-panel-basic">
+                {(lockEngineeringFields || lockFinanceFields) && (
+                  <div
+                    data-testid="mm02-field-lock-notice"
+                    style={{
+                      gridColumn: "1 / -1",
+                      fontSize: "var(--text-xs)",
+                      color: "var(--text-secondary)",
+                      padding: "6px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-panel)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                  >
+                    {lockEngineeringFields && lockFinanceFields
+                      ? "Engineering master and costing/GL fields are read-only for your role. Update MRP 1–4 and purchasing planning parameters in the tabs above."
+                      : lockEngineeringFields
+                        ? "Engineering master fields are read-only for your role."
+                        : "Costing and GL valuation fields are read-only for your role."}
+                  </div>
+                )}
                 <div className="field">
                   <label htmlFor="mm02-part-id">Part ID</label>
                   <input
                     id="mm02-part-id"
                     className="input mono"
-                    disabled={mode === "edit"}
+                    disabled={mode === "edit" || lockEngineeringFields}
+                    title={lockEngineeringFields ? "Engineering or Admin permission required" : undefined}
                     placeholder="e.g. PRT-MNT-401"
                     value={partId}
                     onChange={(e) => {
@@ -812,6 +849,8 @@ export function MrpItemMasterModal({
                     id="mm02-sku"
                     className="input mono"
                     data-testid="mm02-sku-input"
+                    disabled={lockEngineeringFields}
+                    title={lockEngineeringFields ? "Engineering or Admin permission required" : undefined}
                     placeholder="e.g. PRT-MNT-401"
                     value={sku}
                     onChange={(e) => setSku(e.target.value)}
@@ -824,6 +863,8 @@ export function MrpItemMasterModal({
                     className="input"
                     data-testid="mm02-name-input"
                     required
+                    disabled={lockEngineeringFields}
+                    title={lockEngineeringFields ? "Engineering or Admin permission required" : undefined}
                     placeholder="e.g. Pump Housing Manifold"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
@@ -835,6 +876,8 @@ export function MrpItemMasterModal({
                     id="mm02-desc"
                     className="input"
                     data-testid="mm02-description-input"
+                    disabled={lockEngineeringFields}
+                    title={lockEngineeringFields ? "Engineering or Admin permission required" : undefined}
                     placeholder="Detailed specification, alloy, or finish notes"
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
@@ -846,6 +889,8 @@ export function MrpItemMasterModal({
                     id="mm02-kind"
                     className="select"
                     data-testid="mm02-kind-select"
+                    disabled={lockEngineeringFields}
+                    title={lockEngineeringFields ? "Engineering or Admin permission required" : undefined}
                     value={kind}
                     onChange={(e) => setKind(e.target.value as ItemKind)}
                   >
@@ -862,6 +907,8 @@ export function MrpItemMasterModal({
                     id="mm02-unit"
                     className="select mono"
                     data-testid="mm02-unit-select"
+                    disabled={lockEngineeringFields}
+                    title={lockEngineeringFields ? "Engineering or Admin permission required" : undefined}
                     value={baseUnit}
                     onChange={(e) => setBaseUnit(e.target.value)}
                   >
@@ -878,6 +925,8 @@ export function MrpItemMasterModal({
                     id="mm02-rev"
                     className="input mono"
                     data-testid="mm02-revision-input"
+                    disabled={lockEngineeringFields}
+                    title={lockEngineeringFields ? "Engineering or Admin permission required" : undefined}
                     value={revision}
                     onChange={(e) => setRevision(e.target.value)}
                   />
@@ -904,6 +953,8 @@ export function MrpItemMasterModal({
                     id="mm02-std-cost"
                     className="input mono num"
                     data-testid="mm02-standard-cost-input"
+                    disabled={lockFinanceFields}
+                    title={lockFinanceFields ? "Finance or Admin permission required" : undefined}
                     value={standardCost}
                     onChange={(e) => setStandardCost(e.target.value)}
                   />
@@ -914,6 +965,8 @@ export function MrpItemMasterModal({
                     id="mm02-sell-price"
                     className="input mono num"
                     data-testid="mm02-sell-price-input"
+                    disabled={lockFinanceFields}
+                    title={lockFinanceFields ? "Finance or Admin permission required" : undefined}
                     value={sellPrice}
                     onChange={(e) => setSellPrice(e.target.value)}
                   />
@@ -923,6 +976,8 @@ export function MrpItemMasterModal({
                   <select
                     id="mm02-val-method"
                     className="select"
+                    disabled={lockFinanceFields}
+                    title={lockFinanceFields ? "Finance or Admin permission required" : undefined}
                     value={valuationMethod}
                     onChange={(e) => setValuationMethod(e.target.value)}
                   >
@@ -961,6 +1016,8 @@ export function MrpItemMasterModal({
                   <input
                     id="mm02-inv-acct"
                     className="input mono"
+                    disabled={lockFinanceFields}
+                    title={lockFinanceFields ? "Finance or Admin permission required" : undefined}
                     placeholder="e.g. 1300"
                     value={inventoryAcct}
                     onChange={(e) => setInventoryAcct(e.target.value)}
@@ -971,6 +1028,8 @@ export function MrpItemMasterModal({
                   <input
                     id="mm02-cogs-acct"
                     className="input mono"
+                    disabled={lockFinanceFields}
+                    title={lockFinanceFields ? "Finance or Admin permission required" : undefined}
                     placeholder="e.g. 5000"
                     value={cogsAcct}
                     onChange={(e) => setCogsAcct(e.target.value)}
@@ -981,6 +1040,8 @@ export function MrpItemMasterModal({
                   <input
                     id="mm02-rev-acct"
                     className="input mono"
+                    disabled={lockFinanceFields}
+                    title={lockFinanceFields ? "Finance or Admin permission required" : undefined}
                     placeholder="e.g. 4000"
                     value={revenueAcct}
                     onChange={(e) => setRevenueAcct(e.target.value)}
@@ -1432,6 +1493,8 @@ export function MrpItemMasterModal({
                     id="mm02-purch-cost"
                     className="input mono num"
                     data-testid="mm02-purchasing-standard-cost"
+                    disabled={lockFinanceFields}
+                    title={lockFinanceFields ? "Finance or Admin permission required" : undefined}
                     value={standardCost}
                     onChange={(e) => setStandardCost(e.target.value)}
                   />

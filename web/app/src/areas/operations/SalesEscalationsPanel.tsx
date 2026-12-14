@@ -20,7 +20,8 @@ import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { triggerBlobDownload } from "../../lib/format";
-import { useCapabilities } from "../../state/AppStateContext";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { InspectedRecord } from "../../types/domain";
 
 export interface SalesEscalationsPanelProps {
@@ -124,6 +125,39 @@ const DEPARTMENTS = [
   { key: "quality", label: "Quality" },
   { key: "sales", label: "Sales" },
 ] as const;
+
+type DepartmentKey = (typeof DEPARTMENTS)[number]["key"];
+
+function resolveDepartmentFilterKey(raw: string | null): DepartmentKey | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase();
+  if (!key) return null;
+  if (key === "all") return "All";
+  if (key === "finance" || key === "books") return "finance";
+  if (key === "engineering" || key === "eng") return "engineering";
+  if (
+    key === "operations" ||
+    key === "ops" ||
+    key === "planning" ||
+    key === "purchasing" ||
+    key === "warehouse" ||
+    key === "shop_floor"
+  ) {
+    return "operations";
+  }
+  if (key === "quality" || key === "qa") return "quality";
+  if (key === "sales") return "sales";
+  return null;
+}
+
+function normalizeRoleKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
 
 const ENTITY_KINDS = [
   { value: "pre_order", label: "Pre-order" },
@@ -261,17 +295,32 @@ export function SalesEscalationsPanel({
   onToast,
   onError,
 }: SalesEscalationsPanelProps) {
+  const { activeRoles } = useAppState();
   const caps = useCapabilities();
+  const normalizedRoles = useMemo(
+    () => activeRoles.map(normalizeRoleKey).filter(Boolean),
+    [activeRoles],
+  );
+  const isAuditor =
+    !caps.is_admin &&
+    ((normalizedRoles.length > 0 && normalizedRoles.every((r) => r === "auditor")) ||
+      (!caps.is_agent && !caps.can_write_draft));
   const canMutateEscalations =
     !caps.is_agent &&
-    (caps.can_write_sales ||
+    !isAuditor &&
+    (caps.can_write_draft ||
+      caps.can_write_sales ||
       caps.can_edit_engineering_master ||
+      caps.can_edit_planning_params ||
+      caps.can_manage_procurement ||
+      caps.can_post_stock ||
+      caps.can_release_production ||
       caps.can_manage_quality ||
       caps.can_manage_finance_master ||
       caps.is_admin);
   const queryClient = useQueryClient();
 
-  const [department, setDepartment] = useState<(typeof DEPARTMENTS)[number]["key"]>("All");
+  const [department, setDepartment] = useState<DepartmentKey>("All");
   const [statusMode, setStatusMode] = useState<"active" | "all" | "resolved">("active");
   const [overdueOnly, setOverdueOnly] = useState(false);
   const [preOrderOnly, setPreOrderOnly] = useState(false);
@@ -308,6 +357,14 @@ export function SalesEscalationsPanel({
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useNavHintListener(() => {
+    const deptHint = consumeNavHint("bomcad.sales.escalationDept");
+    const resolved = resolveDepartmentFilterKey(deptHint);
+    if (resolved) {
+      setDepartment(resolved);
+    }
+  });
 
   useEffect(() => {
     if (!focusEscalationId) return;
@@ -620,7 +677,12 @@ export function SalesEscalationsPanel({
             { label: "Department", value: deptLabel(item.department) },
             { label: "Priority", value: formatStatusLabel(item.priority) },
             { label: "SLA", value: `${sla.text} (due ${formatTs(item.sla_due_at)})` },
-            { label: "Assignee", value: item.assignee_user_name || item.assignee_role || "Unassigned" },
+            {
+              label: "Assignee",
+              value:
+                item.assignee_user_name ||
+                (item.assignee_role ? formatEnumLabel(item.assignee_role) : "Unassigned"),
+            },
             { label: "Record", value: `${entityKindLabel(item.entity_kind)}${item.entity_id ? ` · ${item.entity_id}` : ""}` },
           ],
         },
@@ -872,7 +934,9 @@ export function SalesEscalationsPanel({
                       <td>
                         <div style={{ fontSize: "12.5px" }}>
                           {item.assignee_user_name || (
-                            <span className="cell-muted">{item.assignee_role || "Unassigned"}</span>
+                            <span className="cell-muted">
+                              {item.assignee_role ? formatEnumLabel(item.assignee_role) : "Unassigned"}
+                            </span>
                           )}
                         </div>
                       </td>

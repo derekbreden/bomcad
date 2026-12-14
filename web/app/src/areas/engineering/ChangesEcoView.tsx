@@ -23,6 +23,7 @@ import {
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
@@ -59,6 +60,18 @@ interface BomRedlineDraft {
 }
 
 const BOM_REDLINE_UNITS = ["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"] as const;
+
+function nextRevisionLabel(fromRev: string): string {
+  const trimmed = fromRev.trim().toUpperCase();
+  if (/^[A-Y]$/.test(trimmed)) {
+    return String.fromCharCode(trimmed.charCodeAt(0) + 1);
+  }
+  const num = Number(trimmed);
+  if (/^\d+$/.test(trimmed) && Number.isFinite(num)) {
+    return String(num + 1);
+  }
+  return trimmed === "Z" ? "AA" : "B";
+}
 
 function emptyBomRedlineDraft(): BomRedlineDraft {
   return {
@@ -723,6 +736,20 @@ export function ChangesEcoView() {
     if (focusEcoId) {
       setSubtab("cnc-eco");
       setDetailEcoId(focusEcoId);
+    }
+    const revisePartId = consumeNavHint("bomcad.eco.revisePartId");
+    const reviseFromRev = consumeNavHint("bomcad.eco.reviseFromRev");
+    if (revisePartId) {
+      setSubtab("cnc-eco");
+      setPartId(revisePartId);
+      if (reviseFromRev) {
+        setFromRev(reviseFromRev);
+        setToRev(nextRevisionLabel(reviseFromRev));
+      }
+      setNewEcoTitle(`Revise BOM for ${revisePartId}`);
+      if (canEditEng) {
+        setCreateOpen(true);
+      }
     }
   });
 
@@ -2021,6 +2048,10 @@ export function ChangesEcoView() {
           <h1 className="view-title">Engineering Changes, CCB &amp; ECO Governance</h1>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
+          <OpenEscalationsChip
+            departments={["engineering", "quality"]}
+            defaultFilterDepartment="engineering"
+          />
           {subtab === "cnc-eco" ? (
             <>
               {isLiveServerConnected && (

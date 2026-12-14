@@ -70,6 +70,7 @@ interface Vendor1099Row {
   amount: string;
   boxLabel: string;
   w9OnFile: boolean;
+  unprofiled?: boolean;
   entityType?: string;
   excludedCardAmount?: string;
   exclusionReason?: string;
@@ -134,43 +135,61 @@ function extractLiveBills(raw: unknown): RichBillRow[] | null {
 function mapVendor1099List(
   rawList: unknown,
   defaultBoxLabel: string,
+  missingW9Ids?: Set<string>,
+  forceUnprofiled = false,
 ): Vendor1099Row[] {
   if (!Array.isArray(rawList)) return [];
-  return (rawList as Array<Record<string, unknown>>).map((v, idx) => ({
-    id: String(v.vendor_id ?? `V1099-${idx + 1}`),
-    vendor: String(v.legal_name ?? v.vendor_id ?? "Contractor"),
-    tin: typeof v.tin_or_ein === "string" && v.tin_or_ein.trim() ? v.tin_or_ein.trim() : undefined,
-    category: String(v.box_label ?? v.form_1099_type ?? defaultBoxLabel),
-    amount: String(v.reportable_amount ?? "0.00"),
-    boxLabel: String(v.box_label ?? defaultBoxLabel),
-    w9OnFile: Boolean(v.w9_on_file) || (typeof v.tin_or_ein === "string" && v.tin_or_ein.trim().length > 0),
-    entityType: typeof v.entity_type === "string" ? v.entity_type : undefined,
-    excludedCardAmount:
-      v.excluded_card_or_pse_amount !== undefined
-        ? String(v.excluded_card_or_pse_amount)
-        : undefined,
-    exclusionReason:
-      typeof v.exclusion_reason === "string" ? v.exclusion_reason : undefined,
-  }));
+  return (rawList as Array<Record<string, unknown>>).map((v, idx) => {
+    const id = String(v.vendor_id ?? v.payee_id ?? `V1099-${idx + 1}`);
+    const tin = typeof v.tin_or_ein === "string" && v.tin_or_ein.trim() ? v.tin_or_ein.trim() : undefined;
+    const unprofiled = forceUnprofiled || v.unprofiled === true || v.profile_missing === true || /^(?:UNPROFILED|DIRECT)-/i.test(id);
+    const missingW9 = v.missing_w9 === true || Boolean(missingW9Ids?.has(id)) || (unprofiled && !tin) || (!Boolean(v.w9_on_file) && !tin);
+    return {
+      id,
+      vendor: String(v.legal_name ?? v.payee_name ?? v.vendor_name ?? v.name ?? id),
+      tin,
+      category: String(v.box_label ?? v.form_1099_type ?? defaultBoxLabel),
+      amount: String(v.reportable_amount ?? v.total_amount ?? v.amount ?? "0.00"),
+      boxLabel: String(v.box_label ?? defaultBoxLabel),
+      w9OnFile: !missingW9,
+      unprofiled,
+      entityType: typeof v.entity_type === "string" ? v.entity_type : undefined,
+      excludedCardAmount: v.excluded_card_or_pse_amount !== undefined ? String(v.excluded_card_or_pse_amount) : undefined,
+      exclusionReason: typeof v.exclusion_reason === "string" ? v.exclusion_reason : undefined,
+    };
+  });
 }
 
 function extractLive1099Summary(
   raw: unknown,
   thresholdLabel = "$600",
-): {
-  reportable: Vendor1099Row[];
-  belowThreshold: Vendor1099Row[];
-  excludedCorporate: Vendor1099Row[];
-} | null {
+  extraMissingW9Ids: string[] = [],
+): { reportable: Vendor1099Row[]; belowThreshold: Vendor1099Row[]; excludedCorporate: Vendor1099Row[] } | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
+  const missingIds = new Set<string>(extraMissingW9Ids);
+  if (Array.isArray(rec.missing_w9_vendor_ids)) {
+    for (const id of rec.missing_w9_vendor_ids) {
+      if (id != null && String(id).trim()) missingIds.add(String(id).trim());
+    }
+  }
+  const seen = new Set<string>();
+  const reportable = [
+    ...mapVendor1099List(rec.nec_vendors, "1099-NEC Box 1", missingIds),
+    ...mapVendor1099List(rec.misc_rent_vendors, "1099-MISC Box 1", missingIds),
+    ...mapVendor1099List(rec.misc_medical_vendors, "1099-MISC Box 6", missingIds),
+    ...mapVendor1099List(rec.misc_vendors, "1099-MISC", missingIds),
+    ...mapVendor1099List(rec.unprofiled_vendors ?? rec.unprofiled_payees ?? rec.missing_w9_vendors, "Needs W-9 Profile", missingIds, true),
+  ].filter((row) => {
+    const key = row.id.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   return {
-    reportable: [
-      ...mapVendor1099List(rec.nec_vendors, "1099-NEC Required"),
-      ...mapVendor1099List(rec.misc_rent_vendors, "1099-MISC Rent"),
-    ],
-    belowThreshold: mapVendor1099List(rec.below_threshold_vendors, `Below ${thresholdLabel} Threshold`),
-    excludedCorporate: mapVendor1099List(rec.excluded_corporate_vendors, "Corporate Exempt"),
+    reportable,
+    belowThreshold: mapVendor1099List(rec.below_threshold_vendors, `Below ${thresholdLabel} Threshold`, missingIds),
+    excludedCorporate: mapVendor1099List(rec.excluded_corporate_vendors, "Corporate Exempt", missingIds),
   };
 }
 
@@ -455,9 +474,13 @@ export function MoneyOutView() {
   }, [liveAuthenticated, livePos, liveGrs, landedPo, landedGrId]);
 
   const threshold1099Label = taxYear1099 >= 2026 ? "$2,000" : "$600";
+  const irisMissingW9Ids = useMemo(
+    () => (Array.isArray(irisPreviewQuery.data?.missing_w9_vendor_ids) ? (irisPreviewQuery.data.missing_w9_vendor_ids as unknown[]).map(String).filter(Boolean) : []),
+    [irisPreviewQuery.data],
+  );
   const parsed1099Summary = useMemo(
-    () => extractLive1099Summary(summary1099Query.data, threshold1099Label),
-    [summary1099Query.data, threshold1099Label],
+    () => extractLive1099Summary(summary1099Query.data, threshold1099Label, irisMissingW9Ids),
+    [summary1099Query.data, threshold1099Label, irisMissingW9Ids],
   );
   const coaNameByCode = useMemo(() => {
     const map = new Map<string, string>();
@@ -484,6 +507,7 @@ export function MoneyOutView() {
 
   const belowThreshold1099 = parsed1099Summary?.belowThreshold ?? [];
   const excludedCorporate1099 = parsed1099Summary?.excludedCorporate ?? [];
+  const missingW9Count = useMemo(() => vendors1099.filter((v) => !v.w9OnFile).length, [vendors1099]);
 
   const checkbookCoaOptions = useMemo<CheckbookAccountOption[]>(() => {
     const raw = accountsQuery.data;
@@ -1728,27 +1752,34 @@ export function MoneyOutView() {
       {subtab === "1099" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {payerEinMissing && (
-            <div
-              className="banner banner-warn"
-              data-testid="iris-missing-ein-warning"
-              style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}
-            >
+            <div className="banner banner-warn" data-testid="iris-missing-ein-warning" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <AlertTriangle size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
                 <div>
-                  <strong>Payer Federal EIN is missing</strong> — add your{" "}
-                  {isAgFarm ? "farm" : "company"} EIN and mailing address before filing IRS 1099-IRIS returns.
+                  <strong>Payer Federal EIN is missing</strong> — add your {isAgFarm ? "farm" : "company"} EIN and mailing address before filing IRS 1099-IRIS returns.
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setCompanyTaxModalOpen(true)}
-                data-testid="iris-open-company-tax-btn"
-              >
+              <button type="button" className="btn btn-primary" onClick={() => setCompanyTaxModalOpen(true)} data-testid="iris-open-company-tax-btn">
                 <Building2 size={13} />
                 <span>Enter {isAgFarm ? "Farm" : "Company"} Tax Info</span>
               </button>
+            </div>
+          )}
+
+          {missingW9Count > 0 && (
+            <div className="banner banner-warn" data-testid="1099-missing-w9-warning" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <AlertTriangle size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+                <div>
+                  <strong>{missingW9Count} payee{missingW9Count === 1 ? "" : "s"} missing W-9</strong> — collect TIN/EIN and entity type for payees at or above {threshold1099Label} before filing {taxYear1099} 1099s.
+                </div>
+              </div>
+              {(caps.can_manage_finance_master || caps.can_post_journal) && (
+                <button type="button" className="btn" onClick={() => setW9ModalOpen(true)} data-testid="1099-missing-w9-add-btn">
+                  <UserCheck size={12} />
+                  <span>Add Vendor W-9</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1758,29 +1789,14 @@ export function MoneyOutView() {
                 IRS 1099-NEC / 1099-MISC Contractors ({taxYear1099} · ≥ {threshold1099Label} Threshold)
               </h2>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                <TaxYearSelect
-                  value={taxYear1099}
-                  onChange={setTaxYear1099}
-                  ariaLabel="1099 Tax Year"
-                  testId="tax-year-1099-select"
-                />
+                <TaxYearSelect value={taxYear1099} onChange={setTaxYear1099} ariaLabel="1099 Tax Year" testId="tax-year-1099-select" />
                 {(caps.can_manage_finance_master || caps.can_post_journal) && (
                   <>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setCompanyTaxModalOpen(true)}
-                      data-testid="1099-company-tax-info-btn"
-                    >
+                    <button type="button" className="btn" onClick={() => setCompanyTaxModalOpen(true)} data-testid="1099-company-tax-info-btn">
                       <Building2 size={12} />
                       <span>{isAgFarm ? "Farm Tax Info" : "Company Tax Info"}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setW9ModalOpen(true)}
-                      data-testid="add-vendor-w9-btn"
-                    >
+                    <button type="button" className="btn" onClick={() => setW9ModalOpen(true)} data-testid="add-vendor-w9-btn">
                       <UserCheck size={12} />
                       <span>Vendor W-9 Profile</span>
                     </button>
@@ -1792,11 +1808,7 @@ export function MoneyOutView() {
                       type="button"
                       className="btn btn-primary"
                       disabled={exportingIris || payerEinMissing}
-                      title={
-                        payerEinMissing
-                          ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS CSV."
-                          : undefined
-                      }
+                      title={payerEinMissing ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS CSV." : undefined}
                       onClick={() => void handleDownload1099Iris("csv")}
                       data-testid="download-1099-iris-csv-btn"
                     >
@@ -1807,11 +1819,7 @@ export function MoneyOutView() {
                       type="button"
                       className="btn"
                       disabled={exportingIris || payerEinMissing}
-                      title={
-                        payerEinMissing
-                          ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS XML."
-                          : undefined
-                      }
+                      title={payerEinMissing ? "Enter your Payer Federal EIN in Tax Info before exporting IRS 1099-IRIS XML." : undefined}
                       onClick={() => void handleDownload1099Iris("xml")}
                       data-testid="download-1099-iris-xml-btn"
                     >
@@ -1836,10 +1844,7 @@ export function MoneyOutView() {
                 <tbody>
                   {vendors1099.length === 0 ? (
                     <tr>
-                      <td
-                        colSpan={5}
-                        style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}
-                      >
+                      <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
                         No reportable 1099 contractors recorded for tax year {taxYear1099}.
                       </td>
                     </tr>
@@ -1848,25 +1853,20 @@ export function MoneyOutView() {
                       <tr key={v.id}>
                         <td>
                           <div style={{ fontWeight: 600 }}>{v.vendor}</div>
-                          {v.tin && (
-                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              TIN/EIN: {v.tin}
-                            </div>
-                          )}
+                          {v.tin ? (
+                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>TIN/EIN: {v.tin}</div>
+                          ) : v.unprofiled ? (
+                            <div style={{ fontSize: "var(--text-xs)", color: "var(--status-orange)" }}>Unprofiled payee — W-9 required</div>
+                          ) : null}
                         </td>
                         <td className="mono">{v.category}</td>
                         <td>
-                          <span
-                            className={`badge ${v.w9OnFile ? "badge-green" : "badge-red"}`}
-                            data-testid={`w9-status-${v.id}`}
-                          >
+                          <span className={`badge ${v.w9OnFile ? "badge-green" : "badge-red"}`} data-testid={`w9-status-${v.id}`}>
                             {v.w9OnFile ? "W-9 On File" : "Missing W-9"}
                           </span>
                         </td>
                         <td className="align-right money">{formatMoney(v.amount)}</td>
-                        <td>
-                          <span className="badge badge-amber">{v.boxLabel}</span>
-                        </td>
+                        <td><span className="badge badge-amber">{v.boxLabel}</span></td>
                       </tr>
                     ))
                   )}

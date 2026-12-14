@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCheck,
@@ -701,10 +701,20 @@ function renderPayloadPreview(p: NormalizedProposal) {
   );
 }
 
+function normalizeProposalRoleKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
 export function PendingReviewView({ onPendingCountChange }: PendingReviewViewProps) {
   const {
     activeTenant,
     activeTenantObj,
+    activeRoles,
     isLiveServerConnected,
     liveAuthenticated,
     setAgentConnectOpen,
@@ -717,6 +727,56 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   const caps = useCapabilities();
   const queryClient = useQueryClient();
   const activeCompany = activeTenantObj?.companies?.[0];
+
+  const normalizedUserRoles = useMemo(
+    () => activeRoles.map(normalizeProposalRoleKey).filter(Boolean),
+    [activeRoles],
+  );
+  const isAuditor =
+    !caps.is_admin &&
+    ((normalizedUserRoles.length > 0 && normalizedUserRoles.every((r) => r === "auditor")) ||
+      (!caps.is_agent && !caps.can_write_draft));
+
+  const proposalDecisionAccess = useCallback(
+    (p: NormalizedProposal): { allowed: boolean; reason?: string } => {
+      if (caps.is_agent) {
+        return { allowed: false, reason: "Human reviewer required" };
+      }
+      if (isAuditor) {
+        return { allowed: false, reason: "Read-only Auditor" };
+      }
+      if (caps.is_admin || normalizedUserRoles.includes("admin")) {
+        return { allowed: true };
+      }
+      if (!caps.can_write_draft) {
+        return { allowed: false, reason: "Write-capable role required" };
+      }
+      const reqRoles = (p.requiredRoles ?? []).map(normalizeProposalRoleKey).filter(Boolean);
+      if (reqRoles.length === 0) {
+        return { allowed: true };
+      }
+      const hasExplicitRoles = normalizedUserRoles.length > 0;
+      const matchesRole = reqRoles.some((req) => {
+        if (normalizedUserRoles.includes(req)) return true;
+        if (hasExplicitRoles) return false;
+        if (req === "accountant") return caps.can_post_journal || caps.can_manage_finance_master;
+        if (req === "engineer") return caps.can_approve_eco || caps.can_edit_engineering_master;
+        if (req === "buyer") return caps.can_approve_po || caps.can_manage_procurement;
+        if (req === "planner") return caps.can_edit_planning_params || caps.can_release_production;
+        if (req === "quality_inspector") return caps.can_manage_quality;
+        if (req === "warehouse_operator") return caps.can_post_stock;
+        if (req === "shop_floor_operator") return caps.can_release_production && caps.can_post_stock;
+        if (req === "sales_rep") return caps.can_write_sales;
+        return false;
+      });
+      if (matchesRole) {
+        return { allowed: true };
+      }
+      const formatted = reqRoles.map((r) => formatEnumLabel(r)).join(" or ");
+      return { allowed: false, reason: `Requires ${formatted}` };
+    },
+    [caps, isAuditor, normalizedUserRoles],
+  );
 
   const [previewProposals, setPreviewProposals] = useState<NormalizedProposal[]>(() =>
     DEMO_PROPOSALS.map(demoToNormalized),
@@ -783,7 +843,12 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       setSelectedIds(
         new Set(
           liveProposals
-            .filter((p) => p.status === "pending_approval" && p.verified)
+            .filter(
+              (p) =>
+                p.status === "pending_approval" &&
+                p.verified &&
+                proposalDecisionAccess(p).allowed,
+            )
             .map((p) => p.id),
         ),
       );
@@ -791,7 +856,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         setFocusedId(liveProposals[0].id);
       }
     }
-  }, [liveProposals]);
+  }, [liveProposals, proposalDecisionAccess]);
 
   useEffect(() => {
     onPendingCountChange?.(
@@ -810,7 +875,11 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   );
 
   const approvableSelected = visible.filter(
-    (p) => p.status === "pending_approval" && p.verified && selectedIds.has(p.id),
+    (p) =>
+      p.status === "pending_approval" &&
+      p.verified &&
+      proposalDecisionAccess(p).allowed &&
+      selectedIds.has(p.id),
   );
 
   const statusCounts = useMemo(
@@ -866,6 +935,16 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
               tone: p.checksPassed === p.checksTotal ? "green" : "red",
             },
             { label: "Impact", value: p.impactValue, mono: true },
+            ...(p.requiredRoles.length > 0
+              ? [
+                  {
+                    label: "Required Roles",
+                    value: p.requiredRoles
+                      .map((r) => formatEnumLabel(normalizeProposalRoleKey(r)))
+                      .join(", "),
+                  },
+                ]
+              : []),
             { label: "Evidence SHA", value: p.evidenceDigest, mono: true },
             ...(p.approvedBy
               ? [
@@ -1306,11 +1385,13 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           <button
             type="button"
             className="btn btn-primary"
-            disabled={caps.is_agent || busy || approvableSelected.length === 0}
+            disabled={caps.is_agent || isAuditor || busy || approvableSelected.length === 0}
             title={
               caps.is_agent
                 ? "Agent tokens cannot approve proposals; human review is required."
-                : "Approve and execute selected verified drafts"
+                : isAuditor
+                  ? "Read-only Auditor role cannot approve proposals."
+                  : "Approve and execute selected verified drafts"
             }
             onClick={() => void handleBatchApprove()}
             data-testid="batch-approve-btn"
@@ -1433,12 +1514,15 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                 </tr>
               ) : (
                 visible.map((p) => {
+                  const decisionAccess = proposalDecisionAccess(p);
+                  const canDecideRow = decisionAccess.allowed;
                   const canApprove = p.status === "pending_approval" && p.verified;
                   const canExecute = p.status === "approved";
                   const canReject =
                     p.status === "pending_approval" ||
                     p.status === "approved" ||
                     p.status === "blocked";
+                  const canSelectRow = canApprove && canDecideRow;
                   const checked = selectedIds.has(p.id);
                   const expanded = expandedIds.has(p.id);
                   const meta = statusMeta(p);
@@ -1473,9 +1557,10 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                         <td onClick={(e) => e.stopPropagation()} style={{ paddingLeft: 2, paddingRight: 4 }}>
                           <input
                             type="checkbox"
-                            disabled={caps.is_agent || !canApprove}
-                            checked={canApprove && checked}
+                            disabled={!canSelectRow}
+                            checked={canSelectRow && checked}
                             onChange={() => toggleCheck(p.id)}
+                            title={!canDecideRow ? decisionAccess.reason : undefined}
                             aria-label={`Select ${p.id}`}
                           />
                         </td>
@@ -1520,38 +1605,46 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                             )}
                             <span>{meta.label}</span>
                           </span>
+                          {(canApprove || canExecute || canReject) &&
+                            !canDecideRow &&
+                            decisionAccess.reason && (
+                              <div
+                                className="cell-muted"
+                                style={{ fontSize: "11px", lineHeight: 1.25, marginTop: 2 }}
+                                title={decisionAccess.reason}
+                                data-testid={`proposal-role-note-${p.id}`}
+                              >
+                                {decisionAccess.reason}
+                              </div>
+                            )}
                         </td>
                         <td className="r" onClick={(e) => e.stopPropagation()}>
                           <RowActionMenu
                             primary={
-                              canApprove
+                              canDecideRow && canApprove
                                 ? {
                                     label: "Approve",
-                                    disabled: caps.is_agent || isRowBusy,
+                                    disabled: isRowBusy,
                                     onClick: () => void handleApproveAndExecuteSingle(p),
-                                    title: caps.is_agent
-                                      ? "Human reviewer required"
-                                      : "Approve and immediately execute this draft",
+                                    title: "Approve and immediately execute this draft",
                                     testId: `approve-execute-btn-${p.id}`,
                                   }
-                                : canExecute
+                                : canDecideRow && canExecute
                                   ? {
                                       label: "Execute Now",
-                                      disabled: caps.is_agent || isRowBusy,
+                                      disabled: isRowBusy,
                                       onClick: () => void handleExecuteApproved(p),
-                                      title: caps.is_agent
-                                        ? "Human reviewer required"
-                                        : "Execute approved draft",
+                                      title: "Execute approved draft",
                                       testId: `execute-now-btn-${p.id}`,
                                     }
                                   : undefined
                             }
                             secondary={
-                              canReject
+                              canDecideRow && canReject
                                 ? {
                                     label: "Reject",
                                     tone: "danger",
-                                    disabled: caps.is_agent || isRowBusy,
+                                    disabled: isRowBusy,
                                     onClick: () => openRejectModal(p),
                                     title: "Reject draft with reason",
                                     testId: `reject-btn-${p.id}`,

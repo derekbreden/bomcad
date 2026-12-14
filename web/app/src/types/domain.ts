@@ -1884,6 +1884,7 @@ export interface QualityNcrDto {
   defect_codes?: string[];
   status?: string;
   opened_by?: string;
+  opened_by_name?: string | null;
   opened_at?: string;
   created_at?: string;
   disposition?: MrbDispositionDecisionDto | null;
@@ -1939,6 +1940,7 @@ export interface QualityCapaDto {
   due_date?: string;
   status?: string;
   opened_by?: string;
+  opened_by_name?: string | null;
   opened_at?: string;
   verification?: QualityEffectivenessVerificationDto | null;
   linked_eco_id?: string | null;
@@ -2102,6 +2104,7 @@ export interface ShipSalesOrderRequest {
     line_no: number;
     quantity_shipped: string;
     lot_id?: string;
+    storage_location?: string;
   }>;
 }
 
@@ -2154,8 +2157,12 @@ export interface SaveMrpExceptionTriageRequest {
 export interface ExecuteMrpExceptionRequest {
   exception_code: string;
   reference_id: string;
-  action: "expedite" | "defer" | "cancel";
+  action: "expedite" | "defer" | "cancel" | "create_order";
   target_date?: string;
+  part_id?: string;
+  plant?: string;
+  quantity?: string;
+  company?: string;
 }
 
 export interface MrpCm25Response {
@@ -3279,6 +3286,7 @@ export interface SalesOrderReadinessEntry {
   top_blocker_code?: string | null;
   top_blocker_department?: string | null;
   top_blocker_title?: string | null;
+  blocker_departments?: string[];
 }
 
 export interface SalesOrdersReadinessSummaryResponse {

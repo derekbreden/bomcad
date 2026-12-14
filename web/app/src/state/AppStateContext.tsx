@@ -30,6 +30,7 @@ import {
   readShowAllWorkspacesPreference,
   writeShowAllWorkspacesPreference,
 } from "../lib/profiles";
+import { emitNavHints } from "../lib/navHints";
 import { parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
 
 export interface ActiveHanaMeta extends HanaTenantMeta {
@@ -152,7 +153,7 @@ interface AppStateContextValue {
   area: BomcadArea;
   destination: DestinationId;
   setArea: (area: BomcadArea) => void;
-  navigate: (destination: DestinationId, opts?: { preserveInspector?: boolean }) => void;
+  navigate: (destination: DestinationId | (string & {}), opts?: { preserveInspector?: boolean }) => void;
   applyExternalRoute: (detail: ExternalRouteDetail) => void;
   handleDeepLink: (rawUrl: string) => void;
   theme: ThemeMode;
@@ -186,6 +187,7 @@ interface AppStateContextValue {
   tenants: TenantSummary[];
   setTenants: React.Dispatch<React.SetStateAction<TenantSummary[]>>;
   activeTenant: string;
+  activeCompany: string;
   activeTenantObj: TenantSummary | undefined;
   activeTenantProfile: BusinessProfile;
   setActiveTenant: (slug: string) => void;
@@ -305,7 +307,19 @@ export function hasExplicitInitialRoute(): boolean {
   return hasHash || hasRouteParam || hasAreaParam || hasDataRoute || hasDataArea;
 }
 
-function readInitialNavigation(): { destination: DestinationId; focusedProposalId: string | null } {
+function computeAuthIdentity(
+  identity: { user_id?: string; email?: string; display_name?: string } | null,
+): string | null {
+  if (!identity) return null;
+  const key = (identity.user_id || identity.email || identity.display_name || "").trim().toLowerCase();
+  return key.length > 0 ? key : null;
+}
+
+function readInitialNavigation(): {
+  destination: DestinationId;
+  focusedProposalId: string | null;
+  navHints?: Record<string, string>;
+} {
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
     const areaHint = params.get("area") || document.documentElement.dataset.area || undefined;
@@ -319,18 +333,36 @@ function readInitialNavigation(): { destination: DestinationId; focusedProposalI
       const proposalFromQuery = params.get("proposal")?.trim() || null;
       const focusedProposalId =
         resolved.destination === "ops.review" ? (resolved.recordId ?? proposalFromQuery) : null;
-      return { destination: resolved.destination, focusedProposalId };
+      return {
+        destination: resolved.destination,
+        focusedProposalId,
+        navHints: resolved.navHints,
+      };
     }
   }
   return { destination: "books.overview", focusedProposalId: null };
 }
 
-function readInitialDestination(): DestinationId {
-  return readInitialNavigation().destination;
-}
-
 export function AppStateProvider({ children }: { children: React.ReactNode }) {
-  const [destination, setDestination] = useState<DestinationId>(readInitialDestination);
+  const initialNavRef = useRef<ReturnType<typeof readInitialNavigation> | null>(null);
+  if (initialNavRef.current === null) {
+    const nav = readInitialNavigation();
+    if (nav.navHints) {
+      try {
+        for (const [k, v] of Object.entries(nav.navHints)) {
+          sessionStorage.setItem(k, v);
+        }
+      } catch {
+        // Ignore restricted storage contexts.
+      }
+    }
+    initialNavRef.current = nav;
+  }
+  const [destination, setDestination] = useState<DestinationId>(
+    () => initialNavRef.current!.destination,
+  );
+  const destinationRef = useRef<DestinationId>(destination);
+  destinationRef.current = destination;
   const [lastDestByArea, setLastDestByArea] =
     useState<Record<BomcadArea, DestinationId>>(DEFAULT_DEST_BY_AREA);
 
@@ -354,7 +386,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [selectedCadFileId, setSelectedCadFileId] = useState<string | null>(null);
   const [focusedProposalId, setFocusedProposalId] = useState<string | null>(
-    () => readInitialNavigation().focusedProposalId,
+    () => initialNavRef.current!.focusedProposalId,
   );
 
   const [tenants, setTenants] = useState<TenantSummary[]>(DEMO_TENANTS);
@@ -362,7 +394,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const activeTenantRef = useRef(activeTenant);
   activeTenantRef.current = activeTenant;
   const [isLiveServerConnected, setIsLiveServerConnected] = useState(false);
-  const [authUser, setAuthUser] = useState<{ email: string; display_name: string } | null>(null);
+  const [authUser, setAuthUserState] = useState<{ email: string; display_name: string } | null>(null);
+  const authIdentityRef = useRef<string | null>(null);
   const [authMemberships, setAuthMemberships] = useState<AuthTenantMembership[]>([]);
   const [defaultCapabilities, setDefaultCapabilities] = useState<CapabilityMap>(FULL_CAPABILITIES);
   const [inspected, setInspected] = useState<InspectedRecord | null>(null);
@@ -382,6 +415,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     [tenants, activeTenant],
   );
 
+  const activeCompany = useMemo(
+    () => activeTenantObj?.companies?.[0] ?? "US01",
+    [activeTenantObj],
+  );
+
   const liveAuthenticated = useMemo(
     () =>
       isLiveServerConnected &&
@@ -396,27 +434,63 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     [activeTenantObj],
   );
 
-  const hydrateAuthSession = useCallback((me: AuthMeResponse | null) => {
-    if (!me) {
-      setAuthUser(null);
-      setAuthMemberships([]);
-      setDefaultCapabilities(FULL_CAPABILITIES);
-      return;
-    }
-    const email = me.email || me.user?.email || "";
-    const displayName = me.display_name || me.user?.display_name || email || "Owner";
-    setAuthUser({ email, display_name: displayName });
-    const memberships = Array.isArray(me.memberships) ? me.memberships : [];
-    setAuthMemberships(memberships);
-    if (me.default_capabilities && typeof me.default_capabilities === "object") {
-      setDefaultCapabilities(normalizeCapabilityMap(me.default_capabilities));
-    } else if (me.is_agent) {
-      setDefaultCapabilities(normalizeCapabilityMap({ is_agent: true, can_read_all: true, can_write_draft: true }));
-    } else {
-      // Default to owner capabilities when /auth/me omits memberships and default_capabilities.
-      setDefaultCapabilities(FULL_CAPABILITIES);
-    }
+  const resetSelectionAndInspector = useCallback(() => {
+    setInspected(null);
+    setInspectorOpen(false);
+    setSelectedPartId(null);
+    setSelectedCadFileId(null);
   }, []);
+
+  const setAuthUser = useCallback(
+    (nextUser: { email: string; display_name: string } | null) => {
+      const nextIdentity = computeAuthIdentity(nextUser);
+      if (!nextUser || nextIdentity !== authIdentityRef.current) {
+        authIdentityRef.current = nextIdentity;
+        resetSelectionAndInspector();
+        setFocusedProposalId(null);
+      }
+      setAuthUserState(nextUser);
+    },
+    [resetSelectionAndInspector],
+  );
+
+  const hydrateAuthSession = useCallback(
+    (me: AuthMeResponse | null) => {
+      if (!me) {
+        authIdentityRef.current = null;
+        setAuthUserState(null);
+        setAuthMemberships([]);
+        setDefaultCapabilities(FULL_CAPABILITIES);
+        resetSelectionAndInspector();
+        setFocusedProposalId(null);
+        return;
+      }
+      const email = me.email || me.user?.email || "";
+      const displayName = me.display_name || me.user?.display_name || email || "Owner";
+      const nextIdentity = computeAuthIdentity({
+        user_id: me.user_id || me.user?.user_id,
+        email,
+        display_name: displayName,
+      });
+      if (nextIdentity !== authIdentityRef.current) {
+        authIdentityRef.current = nextIdentity;
+        resetSelectionAndInspector();
+        setFocusedProposalId(null);
+      }
+      setAuthUserState({ email, display_name: displayName });
+      const memberships = Array.isArray(me.memberships) ? me.memberships : [];
+      setAuthMemberships(memberships);
+      if (me.default_capabilities && typeof me.default_capabilities === "object") {
+        setDefaultCapabilities(normalizeCapabilityMap(me.default_capabilities));
+      } else if (me.is_agent) {
+        setDefaultCapabilities(normalizeCapabilityMap({ is_agent: true, can_read_all: true, can_write_draft: true }));
+      } else {
+        // Default to owner capabilities when /auth/me omits memberships and default_capabilities.
+        setDefaultCapabilities(FULL_CAPABILITIES);
+      }
+    },
+    [resetSelectionAndInspector],
+  );
 
   const activeMembership = useMemo(
     () => authMemberships.find((m) => m.tenant_slug === activeTenant),
@@ -496,6 +570,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     const found = DESTINATIONS.find((d) => d.id === destination);
     return found?.area ?? "engineering";
   }, [destination]);
+  const areaRef = useRef<BomcadArea>(area);
+  areaRef.current = area;
 
   const setTheme = useCallback((next: ThemeMode) => {
     setThemeState(next);
@@ -524,24 +600,24 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const setActiveTenant = useCallback((slug: string) => {
-    if (activeTenantRef.current !== slug) {
-      activeTenantRef.current = slug;
-      setSelectedPartId(null);
-      setSelectedCadFileId(null);
-      setFocusedProposalId(null);
-      setInspected(null);
-      setInspectorOpen(false);
-      setToasts([]);
-    }
-    setActiveTenantState(slug);
-    try {
-      if (slug) localStorage.setItem("bomcad.tenant", slug);
-      else localStorage.removeItem("bomcad.tenant");
-    } catch {
-      // ignore
-    }
-  }, []);
+  const setActiveTenant = useCallback(
+    (slug: string) => {
+      if (activeTenantRef.current !== slug) {
+        activeTenantRef.current = slug;
+        resetSelectionAndInspector();
+        setFocusedProposalId(null);
+        setToasts([]);
+      }
+      setActiveTenantState(slug);
+      try {
+        if (slug) localStorage.setItem("bomcad.tenant", slug);
+        else localStorage.removeItem("bomcad.tenant");
+      } catch {
+        // ignore
+      }
+    },
+    [resetSelectionAndInspector],
+  );
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -574,18 +650,51 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const navigate = useCallback((nextDest: DestinationId, opts?: { preserveInspector?: boolean }) => {
-    setDestination(nextDest);
-    if (!opts?.preserveInspector) {
-      setInspected(null);
-      setInspectorOpen(false);
-    }
-    setToasts([]);
-    const meta = DESTINATIONS.find((d) => d.id === nextDest);
-    if (meta) {
-      setLastDestByArea((prev) => ({ ...prev, [meta.area]: nextDest }));
-    }
-  }, []);
+  const navigate = useCallback(
+    (target: DestinationId | (string & {}), opts?: { preserveInspector?: boolean }) => {
+      const directMeta = DESTINATIONS.find((d) => d.id === target);
+      let nextDest: DestinationId;
+      if (directMeta) {
+        nextDest = directMeta.id;
+      } else {
+        const resolved = resolveRouteTarget(target);
+        if (resolved.navHints) {
+          emitNavHints(resolved.navHints);
+        }
+        if (!resolved.destination) return;
+        nextDest = resolved.destination;
+      }
+
+      const prevDest = destinationRef.current;
+      const prevArea = areaRef.current;
+      const meta = DESTINATIONS.find((d) => d.id === nextDest);
+      const nextArea = meta?.area ?? prevArea;
+      const isAreaChange = nextArea !== prevArea;
+      const isDestChange = nextDest !== prevDest;
+
+      destinationRef.current = nextDest;
+      areaRef.current = nextArea;
+      setDestination(nextDest);
+
+      const keepInspector = Boolean(opts?.preserveInspector) && !isAreaChange;
+      if (!keepInspector) {
+        setInspected(null);
+        setInspectorOpen(false);
+      }
+      if (isAreaChange || (isDestChange && nextArea !== "engineering")) {
+        setSelectedPartId(null);
+        setSelectedCadFileId(null);
+      }
+      if (nextDest !== "ops.review") {
+        setFocusedProposalId(null);
+      }
+      setToasts([]);
+      if (meta) {
+        setLastDestByArea((prev) => ({ ...prev, [meta.area]: nextDest }));
+      }
+    },
+    [],
+  );
 
   const setArea = useCallback(
     (nextArea: BomcadArea) => {
@@ -665,6 +774,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (parsed.tenant) {
         setActiveTenant(parsed.tenant);
       }
+      if (parsed.navHints) {
+        emitNavHints(parsed.navHints);
+      }
       if (parsed.destination) {
         navigate(parsed.destination);
       }
@@ -717,6 +829,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (resolved.tenant && !detail.tenant) {
         setActiveTenant(resolved.tenant);
       }
+      if (resolved.navHints) {
+        emitNavHints(resolved.navHints);
+      }
       if (resolved.destination) {
         navigate(resolved.destination);
       }
@@ -752,6 +867,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       const resolved = resolveRouteTarget(window.location.hash, areaHint);
       if (resolved.tenant) {
         setActiveTenant(resolved.tenant);
+      }
+      if (resolved.navHints) {
+        emitNavHints(resolved.navHints);
       }
       if (resolved.destination) {
         navigate(resolved.destination);
@@ -916,6 +1034,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       tenants,
       setTenants,
       activeTenant,
+      activeCompany,
       activeTenantObj,
       activeTenantProfile,
       setActiveTenant,
@@ -971,6 +1090,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       isNativeEmbed,
       tenants,
       activeTenant,
+      activeCompany,
       activeTenantObj,
       activeTenantProfile,
       setActiveTenant,
@@ -980,6 +1100,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setShowAllWorkspaces,
       isLiveServerConnected,
       authUser,
+      setAuthUser,
       hydrateAuthSession,
       activeRoles,
       capabilities,
