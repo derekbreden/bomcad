@@ -2562,15 +2562,14 @@ pub(crate) fn collect_cash_basis_pnl_lines(
             if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
                 continue;
             }
-            let is_disposal_loss_line = is_fixed_asset_disposal_entry
-                && l.account.as_str() == crate::assets_loans::LOSS_ON_ASSET_DISPOSAL_ACCOUNT;
+            let is_disposal_pnl_line = is_fixed_asset_disposal_entry;
             let include = touches_settlement
                 || is_pnl_reclass_entry
                 || is_manual_or_cpa_adjustment
                 || is_owner_paid_expense_entry
                 || is_qualified_patronage_entry
                 || is_ccc_forfeiture_entry
-                || is_disposal_loss_line
+                || is_disposal_pnl_line
                 || is_non_cash_tax_deduction(&l.account)
                 || is_inventory_cogs_line(&l.account);
             if !include {
@@ -7671,6 +7670,258 @@ mod tests {
             st26_cash_def.balance_sheet.total_assets,
             st26_cash_def.balance_sheet.total_liabilities
                 + st26_cash_def.balance_sheet.total_equity
+        );
+    }
+
+    #[test]
+    fn cash_basis_equipment_trade_in_ties_form_4797_pnl_and_balance_sheet() {
+        use std::sync::Arc;
+
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        use crate::assets_loans::{
+            DepreciationMethod, DisposeFixedAssetRequest, PostDepreciationRunRequest,
+            RegisterFixedAssetRequest, dispose_fixed_asset, post_depreciation_run,
+            register_fixed_asset,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FARMTRD");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-FARMTRD".into(),
+                date: d(2024, 1, 1),
+                memo: "Opening farm cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("200000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("200000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        register_fixed_asset(
+            &ws,
+            RegisterFixedAssetRequest {
+                asset_id: "TRAC-2024".into(),
+                name: "Row-Crop Tractor".into(),
+                category: "machinery".into(),
+                in_service_date: d(2024, 3, 1),
+                cost_basis: dec("100000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CORN".into()),
+                serial_or_vin: None,
+                notes: "Tractor held over 12 months".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Recovery year 3 of 7-year MACRS HY is 17.49% ($17,490.00).
+        let dep26 = post_depreciation_run(
+            &ws,
+            PostDepreciationRunRequest {
+                run_id: "DEP-TRAC-2026".into(),
+                tax_year: 2026,
+                posting_date: d(2026, 6, 30),
+                asset_ids: vec!["TRAC-2024".into()],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(dep26.total_depreciation, dec("17490.00"));
+
+        // Trade in tractor for $110,000 toward replacement equipment on 1500.
+        // Adjusted basis = $82,510 -> $17,490 Sec 1245 recapture (4920) + $10,000 Sec 1231 gain (4910).
+        let trac_disp = dispose_fixed_asset(
+            &ws,
+            DisposeFixedAssetRequest {
+                disposal_id: "TRADE-TRAC-26".into(),
+                asset_id: "TRAC-2024".into(),
+                disposal_date: d(2026, 8, 15),
+                sale_proceeds: dec("110000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1500".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: false,
+                notes: "Equipment trade-in credit".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(trac_disp.section_1245_recapture, dec("17490.00"));
+        assert_eq!(trac_disp.section_1231_gain_loss, dec("10000.00"));
+
+        // Short-term equipment trade-in posts ordinary Form 4797 gain to 4900.
+        register_fixed_asset(
+            &ws,
+            RegisterFixedAssetRequest {
+                asset_id: "SPRAY-2026".into(),
+                name: "Boom Sprayer".into(),
+                category: "machinery".into(),
+                in_service_date: d(2026, 2, 1),
+                cost_basis: dec("20000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs7,
+                useful_life_months: None,
+                section_179_election: None,
+                livestock_class: LivestockClass::None,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CORN".into()),
+                serial_or_vin: None,
+                notes: "Short-term sprayer traded in same year".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let spray_disp = dispose_fixed_asset(
+            &ws,
+            DisposeFixedAssetRequest {
+                disposal_id: "TRADE-SPRAY-26".into(),
+                asset_id: "SPRAY-2026".into(),
+                disposal_date: d(2026, 9, 15),
+                sale_proceeds: dec("23000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1500".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: false,
+                notes: "Short-term equipment trade-in".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert_eq!(spray_disp.total_gain_loss, dec("3000.00"));
+        let spray_je_id = spray_disp.journal_entry_id.unwrap();
+
+        let cash =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        let accrual = financial_statements(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            AccountingBasis::Accrual,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cash.income_statement
+                .account_balances
+                .get(&AccountCode::from("4920"))
+                .copied(),
+            Some(dec("17490.00"))
+        );
+        assert_eq!(
+            cash.income_statement
+                .account_balances
+                .get(&AccountCode::from("4910"))
+                .copied(),
+            Some(dec("10000.00"))
+        );
+        assert_eq!(
+            cash.income_statement
+                .account_balances
+                .get(&AccountCode::from("4900"))
+                .copied(),
+            Some(dec("3000.00"))
+        );
+        assert_eq!(cash.income_statement.total_revenue, dec("30490.00"));
+        assert_eq!(cash.income_statement.total_opex, dec("17490.00"));
+        assert_eq!(cash.income_statement.net_income, dec("13000.00"));
+        assert_eq!(
+            cash.income_statement.net_income,
+            accrual.income_statement.net_income
+        );
+        assert_eq!(cash.form_4797_net_total, dec("30490.00"));
+
+        let sf = cash.schedule_f.as_ref().expect("Schedule F");
+        let sf_direct =
+            build_schedule_f_report(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        assert_eq!(sf.form_4797_net_total, dec("30490.00"));
+        assert_eq!(sf_direct.form_4797_net_total, dec("30490.00"));
+        assert_eq!(sf.net_farm_profit_line_34, dec("-17490.00"));
+        assert_eq!(sf.total_comprehensive_net_income, dec("13000.00"));
+        assert_eq!(
+            sf.total_comprehensive_net_income,
+            cash.income_statement.net_income
+        );
+
+        let bs = &cash.balance_sheet;
+        assert!(bs.is_balanced);
+        assert_eq!(bs.total_assets, dec("213000.00"));
+        assert_eq!(bs.total_liabilities, Decimal::ZERO);
+        assert_eq!(bs.current_period_net_income, cash.income_statement.net_income);
+        assert_eq!(bs.equity(accounts::RETAINED_EARNINGS), Decimal::ZERO);
+        assert_eq!(bs.total_assets, bs.total_liabilities + bs.total_equity);
+
+        // Reversing the short-term trade-in journal removes the 4900 gain and keeps 3100 at zero.
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: spray_je_id,
+                date: d(2026, 9, 30),
+                reason: "Reverse short-term trade-in".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let cash_after =
+            financial_statements(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+                .unwrap();
+        assert!(
+            !cash_after
+                .income_statement
+                .account_balances
+                .contains_key(&AccountCode::from("4900"))
+        );
+        assert_eq!(cash_after.form_4797_net_total, dec("27490.00"));
+        assert_eq!(cash_after.income_statement.net_income, dec("10000.00"));
+        assert_eq!(
+            cash_after.balance_sheet.current_period_net_income,
+            cash_after.income_statement.net_income
+        );
+        assert_eq!(
+            cash_after.balance_sheet.equity(accounts::RETAINED_EARNINGS),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            cash_after.balance_sheet.total_assets,
+            cash_after.balance_sheet.total_liabilities + cash_after.balance_sheet.total_equity
         );
     }
 }

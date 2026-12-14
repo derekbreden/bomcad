@@ -558,14 +558,57 @@ pub(crate) fn validate_master_create_governance(
                 ));
             }
         }
-        EntityKind::SalesOrder if !has_finance_or_admin_control(actor) => {
-            if let Ok(so) = serde_json::from_value::<SalesOrderRecord>(payload.clone())
-                && norm_opt_control(&so.credit_status)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("released"))
-            {
-                return Err(MasterError::Forbidden(
-                    "Finance or Admin permission is required to set credit_status = 'released' on a sales order.".into(),
-                ));
+        EntityKind::SalesOrder => {
+            if let Ok(so) = serde_json::from_value::<SalesOrderRecord>(payload.clone()) {
+                if matches!(
+                    so.status,
+                    SalesOrderStatus::PartiallyShipped
+                        | SalesOrderStatus::Shipped
+                        | SalesOrderStatus::Invoiced
+                        | SalesOrderStatus::Closed
+                        | SalesOrderStatus::Cancelled
+                ) {
+                    return Err(MasterError::Conflict {
+                        message: format!(
+                            "Sales order '{}' cannot be created in status '{}'; new sales orders must start in draft, confirmed, or in_production status.",
+                            so.id,
+                            so.status.as_str(),
+                        ),
+                        details: json!({
+                            "entity_kind": "sales_order",
+                            "id": so.id,
+                            "requested_status": so.status.as_str(),
+                        }),
+                    });
+                }
+                for line in &so.lines {
+                    if line.qty_shipped != Decimal::ZERO {
+                        return Err(MasterError::Conflict {
+                            message: format!(
+                                "Sales order '{}' line {} cannot be created with non-zero qty_shipped ({}); post shipments through /sales/orders/{}/ship.",
+                                so.id,
+                                line.line_no,
+                                line.qty_shipped.normalize(),
+                                so.id,
+                            ),
+                            details: json!({
+                                "entity_kind": "sales_order",
+                                "id": so.id,
+                                "line_no": line.line_no,
+                                "requested_qty_shipped": line.qty_shipped.normalize().to_string(),
+                            }),
+                        });
+                    }
+                }
+                if !has_finance_or_admin_control(actor)
+                    && (norm_opt_control(&so.credit_status).is_some()
+                        || norm_opt_control(&so.delivery_block).is_some()
+                        || norm_opt_control(&so.billing_block).is_some())
+                {
+                    return Err(MasterError::Forbidden(
+                        "Finance or Admin permission is required to set sales order credit_status, delivery_block, or billing_block.".into(),
+                    ));
+                }
             }
         }
         EntityKind::PurchaseOrder => {
@@ -1738,5 +1781,151 @@ mod tests {
         )
         .expect("draft to confirmed succeeds");
         assert_eq!(ok["data"]["status"], "confirmed");
+    }
+
+    #[test]
+    fn sales_order_create_rejects_forged_status_shipped_qty_and_unauthorized_blocks() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let admin = Actor::system_admin("admin-user");
+        let sales_rep = Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+        let accountant = Actor {
+            id: "diane".to_string(),
+            display_name: "Diane Accountant".to_string(),
+            roles: vec![Role::Accountant],
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+
+        let build_payload = |id: &str,
+                             status: SalesOrderStatus,
+                             qty_shipped: &str,
+                             credit_status: Option<&str>,
+                             delivery_block: Option<&str>,
+                             billing_block: Option<&str>| {
+            json!({
+                "id": id,
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-01",
+                "order_date": "2026-06-01",
+                "requested_date": "2026-06-15",
+                "currency": Currency::USD,
+                "status": status,
+                "credit_status": credit_status,
+                "delivery_block": delivery_block,
+                "billing_block": billing_block,
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve Assembly",
+                    "qty_ordered": "10",
+                    "qty_shipped": qty_shipped,
+                    "unit": Unit::Ea,
+                    "unit_price": "250.00"
+                }]
+            })
+        };
+
+        for actor in [&admin, &sales_rep] {
+            for status in [
+                SalesOrderStatus::PartiallyShipped,
+                SalesOrderStatus::Shipped,
+                SalesOrderStatus::Invoiced,
+                SalesOrderStatus::Closed,
+                SalesOrderStatus::Cancelled,
+            ] {
+                let id = format!("SO-FORGE-{}-{}", actor.id, status.as_str());
+                let err = MasterEngine::create_entity(
+                    &db,
+                    actor,
+                    "sales-orders",
+                    build_payload(&id, status, "0", None, None, None),
+                )
+                .expect_err("forged execution or terminal status rejected");
+                assert!(
+                    matches!(err, MasterError::Conflict { ref message, .. } if message.contains(status.as_str())),
+                    "expected Conflict for {status:?}, got {err:?}"
+                );
+            }
+
+            let shipped_err = MasterEngine::create_entity(
+                &db,
+                actor,
+                "sales-orders",
+                build_payload(
+                    &format!("SO-FORGE-SHIP-{}", actor.id),
+                    SalesOrderStatus::Confirmed,
+                    "3",
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .expect_err("non-zero qty_shipped on create rejected");
+            assert!(
+                matches!(shipped_err, MasterError::Conflict { ref message, .. } if message.contains("qty_shipped")),
+                "expected Conflict for qty_shipped, got {shipped_err:?}"
+            );
+        }
+
+        // Non-finance actor cannot set credit_status, delivery_block, or billing_block on create.
+        for (id, credit, del_blk, bill_blk) in [
+            ("SO-REP-CRED-REL", Some("released"), None, None),
+            ("SO-REP-CRED-OK", Some("ok"), None, None),
+            ("SO-REP-DEL-BLK", None, Some("manual_hold"), None),
+            ("SO-REP-BILL-BLK", None, None, Some("billing_hold")),
+        ] {
+            let err = MasterEngine::create_entity(
+                &db,
+                &sales_rep,
+                "sales-orders",
+                build_payload(id, SalesOrderStatus::Confirmed, "0", credit, del_blk, bill_blk),
+            )
+            .expect_err("sales rep cannot set finance blocks or credit_status on create");
+            assert!(
+                matches!(err, MasterError::Forbidden(_)),
+                "expected Forbidden for {id}, got {err:?}"
+            );
+        }
+
+        // Legitimate Draft, Confirmed, and InProduction orders succeed for SalesRep.
+        for (id, status) in [
+            ("SO-CREATE-DRAFT", SalesOrderStatus::Draft),
+            ("SO-CREATE-CONF", SalesOrderStatus::Confirmed),
+            ("SO-CREATE-PROD", SalesOrderStatus::InProduction),
+        ] {
+            let ok = MasterEngine::create_entity(
+                &db,
+                &sales_rep,
+                "sales-orders",
+                build_payload(id, status, "0", None, None, None),
+            )
+            .expect("normal pre-execution order creation succeeds");
+            assert_eq!(ok["data"]["status"], status.as_str());
+        }
+
+        // Finance actor can create a Confirmed order with credit_status and delivery_block.
+        let fin_ok = MasterEngine::create_entity(
+            &db,
+            &accountant,
+            "sales-orders",
+            build_payload(
+                "SO-CREATE-FIN-HOLD",
+                SalesOrderStatus::Confirmed,
+                "0",
+                Some("blocked"),
+                Some("CREDIT_HOLD"),
+                None,
+            ),
+        )
+        .expect("accountant can create order with blocks");
+        assert_eq!(fin_ok["data"]["credit_status"], "blocked");
+        assert_eq!(fin_ok["data"]["delivery_block"], "CREDIT_HOLD");
     }
 }

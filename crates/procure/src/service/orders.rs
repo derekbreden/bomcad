@@ -1,7 +1,10 @@
 //! Purchase order lifecycle operations: create, line patch, issue, expedite,
 //! reschedule, and cancel.
 
-use bomcad_erp_core::{Currency, ErpError, PartId, Permission, PlantId, Unit, VendorId, WbsId};
+use bomcad_erp_core::{
+    Currency, ErpError, EventEnvelope, EventStore, PartId, Permission, PlantId, Unit, VendorId,
+    WbsId,
+};
 use bomcad_ledger::inventory_service::{
     FlexDec, company_currency, default_plant_for_company, enforce_write, enforce_write_any,
     parse_date_opt, resolve_company_code,
@@ -668,6 +671,10 @@ pub fn issue_po(
     ))
 }
 
+fn is_confirmed_vendor_ack(status: Option<&str>) -> bool {
+    matches!(status, Some("confirmed" | "expedited" | "in_transit"))
+}
+
 /// Records vendor confirmation/expedite dates, acknowledgment status, carrier/tracking
 /// metadata, and appends a timestamped expedite note onto the purchase order.
 pub fn expedite_po(
@@ -726,7 +733,10 @@ pub fn expedite_po(
         None => None,
     };
 
-    if let Some(conf_dt) = confirmed_dt
+    let is_confirmed_ack = is_confirmed_vendor_ack(ack_status.as_deref());
+    let effective_confirmed_dt = if is_confirmed_ack { confirmed_dt } else { None };
+
+    if let Some(conf_dt) = effective_confirmed_dt
         && po.lines.iter().any(|l| l.open_qty() > Decimal::ZERO)
     {
         let resched_reason = req
@@ -757,13 +767,20 @@ pub fn expedite_po(
                 }
             }
         }
-        if let Some(conf_dt) = confirmed_dt {
+        if let Some(conf_dt) = effective_confirmed_dt {
             stored.data.vendor_confirmed_date = Some(conf_dt);
             stored.data.expected_date = Some(conf_dt);
             for line in &mut stored.data.lines {
                 if line.qty_ordered > line.qty_received {
                     line.vendor_promise_date = Some(conf_dt);
                     line.vendor_confirmed_date = Some(conf_dt);
+                }
+            }
+        } else if ack_status.is_some() && !is_confirmed_ack {
+            stored.data.vendor_confirmed_date = None;
+            for line in &mut stored.data.lines {
+                if line.qty_ordered > line.qty_received {
+                    line.vendor_confirmed_date = None;
                 }
             }
         }
@@ -790,7 +807,7 @@ pub fn expedite_po(
                 if let Some(ref st) = ack_status {
                     parts.push(format!("Status: {st}"));
                 }
-                if let Some(dt) = confirmed_dt {
+                if let Some(dt) = effective_confirmed_dt {
                     parts.push(format!("Vendor confirmed date: {dt}"));
                 }
                 if let Some(dt) = required_dt {
@@ -814,7 +831,7 @@ pub fn expedite_po(
             created_at: Utc::now().to_rfc3339(),
             author: author.clone(),
             note: note_text,
-            confirmed_date: confirmed_dt,
+            confirmed_date: effective_confirmed_dt,
             status: ack_status.clone(),
         };
         stored.data.expedite_notes.push(exp_note.clone());
@@ -826,7 +843,7 @@ pub fn expedite_po(
         "kind": "po.expedited",
         "company": company.as_str(),
         "po_id": po.id,
-        "vendor_confirmed_date": confirmed_dt.map(|d| d.to_string()),
+        "vendor_confirmed_date": effective_confirmed_dt.map(|d| d.to_string()),
         "vendor_ack_status": ack_status,
         "actor": caller.actor.id,
     });
@@ -874,17 +891,106 @@ pub fn reschedule_po(
         .unwrap_or("Rescheduled via API")
         .to_string();
 
-    po.reschedule_all_lines(new_date, reason, caller.actor, db, "procure")?;
+    let master_before = db.with_reader(|conn| {
+        Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &po.id)?.map(|s| s.data))
+    })?;
+    let current_expected = master_before
+        .as_ref()
+        .and_then(|m| {
+            m.vendor_confirmed_date
+                .or(m.expected_date)
+                .or_else(|| {
+                    m.lines
+                        .iter()
+                        .filter(|l| l.qty_ordered > l.qty_received)
+                        .filter_map(|l| l.vendor_confirmed_date.or(l.vendor_promise_date))
+                        .min()
+                })
+        })
+        .or_else(|| {
+            po.lines
+                .iter()
+                .filter(|l| l.open_qty() > Decimal::ZERO)
+                .filter_map(|l| l.expected_delivery)
+                .min()
+        });
+    let is_pull_in = current_expected.is_some_and(|cur| new_date < cur);
+
+    if is_pull_in {
+        if !matches!(
+            po.status,
+            PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
+        ) {
+            return Err(ProcureServiceError::Validation(format!(
+                "PO '{}' cannot be rescheduled from status {:?}",
+                po.id, po.status
+            )));
+        }
+        if !po.lines.iter().any(|l| l.open_qty() > Decimal::ZERO) {
+            return Err(ProcureServiceError::Validation(format!(
+                "PO '{}' has no open lines to reschedule",
+                po.id
+            )));
+        }
+        let ev = EventEnvelope::new(
+            po.company.clone(),
+            Some(po.plant.clone()),
+            &caller.actor.id,
+            "procure",
+            "po",
+            &po.id,
+            "po.expedite_requested",
+            json!({
+                "po_id": po.id,
+                "required_date": new_date.to_string(),
+                "vendor_ack_status": "expedite_requested",
+                "requested_by": caller.actor.id,
+                "reason": &reason,
+            }),
+        );
+        db.append(&[ev])?;
+    } else {
+        po.reschedule_all_lines(new_date, reason.clone(), caller.actor, db, "procure")?;
+    }
+
+    let author = if !caller.display_name.trim().is_empty() {
+        caller.display_name.trim().to_string()
+    } else {
+        caller.actor.id.clone()
+    };
 
     let updated_master = db.with_writer_tx(|tx| {
         if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
-            stored.data.expected_date = Some(new_date);
-            stored.data.vendor_confirmed_date = None;
-            stored.data.vendor_ack_status = Some("unconfirmed".to_string());
-            for line in &mut stored.data.lines {
-                if line.qty_ordered > line.qty_received {
-                    line.vendor_promise_date = Some(new_date);
-                    line.vendor_confirmed_date = None;
+            if is_pull_in {
+                stored.data.required_date = Some(new_date);
+                stored.data.vendor_confirmed_date = None;
+                stored.data.vendor_ack_status = Some("expedite_requested".to_string());
+                for line in &mut stored.data.lines {
+                    if line.qty_ordered > line.qty_received {
+                        line.required_date = Some(new_date);
+                        line.vendor_confirmed_date = None;
+                    }
+                }
+                let note_seq = stored.data.expedite_notes.len() + 1;
+                stored.data.expedite_notes.push(PoExpediteNoteRecord {
+                    id: format!("EXP-{}-{note_seq:03}", stored.data.id),
+                    created_at: Utc::now().to_rfc3339(),
+                    author: author.clone(),
+                    note: format!(
+                        "Pull-in requested to {new_date} ({reason}) — awaiting supplier confirmation."
+                    ),
+                    confirmed_date: None,
+                    status: Some("expedite_requested".to_string()),
+                });
+            } else {
+                stored.data.expected_date = Some(new_date);
+                stored.data.vendor_confirmed_date = None;
+                stored.data.vendor_ack_status = Some("unconfirmed".to_string());
+                for line in &mut stored.data.lines {
+                    if line.qty_ordered > line.qty_received {
+                        line.vendor_promise_date = Some(new_date);
+                        line.vendor_confirmed_date = None;
+                    }
                 }
             }
             MasterStore::update(tx, &stored.data, stored.version)?;
@@ -897,7 +1003,13 @@ pub fn reschedule_po(
         "kind": "po.rescheduled",
         "company": company.as_str(),
         "po_id": po.id,
-        "expected_date": new_date.to_string(),
+        "expected_date": if is_pull_in {
+            current_expected.map(|d| d.to_string())
+        } else {
+            Some(new_date.to_string())
+        },
+        "required_date": is_pull_in.then(|| new_date.to_string()),
+        "vendor_ack_status": if is_pull_in { "expedite_requested" } else { "unconfirmed" },
         "actor": caller.actor.id,
     });
     Ok(ProcureOutcome::with_event(
@@ -1115,5 +1227,234 @@ mod tests {
         assert_eq!(after.vendor_ack_status.as_deref(), Some("unconfirmed"));
         assert_eq!(after.lines[0].vendor_promise_date, Some(d(2026, 6, 22)));
         assert_eq!(after.lines[0].vendor_confirmed_date, None);
+    }
+
+    fn seed_procure_master(db: &TenantDb, co: &CompanyCode) {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Procure Test Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: co.clone(),
+                    name: "Milwaukee".into(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &VendorRecord {
+                    id: VendorId::new("V-STEEL"),
+                    company: co.clone(),
+                    code: "V-STEEL".into(),
+                    name: "Midwest Steel Supply".into(),
+                    email: None,
+                    phone: None,
+                    address: None,
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    tax_id_tin: None,
+                    legal_entity_type: None,
+                    track_1099: false,
+                    form_1099_type: Form1099Type::None,
+                    default_expense_account: None,
+                    is_subcontractor: false,
+                    intercompany_partner: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed procurement master");
+    }
+
+    fn create_test_issued_po(db: &TenantDb, caller: ProcureCaller<'_>, po_id: &str, expected: &str) {
+        create_po(
+            db,
+            caller,
+            CreatePoRequest {
+                id: Some(po_id.into()),
+                company: Some("US01".into()),
+                plant_id: Some("P100".into()),
+                vendor_id: "V-STEEL".into(),
+                order_date: Some("2026-06-01".into()),
+                expected_date: Some(expected.into()),
+                currency: Some("USD".into()),
+                status: Some("issued".into()),
+                is_subcontract: false,
+                parent_wo_id: None,
+                lines: vec![CreatePoLineInput {
+                    line_no: Some(10),
+                    item_id: "BAR-4140".into(),
+                    description: Some("4140 Alloy Steel Bar".into()),
+                    unit_cost: FlexDec::Str("25.00".into()),
+                    unit: "EA".into(),
+                    qty_ordered: FlexDec::Int(40),
+                    require_mtr_cert: false,
+                    item_category: None,
+                    expense_account: None,
+                    cost_center: None,
+                    vendor_promise_date: Some(expected.into()),
+                    work_order_id: None,
+                    wbs_id: None,
+                    required_date: None,
+                }],
+            },
+        )
+        .expect("create issued PO");
+    }
+
+    #[test]
+    fn expedite_po_ignores_confirmed_date_unless_ack_is_confirmed_or_shipped() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("buyer-1");
+        let caller = ProcureCaller {
+            actor: &actor,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        seed_procure_master(&db, &co);
+        create_test_issued_po(&db, caller, "PO-EXP-GUARD", "2026-06-20");
+
+        for unconfirmed_ack in [
+            None,
+            Some("unconfirmed".to_string()),
+            Some("expedite_requested".to_string()),
+            Some("at_risk".to_string()),
+        ] {
+            expedite_po(
+                &db,
+                caller,
+                "PO-EXP-GUARD",
+                ExpeditePoRequest {
+                    company: Some("US01".into()),
+                    required_date: Some("2026-06-10".into()),
+                    vendor_confirmed_date: Some("2026-06-08".into()),
+                    vendor_ack_status: unconfirmed_ack,
+                    ..ExpeditePoRequest::default()
+                },
+            )
+            .expect("unconfirmed expedite update");
+
+            let master = db
+                .with_reader(|c| MasterStore::get::<PurchaseOrderRecord>(c, "PO-EXP-GUARD"))
+                .unwrap()
+                .unwrap()
+                .data;
+            assert_eq!(master.expected_date, Some(d(2026, 6, 20)));
+            assert_eq!(master.vendor_confirmed_date, None);
+            assert_eq!(master.lines[0].vendor_promise_date, Some(d(2026, 6, 20)));
+            assert_eq!(master.lines[0].vendor_confirmed_date, None);
+            let ev_po = PurchaseOrder::replay_from_store_for_company(&db, &co, "PO-EXP-GUARD")
+                .expect("replay PO");
+            assert_eq!(ev_po.lines[0].expected_delivery, Some(d(2026, 6, 20)));
+        }
+
+        expedite_po(
+            &db,
+            caller,
+            "PO-EXP-GUARD",
+            ExpeditePoRequest {
+                company: Some("US01".into()),
+                vendor_confirmed_date: Some("2026-06-11".into()),
+                vendor_ack_status: Some("expedited".into()),
+                ..ExpeditePoRequest::default()
+            },
+        )
+        .expect("confirmed expedite update");
+        let confirmed = db
+            .with_reader(|c| MasterStore::get::<PurchaseOrderRecord>(c, "PO-EXP-GUARD"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(confirmed.expected_date, Some(d(2026, 6, 11)));
+        assert_eq!(confirmed.vendor_confirmed_date, Some(d(2026, 6, 11)));
+        assert_eq!(confirmed.lines[0].vendor_confirmed_date, Some(d(2026, 6, 11)));
+        let ev_po = PurchaseOrder::replay_from_store_for_company(&db, &co, "PO-EXP-GUARD")
+            .expect("replay PO");
+        assert_eq!(ev_po.lines[0].expected_delivery, Some(d(2026, 6, 11)));
+    }
+
+    #[test]
+    fn reschedule_po_pull_in_sets_expedite_requested_without_advancing_expected_date() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("buyer-1");
+        let caller = ProcureCaller {
+            actor: &actor,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        seed_procure_master(&db, &co);
+        create_test_issued_po(&db, caller, "PO-PULLIN-01", "2026-06-20");
+
+        expedite_po(
+            &db,
+            caller,
+            "PO-PULLIN-01",
+            ExpeditePoRequest {
+                company: Some("US01".into()),
+                vendor_confirmed_date: Some("2026-06-20".into()),
+                vendor_ack_status: Some("confirmed".into()),
+                ..ExpeditePoRequest::default()
+            },
+        )
+        .expect("confirm original date");
+
+        reschedule_po(
+            &db,
+            caller,
+            "PO-PULLIN-01",
+            ReschedulePoRequest {
+                company: Some("US01".into()),
+                expected_date: Some("2026-06-12".into()),
+                due_date: None,
+                reason: Some("Need bar stock earlier for rush WO".into()),
+            },
+        )
+        .expect("pull-in reschedule");
+
+        let pulled = db
+            .with_reader(|c| MasterStore::get::<PurchaseOrderRecord>(c, "PO-PULLIN-01"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(pulled.required_date, Some(d(2026, 6, 12)));
+        assert_eq!(pulled.expected_date, Some(d(2026, 6, 20)));
+        assert_eq!(pulled.vendor_confirmed_date, None);
+        assert_eq!(pulled.vendor_ack_status.as_deref(), Some("expedite_requested"));
+        assert_eq!(pulled.lines[0].required_date, Some(d(2026, 6, 12)));
+        assert_eq!(pulled.lines[0].vendor_promise_date, Some(d(2026, 6, 20)));
+        assert_eq!(pulled.lines[0].vendor_confirmed_date, None);
+
+        let ev_po = PurchaseOrder::replay_from_store_for_company(&db, &co, "PO-PULLIN-01")
+            .expect("replay PO");
+        assert_eq!(ev_po.lines[0].expected_delivery, Some(d(2026, 6, 20)));
     }
 }

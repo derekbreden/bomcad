@@ -796,8 +796,14 @@ mod tests {
     use std::path::PathBuf;
 
     use bomcad_cad_bridge::service::CadHostRoots;
-    use bomcad_erp_core::{Actor, CompanyCode, EventFilter, EventStore};
+    use bomcad_erp_core::{Actor, CompanyCode, EventFilter, EventStore, PartId, PlantId, Revision, Unit};
+    use bomcad_ledger::inventory_service::list_all_master;
+    use bomcad_master::{
+        BomRecord, EcoBomChangeRecord, EcoRoutingChangeRecord, ItemRecord, PlantRecord,
+        PostalAddress, RoutingRecord,
+    };
     use bomcad_platform_db::{TenantDb, TenantFileRow};
+    use rust_decimal::Decimal;
 
     use super::*;
     use crate::service::ecos::{
@@ -1053,5 +1059,420 @@ mod tests {
             .list_files_for_entity(&company, Some("item"), "BRK-100")
             .expect("part-scoped vault query");
         assert_eq!(part_files.len(), 2);
+    }
+
+    fn seed_approved_redline_eco(
+        db: &TenantDb,
+        company: &CompanyCode,
+        eng: &EcmCaller<'_>,
+        qa: &EcmCaller<'_>,
+        eco_id: &str,
+        bom_changes: &[EcoBomChangeRecord],
+        routing_changes: &[EcoRoutingChangeRecord],
+    ) {
+        let bom: BomRecord = serde_json::from_value(json!({
+            "id": format!("BOM-{eco_id}-A"),
+            "company": company.as_str(),
+            "plant_id": "P100",
+            "parent_item_id": "ASM-BRK",
+            "revision": "A",
+            "base_qty": "1",
+            "lines": [{ "component_item_id": "BOLT-M6", "qty_per": "4", "unit": "ea" }],
+        }))
+        .expect("bom");
+        let routing: RoutingRecord = serde_json::from_value(json!({
+            "id": format!("RT-{eco_id}-A"),
+            "company": company.as_str(),
+            "plant_id": "P100",
+            "item_id": "ASM-BRK",
+            "revision": "A",
+            "ops": [{
+                "op_seq": 10,
+                "name": "CNC Mill",
+                "work_center_id": "WC-CNC",
+                "setup_minutes": "15",
+                "run_minutes_per_unit": "5",
+            }],
+        }))
+        .expect("routing");
+        let make_item = |id: &str, kind: &str, cost: &str| -> ItemRecord {
+            serde_json::from_value(json!({
+                "id": id,
+                "company": company.as_str(),
+                "sku": id,
+                "name": id,
+                "kind": kind,
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": cost,
+                "default_sell_price": "0",
+            }))
+            .expect("item")
+        };
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: company.clone(),
+                    name: "Austin".into(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".into(),
+                    timezone: "UTC".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            MasterStore::create(tx, &make_item("ASM-BRK", "manufactured", "50.000000"))?;
+            MasterStore::create(tx, &make_item("BOLT-M6", "purchased", "0.800000"))?;
+            MasterStore::create(tx, &make_item("BOLT-M8", "purchased", "1.200000"))?;
+            MasterStore::create(tx, &make_item("BOLT-UNAPPROVED", "purchased", "9.990000"))?;
+            MasterStore::create(tx, &bom)?;
+            MasterStore::create(tx, &routing)?;
+            Ok(())
+        })
+        .expect("seed master records");
+
+        create_workflow(
+            db,
+            qa,
+            UpsertEcoWorkflowRequest {
+                company: Some(company.as_str().into()),
+                workflow_id: Some("WF-QA-LOCK".into()),
+                name: "QA Redline Lock".into(),
+                lane: "standard_ccb".into(),
+                mode: None,
+                sla_hours: Some(24),
+                stages: vec![EcoWorkflowStage {
+                    stage_id: "stg-qa".into(),
+                    name: "Quality Approval".into(),
+                    order: 1,
+                    mode: "sequential".into(),
+                    roles: vec!["quality_inspector".into()],
+                    min_approvals: 1,
+                    sla_hours: Some(24),
+                    escalation_role: None,
+                    escalation_user_id: None,
+                }],
+                required_checklist: Vec::new(),
+                required_artifacts: Vec::new(),
+                block_self_approval: true,
+                is_default: false,
+            },
+        )
+        .expect("create workflow");
+
+        let create_req: CreateEcoRequest = serde_json::from_value(json!({
+            "company": company.as_str(),
+            "eco_id": eco_id,
+            "part_id": "ASM-BRK",
+            "from_rev": "A",
+            "to_rev": "B",
+            "title": "Upgrade mounting hardware",
+            "workflow_id": "WF-QA-LOCK",
+            "bom_changes": bom_changes,
+            "routing_changes": routing_changes,
+        }))
+        .expect("create eco req");
+        create_eco(db, eng, create_req).expect("create eco");
+        submit_eco(
+            db,
+            eng,
+            eco_id,
+            SubmitEcoRequest {
+                company: Some(company.as_str().into()),
+                workflow_id: None,
+                note: None,
+            },
+        )
+        .expect("submit eco");
+        let signed = signoff_eco(
+            db,
+            qa,
+            eco_id,
+            EcoSignoffRequest {
+                company: Some(company.as_str().into()),
+                stage_id: "stg-qa".into(),
+                stage_name: None,
+                role: Some("quality_inspector".into()),
+                decision: "approved".into(),
+                comment: Some("Approved for release".into()),
+                single_owner_override: false,
+            },
+        )
+        .expect("signoff eco");
+        assert_eq!(signed.data["eco"]["status"], "approved");
+    }
+
+    #[test]
+    fn implement_eco_rejects_post_approval_bom_or_routing_redline_overrides() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        let eng_actor = Actor {
+            id: "eng-1".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let qa_actor = Actor {
+            id: "qa-1".into(),
+            display_name: "Quinn Quality".into(),
+            roles: vec![Role::QualityInspector, Role::Admin],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let eng = make_caller(&eng_actor, &roots, &names, &resolver);
+        let qa = make_caller(&qa_actor, &roots, &names, &resolver);
+
+        let approved_bom = vec![EcoBomChangeRecord {
+            action: "replace_part".into(),
+            part_id: PartId::new("BOLT-M6"),
+            replacement_part_id: Some(PartId::new("BOLT-M8")),
+            qty_per: Some(Decimal::from(4)),
+            unit: Some(Unit::Ea),
+            note: None,
+        }];
+        let approved_routing = vec![EcoRoutingChangeRecord {
+            action: "update".into(),
+            seq: 10,
+            op_name: Some("CNC Mill Approved".into()),
+            work_center: Some("WC-CNC".into()),
+            setup_min: Some(Decimal::from(10)),
+            run_min_per_unit: Some(Decimal::from(4)),
+            instructions: None,
+            note: None,
+        }];
+        seed_approved_redline_eco(
+            &db,
+            &company,
+            &eng,
+            &qa,
+            "ECO-LOCK-1",
+            &approved_bom,
+            &approved_routing,
+        );
+
+        let expected_msg = "Approved ECO redlines are locked; request changes and re-approve before modifying BOM or routing redlines";
+
+        let bom_override = vec![EcoBomChangeRecord {
+            action: "replace_part".into(),
+            part_id: PartId::new("BOLT-M6"),
+            replacement_part_id: Some(PartId::new("BOLT-UNAPPROVED")),
+            qty_per: Some(Decimal::from(12)),
+            unit: Some(Unit::Ea),
+            note: None,
+        }];
+        let bom_err = implement_eco(
+            &db,
+            &qa,
+            "ECO-LOCK-1",
+            ImplementEcoRequest {
+                company: Some("US01".into()),
+                place_mes_hold: Some(false),
+                bom_changes: bom_override,
+                ..Default::default()
+            },
+        )
+        .expect_err("modified bom_changes rejected");
+        assert!(matches!(
+            bom_err,
+            EcmServiceError::Conflict { ref message, details: None } if message == expected_msg
+        ));
+
+        let eco_after_bom_err = find_company_eco(&db, &company, "ECO-LOCK-1").expect("load eco");
+        assert_eq!(eco_after_bom_err.status, "approved");
+        assert_eq!(eco_after_bom_err.bom_changes, approved_bom);
+        assert_eq!(
+            list_all_master::<BomRecord>(&db, &company)
+                .expect("boms")
+                .len(),
+            1
+        );
+
+        let routing_override = vec![EcoRoutingChangeRecord {
+            action: "update".into(),
+            seq: 10,
+            op_name: Some("Unapproved Op".into()),
+            work_center: Some("WC-ROGUE".into()),
+            setup_min: Some(Decimal::from(1)),
+            run_min_per_unit: Some(Decimal::from(1)),
+            instructions: None,
+            note: None,
+        }];
+        let routing_err = implement_eco(
+            &db,
+            &qa,
+            "ECO-LOCK-1",
+            ImplementEcoRequest {
+                company: Some("US01".into()),
+                place_mes_hold: Some(false),
+                routing_changes: routing_override,
+                ..Default::default()
+            },
+        )
+        .expect_err("modified routing_changes rejected");
+        assert!(matches!(
+            routing_err,
+            EcmServiceError::Conflict { ref message, details: None } if message == expected_msg
+        ));
+
+        let eco_after_rt_err = find_company_eco(&db, &company, "ECO-LOCK-1").expect("load eco");
+        assert_eq!(eco_after_rt_err.status, "approved");
+        assert_eq!(eco_after_rt_err.routing_changes, approved_routing);
+        assert_eq!(
+            list_all_master::<RoutingRecord>(&db, &company)
+                .expect("routings")
+                .len(),
+            1
+        );
+
+        let out = implement_eco(
+            &db,
+            &qa,
+            "ECO-LOCK-1",
+            ImplementEcoRequest {
+                company: Some("US01".into()),
+                place_mes_hold: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("implement with approved redlines");
+        assert_eq!(out.data["eco"]["status"], "implemented");
+
+        let persisted = find_company_eco(&db, &company, "ECO-LOCK-1").expect("load implemented eco");
+        assert_eq!(persisted.status, "implemented");
+        assert_eq!(persisted.bom_changes, approved_bom);
+        assert_eq!(persisted.routing_changes, approved_routing);
+
+        let boms = list_all_master::<BomRecord>(&db, &company).expect("boms");
+        let rev_b_bom = boms
+            .iter()
+            .find(|b| b.revision == Revision::new("B"))
+            .expect("rev B bom");
+        assert_eq!(rev_b_bom.lines.len(), 1);
+        assert_eq!(rev_b_bom.lines[0].component_item_id, PartId::new("BOLT-M8"));
+        assert_eq!(rev_b_bom.lines[0].qty_per, Decimal::from(4));
+
+        let routings = list_all_master::<RoutingRecord>(&db, &company).expect("routings");
+        let rev_b_rt = routings
+            .iter()
+            .find(|r| r.revision == Revision::new("B"))
+            .expect("rev B routing");
+        assert_eq!(rev_b_rt.ops.len(), 1);
+        assert_eq!(rev_b_rt.ops[0].name, "CNC Mill Approved");
+        assert_eq!(rev_b_rt.ops[0].work_center_id, "WC-CNC");
+        assert_eq!(rev_b_rt.ops[0].setup_minutes, Decimal::from(10));
+        assert_eq!(rev_b_rt.ops[0].run_minutes_per_unit, Decimal::from(4));
+    }
+
+    #[test]
+    fn implement_eco_accepts_identical_approved_redlines_and_blocks_unapproved_injection() {
+        let company = CompanyCode::new("US01");
+        let eng_actor = Actor {
+            id: "eng-1".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let qa_actor = Actor {
+            id: "qa-1".into(),
+            display_name: "Quinn Quality".into(),
+            roles: vec![Role::QualityInspector, Role::Admin],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let eng = make_caller(&eng_actor, &roots, &names, &resolver);
+        let qa = make_caller(&qa_actor, &roots, &names, &resolver);
+
+        let approved_bom = vec![EcoBomChangeRecord {
+            action: "replace_part".into(),
+            part_id: PartId::new("BOLT-M6"),
+            replacement_part_id: Some(PartId::new("BOLT-M8")),
+            qty_per: Some(Decimal::from(4)),
+            unit: Some(Unit::Ea),
+            note: None,
+        }];
+        let approved_routing = vec![EcoRoutingChangeRecord {
+            action: "update".into(),
+            seq: 10,
+            op_name: Some("CNC Mill Approved".into()),
+            work_center: Some("WC-CNC".into()),
+            setup_min: Some(Decimal::from(10)),
+            run_min_per_unit: Some(Decimal::from(4)),
+            instructions: None,
+            note: None,
+        }];
+
+        let db_match = TenantDb::open_in_memory().expect("in-memory db");
+        seed_approved_redline_eco(
+            &db_match,
+            &company,
+            &eng,
+            &qa,
+            "ECO-MATCH-1",
+            &approved_bom,
+            &approved_routing,
+        );
+        let matching_bom = vec![EcoBomChangeRecord {
+            qty_per: Some("4.00".parse().expect("decimal")),
+            ..approved_bom[0].clone()
+        }];
+        let ok = implement_eco(
+            &db_match,
+            &qa,
+            "ECO-MATCH-1",
+            ImplementEcoRequest {
+                company: Some("US01".into()),
+                place_mes_hold: Some(false),
+                bom_changes: matching_bom,
+                routing_changes: approved_routing.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("identical approved redlines succeed");
+        assert_eq!(ok.data["eco"]["status"], "implemented");
+
+        let db_empty = TenantDb::open_in_memory().expect("in-memory db");
+        seed_approved_redline_eco(&db_empty, &company, &eng, &qa, "ECO-EMPTY-1", &[], &[]);
+        let inject_bom = implement_eco(
+            &db_empty,
+            &qa,
+            "ECO-EMPTY-1",
+            ImplementEcoRequest {
+                company: Some("US01".into()),
+                place_mes_hold: Some(false),
+                bom_changes: approved_bom,
+                ..Default::default()
+            },
+        )
+        .expect_err("injecting bom_changes onto empty approved ECO rejected");
+        assert!(matches!(inject_bom, EcmServiceError::Conflict { .. }));
+
+        let inject_rt = implement_eco(
+            &db_empty,
+            &qa,
+            "ECO-EMPTY-1",
+            ImplementEcoRequest {
+                company: Some("US01".into()),
+                place_mes_hold: Some(false),
+                routing_changes: approved_routing,
+                ..Default::default()
+            },
+        )
+        .expect_err("injecting routing_changes onto empty approved ECO rejected");
+        assert!(matches!(inject_rt, EcmServiceError::Conflict { .. }));
+        assert_eq!(
+            find_company_eco(&db_empty, &company, "ECO-EMPTY-1")
+                .expect("load eco")
+                .status,
+            "approved"
+        );
     }
 }

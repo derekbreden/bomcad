@@ -129,12 +129,18 @@ struct WoCompletedPayload {
     work_order_id: WorkOrderId,
     #[serde(with = "rust_decimal::serde::str")]
     good_qty: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    scrap_qty: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    scrap_cost: Decimal,
     completion_date: NaiveDate,
     #[serde(with = "rust_decimal::serde::str")]
     fg_value: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     usage_variance: Decimal,
     journal_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scrap_journal_entry_id: Option<String>,
 }
 
 /// Result returned by [`OpsEngine::record_scrap_and_remake`].
@@ -1452,6 +1458,19 @@ impl OpsEngine {
         work_order_id: &WorkOrderId,
         input: CompleteOrderInput,
     ) -> ErpResult<WorkOrderOutcome> {
+        self.complete_order_with_scrap(store, actor, work_order_id, input, Decimal::ZERO)
+    }
+
+    /// Completes a work order while recording completion-stage `scrap_qty` into `5120`
+    /// (`SCRAP_CYCLE_VARIANCE`) before settling remaining WIP into finished goods and `5110`.
+    pub fn complete_order_with_scrap(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        work_order_id: &WorkOrderId,
+        input: CompleteOrderInput,
+        scrap_qty: Decimal,
+    ) -> ErpResult<WorkOrderOutcome> {
         let order = self.orders.get(work_order_id).ok_or_else(|| {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
         })?;
@@ -1474,6 +1493,11 @@ impl OpsEngine {
         if input.good_qty < Decimal::ZERO {
             return Err(ErpError::Validation(
                 "good_qty must be non-negative".into(),
+            ));
+        }
+        if scrap_qty < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "scrap_qty must be non-negative".into(),
             ));
         }
 
@@ -1543,6 +1567,141 @@ impl OpsEngine {
                 events_to_append.push(bf_ev);
             }
         }
+
+        let (completion_scrap_tx, completion_scrap_je_id) = if scrap_qty > Decimal::ZERO {
+            let pre_scrap_wip_tx = updated.checked_current_wip_balance()?;
+            let scrap_tx = if updated.standard_unit_cost > Decimal::ZERO {
+                let raw = scrap_qty
+                    .checked_mul(updated.standard_unit_cost)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "work order '{}' completion scrap cost numeric overflow ({} * {})",
+                            updated.id, scrap_qty, updated.standard_unit_cost
+                        ))
+                    })?;
+                Self::round_ccy(raw, updated.currency)
+            } else if pre_scrap_wip_tx > Decimal::ZERO {
+                let total_out = input.good_qty.checked_add(scrap_qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' completion quantity numeric overflow",
+                        updated.id
+                    ))
+                })?;
+                if total_out > Decimal::ZERO {
+                    let raw = pre_scrap_wip_tx
+                        .checked_mul(scrap_qty)
+                        .and_then(|v| v.checked_div(total_out))
+                        .ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "work order '{}' proportional completion scrap overflow",
+                                updated.id
+                            ))
+                        })?;
+                    Self::round_ccy(raw, updated.currency)
+                } else {
+                    Decimal::ZERO
+                }
+            } else {
+                Decimal::ZERO
+            };
+
+            let (mut scrap_je, scrap_fn) = if scrap_tx > Decimal::ZERO {
+                let dr = JournalLine::debit(
+                    accounts::SCRAP_CYCLE_VARIANCE,
+                    scrap_tx,
+                    updated.currency,
+                    format!(
+                        "Scrap variance ({} {}) on completion of {}",
+                        scrap_qty, updated.planned_qty.unit, updated.id
+                    ),
+                )
+                .try_with_functional(updated.functional_currency, updated.fx_rate)?
+                .with_wbs(updated.wbs_id.clone())
+                .with_part(Some(updated.part_id.clone()), None);
+                let cr = JournalLine::credit(
+                    accounts::INVENTORY_WIP,
+                    scrap_tx,
+                    updated.currency,
+                    format!("Completion scrap relieved from WIP on {}", updated.id),
+                )
+                .try_with_functional(updated.functional_currency, updated.fx_rate)?
+                .with_wbs(updated.wbs_id.clone())
+                .with_part(Some(updated.part_id.clone()), None);
+                let fn_amt = cr.functional_credit;
+                let je_id = Self::allocate_journal_id(&mut next_seq, &updated.id, "SCRAP")?;
+                let je = JournalEntry {
+                    id: je_id,
+                    company: updated.company.clone(),
+                    posting_date: input.completion_date,
+                    document_date: input.completion_date,
+                    period: FiscalPeriod::from_date(input.completion_date),
+                    reference: updated.id.0.clone(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![dr, cr],
+                    posted_by: actor.id.clone(),
+                };
+                je.validate_balanced()?;
+                (Some(je), fn_amt)
+            } else {
+                (None, Decimal::ZERO)
+            };
+
+            updated.scrapped_qty = updated
+                .scrapped_qty
+                .checked_add(scrap_qty)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' scrapped_qty numeric overflow",
+                        updated.id
+                    ))
+                })?;
+            updated.wip_scrapped_cost = updated
+                .wip_scrapped_cost
+                .checked_add(scrap_tx)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' wip_scrapped_cost numeric overflow",
+                        updated.id
+                    ))
+                })?;
+            updated.wip_functional_balance = updated
+                .wip_functional_balance
+                .checked_sub(scrap_fn)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' wip_functional_balance numeric overflow on completion scrap",
+                        updated.id
+                    ))
+                })?;
+
+            let scrap_je_id = scrap_je.as_ref().map(|j| j.id.clone());
+            let scrap_ev = EventEnvelope::new(
+                updated.company.clone(),
+                Some(updated.plant.clone()),
+                actor.id.clone(),
+                self.writer_id.clone(),
+                "wo",
+                updated.id.as_str(),
+                "wo.scrapped",
+                serde_json::to_value(WoScrappedPayload {
+                    work_order_id: updated.id.clone(),
+                    seq: 0,
+                    scrap_qty,
+                    scrap_cost: scrap_tx,
+                    reason: Some("Completion scrap".to_string()),
+                    date: input.completion_date,
+                })?,
+            );
+            if let Some(mut je) = scrap_je.take() {
+                je.source_event_id = Some(scrap_ev.id);
+                all_journals.push(je);
+            }
+            events_to_append.push(scrap_ev);
+            (scrap_tx, scrap_je_id)
+        } else {
+            (Decimal::ZERO, None)
+        };
 
         let fg_raw = input
             .good_qty
@@ -1673,10 +1832,13 @@ impl OpsEngine {
             serde_json::to_value(WoCompletedPayload {
                 work_order_id: updated.id.clone(),
                 good_qty: input.good_qty,
+                scrap_qty,
+                scrap_cost: completion_scrap_tx,
                 completion_date: input.completion_date,
                 fg_value: fg_tx,
                 usage_variance: variance_tx,
                 journal_entry_id: cmp_je.as_ref().map(|j| j.id.clone()),
+                scrap_journal_entry_id: completion_scrap_je_id,
             })?,
         );
         if let Some(mut je) = cmp_je.take() {
@@ -3165,6 +3327,28 @@ impl OpsEngine {
                             &mut replayed_journal_seq,
                             p.journal_entry_id.as_deref(),
                         );
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.scrap_journal_entry_id.as_deref(),
+                        );
+                        o.scrapped_qty = o
+                            .scrapped_qty
+                            .checked_add(p.scrap_qty)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' scrapped_qty",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_scrapped_cost = o
+                            .wip_scrapped_cost
+                            .checked_add(p.scrap_cost)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_scrapped_cost",
+                                    o.id
+                                ))
+                            })?;
                         o.completed_qty = p.good_qty;
                         o.actual_finish = Some(p.completion_date);
                         o.status = WorkOrderStatus::Completed;
@@ -3653,14 +3837,25 @@ impl OpsEngine {
 #[cfg(test)]
 mod tests {
     use bomcad_erp_core::{
-        Actor, BusinessCalendar, CompanyCode, Currency, EventEnvelope, EventStore,
-        InMemoryEventStore, PartId, PlantId, Qty, Revision, StorageLocation, Unit,
+        Actor, BusinessCalendar, CompanyCode, Currency, EventEnvelope, EventFilter, EventStore,
+        InMemoryEventStore, JournalEntry, PartId, PlantId, Qty, Revision, StorageLocation, Unit,
     };
+    use bomcad_ledger::inventory_service::{FlexDec, build_tenant_ledger_policy};
+    use bomcad_ledger::{LedgerService, MovementRequest, StockBucket, StockKey, StockLedger};
+    use bomcad_master::{
+        BusinessProfile, CompanyRecord, ItemKind, ItemRecord, MasterStore,
+        WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    };
+    use bomcad_platform_db::TenantDb;
     use chrono::NaiveDate;
     use rust_decimal::Decimal;
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     use crate::routing::{Routing, RoutingId, RoutingOperation};
+    use crate::service::OpsCaller;
+    use crate::service::execution::{CompleteWorkOrderBody, complete_work_order};
+    use crate::service::hydration::hydrate_ops_engine;
     use crate::work_center::{WorkCenter, WorkCenterId, WorkCenterKind};
     use crate::work_order::{ComponentReservation, WorkOrderId, WorkOrderStatus};
 
@@ -3897,5 +4092,396 @@ mod tests {
         assert_eq!(parent.planned_qty.value, Decimal::from(6));
         // Must NOT double-scale 12 down to 7.2!
         assert_eq!(parent.reservations[0].required_qty.value, Decimal::from(12));
+    }
+
+    #[test]
+    fn complete_order_with_scrap_persists_across_replay_and_posts_scrap_variance() {
+        let mut engine = setup_split_engine();
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("austin");
+        let company = CompanyCode::new("US01");
+        let plant = PlantId::new("US-01");
+        let wo_id = WorkOrderId::new("WO-SCRAP-CMP");
+
+        engine
+            .create_work_order(
+                &store,
+                &admin,
+                CreateWorkOrderInput {
+                    id: wo_id.clone(),
+                    company: company.clone(),
+                    plant: plant.clone(),
+                    part_id: PartId::new("BRKT-100"),
+                    revision: Revision::new("A"),
+                    planned_qty: Qty::each(10),
+                    routing_id: RoutingId::new("RTG-BRKT-A"),
+                    wbs_id: None,
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate: Decimal::ONE,
+                    standard_unit_cost: Some(Decimal::from(50)),
+                    planned_start: d(2026, 6, 1),
+                    planned_due: d(2026, 6, 5),
+                    git_commit: None,
+                    reservations: vec![ComponentReservation {
+                        part_id: PartId::new("AL-6061-BAR"),
+                        required_qty: Qty::new(Decimal::from(10), Unit::Ea),
+                        issued_qty: Decimal::ZERO,
+                        unit_standard_cost: Decimal::from(50),
+                        storage_location: StorageLocation::new("MAIN"),
+                        backflush: false,
+                    }],
+                },
+            )
+            .unwrap();
+        engine
+            .release_work_order(&store, &admin, &wo_id, d(2026, 6, 1))
+            .unwrap();
+        engine
+            .issue_kit(&store, &admin, &wo_id, d(2026, 6, 2), None)
+            .unwrap();
+
+        let out = engine
+            .complete_order_with_scrap(
+                &store,
+                &admin,
+                &wo_id,
+                CompleteOrderInput {
+                    good_qty: Decimal::from(8),
+                    completion_date: d(2026, 6, 4),
+                    backflush_remaining: false,
+                },
+                Decimal::from(2),
+            )
+            .unwrap();
+        assert_eq!(out.order.completed_qty, Decimal::from(8));
+        assert_eq!(out.order.scrapped_qty, Decimal::from(2));
+        assert_eq!(out.order.wip_scrapped_cost, Decimal::from(100));
+        assert_eq!(out.order.wip_completed_fg_cost, Decimal::from(400));
+        assert_eq!(out.order.variance_posted, Decimal::ZERO);
+        assert_eq!(out.order.current_wip_balance(), Decimal::ZERO);
+        assert_eq!(out.order.wip_functional_balance, Decimal::ZERO);
+        assert!(out.events.iter().any(|e| e.event_type == "wo.scrapped"));
+        assert!(out.events.iter().any(|e| e.event_type == "wo.completed"));
+
+        let scrap_je = out
+            .journal_entries
+            .iter()
+            .find(|je| je.lines.iter().any(|l| l.account.as_str() == "5120"))
+            .expect("5120 scrap variance journal entry");
+        scrap_je.validate_balanced().unwrap();
+        assert_eq!(
+            scrap_je
+                .lines
+                .iter()
+                .find(|l| l.account.as_str() == "5120")
+                .unwrap()
+                .debit,
+            Decimal::from(100)
+        );
+        assert_eq!(
+            scrap_je
+                .lines
+                .iter()
+                .find(|l| l.account.as_str() == "1310")
+                .unwrap()
+                .credit,
+            Decimal::from(100)
+        );
+
+        let mut replayed = setup_split_engine();
+        replayed
+            .replay_orders_from_store(&store, Some(&company))
+            .unwrap();
+        let wo = replayed.work_order(&wo_id).expect("replayed WO");
+        assert_eq!(wo.completed_qty, Decimal::from(8));
+        assert_eq!(wo.scrapped_qty, Decimal::from(2));
+        assert_eq!(wo.wip_scrapped_cost, Decimal::from(100));
+        assert_eq!(wo.wip_completed_fg_cost, Decimal::from(400));
+        assert_eq!(wo.current_wip_balance(), Decimal::ZERO);
+    }
+
+    fn gl_account_net_balance(db: &TenantDb, co: &CompanyCode, account: &str) -> Decimal {
+        let events = db
+            .query(&EventFilter {
+                company: Some(co.clone()),
+                event_type: Some("journal.posted".to_string()),
+                ..Default::default()
+            })
+            .expect("query journal events");
+        let mut net = Decimal::ZERO;
+        for ev in events {
+            let je: JournalEntry = serde_json::from_value(ev.payload).expect("journal payload");
+            for line in &je.lines {
+                if line.account.as_str() == account {
+                    net += line.debit - line.credit;
+                }
+            }
+        }
+        net
+    }
+
+    fn seed_complete_wo_tenant(
+        db: &TenantDb,
+        co: &CompanyCode,
+        plant: &PlantId,
+        wo_id: &str,
+        components: Vec<WorkOrderComponentRecord>,
+    ) {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            if MasterStore::get::<CompanyRecord>(tx, co.as_str())?.is_none() {
+                MasterStore::create(
+                    tx,
+                    &CompanyRecord {
+                        company_code: co.clone(),
+                        legal_name: "Test Mfg".into(),
+                        business_profile: BusinessProfile::EnterpriseMfg,
+                        base_currency: Currency::USD,
+                        fiscal_year_start_month: 1,
+                        tax_id: String::new(),
+                        street: String::new(),
+                        city: String::new(),
+                        state: String::new(),
+                        postal_code: String::new(),
+                        country_iso2: "US".into(),
+                        phone: None,
+                        email: None,
+                        website: None,
+                        remit_to_note: None,
+                        logo_base64: None,
+                        show_barcode: false,
+                        multi_entity_group_id: None,
+                    },
+                )?;
+            }
+            for (id, name, kind, std_cost) in [
+                ("ASM-DRIVE", "Drive Assembly", ItemKind::Manufactured, Decimal::from(10)),
+                ("COMP-BAR", "Alloy Bar", ItemKind::Purchased, Decimal::from(5)),
+            ] {
+                if MasterStore::get::<ItemRecord>(tx, id)?.is_none() {
+                    MasterStore::create(
+                        tx,
+                        &ItemRecord {
+                            id: PartId::new(id),
+                            company: co.clone(),
+                            sku: id.into(),
+                            name: name.into(),
+                            description: String::new(),
+                            kind,
+                            base_unit: Unit::Ea,
+                            uom_conversions: Vec::new(),
+                            standard_unit_cost_6dp: std_cost,
+                            default_sell_price: Decimal::from(25),
+                            revenue_account: None,
+                            cogs_account: None,
+                            inventory_account: None,
+                            service_tax_category: None,
+                            cad_part_id: None,
+                            cad_file: None,
+                            cad_digest: None,
+                            min_remaining_shelf_life_days: None,
+                            total_shelf_life_days: None,
+                            valuation_method: None,
+                            plant_mrp: BTreeMap::new(),
+                            revision: Some(Revision::new("A")),
+                            material_status: None,
+                            purchasing_group: None,
+                            procurement_type: None,
+                        },
+                    )?;
+                }
+            }
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: wo_id.to_string(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    item_id: PartId::new("ASM-DRIVE"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(5),
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: d(2026, 12, 14),
+                    due_date: d(2026, 12, 23),
+                    status: MasterWorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".into(),
+                    is_rush: false,
+                    components,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed completion fixture");
+    }
+
+    #[test]
+    fn complete_work_order_persists_scrap_and_backflush_reconciles_gl_1300() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+
+        seed_complete_wo_tenant(
+            &db,
+            &co,
+            &p100,
+            "WO-BF-SCRAP",
+            vec![WorkOrderComponentRecord {
+                part_id: PartId::new("COMP-BAR"),
+                description: "Alloy Bar".into(),
+                qty_required: Decimal::from(10),
+                qty_issued: Decimal::ZERO,
+                unit: Unit::Ea,
+            }],
+        );
+
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("policy");
+        LedgerService::post_movement(
+            &db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                p100.clone(),
+                StorageLocation::new("WH-MKE"),
+                PartId::new("COMP-BAR"),
+                Qty::new(Decimal::from(20), Unit::Ea),
+                Decimal::from(5),
+                d(2026, 12, 14),
+                "PO-SEED-BF",
+            ),
+        )
+        .expect("seed raw stock");
+
+        let out = complete_work_order(
+            &db,
+            caller,
+            "WO-BF-SCRAP",
+            CompleteWorkOrderBody {
+                company: Some("US01".into()),
+                good_qty: FlexDec::Int(4),
+                scrap_qty: Some(FlexDec::Int(1)),
+                completion_date: Some("2026-12-15".into()),
+                storage_location: "MAIN".into(),
+                lot_id: None,
+                backflush_remaining: Some(true),
+                close_when_complete: Some(false),
+            },
+        )
+        .expect("complete with backflush and scrap");
+
+        assert_eq!(
+            out.data["backflush_stock_event_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let replayed = hydrate_ops_engine(&db, &co, "verify").expect("hydrate ops");
+        let wo = replayed
+            .work_order(&WorkOrderId::new("WO-BF-SCRAP"))
+            .expect("replayed WO");
+        assert_eq!(wo.completed_qty, Decimal::from(4));
+        assert_eq!(wo.scrapped_qty, Decimal::from(1));
+        assert_eq!(wo.wip_scrapped_cost, Decimal::from(10));
+        assert_eq!(wo.reservations[0].issued_qty, Decimal::from(10));
+
+        let master = db
+            .with_reader(|c| MasterStore::get::<WorkOrderRecord>(c, "WO-BF-SCRAP"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(master.qty_scrapped, Decimal::from(1));
+        assert_eq!(master.components[0].qty_issued, Decimal::from(10));
+
+        let ledger = StockLedger::project(&db, &co).expect("project ledger");
+        let raw_key = StockKey::new(
+            co.clone(),
+            p100,
+            StorageLocation::new("WH-MKE"),
+            PartId::new("COMP-BAR"),
+            StockBucket::Unrestricted,
+            None,
+            None,
+        );
+        let raw_pos = ledger.position(&raw_key).expect("raw position");
+        assert_eq!(raw_pos.on_hand, Decimal::from(10));
+        assert_eq!(raw_pos.total_value(), Decimal::from(50));
+        assert_eq!(
+            gl_account_net_balance(&db, &co, "1300"),
+            raw_pos.total_value()
+        );
+        assert_eq!(gl_account_net_balance(&db, &co, "5120"), Decimal::from(10));
+        assert_eq!(gl_account_net_balance(&db, &co, "1320"), Decimal::from(40));
+        assert_eq!(gl_account_net_balance(&db, &co, "1310"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn complete_work_order_backflush_fails_closed_when_stock_short() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+
+        seed_complete_wo_tenant(
+            &db,
+            &co,
+            &p100,
+            "WO-BF-SHORT",
+            vec![WorkOrderComponentRecord {
+                part_id: PartId::new("COMP-BAR"),
+                description: "Alloy Bar".into(),
+                qty_required: Decimal::from(10),
+                qty_issued: Decimal::ZERO,
+                unit: Unit::Ea,
+            }],
+        );
+
+        let err = complete_work_order(
+            &db,
+            caller,
+            "WO-BF-SHORT",
+            CompleteWorkOrderBody {
+                company: Some("US01".into()),
+                good_qty: FlexDec::Int(5),
+                scrap_qty: None,
+                completion_date: Some("2026-12-15".into()),
+                storage_location: "MAIN".into(),
+                lot_id: None,
+                backflush_remaining: Some(true),
+                close_when_complete: Some(false),
+            },
+        )
+        .expect_err("backflush without stock must fail closed");
+        assert!(matches!(err, crate::service::OpsServiceError::Validation(_)));
+        assert_eq!(gl_account_net_balance(&db, &co, "1300"), Decimal::ZERO);
+        let replayed = hydrate_ops_engine(&db, &co, "verify").expect("hydrate ops");
+        let wo = replayed
+            .work_order(&WorkOrderId::new("WO-BF-SHORT"))
+            .expect("wo remains released");
+        assert_eq!(wo.status, WorkOrderStatus::Released);
+        assert_eq!(wo.completed_qty, Decimal::ZERO);
     }
 }

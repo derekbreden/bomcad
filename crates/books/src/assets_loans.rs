@@ -1446,6 +1446,78 @@ pub fn register_fixed_asset_v2(
     Ok(asset)
 }
 
+struct PriorDeprLine {
+    section_179_amount: Decimal,
+    section_179_carryforward: Decimal,
+    run_cost_basis: Decimal,
+}
+
+fn original_cost_basis(asset: &FixedAsset) -> Decimal {
+    let partial_cost: Decimal = asset.partial_disposals.iter().map(|p| p.cost_basis).sum();
+    asset.cost_basis + partial_cost
+}
+
+fn cost_basis_as_of_year(asset: &FixedAsset, tax_year: i32) -> Decimal {
+    let original = original_cost_basis(asset);
+    let disposed_through_year: Decimal = asset
+        .partial_disposals
+        .iter()
+        .filter(|p| p.disposal_date.year() <= tax_year)
+        .map(|p| p.cost_basis)
+        .sum();
+    (original - disposed_through_year).max(Decimal::ZERO)
+}
+
+fn scale_basis_pro_rata(
+    amount: Decimal,
+    remaining_cost_basis: Decimal,
+    original_cost_basis: Decimal,
+    currency: Currency,
+) -> Decimal {
+    if amount <= Decimal::ZERO || remaining_cost_basis <= Decimal::ZERO {
+        return Decimal::new(0, currency.minor_units());
+    }
+    let scaled =
+        if original_cost_basis > Decimal::ZERO && remaining_cost_basis < original_cost_basis {
+            norm_ccy(amount * remaining_cost_basis / original_cost_basis, currency)
+        } else {
+            norm_ccy(amount, currency)
+        };
+    scaled.clamp(Decimal::ZERO, norm_ccy(remaining_cost_basis, currency))
+}
+
+fn scaled_prior_sec179_state(
+    lines: &[PriorDeprLine],
+    target_cost_basis: Decimal,
+    original_cost_basis: Decimal,
+    currency: Currency,
+) -> (Decimal, Decimal) {
+    let mut scaled_ded = Decimal::ZERO;
+    let mut scaled_cf = Decimal::ZERO;
+    for line in lines {
+        let base_cost = if line.run_cost_basis > Decimal::ZERO {
+            line.run_cost_basis
+        } else {
+            original_cost_basis
+        };
+        scaled_ded += scale_basis_pro_rata(
+            line.section_179_amount,
+            target_cost_basis,
+            base_cost,
+            currency,
+        );
+        scaled_cf = scale_basis_pro_rata(
+            line.section_179_carryforward,
+            target_cost_basis,
+            base_cost,
+            currency,
+        );
+    }
+    let elected = norm_ccy(scaled_ded + scaled_cf, currency)
+        .clamp(Decimal::ZERO, norm_ccy(target_cost_basis, currency));
+    (elected, norm_ccy(scaled_cf, currency))
+}
+
 /// Evaluates the IRC § 168(d)(3) Mid-Quarter Convention test for `placed_in_service_year`:
 /// returns `true` when strictly more than 40% of aggregate depreciable basis (after § 179) of
 /// personal property placed in service during `placed_in_service_year` was placed in service in Q4.
@@ -1473,7 +1545,11 @@ pub fn is_mid_quarter_convention_triggered(assets: &[FixedAsset], placed_in_serv
         {
             continue;
         }
-        let basis_after_179 = (a.cost_basis - a.section_179_election).max(Decimal::ZERO);
+        let original_cost = original_cost_basis(a);
+        let year_cost = cost_basis_as_of_year(a, placed_in_service_year);
+        let year_sec179 =
+            scale_basis_pro_rata(a.section_179_election, year_cost, original_cost, Currency::USD);
+        let basis_after_179 = (year_cost - year_sec179).max(Decimal::ZERO);
         if basis_after_179 <= Decimal::ZERO {
             continue;
         }
@@ -1825,18 +1901,17 @@ pub fn post_depreciation_run_v2(
                     LivestockClass::RaisedBreeding | LivestockClass::FeederResale
                 )
         })
-        .map(|a| a.cost_basis)
+        .map(|a| cost_basis_as_of_year(a, req.tax_year))
         .sum();
     let phaseout_reduction = (total_sec179_eligible_placed - sec179_phaseout).max(Decimal::ZERO);
     let mut remaining_dollar_cap = (sec179_max - phaseout_reduction).max(Decimal::ZERO);
     let mut remaining_income_cap = req.business_income_limit.map(|v| v.max(Decimal::ZERO));
 
-    // Collect prior-year § 179 deductions and ending carryforwards per asset from earlier runs.
+    // Collect prior-year depreciation, § 179 deductions, and carryforwards per asset.
     #[derive(Default)]
-    struct PriorSec179State {
-        prior_deducted: Decimal,
-        prior_carryforward: Decimal,
-        has_prior_run: bool,
+    struct PriorAssetDeprState {
+        prior_total_depreciation: Decimal,
+        lines: Vec<PriorDeprLine>,
     }
     let mut prior_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
         .store()
@@ -1855,13 +1930,16 @@ pub fn post_depreciation_run_v2(
         })
         .collect();
     prior_runs.sort_by_key(|(yr, seq, _)| (*yr, *seq));
-    let mut prior_179_by_asset: BTreeMap<String, PriorSec179State> = BTreeMap::new();
+    let mut prior_depr_by_asset: BTreeMap<String, PriorAssetDeprState> = BTreeMap::new();
     for (_, _, run) in prior_runs {
         for line in run.lines {
-            let st = prior_179_by_asset.entry(line.asset_id).or_default();
-            st.prior_deducted += line.section_179_amount;
-            st.prior_carryforward = line.section_179_carryforward;
-            st.has_prior_run = true;
+            let st = prior_depr_by_asset.entry(line.asset_id).or_default();
+            st.prior_total_depreciation += line.total_depreciation;
+            st.lines.push(PriorDeprLine {
+                section_179_amount: line.section_179_amount,
+                section_179_carryforward: line.section_179_carryforward,
+                run_cost_basis: line.ending_accumulated_depreciation + line.ending_adjusted_basis,
+            });
         }
     }
 
@@ -1895,12 +1973,35 @@ pub fn post_depreciation_run_v2(
             .copied()
             .unwrap_or(false);
 
+        let original_cost = norm_ccy(original_cost_basis(asset), ccy);
+        let as_of_cost = norm_ccy(cost_basis_as_of_year(asset, req.tax_year), ccy);
+        let cleared_partial_accum_as_of: Decimal = asset
+            .partial_disposals
+            .iter()
+            .filter(|p| p.disposal_date.year() <= req.tax_year)
+            .map(|p| p.accumulated_depreciation)
+            .sum();
+        let hist = prior_depr_by_asset.get(&asset.asset_id);
+        let prior_accum = norm_ccy(
+            (hist
+                .map(|h| h.prior_total_depreciation)
+                .unwrap_or(Decimal::ZERO)
+                - cleared_partial_accum_as_of)
+                .max(Decimal::ZERO),
+            ccy,
+        );
+        let mut as_of_asset = asset.clone();
+        as_of_asset.cost_basis = as_of_cost;
+        as_of_asset.accumulated_depreciation = prior_accum;
+        as_of_asset.section_179_election =
+            scale_basis_pro_rata(asset.section_179_election, as_of_cost, original_cost, ccy);
+
         let (allowed_179_opt, elected_basis_reduction, line_carryforward) =
             if req.tax_year == asset.in_service_date.year() && !same_year_personal_disposal {
                 let desired_179 = if asset.method == DepreciationMethod::Section179 {
-                    asset.cost_basis
+                    as_of_cost
                 } else {
-                    asset.section_179_election
+                    as_of_asset.section_179_election
                 };
                 if desired_179 > Decimal::ZERO {
                     let elected = desired_179.min(remaining_dollar_cap);
@@ -1920,19 +2021,16 @@ pub fn post_depreciation_run_v2(
                     (None, Decimal::ZERO, Decimal::ZERO)
                 }
             } else if req.tax_year > asset.in_service_date.year() {
-                let hist = prior_179_by_asset.get(&asset.asset_id);
-                let prior_cf = hist.map(|h| h.prior_carryforward).unwrap_or(Decimal::ZERO);
-                let prior_ded = hist.map(|h| h.prior_deducted).unwrap_or(Decimal::ZERO);
-                let elected_basis = if hist.is_some_and(|h| h.has_prior_run) {
-                    prior_ded + prior_cf
-                } else if asset.method == DepreciationMethod::Section179 {
-                    asset.cost_basis
-                } else {
-                    asset.section_179_election
-                };
+                let (elected_basis, prior_cf) =
+                    if let Some(h) = hist.filter(|h| !h.lines.is_empty()) {
+                        scaled_prior_sec179_state(&h.lines, as_of_cost, original_cost, ccy)
+                    } else if asset.method == DepreciationMethod::Section179 {
+                        (as_of_cost, Decimal::ZERO)
+                    } else {
+                        (as_of_asset.section_179_election, Decimal::ZERO)
+                    };
                 if prior_cf > Decimal::ZERO {
-                    let cap_by_basis =
-                        (asset.cost_basis - asset.accumulated_depreciation).max(Decimal::ZERO);
+                    let cap_by_basis = (as_of_cost - prior_accum).max(Decimal::ZERO);
                     let eligible_cf = prior_cf.min(remaining_dollar_cap).min(cap_by_basis);
                     let allowed_cf = match remaining_income_cap.as_mut() {
                         Some(inc) => {
@@ -1955,9 +2053,9 @@ pub fn post_depreciation_run_v2(
 
         let (sec179, bonus, regular, rec_yr, conv) =
             compute_asset_year_depreciation_with_carryforward(
-                asset,
+                &as_of_asset,
                 req.tax_year,
-                asset.accumulated_depreciation,
+                prior_accum,
                 disp_date,
                 use_mq,
                 allowed_179_opt,
@@ -2008,8 +2106,8 @@ pub fn post_depreciation_run_v2(
             );
         }
 
-        let ending_accum = norm_ccy(asset.accumulated_depreciation + total, ccy);
-        let ending_basis = norm_ccy(asset.cost_basis - ending_accum, ccy);
+        let ending_accum = norm_ccy(prior_accum + total, ccy);
+        let ending_basis = norm_ccy((as_of_cost - ending_accum).max(Decimal::ZERO), ccy);
         total_depr += total;
         total_bonus += bonus;
 
@@ -2198,12 +2296,18 @@ pub fn dispose_fixed_asset_v2(
     {
         let all_assets = list_fixed_assets(ws)?;
         let use_mq = is_mid_quarter_convention_triggered(&all_assets, asset.in_service_date.year());
-        let (s179, bonus, reg, rec_yr, conv) = compute_asset_year_depreciation_detailed(
+        let original_cost = norm_ccy(original_cost_basis(&asset), ccy);
+        let scaled_sec179 =
+            scale_basis_pro_rata(asset.section_179_election, asset.cost_basis, original_cost, ccy);
+        let (s179, bonus, reg, rec_yr, conv) = compute_asset_year_depreciation_with_carryforward(
             &asset,
             disposal_year,
             asset.accumulated_depreciation,
             Some(req.disposal_date),
             use_mq,
+            None,
+            Some(scaled_sec179),
+            Decimal::ZERO,
             None,
             ccy,
         );
@@ -2842,9 +2946,9 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
 pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<FixedAssetSchedule> {
     let assets = list_fixed_assets(ws)?;
 
-    // Collect posted depreciation per `(asset_id, year)` and prior § 179 carryforward state.
+    // Collect posted depreciation per `(asset_id, year)` and prior § 179 history.
     let mut posted_by_asset_year: BTreeMap<(String, i32), Decimal> = BTreeMap::new();
-    let mut prior_179_by_asset: BTreeMap<String, (Decimal, Decimal, bool)> = BTreeMap::new();
+    let mut prior_179_by_asset: BTreeMap<String, Vec<PriorDeprLine>> = BTreeMap::new();
     let mut depr_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
         .store()
         .query(&EventFilter {
@@ -2866,12 +2970,15 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
                 .entry((line.asset_id.clone(), run.tax_year))
                 .or_insert(Decimal::ZERO) += line.total_depreciation;
             if run.tax_year < tax_year {
-                let st = prior_179_by_asset
+                prior_179_by_asset
                     .entry(line.asset_id)
-                    .or_insert((Decimal::ZERO, Decimal::ZERO, false));
-                st.0 += line.section_179_amount;
-                st.1 = line.section_179_carryforward;
-                st.2 = true;
+                    .or_default()
+                    .push(PriorDeprLine {
+                        section_179_amount: line.section_179_amount,
+                        section_179_carryforward: line.section_179_carryforward,
+                        run_cost_basis: line.ending_accumulated_depreciation
+                            + line.ending_adjusted_basis,
+                    });
             }
         }
     }
@@ -2905,11 +3012,30 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
             continue;
         }
 
-        let beg_accum: Decimal = posted_by_asset_year
+        let original_cost = norm_ccy(original_cost_basis(&asset), ccy);
+        let as_of_cost = norm_ccy(cost_basis_as_of_year(&asset, tax_year), ccy);
+        let cleared_accum_before_year: Decimal = asset
+            .partial_disposals
+            .iter()
+            .filter(|p| p.disposal_date.year() < tax_year)
+            .map(|p| p.accumulated_depreciation)
+            .sum();
+        let cleared_accum_in_year: Decimal = asset
+            .partial_disposals
+            .iter()
+            .filter(|p| p.disposal_date.year() == tax_year)
+            .map(|p| p.accumulated_depreciation)
+            .sum();
+
+        let posted_before_year: Decimal = posted_by_asset_year
             .iter()
             .filter(|((aid, yr), _)| aid == &asset.asset_id && *yr < tax_year)
             .map(|(_, amt)| *amt)
             .sum();
+        let beg_accum = norm_ccy(
+            (posted_before_year - cleared_accum_before_year).max(Decimal::ZERO),
+            ccy,
+        );
 
         let (cy_depr, cy_posted) = match posted_by_asset_year.get(&(asset.asset_id.clone(), tax_year))
         {
@@ -2919,25 +3045,35 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
                     .get(&asset.in_service_date.year())
                     .copied()
                     .unwrap_or(false);
-                let (prior_ded, prior_cf, has_prior) = prior_179_by_asset
-                    .get(&asset.asset_id)
-                    .copied()
-                    .unwrap_or((Decimal::ZERO, Decimal::ZERO, false));
-                let allowed_override =
-                    if tax_year > asset.in_service_date.year() && prior_cf > Decimal::ZERO {
-                        Some(prior_cf)
+                let mut as_of_asset = asset.clone();
+                as_of_asset.cost_basis = as_of_cost;
+                as_of_asset.section_179_election = scale_basis_pro_rata(
+                    asset.section_179_election,
+                    as_of_cost,
+                    original_cost,
+                    ccy,
+                );
+                let prior_accum_for_cap =
+                    norm_ccy((beg_accum - cleared_accum_in_year).max(Decimal::ZERO), ccy);
+                let prior_lines = prior_179_by_asset.get(&asset.asset_id);
+                let (allowed_override, elected_basis) = if tax_year > asset.in_service_date.year() {
+                    if let Some(lines) = prior_lines.filter(|l| !l.is_empty()) {
+                        let (scaled_elected, scaled_cf) =
+                            scaled_prior_sec179_state(lines, as_of_cost, original_cost, ccy);
+                        (
+                            (scaled_cf > Decimal::ZERO).then_some(scaled_cf),
+                            Some(scaled_elected),
+                        )
                     } else {
-                        None
-                    };
-                let elected_basis = if tax_year > asset.in_service_date.year() && has_prior {
-                    Some(prior_ded + prior_cf)
+                        (None, Some(as_of_asset.section_179_election))
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 let (s179, bonus, reg, _, _) = compute_asset_year_depreciation_with_carryforward(
-                    &asset,
+                    &as_of_asset,
                     tax_year,
-                    beg_accum,
+                    prior_accum_for_cap,
                     disp_date,
                     use_mq,
                     allowed_override,
@@ -2950,8 +3086,11 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
             }
         };
 
-        let end_accum = norm_ccy(beg_accum + cy_depr, ccy);
-        let adj_basis = norm_ccy((asset.cost_basis - end_accum).max(Decimal::ZERO), ccy);
+        let end_accum = norm_ccy(
+            (beg_accum + cy_depr - cleared_accum_in_year).max(Decimal::ZERO),
+            ccy,
+        );
+        let adj_basis = norm_ccy((as_of_cost - end_accum).max(Decimal::ZERO), ccy);
         let disposed_this_year = disp_year == Some(tax_year);
 
         for pd in &asset.partial_disposals {
@@ -2972,7 +3111,7 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
         }
 
         if !disposed_this_year {
-            total_cost += asset.cost_basis;
+            total_cost += as_of_cost;
             total_accum += end_accum;
             total_nbv += adj_basis;
         }
@@ -2986,9 +3125,9 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
             method: asset.method,
             livestock_class: asset.livestock_class,
             enterprise_tag: asset.enterprise_tag,
-            cost_basis: norm_ccy(asset.cost_basis, ccy),
+            cost_basis: as_of_cost,
             salvage_value: norm_ccy(asset.salvage_value, ccy),
-            beginning_accumulated_depreciation: norm_ccy(beg_accum, ccy),
+            beginning_accumulated_depreciation: beg_accum,
             current_year_depreciation: norm_ccy(cy_depr, ccy),
             current_year_posted: cy_posted,
             ending_accumulated_depreciation: end_accum,
@@ -8731,5 +8870,196 @@ mod tests {
                 "synthetic receipt hash leaked into 1099 row: {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn partial_herd_cull_preserves_prior_year_schedule_ties_1590_and_scales_sec179() {
+        let (_tmp, ws) = new_vault();
+
+        // Register a 10-head breeding herd in 2025 with $25,000 basis and $10,000 § 179 election.
+        register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "HERD-SEC179-10".into(),
+                name: "Purchased Angus Breeding Herd (10 Head)".into(),
+                category: "livestock".into(),
+                in_service_date: d(2025, 2, 1),
+                cost_basis: dec("25000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs5,
+                useful_life_months: None,
+                section_179_election: Some(dec("10000.00")),
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: Some(10),
+                livestock_class: LivestockClass::PurchasedBreeding,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CATTLE".into()),
+                serial_or_vin: None,
+                declining_balance_pct: None,
+                tax_regime: None,
+                notes: "10-head breeding herd with partial § 179".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 2025 depreciation: $10,000 § 179 + 20% MACRS Yr 1 on remaining $15,000 = $13,000.
+        let run25 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "DEP-HERD-2025".into(),
+                tax_year: 2025,
+                posting_date: d(2025, 12, 31),
+                asset_ids: vec![],
+                business_income_limit: None,
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let line25 = run25
+            .lines
+            .iter()
+            .find(|l| l.asset_id == "HERD-SEC179-10")
+            .unwrap();
+        assert_eq!(line25.section_179_amount, dec("10000.00"));
+        assert_eq!(line25.regular_depreciation, dec("3000.00"));
+        assert_eq!(line25.total_depreciation, dec("13000.00"));
+
+        let sched25_before = fixed_asset_schedule(&ws, 2025).unwrap();
+        assert_eq!(sched25_before.total_cost_basis, dec("25000.00"));
+        assert_eq!(sched25_before.total_accumulated_depreciation, dec("13000.00"));
+        assert_eq!(sched25_before.total_net_book_value, dec("12000.00"));
+
+        // Cull 3 of 10 head in 2026: clears $7,500 cost basis and $3,900 accumulated depreciation.
+        let cull = dispose_fixed_asset_v2(
+            &ws,
+            DisposeFixedAssetV2Request {
+                disposal_id: "CULL-HERD-2026-3HD".into(),
+                asset_id: "HERD-SEC179-10".into(),
+                disposal_date: d(2026, 4, 15),
+                sale_proceeds: dec("9000.00"),
+                disposal_costs: Decimal::ZERO,
+                proceeds_account: "1100".into(),
+                post_to_ledger: true,
+                is_cattle_or_horse: true,
+                culled_head_count: Some(3),
+                auto_post_disposal_year_depreciation: false,
+                notes: "Partial herd cull of 3 open cows".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        assert!(cull.is_partial_disposal);
+        assert_eq!(cull.cost_basis, dec("7500.00"));
+        assert_eq!(cull.accumulated_depreciation, dec("3900.00"));
+
+        // Unposted 2026 schedule projects MACRS on 7/10 surviving basis ($17,500 - $7,000 = $10,500).
+        let sched26_preview = fixed_asset_schedule(&ws, 2026).unwrap();
+        let row26_preview = sched26_preview
+            .rows
+            .iter()
+            .find(|r| r.asset_id == "HERD-SEC179-10")
+            .unwrap();
+        assert_eq!(row26_preview.cost_basis, dec("17500.00"));
+        assert_eq!(row26_preview.beginning_accumulated_depreciation, dec("13000.00"));
+        assert_eq!(row26_preview.current_year_depreciation, dec("3360.00"));
+        assert!(!row26_preview.current_year_posted);
+        assert_eq!(row26_preview.ending_accumulated_depreciation, dec("12460.00"));
+
+        // 2026 depreciation scales prior § 179 pro-rata by 7/10 ($7,000), leaving $10,500 MACRS basis.
+        // MACRS 5-year Yr 2 (32%) * $10,500 = $3,360.00.
+        let run26 = post_depreciation_run_v2(
+            &ws,
+            PostDepreciationRunV2Request {
+                run_id: "DEP-HERD-2026".into(),
+                tax_year: 2026,
+                posting_date: d(2026, 12, 31),
+                asset_ids: vec![],
+                business_income_limit: None,
+                tax_regime: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let line26 = run26
+            .lines
+            .iter()
+            .find(|l| l.asset_id == "HERD-SEC179-10")
+            .unwrap();
+        assert_eq!(line26.section_179_amount, Decimal::ZERO);
+        assert_eq!(line26.regular_depreciation, dec("3360.00"));
+        assert_eq!(line26.total_depreciation, dec("3360.00"));
+        assert_eq!(line26.ending_accumulated_depreciation, dec("12460.00"));
+        assert_eq!(line26.ending_adjusted_basis, dec("5040.00"));
+
+        // 2025 schedule stays unchanged at original 10-head basis and ties to 2025-12-31 GL 1500/1590.
+        let sched25 = fixed_asset_schedule(&ws, 2025).unwrap();
+        let row25 = sched25
+            .rows
+            .iter()
+            .find(|r| r.asset_id == "HERD-SEC179-10")
+            .unwrap();
+        assert_eq!(row25.cost_basis, dec("25000.00"));
+        assert_eq!(row25.beginning_accumulated_depreciation, Decimal::ZERO);
+        assert_eq!(row25.current_year_depreciation, dec("13000.00"));
+        assert_eq!(row25.ending_accumulated_depreciation, dec("13000.00"));
+        assert_eq!(row25.adjusted_tax_basis, dec("12000.00"));
+        assert_eq!(sched25.total_cost_basis, dec("25000.00"));
+        assert_eq!(sched25.total_accumulated_depreciation, dec("13000.00"));
+        assert_eq!(sched25.total_net_book_value, dec("12000.00"));
+        assert!(sched25.form_4797_disposals.is_empty());
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb25 = engine
+            .trial_balance(ws.store(), ws.company(), d(2025, 12, 31))
+            .unwrap();
+        assert_eq!(tb25.account_debit_minus_credit("1500"), sched25.total_cost_basis);
+        assert_eq!(
+            -tb25.account_debit_minus_credit("1590"),
+            sched25.total_accumulated_depreciation
+        );
+
+        // 2026 schedule shows 7-head basis, cleared accum depr, and ties to 2026-12-31 GL 1500/1590.
+        let sched26 = fixed_asset_schedule(&ws, 2026).unwrap();
+        let row26 = sched26
+            .rows
+            .iter()
+            .find(|r| r.asset_id == "HERD-SEC179-10")
+            .unwrap();
+        assert_eq!(row26.cost_basis, dec("17500.00"));
+        assert_eq!(row26.beginning_accumulated_depreciation, dec("13000.00"));
+        assert_eq!(row26.current_year_depreciation, dec("3360.00"));
+        assert!(row26.current_year_posted);
+        assert_eq!(row26.ending_accumulated_depreciation, dec("12460.00"));
+        assert_eq!(row26.adjusted_tax_basis, dec("5040.00"));
+        assert_eq!(sched26.total_cost_basis, dec("17500.00"));
+        assert_eq!(sched26.total_accumulated_depreciation, dec("12460.00"));
+        assert_eq!(sched26.total_net_book_value, dec("5040.00"));
+        assert_eq!(sched26.form_4797_disposals.len(), 1);
+
+        let tb26 = engine
+            .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
+            .unwrap();
+        assert!(tb26.is_balanced);
+        assert_eq!(tb26.account_debit_minus_credit("1500"), sched26.total_cost_basis);
+        assert_eq!(
+            -tb26.account_debit_minus_credit("1590"),
+            sched26.total_accumulated_depreciation
+        );
+
+        // 2027 roll-forward begins at 2026 ending 1590 ($12,460) and projects 19.2% * $10,500 = $2,016.
+        let sched27 = fixed_asset_schedule(&ws, 2027).unwrap();
+        let row27 = sched27
+            .rows
+            .iter()
+            .find(|r| r.asset_id == "HERD-SEC179-10")
+            .unwrap();
+        assert_eq!(row27.cost_basis, dec("17500.00"));
+        assert_eq!(row27.beginning_accumulated_depreciation, dec("12460.00"));
+        assert_eq!(row27.current_year_depreciation, dec("2016.00"));
     }
 }

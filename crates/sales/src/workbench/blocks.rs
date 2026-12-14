@@ -157,11 +157,13 @@ pub fn update_sales_order_blocks(
     };
 
     let has_finance_release_perm = caller.actor.has_permission(Permission::PostJournal)
-        || caller.actor.has_permission(Permission::ManageFinanceMaster);
+        || caller.actor.has_permission(Permission::ManageFinanceMaster)
+        || caller.actor.has_permission(Permission::Admin);
     let has_eng_release_perm = caller.actor.has_permission(Permission::ApproveEco);
 
     let has_live_finance_delivery_block =
         live_delivery_block.is_some_and(|live| !is_engineering_block_text(live));
+    let has_live_eng_delivery_block = live_delivery_block.is_some_and(is_engineering_block_text);
     if !has_finance_release_perm {
         if has_live_finance_delivery_block
             && let Some(Some(ref new_del)) = parsed_delivery_block
@@ -181,6 +183,22 @@ pub fn update_sales_order_blocks(
                     .into(),
             ));
         }
+        if requested_credit.is_some_and(|c| c.eq_ignore_ascii_case("ok")) {
+            return Err(WorkbenchError::Forbidden(
+                "Cannot set credit_status to 'ok' without Finance authorization (Accountant or Admin). Request a governed credit release approval instead."
+                    .into(),
+            ));
+        }
+    }
+    if !has_eng_release_perm
+        && has_live_eng_delivery_block
+        && let Some(Some(ref new_del)) = parsed_delivery_block
+        && live_delivery_block.is_some_and(|live| !live.eq_ignore_ascii_case(new_del))
+    {
+        return Err(WorkbenchError::Forbidden(
+            "Cannot overwrite an active Engineering delivery block without Engineering authorization (Engineer or Admin)."
+                .into(),
+        ));
     }
 
     let needs_finance_credit_approval =
@@ -648,7 +666,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use bomcad_erp_core::{Actor, CompanyCode, Currency, Unit};
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, Role, Unit};
     use bomcad_master::{SalesOrderRecord, SalesOrderStatus};
     use chrono::NaiveDate;
 
@@ -775,5 +793,211 @@ mod tests {
                 "unexpected pricing error for {status:?}: {prc_err:?}"
             );
         }
+    }
+
+    fn seed_order_with_blocks(
+        db: &TenantDb,
+        so_id: &str,
+        delivery_block: Option<&str>,
+        credit_status: Option<&str>,
+    ) {
+        let so: SalesOrderRecord = serde_json::from_value(json!({
+            "id": so_id,
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-1",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": delivery_block,
+            "credit_status": credit_status,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-A",
+                "description": "Valve",
+                "qty_ordered": "5",
+                "qty_shipped": "0",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("sales order");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &so)?;
+            Ok(())
+        })
+        .expect("seed order");
+    }
+
+    fn actor_with_role(id: &str, role: Role) -> Actor {
+        Actor {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            roles: vec![role],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn non_engineer_cannot_overwrite_engineering_delivery_block_while_engineer_can() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        seed_order_with_blocks(&db, "SO-ENG-BLK-1", Some("02 - Engineering Hold"), None);
+        let hooks = NoopHooks;
+
+        let rep = actor_with_role("shari", Role::SalesRep);
+        let accountant = actor_with_role("diane", Role::Accountant);
+        let engineer = actor_with_role("elena", Role::Engineer);
+
+        for unauthorized in [&rep, &accountant] {
+            let caller = WorkbenchCaller {
+                actor: unauthorized,
+                display_name: &unauthorized.display_name,
+                is_agent: false,
+            };
+            let err = update_sales_order_blocks(
+                &db,
+                "test-tenant",
+                &caller,
+                "SO-ENG-BLK-1",
+                UpdateSalesOrderBlocksRequest {
+                    company: Some("US01".to_string()),
+                    delivery_block: Some(Some("General Delay".to_string())),
+                    billing_block: None,
+                    credit_status: None,
+                    reason: Some("Attempt overwrite".to_string()),
+                    department: None,
+                    request_approval: false,
+                },
+                &hooks,
+            )
+            .expect_err("non-engineer cannot overwrite engineering delivery block");
+            assert!(
+                matches!(err, WorkbenchError::Forbidden(ref m) if m.contains("Engineering")),
+                "expected Engineering Forbidden for {}, got {err:?}",
+                unauthorized.id
+            );
+        }
+
+        let eng_caller = WorkbenchCaller {
+            actor: &engineer,
+            display_name: "Elena Engineer",
+            is_agent: false,
+        };
+        let eng_ok = update_sales_order_blocks(
+            &db,
+            "test-tenant",
+            &eng_caller,
+            "SO-ENG-BLK-1",
+            UpdateSalesOrderBlocksRequest {
+                company: Some("US01".to_string()),
+                delivery_block: Some(Some("02 - ECO-44 Pending".to_string())),
+                billing_block: None,
+                credit_status: None,
+                reason: Some("Updated ECO reference".to_string()),
+                department: Some("Engineering".to_string()),
+                request_approval: false,
+            },
+            &hooks,
+        )
+        .expect("engineer can update engineering delivery block");
+        assert!(!eng_ok.accepted_for_approval);
+        assert_eq!(
+            eng_ok.payload["order"]["delivery_block"],
+            "02 - ECO-44 Pending"
+        );
+    }
+
+    #[test]
+    fn non_finance_cannot_set_credit_status_ok_while_accountant_and_admin_can() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        seed_order_with_blocks(&db, "SO-CRED-OK-NONE", None, None);
+        seed_order_with_blocks(&db, "SO-CRED-OK-BLK", None, Some("blocked"));
+        let hooks = NoopHooks;
+
+        let rep = actor_with_role("shari", Role::SalesRep);
+        let rep_caller = WorkbenchCaller {
+            actor: &rep,
+            display_name: "Shari Sales",
+            is_agent: false,
+        };
+
+        for (so_id, raw_credit) in [("SO-CRED-OK-NONE", "ok"), ("SO-CRED-OK-BLK", "OK")] {
+            let err = update_sales_order_blocks(
+                &db,
+                "test-tenant",
+                &rep_caller,
+                so_id,
+                UpdateSalesOrderBlocksRequest {
+                    company: Some("US01".to_string()),
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: Some(Some(raw_credit.to_string())),
+                    reason: Some("Bypass credit check".to_string()),
+                    department: None,
+                    request_approval: false,
+                },
+                &hooks,
+            )
+            .expect_err("sales rep cannot directly set credit_status ok");
+            assert!(
+                matches!(err, WorkbenchError::Forbidden(ref m) if m.contains("credit_status")),
+                "expected Forbidden for {so_id}, got {err:?}"
+            );
+        }
+
+        let accountant = actor_with_role("diane", Role::Accountant);
+        let acct_caller = WorkbenchCaller {
+            actor: &accountant,
+            display_name: "Diane Accountant",
+            is_agent: false,
+        };
+        let acct_ok = update_sales_order_blocks(
+            &db,
+            "test-tenant",
+            &acct_caller,
+            "SO-CRED-OK-NONE",
+            UpdateSalesOrderBlocksRequest {
+                company: Some("US01".to_string()),
+                delivery_block: None,
+                billing_block: None,
+                credit_status: Some(Some("OK".to_string())),
+                reason: Some("Credit verified".to_string()),
+                department: Some("Finance".to_string()),
+                request_approval: false,
+            },
+            &hooks,
+        )
+        .expect("accountant can set credit_status ok");
+        assert!(!acct_ok.accepted_for_approval);
+        assert_eq!(acct_ok.payload["order"]["credit_status"], "ok");
+
+        let admin = Actor::system_admin("admin-1");
+        let admin_caller = WorkbenchCaller {
+            actor: &admin,
+            display_name: "Admin",
+            is_agent: false,
+        };
+        let admin_ok = update_sales_order_blocks(
+            &db,
+            "test-tenant",
+            &admin_caller,
+            "SO-CRED-OK-BLK",
+            UpdateSalesOrderBlocksRequest {
+                company: Some("US01".to_string()),
+                delivery_block: None,
+                billing_block: None,
+                credit_status: Some(Some("ok".to_string())),
+                reason: Some("Admin credit clearance".to_string()),
+                department: Some("Finance".to_string()),
+                request_approval: false,
+            },
+            &hooks,
+        )
+        .expect("admin can set credit_status ok");
+        assert!(!admin_ok.accepted_for_approval);
+        assert_eq!(admin_ok.payload["order"]["credit_status"], "ok");
     }
 }

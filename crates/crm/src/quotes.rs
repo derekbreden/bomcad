@@ -206,6 +206,11 @@ impl CrmEngine {
         let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
         let current_status =
             effective_quote_lifecycle_status(&source.data, lifecycle_map.get(&source.data.id));
+        if current_status == "converted" {
+            return Err(ErpError::Validation(
+                "converted quotes are finalized and cannot be revised".into(),
+            ));
+        }
         if current_status == "accepted" {
             return Err(ErpError::Validation(
                 "accepted quotes are finalized and cannot be revised".into(),
@@ -568,7 +573,8 @@ fn fallback_lifecycle_status(status: QuoteStatus) -> &'static str {
     match status {
         QuoteStatus::Draft => "draft",
         QuoteStatus::Sent => "sent",
-        QuoteStatus::Approved | QuoteStatus::Converted => "accepted",
+        QuoteStatus::Approved => "accepted",
+        QuoteStatus::Converted => "converted",
         QuoteStatus::Declined => "expired",
     }
 }
@@ -649,6 +655,9 @@ fn effective_quote_lifecycle_status<'a>(
     q: &QuoteEstimateRecord,
     meta: Option<&'a QuoteLifecycleMeta>,
 ) -> &'a str {
+    if q.status == QuoteStatus::Converted || q.converted_so_id.is_some() {
+        return "converted";
+    }
     meta.and_then(|m| m.lifecycle_status.as_deref())
         .unwrap_or_else(|| fallback_lifecycle_status(q.status))
 }
@@ -673,4 +682,130 @@ fn load_quote_stored(
     }
     ensure_scope(actor, &stored.data.company, None, "read_quote")?;
     Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_quote(
+        db: &TenantDb,
+        quote_id: &str,
+        status: QuoteStatus,
+        converted_so_id: Option<&str>,
+    ) {
+        let future_valid = today_utc() + chrono::Duration::days(30);
+        let quote: QuoteEstimateRecord = serde_json::from_value(json!({
+            "id": quote_id,
+            "company": "US01",
+            "customer_id": "CUST-01",
+            "quote_date": today_utc(),
+            "valid_until": future_valid,
+            "title": format!("Quote {quote_id}"),
+            "status": status,
+            "converted_so_id": converted_so_id,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-01",
+                "description": "Machined Housing",
+                "qty": "5",
+                "unit": Unit::Ea,
+                "unit_price": "150.00",
+                "line_total": "750.00"
+            }]
+        }))
+        .expect("quote record");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &quote)?;
+            Ok(())
+        })
+        .expect("seed quote");
+    }
+
+    #[test]
+    fn converted_quotes_report_converted_and_reject_all_lifecycle_transitions() {
+        assert_eq!(
+            fallback_lifecycle_status(QuoteStatus::Converted),
+            "converted"
+        );
+
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let admin = Actor::system_admin("admin-1");
+        let ctx = CrmContext {
+            actor: &admin,
+            members: &[],
+        };
+        let company = CompanyCode::new("US01");
+
+        seed_quote(
+            &db,
+            "QT-CONV-BOTH",
+            QuoteStatus::Converted,
+            Some("SO-2026-0001"),
+        );
+        seed_quote(
+            &db,
+            "QT-CONV-SO-ONLY",
+            QuoteStatus::Sent,
+            Some("SO-2026-0002"),
+        );
+        seed_quote(&db, "QT-CONV-STATUS-ONLY", QuoteStatus::Converted, None);
+
+        // Append stale sent lifecycle events to confirm persisted conversion takes precedence.
+        for qid in ["QT-CONV-BOTH", "QT-CONV-SO-ONLY", "QT-CONV-STATUS-ONLY"] {
+            append_quote_lifecycle_event(
+                &db,
+                &company,
+                &admin.id,
+                QuoteLifecycleEventPayload {
+                    quote_id: qid.to_string(),
+                    from_status: "draft".to_string(),
+                    to_status: "sent".to_string(),
+                    recipient_email: Some("buyer@acme.test".to_string()),
+                    notes: None,
+                    actor_id: admin.id.clone(),
+                    occurred_at: Utc::now(),
+                },
+            )
+            .expect("append lifecycle event");
+        }
+
+        for qid in ["QT-CONV-BOTH", "QT-CONV-SO-ONLY", "QT-CONV-STATUS-ONLY"] {
+            let chain = CrmEngine::get_quote_revisions(&db, &ctx, qid, Some("US01"))
+                .expect("load quote revisions");
+            assert_eq!(
+                chain["revisions"][0]["lifecycle_status"], "converted",
+                "expected converted lifecycle_status for {qid}"
+            );
+
+            let rev_err = CrmEngine::revise_quote(&db, &ctx, qid, ReviseQuoteRequest::default())
+                .expect_err("converted quote rejects revise");
+            assert!(
+                matches!(rev_err, ErpError::Validation(ref m) if m.contains("converted")),
+                "unexpected revise error for {qid}: {rev_err:?}"
+            );
+
+            let send_err = CrmEngine::send_quote(&db, &ctx, qid, QuoteActionRequest::default())
+                .expect_err("converted quote rejects send");
+            assert!(
+                matches!(send_err, ErpError::Validation(ref m) if m.contains("converted")),
+                "unexpected send error for {qid}: {send_err:?}"
+            );
+
+            let accept_err = CrmEngine::accept_quote(&db, &ctx, qid, QuoteActionRequest::default())
+                .expect_err("converted quote rejects accept");
+            assert!(
+                matches!(accept_err, ErpError::Validation(ref m) if m.contains("converted")),
+                "unexpected accept error for {qid}: {accept_err:?}"
+            );
+
+            let expire_err = CrmEngine::expire_quote(&db, &ctx, qid, QuoteActionRequest::default())
+                .expect_err("converted quote rejects expire");
+            assert!(
+                matches!(expire_err, ErpError::Validation(ref m) if m.contains("converted")),
+                "unexpected expire error for {qid}: {expire_err:?}"
+            );
+        }
+    }
 }

@@ -834,6 +834,14 @@ pub fn implement_eco(
         )));
     }
 
+    if (!req.bom_changes.is_empty() && req.bom_changes != eco.bom_changes)
+        || (!req.routing_changes.is_empty() && req.routing_changes != eco.routing_changes)
+    {
+        return Err(EcmServiceError::conflict(
+            "Approved ECO redlines are locked; request changes and re-approve before modifying BOM or routing redlines",
+        ));
+    }
+
     let active_wf_imp = resolve_active_workflow_for_eco(db, &company, &eco, false)?;
     let checklist_imp = db.list_eco_checklist_items(&company, eco_id)?;
     enforce_checklist_linked_fit_rule_gates(
@@ -844,22 +852,8 @@ pub fn implement_eco(
         &checklist_imp,
     )?;
     enforce_eco_fit_rule_gates(db, &company, &eco)?;
-    validate_eco_bom_changes(&req.bom_changes)?;
-    validate_eco_routing_changes(&req.routing_changes)?;
-
-    let effective_bom_changes: Vec<EcoBomChangeRecord> = if !req.bom_changes.is_empty() {
-        req.bom_changes.clone()
-    } else {
-        eco.bom_changes.clone()
-    };
-    let effective_routing_changes: Vec<EcoRoutingChangeRecord> = if !req.routing_changes.is_empty()
-    {
-        req.routing_changes.clone()
-    } else {
-        eco.routing_changes.clone()
-    };
-    validate_eco_bom_changes(&effective_bom_changes)?;
-    validate_eco_routing_changes(&effective_routing_changes)?;
+    validate_eco_bom_changes(&eco.bom_changes)?;
+    validate_eco_routing_changes(&eco.routing_changes)?;
 
     let place_mes_hold = req.place_mes_hold.unwrap_or(true);
     let bump_item_rev = req.bump_item_rev.unwrap_or(true);
@@ -997,7 +991,7 @@ pub fn implement_eco(
     let mut replaced_by_map: BTreeMap<String, String> = BTreeMap::new();
     let mut new_or_replacement_parts: Vec<(PartId, Decimal, Option<Unit>, Option<String>)> =
         Vec::new();
-    for ch in &effective_bom_changes {
+    for ch in &eco.bom_changes {
         let part_str = ch.part_id.as_str().trim();
         if part_str.is_empty() {
             continue;
@@ -1131,10 +1125,10 @@ pub fn implement_eco(
         .unwrap_or_default();
     let before_bom = build_revision_bom_lines(&existing_part_bom_lines, effective_date, &cost_by_part);
     let mut simulated_after_lines = existing_part_bom_lines.clone();
-    if !effective_bom_changes.is_empty() {
+    if !eco.bom_changes.is_empty() {
         apply_eco_bom_changes_to_lines(
             &mut simulated_after_lines,
-            &effective_bom_changes,
+            &eco.bom_changes,
             effective_date,
             has_explicit_datuv,
         );
@@ -1401,7 +1395,7 @@ pub fn implement_eco(
         }
 
         let mut matched_any_bom = false;
-        let should_version_bom = bump_item_rev || !effective_bom_changes.is_empty();
+        let should_version_bom = bump_item_rev || !eco.bom_changes.is_empty();
         for b in &source_boms {
             if let Some(mut stored) = MasterStore::get::<BomRecord>(tx, &b.id)? {
                 matched_any_bom = true;
@@ -1409,10 +1403,10 @@ pub fn implement_eco(
                 if should_version_bom {
                     // Keep the prior revision immutable and close only its valid_to effectivity bound.
                     let mut new_lines = stored.data.lines.clone();
-                    if !effective_bom_changes.is_empty() {
+                    if !eco.bom_changes.is_empty() {
                         apply_eco_bom_changes_to_lines(
                             &mut new_lines,
-                            &effective_bom_changes,
+                            &eco.bom_changes,
                             effective_date,
                             has_explicit_datuv,
                         );
@@ -1446,11 +1440,11 @@ pub fn implement_eco(
                 }
             }
         }
-        if !matched_any_bom && !effective_bom_changes.is_empty() {
+        if !matched_any_bom && !eco.bom_changes.is_empty() {
             let mut lines = Vec::new();
             apply_eco_bom_changes_to_lines(
                 &mut lines,
-                &effective_bom_changes,
+                &eco.bom_changes,
                 effective_date,
                 has_explicit_datuv,
             );
@@ -1503,14 +1497,14 @@ pub fn implement_eco(
         };
 
         let mut matched_any_routing = false;
-        let should_version_routing = bump_item_rev || !effective_routing_changes.is_empty();
+        let should_version_routing = bump_item_rev || !eco.routing_changes.is_empty();
         for rt in source_routings {
             if let Some(stored) = MasterStore::get::<RoutingRecord>(tx, &rt.id)? {
                 matched_any_routing = true;
                 if should_version_routing {
                     let mut new_ops = stored.data.ops.clone();
-                    if !effective_routing_changes.is_empty() {
-                        apply_eco_routing_changes_to_ops(&mut new_ops, &effective_routing_changes);
+                    if !eco.routing_changes.is_empty() {
+                        apply_eco_routing_changes_to_ops(&mut new_ops, &eco.routing_changes);
                     }
                     superseded_routing_ids.push(stored.data.id.clone());
 
@@ -1534,9 +1528,9 @@ pub fn implement_eco(
                 }
             }
         }
-        if !matched_any_routing && !effective_routing_changes.is_empty() {
+        if !matched_any_routing && !eco.routing_changes.is_empty() {
             let mut ops = Vec::new();
-            apply_eco_routing_changes_to_ops(&mut ops, &effective_routing_changes);
+            apply_eco_routing_changes_to_ops(&mut ops, &eco.routing_changes);
             if !ops.is_empty() {
                 let new_rt_id = next_versioned_entity_id::<RoutingRecord>(
                     tx,
@@ -1701,8 +1695,6 @@ pub fn implement_eco(
     eco.status = "implemented".to_string();
     eco.held_work_orders = held_work_orders.clone();
     eco.stale_nc_programs = stale_nc_programs.clone();
-    eco.bom_changes = effective_bom_changes;
-    eco.routing_changes = effective_routing_changes;
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))?;
 

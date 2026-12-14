@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use bomcad_erp_core::{
-    AccountCode, Currency, CustomerId, EventEnvelope, EventStore, PartId, PlantId, Role, Unit,
+    AccountCode, Authorizer, Currency, CustomerId, ErpError, EventEnvelope, EventStore, PartId,
+    Permission, PlantId, Role, Unit,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, company_currency, enforce_write_any, list_all_master, parse_date_opt,
@@ -23,6 +24,7 @@ use serde_json::json;
 
 use crate::{SalesOrder, SalesOrderLine};
 
+use super::quotes::{build_quote_converted_lifecycle_event, ensure_quote_awardable};
 use super::{
     PERMS_WRITE_OR_CANCEL_SALES, SalesOrdersCaller, SalesOrdersError, SalesOrdersOutcome,
     SalesOrdersResult,
@@ -100,6 +102,7 @@ pub fn convert_estimate_to_sales_order(
     };
 
     enforce_write_any(lc, &company, Some(&plant), PERMS_WRITE_OR_CANCEL_SALES)?;
+    Authorizer::check(caller.actor, Permission::WriteDraft, &company, Some(&plant))?;
 
     let currency = match req
         .currency
@@ -118,14 +121,13 @@ pub fn convert_estimate_to_sales_order(
     let existing_quote = db
         .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, &est_id))?
         .filter(|s| s.data.company == company && !s.status.eq_ignore_ascii_case("archived"));
-    if let Some(ref sq) = existing_quote
-        && sq.data.status == QuoteStatus::Converted
-        && let Some(ref prev_so) = sq.data.converted_so_id
-    {
-        return Err(SalesOrdersError::Conflict(format!(
-            "estimate '{est_id}' was already converted to sales order '{prev_so}'"
-        )));
-    }
+    let prior_lifecycle_status = ensure_quote_awardable(
+        db,
+        &company,
+        &est_id,
+        existing_quote.as_ref().map(|s| &s.data),
+        today,
+    )?;
 
     let raw_customer_hint = req
         .customer_id
@@ -410,6 +412,78 @@ pub fn convert_estimate_to_sales_order(
         notes: Vec::new(),
     };
 
+    let mirrored_quote_lines: Vec<QuoteLineRecord> = so_master_lines
+        .iter()
+        .map(|l| QuoteLineRecord {
+            line_no: l.line_no,
+            item_id: Some(l.item_id.clone()),
+            description: l.description.clone(),
+            qty: l.qty_ordered,
+            unit: l.unit,
+            unit_price: l.unit_price,
+            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
+            taxable: true,
+            configuration_json: None,
+            configured_sku: None,
+            configured_file_id: None,
+            is_configured_mto: false,
+            configured_bom_json: None,
+            configured_routing_json: None,
+        })
+        .collect();
+
+    let converted_at = Utc::now();
+    db.with_writer_tx(|tx| {
+        if let Some(mut sq) = MasterStore::get::<QuoteEstimateRecord>(tx, &est_id)? {
+            if sq.data.company == company {
+                if sq.data.status == QuoteStatus::Converted || sq.data.converted_so_id.is_some() {
+                    return Err(ErpError::ConcurrencyConflict {
+                        aggregate: format!("quote:{est_id}"),
+                        expected: existing_quote.as_ref().map_or(0, |q| q.version),
+                        actual: sq.version,
+                    });
+                }
+                MasterStore::create(tx, &so_record)?;
+                sq.data.status = QuoteStatus::Converted;
+                sq.data.converted_so_id = Some(so_id.clone());
+                if sq.data.approved_at.is_none() {
+                    sq.data.approved_at = Some(converted_at);
+                }
+                MasterStore::update(tx, &sq.data, sq.version)?;
+            } else {
+                MasterStore::create(tx, &so_record)?;
+            }
+        } else {
+            MasterStore::create(tx, &so_record)?;
+            let quote_rec = QuoteEstimateRecord {
+                id: est_id.clone(),
+                company: company.clone(),
+                customer_id: canonical_customer_id.clone(),
+                quote_date: today,
+                valid_until: Some(requested_date),
+                title: format!("Estimate {est_id}"),
+                mode: QuoteMode::StandardLines,
+                lines: mirrored_quote_lines.clone(),
+                qty_options: Vec::new(),
+                tax_amount: Decimal::ZERO,
+                status: QuoteStatus::Converted,
+                converted_invoice_ids: Vec::new(),
+                converted_so_id: Some(so_id.clone()),
+                approval_token: None,
+                approved_at: Some(converted_at),
+                notes: customer_name_hint.map(|n| format!("Customer: {n}")),
+            };
+            MasterStore::create(tx, &quote_rec)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| match e {
+        ErpError::ConcurrencyConflict { .. } => SalesOrdersError::Conflict(format!(
+            "estimate '{est_id}' was concurrently modified or already converted"
+        )),
+        other => SalesOrdersError::Erp(other),
+    })?;
+
     let so_domain_lines: Vec<SalesOrderLine> = so_master_lines
         .iter()
         .map(|l| SalesOrderLine {
@@ -471,62 +545,16 @@ pub fn convert_estimate_to_sales_order(
             "service_item_id": &service_item_id_str,
         }),
     );
-    db.append(&[est_converted_ev])?;
-
-    let mirrored_quote_lines: Vec<QuoteLineRecord> = so_master_lines
-        .iter()
-        .map(|l| QuoteLineRecord {
-            line_no: l.line_no,
-            item_id: Some(l.item_id.clone()),
-            description: l.description.clone(),
-            qty: l.qty_ordered,
-            unit: l.unit,
-            unit_price: l.unit_price,
-            line_total: (l.qty_ordered * l.unit_price).round_dp(2),
-            taxable: true,
-            configuration_json: None,
-            configured_sku: None,
-            configured_file_id: None,
-            is_configured_mto: false,
-            configured_bom_json: None,
-            configured_routing_json: None,
-        })
-        .collect();
-
-    db.with_writer_tx(|tx| {
-        MasterStore::create(tx, &so_record)?;
-        if let Some(mut sq) = MasterStore::get::<QuoteEstimateRecord>(tx, &est_id)? {
-            if sq.data.company == company {
-                sq.data.status = QuoteStatus::Converted;
-                sq.data.converted_so_id = Some(so_id.clone());
-                if sq.data.approved_at.is_none() {
-                    sq.data.approved_at = Some(Utc::now());
-                }
-                MasterStore::update(tx, &sq.data, sq.version)?;
-            }
-        } else {
-            let quote_rec = QuoteEstimateRecord {
-                id: est_id.clone(),
-                company: company.clone(),
-                customer_id: canonical_customer_id.clone(),
-                quote_date: today,
-                valid_until: Some(requested_date),
-                title: format!("Estimate {est_id}"),
-                mode: QuoteMode::StandardLines,
-                lines: mirrored_quote_lines.clone(),
-                qty_options: Vec::new(),
-                tax_amount: Decimal::ZERO,
-                status: QuoteStatus::Converted,
-                converted_invoice_ids: Vec::new(),
-                converted_so_id: Some(so_id.clone()),
-                approval_token: None,
-                approved_at: Some(Utc::now()),
-                notes: customer_name_hint.map(|n| format!("Customer: {n}")),
-            };
-            MasterStore::create(tx, &quote_rec)?;
-        }
-        Ok(())
-    })?;
+    let crm_converted_ev = build_quote_converted_lifecycle_event(
+        &company,
+        &caller.actor.id,
+        "ops-estimates",
+        &est_id,
+        &prior_lifecycle_status,
+        &so_id,
+        converted_at,
+    );
+    db.append(&[est_converted_ev, crm_converted_ev])?;
 
     let event = json!({
         "kind": "quote.awarded",
@@ -547,4 +575,284 @@ pub fn convert_estimate_to_sales_order(
         }),
         event,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::{Actor, CompanyCode, EventFilter};
+    use chrono::NaiveDate;
+
+    use super::*;
+
+    fn seed_estimate_db() -> TenantDb {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Primary Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "US-STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-EST-1",
+            "company": "US01",
+            "code": "CEST1",
+            "name": "Midwest Hydraulics"
+        }))
+        .expect("customer");
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PART-EST-1",
+            "company": "US01",
+            "sku": "PART-EST-1",
+            "name": "Hydraulic Block",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "50.00",
+            "default_sell_price": "150.00"
+        }))
+        .expect("item");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            Ok(())
+        })
+        .expect("seed estimate db");
+        db
+    }
+
+    fn seed_master_quote(
+        db: &TenantDb,
+        id: &str,
+        status: QuoteStatus,
+        valid_until: Option<NaiveDate>,
+        converted_so_id: Option<&str>,
+    ) {
+        let quote: QuoteEstimateRecord = serde_json::from_value(json!({
+            "id": id,
+            "company": "US01",
+            "customer_id": "CUST-EST-1",
+            "quote_date": Utc::now().date_naive(),
+            "valid_until": valid_until,
+            "title": format!("Estimate {id}"),
+            "status": status,
+            "converted_so_id": converted_so_id,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-EST-1",
+                "description": "Hydraulic Block",
+                "qty": "4",
+                "unit": Unit::Ea,
+                "unit_price": "150.00",
+                "line_total": "600.00"
+            }]
+        }))
+        .expect("quote record");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &quote)?;
+            Ok(())
+        })
+        .expect("insert quote");
+    }
+
+    fn sales_rep_actor() -> Actor {
+        Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        }
+    }
+
+    fn sample_convert_req() -> ConvertEstimateToSalesOrderRequest {
+        ConvertEstimateToSalesOrderRequest {
+            company: Some("US01".to_string()),
+            plant: Some("P100".to_string()),
+            customer_id: Some("CUST-EST-1".to_string()),
+            customer_name: None,
+            currency: Some("USD".to_string()),
+            requested_ship_date: None,
+            customer_po: Some("PO-EST-1".to_string()),
+            lines: vec![ConvertEstimateLineInput {
+                item_id: Some("PART-EST-1".to_string()),
+                part_id: None,
+                description: Some("Hydraulic Block".to_string()),
+                qty: FlexDec::Int(4),
+                unit_price: FlexDec::Int(150),
+            }],
+        }
+    }
+
+    #[test]
+    fn convert_estimate_rejects_expired_declined_superseded_and_converted_without_creating_so() {
+        let db = seed_estimate_db();
+        let company = CompanyCode::new("US01");
+        let today = Utc::now().date_naive();
+        let past = today - chrono::Duration::days(2);
+        let future = today + chrono::Duration::days(20);
+
+        seed_master_quote(&db, "EST-EXP-MASTER", QuoteStatus::Sent, Some(past), None);
+        seed_master_quote(&db, "EST-DECL-MASTER", QuoteStatus::Declined, Some(future), None);
+        seed_master_quote(&db, "EST-SUPER-CRM", QuoteStatus::Sent, Some(future), None);
+        seed_master_quote(&db, "EST-EXP-CRM", QuoteStatus::Declined, Some(future), None);
+        seed_master_quote(
+            &db,
+            "EST-CONV-MASTER",
+            QuoteStatus::Sent,
+            Some(future),
+            Some("SO-EXISTING-1"),
+        );
+
+        db.append(&[
+            EventEnvelope::new(
+                company.clone(),
+                None,
+                "shari",
+                "crm",
+                "crm_quote_lifecycle",
+                "EST-SUPER-CRM",
+                "crm.quote_revised",
+                json!({
+                    "base_quote_id": "EST-SUPER-CRM",
+                    "previous_quote_id": "EST-SUPER-CRM",
+                    "new_quote_id": "EST-SUPER-CRM-R2",
+                    "revision_number": 2
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                None,
+                "shari",
+                "crm",
+                "crm_quote_lifecycle",
+                "EST-EXP-CRM",
+                "crm.quote_lifecycle_changed",
+                json!({
+                    "quote_id": "EST-EXP-CRM",
+                    "from_status": "sent",
+                    "to_status": "expired"
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                None,
+                "shari",
+                "books",
+                "books_estimate",
+                "EST-BOOKS-EXP",
+                "books.estimate_created",
+                json!({
+                    "estimate_id": "EST-BOOKS-EXP",
+                    "valid_until": past.format("%Y-%m-%d").to_string(),
+                    "status": "open"
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                None,
+                "shari",
+                "books",
+                "books_estimate",
+                "EST-BOOKS-VOID",
+                "books.estimate_created",
+                json!({
+                    "estimate_id": "EST-BOOKS-VOID",
+                    "valid_until": future.format("%Y-%m-%d").to_string(),
+                    "status": "void"
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                None,
+                "shari",
+                "books",
+                "books_estimate",
+                "EST-BOOKS-DECL",
+                "books.estimate_created",
+                json!({
+                    "estimate_id": "EST-BOOKS-DECL",
+                    "valid_until": future.format("%Y-%m-%d").to_string(),
+                    "status": "declined"
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                None,
+                "shari",
+                "books",
+                "books_estimate",
+                "EST-BOOKS-CONV",
+                "books.estimate_converted",
+                json!({
+                    "estimate_id": "EST-BOOKS-CONV",
+                    "invoice_id": "INV-2026-0001"
+                }),
+            ),
+        ])
+        .expect("seed lifecycle events");
+
+        let rep = sales_rep_actor();
+        let caller = SalesOrdersCaller {
+            actor: &rep,
+            is_agent: false,
+        };
+
+        for id in ["EST-EXP-MASTER", "EST-EXP-CRM", "EST-BOOKS-EXP"] {
+            let err = convert_estimate_to_sales_order(&db, caller, id, sample_convert_req())
+                .expect_err("expired estimate rejected");
+            assert!(
+                matches!(err, SalesOrdersError::Validation(ref m) if m.contains("expired")),
+                "expected Validation for {id}, got {err:?}"
+            );
+        }
+
+        for id in [
+            "EST-DECL-MASTER",
+            "EST-SUPER-CRM",
+            "EST-CONV-MASTER",
+            "EST-BOOKS-VOID",
+            "EST-BOOKS-DECL",
+            "EST-BOOKS-CONV",
+        ] {
+            let err = convert_estimate_to_sales_order(&db, caller, id, sample_convert_req())
+                .expect_err("non-convertible estimate rejected");
+            assert!(
+                matches!(err, SalesOrdersError::Conflict(_)),
+                "expected Conflict for {id}, got {err:?}"
+            );
+        }
+
+        let created_orders =
+            list_all_master::<SalesOrderRecord>(&db, &company).expect("list sales orders");
+        assert!(
+            created_orders.is_empty(),
+            "rejected estimates created sales orders: {created_orders:?}"
+        );
+        let so_events = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("so".to_string()),
+                ..Default::default()
+            })
+            .expect("query so events");
+        assert!(so_events.is_empty(), "expected no so events: {so_events:?}");
+
+        // Valid open estimate succeeds once and rejects immediate re-conversion with Conflict.
+        seed_master_quote(&db, "EST-VALID-1", QuoteStatus::Sent, Some(future), None);
+        let ok = convert_estimate_to_sales_order(&db, caller, "EST-VALID-1", sample_convert_req())
+            .expect("valid estimate converts");
+        assert_eq!(ok.data["estimate_id"], "EST-VALID-1");
+
+        let dup_err =
+            convert_estimate_to_sales_order(&db, caller, "EST-VALID-1", sample_convert_req())
+                .expect_err("second conversion rejected");
+        assert!(
+            matches!(dup_err, SalesOrdersError::Conflict(_)),
+            "expected Conflict on re-conversion, got {dup_err:?}"
+        );
+    }
 }

@@ -1001,37 +1001,40 @@ mod tests {
         let db = TenantDb::open_in_memory().expect("in-memory db");
         let admin = Actor::system_admin("admin-1");
 
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            Ok(())
+        })
+        .expect("init schema");
+
         for (so_id, status, qty_shipped) in [
             ("SO-ARCH-PARTIAL", "partially_shipped", "4"),
             ("SO-ARCH-SHIPPED", "shipped", "10"),
             ("SO-ARCH-INVOICED", "invoiced", "10"),
             ("SO-ARCH-LINE-SHIP", "confirmed", "2"),
         ] {
-            MasterEngine::create_entity(
-                &db,
-                &admin,
-                "sales-orders",
-                json!({
-                    "id": so_id,
-                    "company": "US01",
-                    "plant_id": "P100",
-                    "customer_id": "CUST-01",
-                    "order_date": "2026-06-01",
-                    "requested_date": "2026-06-15",
-                    "currency": "USD",
-                    "status": status,
-                    "lines": [{
-                        "line_no": 1,
-                        "item_id": "PART-A",
-                        "description": "Valve",
-                        "qty_ordered": "10",
-                        "qty_shipped": qty_shipped,
-                        "unit": "ea",
-                        "unit_price": "100.00"
-                    }]
-                }),
-            )
-            .expect("create sales order");
+            let so: SalesOrderRecord = serde_json::from_value(json!({
+                "id": so_id,
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-01",
+                "order_date": "2026-06-01",
+                "requested_date": "2026-06-15",
+                "currency": "USD",
+                "status": status,
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve",
+                    "qty_ordered": "10",
+                    "qty_shipped": qty_shipped,
+                    "unit": "ea",
+                    "unit_price": "100.00"
+                }]
+            }))
+            .expect("so fixture");
+            db.with_writer_tx(|tx| MasterStore::create(tx, &so).map(|_| ()))
+                .expect("seed sales order");
             assert!(
                 matches!(
                     MasterEngine::archive_entity(&db, &admin, "sales-orders", so_id, 1),
@@ -1041,31 +1044,28 @@ mod tests {
             );
         }
 
-        MasterEngine::create_entity(
-            &db,
-            &admin,
-            "sales-orders",
-            json!({
-                "id": "SO-ARCH-UNSHIPPED",
-                "company": "US01",
-                "plant_id": "P100",
-                "customer_id": "CUST-01",
-                "order_date": "2026-06-01",
-                "requested_date": "2026-06-15",
-                "currency": "USD",
-                "status": "cancelled",
-                "lines": [{
-                    "line_no": 1,
-                    "item_id": "PART-A",
-                    "description": "Valve",
-                    "qty_ordered": "10",
-                    "qty_shipped": "0",
-                    "unit": "ea",
-                    "unit_price": "100.00"
-                }]
-            }),
-        )
-        .expect("create unshipped order");
+        let unshipped: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-ARCH-UNSHIPPED",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-01",
+            "order_date": "2026-06-01",
+            "requested_date": "2026-06-15",
+            "currency": "USD",
+            "status": "cancelled",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-A",
+                "description": "Valve",
+                "qty_ordered": "10",
+                "qty_shipped": "0",
+                "unit": "ea",
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("unshipped so fixture");
+        db.with_writer_tx(|tx| MasterStore::create(tx, &unshipped).map(|_| ()))
+            .expect("seed unshipped order");
         let archived = MasterEngine::archive_entity(&db, &admin, "sales-orders", "SO-ARCH-UNSHIPPED", 1)
             .expect("unshipped order archives cleanly");
         assert_eq!(archived["archived"], true);

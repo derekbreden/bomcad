@@ -801,6 +801,10 @@ components:
       type: object
     ConvertPlannedOrderRequest:
       properties:
+        allow_missing_parts_override:
+          type: boolean
+        auto_release:
+          type: boolean
         buyer:
           type: string
         company:
@@ -811,6 +815,8 @@ components:
           type: boolean
         issue_immediately:
           type: boolean
+        override_reason:
+          type: string
         part_id:
           type: string
         planning_date:

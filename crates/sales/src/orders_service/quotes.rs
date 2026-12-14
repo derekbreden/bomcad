@@ -1,15 +1,15 @@
 //! Quantity-break quote matrix evaluation, persisted sales quotes, quote awarding
 //! (with optional work-order creation and customer deposit), and PDF rendering.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_docs_pdf::{
     PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing,
     render_quote_pdf,
 };
 use bomcad_erp_core::{
-    CompanyCode, CustomerId, EventEnvelope, EventFilter, EventStore, FiscalPeriod, JournalEntry,
-    JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
+    Authorizer, CompanyCode, CustomerId, ErpError, EventEnvelope, EventFilter, EventStore,
+    FiscalPeriod, JournalEntry, JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, company_currency, default_plant_for_company,
@@ -19,16 +19,17 @@ use bomcad_ledger::inventory_service::{
 use bomcad_master::{
     CustomerRecord, ItemRecord, MasterStore, QuoteEstimateRecord, QuoteLineRecord, QuoteMode,
     QuoteQtyBreakOption, QuoteStatus, SalesOrderLineRecord, SalesOrderRecord,
-    SalesOrderStatus as MasterSalesOrderStatus, ServiceItemRecord, WorkOrderRecord,
+    SalesOrderStatus as MasterSalesOrderStatus, ServiceItemRecord, WorkOrderComponentRecord,
+    WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::service::hydration::{
     build_wo_components_and_reservations_from_configured_bom, build_wo_components_from_bom,
-    build_wo_reservations_from_bom, hydrate_ops_engine, map_ops_wo_status_to_master,
+    build_wo_reservations_from_bom, check_item_mmsta_block_db, hydrate_ops_engine,
     register_configured_routing_for_wo,
 };
-use bomcad_ops::{CreateWorkOrderInput, WorkOrderId};
+use bomcad_ops::{ComponentReservation, CreateWorkOrderInput, OpsEngine, RoutingId, WorkOrderId};
 use bomcad_platform_db::TenantDb;
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -247,6 +248,203 @@ fn resolve_quote_lifecycle_status(
     quote.status.as_str().to_string()
 }
 
+#[derive(Debug, Default)]
+struct BooksEstimateLifecycleState {
+    status: Option<String>,
+    valid_until: Option<NaiveDate>,
+    converted_target: Option<String>,
+}
+
+fn load_books_estimate_state(
+    db: &TenantDb,
+    company: &CompanyCode,
+    estimate_id: &str,
+) -> SalesOrdersResult<BooksEstimateLifecycleState> {
+    let mut events = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("books_estimate".to_string()),
+        aggregate_id: Some(estimate_id.to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let mut state = BooksEstimateLifecycleState::default();
+    for ev in events {
+        if ev.event_type == "books.estimate_converted" {
+            state.status = Some("converted".to_string());
+            if let Some(target) = ev
+                .payload
+                .get("sales_order_id")
+                .or_else(|| ev.payload.get("invoice_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.converted_target = Some(target.to_string());
+            }
+            continue;
+        }
+        if let Some(st) = ev
+            .payload
+            .get("to_status")
+            .or_else(|| ev.payload.get("status"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.status = Some(st.to_ascii_lowercase());
+        }
+        if let Some(vu_raw) = ev.payload.get("valid_until").and_then(Value::as_str)
+            && let Ok(vu) = NaiveDate::parse_from_str(vu_raw.trim(), "%Y-%m-%d")
+        {
+            state.valid_until = Some(vu);
+        }
+        if let Some(target) = ev
+            .payload
+            .get("converted_so_id")
+            .or_else(|| ev.payload.get("converted_invoice_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.status = Some("converted".to_string());
+            state.converted_target = Some(target.to_string());
+        } else if let Some(arr) = ev
+            .payload
+            .get("converted_invoice_ids")
+            .and_then(Value::as_array)
+            && let Some(first_inv) = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        {
+            state.status = Some("converted".to_string());
+            state.converted_target = Some(first_inv.to_string());
+        }
+    }
+    Ok(state)
+}
+
+/// Validates that a quote or Books estimate is eligible for award or conversion,
+/// returning its prior lifecycle status for synchronized CRM transition events.
+pub(crate) fn ensure_quote_awardable(
+    db: &TenantDb,
+    company: &CompanyCode,
+    quote_id: &str,
+    quote: Option<&QuoteEstimateRecord>,
+    today: NaiveDate,
+) -> SalesOrdersResult<String> {
+    let lifecycle_statuses = load_quote_lifecycle_statuses(db, company)?;
+    let crm_lifecycle = lifecycle_statuses.get(quote_id).map(String::as_str);
+    let books_state = load_books_estimate_state(db, company, quote_id)?;
+
+    if let Some(q) = quote {
+        if let Some(ref prev_so) = q.converted_so_id {
+            return Err(SalesOrdersError::Conflict(format!(
+                "quote '{}' was already awarded to SO '{prev_so}'",
+                q.id
+            )));
+        }
+        if q.status == QuoteStatus::Converted || !q.converted_invoice_ids.is_empty() {
+            return Err(SalesOrdersError::Conflict(format!(
+                "quote '{}' has already been converted and cannot be awarded again",
+                q.id
+            )));
+        }
+    }
+
+    if crm_lifecycle == Some("converted")
+        || books_state.status.as_deref() == Some("converted")
+        || books_state.converted_target.is_some()
+    {
+        let suffix = books_state
+            .converted_target
+            .as_deref()
+            .map(|t| format!(" to '{t}'"))
+            .unwrap_or_default();
+        return Err(SalesOrdersError::Conflict(format!(
+            "quote '{quote_id}' has already been converted{suffix} and cannot be awarded again"
+        )));
+    }
+
+    if crm_lifecycle == Some("superseded")
+        || books_state.status.as_deref() == Some("superseded")
+    {
+        return Err(SalesOrdersError::Conflict(format!(
+            "quote '{quote_id}' has been superseded by a newer revision and cannot be awarded"
+        )));
+    }
+
+    if crm_lifecycle == Some("expired") || books_state.status.as_deref() == Some("expired") {
+        return Err(SalesOrdersError::Validation(format!(
+            "quote '{quote_id}' has expired and must be re-quoted or extended before award"
+        )));
+    }
+
+    if quote.is_some_and(|q| q.status == QuoteStatus::Declined)
+        || crm_lifecycle == Some("declined")
+        || matches!(
+            books_state.status.as_deref(),
+            Some("declined" | "void" | "voided")
+        )
+    {
+        return Err(SalesOrdersError::Conflict(format!(
+            "quote '{quote_id}' is declined, void, or superseded and cannot be awarded"
+        )));
+    }
+
+    if let Some(expiry) = quote.and_then(|q| q.valid_until)
+        && expiry < today
+    {
+        return Err(SalesOrdersError::Validation(format!(
+            "quote '{quote_id}' expired on {expiry} and must be re-quoted or extended before award"
+        )));
+    }
+
+    if let Some(expiry) = books_state.valid_until
+        && expiry < today
+    {
+        return Err(SalesOrdersError::Validation(format!(
+            "estimate '{quote_id}' expired on {expiry} and must be re-quoted or extended before conversion"
+        )));
+    }
+
+    let prior_status = quote
+        .map(|q| resolve_quote_lifecycle_status(q, crm_lifecycle, today))
+        .or_else(|| crm_lifecycle.map(ToOwned::to_owned))
+        .or(books_state.status)
+        .unwrap_or_else(|| "sent".to_string());
+    Ok(prior_status)
+}
+
+pub(crate) fn build_quote_converted_lifecycle_event(
+    company: &CompanyCode,
+    actor_id: &str,
+    writer_id: &str,
+    quote_id: &str,
+    from_status: &str,
+    so_id: &str,
+    occurred_at: DateTime<Utc>,
+) -> EventEnvelope {
+    EventEnvelope::new(
+        company.clone(),
+        None,
+        actor_id,
+        writer_id,
+        CRM_QUOTE_LIFECYCLE_AGG,
+        quote_id,
+        CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+        json!({
+            "quote_id": quote_id,
+            "from_status": from_status,
+            "to_status": "converted",
+            "notes": format!("Converted to sales order {so_id}"),
+            "actor_id": actor_id,
+            "occurred_at": occurred_at,
+        }),
+    )
+}
+
 /// Lists persisted sales quotes for a company, optionally filtered by customer ID.
 pub fn list_quotes(
     db: &TenantDb,
@@ -398,6 +596,7 @@ pub fn award_quote(
         None => default_plant_for_company(db, &company)?,
     };
     enforce_write_any(lc, &company, Some(&plant), PERMS_WRITE_OR_CANCEL_SALES)?;
+    Authorizer::check(caller.actor, Permission::WriteDraft, &company, Some(&plant))?;
 
     let stored = db
         .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, quote_id))?
@@ -409,44 +608,10 @@ pub fn award_quote(
             company.as_str()
         )));
     }
-    if quote.status == QuoteStatus::Converted && quote.converted_so_id.is_some() {
-        return Err(SalesOrdersError::Conflict(format!(
-            "quote '{quote_id}' was already awarded to SO '{}'",
-            quote.converted_so_id.as_deref().unwrap_or("")
-        )));
-    }
-    if quote.status == QuoteStatus::Converted {
-        return Err(SalesOrdersError::Conflict(format!(
-            "quote '{quote_id}' has already been converted and cannot be awarded again"
-        )));
-    }
 
     let today = Utc::now().date_naive();
-    let lifecycle_statuses = load_quote_lifecycle_statuses(db, &company)?;
-    let crm_lifecycle = lifecycle_statuses.get(&quote.id).map(String::as_str);
-
-    if crm_lifecycle == Some("superseded") {
-        return Err(SalesOrdersError::Conflict(format!(
-            "quote '{quote_id}' has been superseded by a newer revision and cannot be awarded"
-        )));
-    }
-    if crm_lifecycle == Some("expired") {
-        return Err(SalesOrdersError::Validation(format!(
-            "quote '{quote_id}' has expired and must be re-quoted or extended before award"
-        )));
-    }
-    if quote.status == QuoteStatus::Declined || crm_lifecycle == Some("declined") {
-        return Err(SalesOrdersError::Conflict(format!(
-            "quote '{quote_id}' is declined or superseded and cannot be awarded"
-        )));
-    }
-    if let Some(expiry) = quote.valid_until
-        && expiry < today
-    {
-        return Err(SalesOrdersError::Validation(format!(
-            "quote '{quote_id}' expired on {expiry} and must be re-quoted or extended before award"
-        )));
-    }
+    let prior_lifecycle_status =
+        ensure_quote_awardable(db, &company, &quote.id, Some(&quote), today)?;
 
     let selected_qty = req.selected_qty.parse("selected_qty")?;
     if selected_qty <= Decimal::ZERO {
@@ -675,6 +840,28 @@ pub fn award_quote(
         )));
     }
 
+    let mut seen_line_nos = BTreeSet::new();
+    for line in &so_master_lines {
+        if line.qty_ordered <= Decimal::ZERO {
+            return Err(SalesOrdersError::Validation(format!(
+                "quote '{}' line {} qty must be positive",
+                quote.id, line.line_no
+            )));
+        }
+        if line.unit_price < Decimal::ZERO {
+            return Err(SalesOrdersError::Validation(format!(
+                "quote '{}' line {} unit_price cannot be negative",
+                quote.id, line.line_no
+            )));
+        }
+        if !seen_line_nos.insert(line.line_no) {
+            return Err(SalesOrdersError::Validation(format!(
+                "quote '{}' contains duplicate line_no {}",
+                quote.id, line.line_no
+            )));
+        }
+    }
+
     let deposit_plan: Option<(Decimal, Decimal)> = if let Some(pct_flex) = req.deposit_pct {
         let pct = pct_flex.parse("deposit_pct")?;
         if pct < Decimal::ZERO || pct > Decimal::from(100) {
@@ -698,6 +885,81 @@ pub fn award_quote(
         } else {
             None
         }
+    } else {
+        None
+    };
+
+    struct PreparedWorkOrder {
+        ops: OpsEngine,
+        rev: Revision,
+        routing_id: RoutingId,
+        item_id: PartId,
+        qty_ordered: Decimal,
+        unit: Unit,
+        components: Vec<WorkOrderComponentRecord>,
+        reservations: Vec<ComponentReservation>,
+        can_release: bool,
+    }
+
+    let prepared_wo: Option<PreparedWorkOrder> = if req.create_work_order
+        && let Some(first_line) = so_master_lines.first()
+    {
+        check_item_mmsta_block_db(db, first_line.item_id.as_str(), plant.as_str(), "WO")?;
+        let mut ops = hydrate_ops_engine(db, &company, "sales-award")?;
+        let rev = Revision::new("A");
+        let routing_id = register_configured_routing_for_wo(
+            db,
+            &mut ops,
+            &company,
+            &plant,
+            &first_line.item_id,
+            &rev,
+            first_line.configured_routing_json.as_ref(),
+        )?;
+        let mut components_and_res = None;
+        if let Some(ref cfg_bom) = first_line.configured_bom_json {
+            let (c, r) = build_wo_components_and_reservations_from_configured_bom(
+                db,
+                &company,
+                cfg_bom,
+                first_line.qty_ordered,
+            )?;
+            if !c.is_empty() {
+                components_and_res = Some((c, r));
+            }
+        }
+        let (components, reservations) = match components_and_res {
+            Some(pair) => pair,
+            None => (
+                build_wo_components_from_bom(
+                    db,
+                    &company,
+                    &first_line.item_id,
+                    None,
+                    first_line.qty_ordered,
+                )?,
+                build_wo_reservations_from_bom(
+                    db,
+                    &company,
+                    &first_line.item_id,
+                    None,
+                    first_line.qty_ordered,
+                )?,
+            ),
+        };
+        let can_release =
+            enforce_write(lc, &company, Some(&plant), Permission::ReleaseProduction).is_ok();
+        Some(PreparedWorkOrder {
+            ops,
+            rev,
+            routing_id,
+            item_id: first_line.item_id.clone(),
+            qty_ordered: first_line.qty_ordered,
+            unit: first_line.unit,
+            components,
+            reservations,
+            can_release,
+        })
     } else {
         None
     };
@@ -731,6 +993,82 @@ pub fn award_quote(
         partners: None,
         notes: Vec::new(),
     };
+
+    let prepared_wo_bundle: Option<(PreparedWorkOrder, WorkOrderRecord)> = match prepared_wo {
+        Some(plan) => {
+            let wo_seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
+            let wo_id_str = format!("WO-{}-{wo_seq:04}", today.format("%Y"));
+            let wo_status = if plan.can_release {
+                MasterWorkOrderStatus::Released
+            } else {
+                MasterWorkOrderStatus::Planned
+            };
+            let wo_rec = WorkOrderRecord {
+                id: wo_id_str,
+                company: company.clone(),
+                plant_id: plant.clone(),
+                item_id: plan.item_id.clone(),
+                revision: plan.rev.clone(),
+                qty_ordered: plan.qty_ordered,
+                qty_completed: Decimal::ZERO,
+                qty_scrapped: Decimal::ZERO,
+                qty_remake: Decimal::ZERO,
+                sales_order_id: Some(so_id.clone()),
+                wbs_id: None,
+                bom_id: None,
+                routing_id: Some(plan.routing_id.as_str().to_string()),
+                start_date: today,
+                due_date: requested_date,
+                status: wo_status,
+                cad_commit: None,
+                quoted_total: Some(order_total),
+                actual_material_cost: Decimal::ZERO,
+                actual_labor_cost: Decimal::ZERO,
+                actual_overhead_cost: Decimal::ZERO,
+                actual_outside_cost: Decimal::ZERO,
+                actual_scrap_cost: Decimal::ZERO,
+                priority: "normal".to_string(),
+                is_rush: false,
+                components: plan.components.clone(),
+            };
+            Some((plan, wo_rec))
+        }
+        None => None,
+    };
+
+    let awarded_at = Utc::now();
+    quote.status = QuoteStatus::Converted;
+    quote.converted_so_id = Some(so_id.clone());
+    quote.approved_at = Some(awarded_at);
+
+    // Commit MasterStore records atomically before emitting any EventStore events.
+    db.with_writer_tx(|tx| {
+        let live = MasterStore::get::<QuoteEstimateRecord>(tx, &quote.id)?
+            .ok_or_else(|| ErpError::NotFound(format!("quote '{}' not found", quote.id)))?;
+        if live.version != stored.version
+            || live.data.status == QuoteStatus::Converted
+            || live.data.converted_so_id.is_some()
+        {
+            return Err(ErpError::ConcurrencyConflict {
+                aggregate: format!("quote:{}", quote.id),
+                expected: stored.version,
+                actual: live.version,
+            });
+        }
+        MasterStore::create(tx, &so_record)?;
+        MasterStore::update(tx, &quote, stored.version)?;
+        if let Some((_, ref wo_rec)) = prepared_wo_bundle {
+            MasterStore::create(tx, wo_rec)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| match e {
+        ErpError::ConcurrencyConflict { .. } => SalesOrdersError::Conflict(format!(
+            "quote '{}' was concurrently modified or already awarded",
+            quote.id
+        )),
+        other => SalesOrdersError::Erp(other),
+    })?;
 
     let so_domain_lines: Vec<SalesOrderLine> = so_master_lines
         .iter()
@@ -774,81 +1112,31 @@ pub fn award_quote(
         "sales",
     )?;
 
+    let crm_converted_ev = build_quote_converted_lifecycle_event(
+        &company,
+        &caller.actor.id,
+        "sales",
+        &quote.id,
+        &prior_lifecycle_status,
+        &so_id,
+        awarded_at,
+    );
+    db.append(&[crm_converted_ev])?;
+
     let mut created_wo_json = Value::Null;
-    if req.create_work_order
-        && let Some(first_line) = so_master_lines.first()
-    {
-        let wo_seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
-        let wo_id_str = format!("WO-{}-{wo_seq:04}", today.format("%Y"));
-        let wo_id = WorkOrderId::new(&wo_id_str);
-        let mut ops = hydrate_ops_engine(db, &company, "sales-award")?;
-        let rev = Revision::new("A");
-        let routing_id = register_configured_routing_for_wo(
-            db,
-            &mut ops,
-            &company,
-            &plant,
-            &first_line.item_id,
-            &rev,
-            first_line.configured_routing_json.as_ref(),
-        )?;
-        let (wo_components, reservations) =
-            if let Some(ref cfg_bom) = first_line.configured_bom_json {
-                let (c, r) = build_wo_components_and_reservations_from_configured_bom(
-                    db,
-                    &company,
-                    cfg_bom,
-                    first_line.qty_ordered,
-                )?;
-                if !c.is_empty() {
-                    (c, r)
-                } else {
-                    (
-                        build_wo_components_from_bom(
-                            db,
-                            &company,
-                            &first_line.item_id,
-                            None,
-                            first_line.qty_ordered,
-                        )?,
-                        build_wo_reservations_from_bom(
-                            db,
-                            &company,
-                            &first_line.item_id,
-                            None,
-                            first_line.qty_ordered,
-                        )?,
-                    )
-                }
-            } else {
-                (
-                    build_wo_components_from_bom(
-                        db,
-                        &company,
-                        &first_line.item_id,
-                        None,
-                        first_line.qty_ordered,
-                    )?,
-                    build_wo_reservations_from_bom(
-                        db,
-                        &company,
-                        &first_line.item_id,
-                        None,
-                        first_line.qty_ordered,
-                    )?,
-                )
-            };
-        let created = ops.create_work_order(
+    if let Some((mut plan, wo_rec)) = prepared_wo_bundle {
+        let wo_id = WorkOrderId::new(&wo_rec.id);
+        let created = plan.ops.create_work_order(
             db,
             caller.actor,
             CreateWorkOrderInput {
-                id: wo_id.clone(),
+                id: wo_id,
                 company: company.clone(),
                 plant: plant.clone(),
-                part_id: first_line.item_id.clone(),
-                revision: rev.clone(),
-                planned_qty: Qty::new(first_line.qty_ordered, first_line.unit),
-                routing_id: routing_id.clone(),
+                part_id: plan.item_id,
+                revision: plan.rev,
+                planned_qty: Qty::new(plan.qty_ordered, plan.unit),
+                routing_id: plan.routing_id,
                 wbs_id: None,
                 currency,
                 functional_currency: currency,
@@ -857,18 +1145,17 @@ pub fn award_quote(
                 planned_start: today,
                 planned_due: requested_date,
                 git_commit: None,
-                reservations,
+                reservations: plan.reservations,
             },
         )?;
-        let can_release_wo =
-            enforce_write(lc, &company, Some(&plant), Permission::ReleaseProduction).is_ok();
-        let wo_order = if can_release_wo {
-            ops.release_work_order(db, caller.actor, &created.order.id, today)?
+        let wo_order = if plan.can_release {
+            plan.ops
+                .release_work_order(db, caller.actor, &created.order.id, today)?
                 .order
         } else {
             created.order
         };
-        let _ = ops.link_quoted_revenue(
+        let _ = plan.ops.link_quoted_revenue(
             db,
             caller.actor,
             &wo_order.id,
@@ -876,35 +1163,6 @@ pub fn award_quote(
             None,
             Some(quote.id.clone()),
         );
-        let wo_rec = WorkOrderRecord {
-            id: wo_id_str.clone(),
-            company: company.clone(),
-            plant_id: plant.clone(),
-            item_id: first_line.item_id.clone(),
-            revision: rev,
-            qty_ordered: first_line.qty_ordered,
-            qty_completed: Decimal::ZERO,
-            qty_scrapped: Decimal::ZERO,
-            qty_remake: Decimal::ZERO,
-            sales_order_id: Some(so_id.clone()),
-            wbs_id: None,
-            bom_id: None,
-            routing_id: Some(routing_id.as_str().to_string()),
-            start_date: today,
-            due_date: requested_date,
-            status: map_ops_wo_status_to_master(&ops, &wo_order),
-            cad_commit: None,
-            quoted_total: Some(order_total),
-            actual_material_cost: Decimal::ZERO,
-            actual_labor_cost: Decimal::ZERO,
-            actual_overhead_cost: Decimal::ZERO,
-            actual_outside_cost: Decimal::ZERO,
-            actual_scrap_cost: Decimal::ZERO,
-            priority: "normal".to_string(),
-            is_rush: false,
-            components: wo_components,
-        };
-        db.with_writer_tx(|tx| MasterStore::create(tx, &wo_rec))?;
         created_wo_json = json!(wo_rec);
     }
 
@@ -954,16 +1212,6 @@ pub fn award_quote(
             "journal_entry": je,
         });
     }
-
-    quote.status = QuoteStatus::Converted;
-    quote.converted_so_id = Some(so_id.clone());
-    quote.approved_at = Some(Utc::now());
-
-    db.with_writer_tx(|tx| {
-        MasterStore::create(tx, &so_record)?;
-        MasterStore::update(tx, &quote, stored.version)?;
-        Ok(())
-    })?;
 
     let event = json!({
         "kind": "quote.awarded",
@@ -1534,5 +1782,157 @@ mod tests {
             Some("superseded")
         );
         assert_eq!(by_id.get("QT-WON").map(String::as_str), Some("converted"));
+    }
+
+    #[test]
+    fn award_quote_mmsta_wo_block_aborts_before_persisting_so_or_events() {
+        let db = seed_quote_fixture("QT-MMSTA-WO");
+        db.with_writer_tx(|tx| {
+            let mut item = MasterStore::get::<ItemRecord>(tx, "PART-DEP-1")?
+                .expect("seeded item");
+            item.data
+                .plant_mrp
+                .entry("P100".to_string())
+                .or_default()
+                .material_status = Some("02".to_string());
+            MasterStore::update(tx, &item.data, item.version)?;
+            Ok(())
+        })
+        .expect("block item for production at P100");
+
+        let rep = sales_rep_actor();
+        let caller = SalesOrdersCaller {
+            actor: &rep,
+            is_agent: false,
+        };
+        let mut req = default_award_req();
+        req.create_work_order = true;
+
+        let err = award_quote(&db, caller, "QT-MMSTA-WO", req)
+            .expect_err("mmsta 02 item blocks award with work order");
+        assert!(
+            matches!(
+                err,
+                SalesOrdersError::Unprocessable {
+                    code: "MATERIAL_STATUS_BLOCKED",
+                    ..
+                }
+            ),
+            "expected MATERIAL_STATUS_BLOCKED, got {err:?}"
+        );
+
+        let events = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("US01")),
+                ..Default::default()
+            })
+            .expect("query events");
+        assert!(events.is_empty(), "expected no events on abort: {events:?}");
+
+        let orders =
+            list_all_master::<SalesOrderRecord>(&db, &CompanyCode::new("US01")).expect("list so");
+        assert!(orders.is_empty(), "expected no sales orders on abort");
+
+        let work_orders =
+            list_all_master::<WorkOrderRecord>(&db, &CompanyCode::new("US01")).expect("list wo");
+        assert!(work_orders.is_empty(), "expected no work orders on abort");
+
+        let stored_quote = db
+            .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, "QT-MMSTA-WO"))
+            .expect("read quote")
+            .expect("quote exists");
+        assert_eq!(stored_quote.data.status, QuoteStatus::Sent);
+        assert_eq!(stored_quote.data.converted_so_id, None);
+    }
+
+    #[test]
+    fn award_quote_emits_crm_converted_lifecycle_and_blocks_double_award() {
+        let db = seed_quote_fixture("QT-DOUBLE-1");
+        let rep = sales_rep_actor();
+        let caller = SalesOrdersCaller {
+            actor: &rep,
+            is_agent: false,
+        };
+
+        let first = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+            .expect("initial award succeeds");
+        let so_id = first.data["sales_order_record"]["id"]
+            .as_str()
+            .expect("so id")
+            .to_string();
+
+        let crm_events = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("US01")),
+                aggregate_type: Some(CRM_QUOTE_LIFECYCLE_AGG.to_string()),
+                aggregate_id: Some("QT-DOUBLE-1".to_string()),
+                event_type: Some(CRM_EV_QUOTE_LIFECYCLE_CHANGED.to_string()),
+                ..Default::default()
+            })
+            .expect("query crm lifecycle events");
+        assert_eq!(crm_events.len(), 1);
+        assert_eq!(crm_events[0].payload["quote_id"], "QT-DOUBLE-1");
+        assert_eq!(crm_events[0].payload["to_status"], "converted");
+        assert_eq!(crm_events[0].payload["actor_id"], "shari");
+        assert!(crm_events[0].payload["occurred_at"].is_string());
+
+        let event_count_after_first = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("US01")),
+                ..Default::default()
+            })
+            .expect("query all events")
+            .len();
+
+        // Direct second award is rejected with Conflict.
+        let second_err = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+            .expect_err("double award fails");
+        assert!(
+            matches!(second_err, SalesOrdersError::Conflict(ref m) if m.contains(&so_id)),
+            "expected Conflict naming {so_id}, got {second_err:?}"
+        );
+
+        // Even if status is reset while converted_so_id remains, award still fails with Conflict.
+        db.with_writer_tx(|tx| {
+            let mut q = MasterStore::get::<QuoteEstimateRecord>(tx, "QT-DOUBLE-1")?
+                .expect("quote exists");
+            q.data.status = QuoteStatus::Sent;
+            MasterStore::update(tx, &q.data, q.version)?;
+            Ok(())
+        })
+        .expect("reset status");
+
+        let tampered_err = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+            .expect_err("quote with converted_so_id rejects re-award");
+        assert!(
+            matches!(tampered_err, SalesOrdersError::Conflict(_)),
+            "expected Conflict for converted_so_id, got {tampered_err:?}"
+        );
+
+        // Even if both status and converted_so_id were reset, the CRM converted event blocks re-award.
+        db.with_writer_tx(|tx| {
+            let mut q = MasterStore::get::<QuoteEstimateRecord>(tx, "QT-DOUBLE-1")?
+                .expect("quote exists");
+            q.data.converted_so_id = None;
+            MasterStore::update(tx, &q.data, q.version)?;
+            Ok(())
+        })
+        .expect("clear converted_so_id");
+
+        let crm_blocked_err = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+            .expect_err("crm converted lifecycle event blocks re-award");
+        assert!(
+            matches!(crm_blocked_err, SalesOrdersError::Conflict(_)),
+            "expected Conflict from crm lifecycle, got {crm_blocked_err:?}"
+        );
+
+        let event_count_after_rejections = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("US01")),
+                ..Default::default()
+            })
+            .expect("query all events after rejections")
+            .len();
+        assert_eq!(event_count_after_rejections, event_count_after_first);
     }
 }

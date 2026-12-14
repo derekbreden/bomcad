@@ -15,8 +15,8 @@ use bomcad_erp_core::{
     VendorId, WbsId,
 };
 use bomcad_master::{
-    CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, PostalAddress,
-    PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
+    CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, PoLineRecord,
+    PostalAddress, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
     SalesOrderStatus as MasterSalesOrderStatus, VendorRecord,
 };
 use bomcad_platform_db::{TenantDb, TenantFileRow};
@@ -343,6 +343,38 @@ fn enrich_po_line_description(
     }
 }
 
+fn build_hydrated_po_line(line: &PoLineRecord, rec: &PurchaseOrderRecord) -> PoLine {
+    let desc = enrich_po_line_description(
+        if line.description.trim().is_empty() {
+            line.item_id.as_str()
+        } else {
+            &line.description
+        },
+        &line.item_category,
+        line.cost_center.as_deref(),
+        line.expense_account.as_deref(),
+        line.work_order_id.as_deref(),
+        line.vendor_confirmed_date,
+        line.require_mtr_cert,
+    );
+    PoLine {
+        line_no: line.line_no,
+        part_id: line.item_id.clone(),
+        description: desc,
+        ordered_qty: line.qty_ordered,
+        received_qty: line.qty_received,
+        invoiced_qty: Decimal::ZERO,
+        unit: line.unit,
+        unit_price: line.unit_cost,
+        weight_kg_per_unit: None,
+        wbs_id: line.wbs_id.clone(),
+        expected_delivery: line
+            .required_date
+            .or(rec.required_date)
+            .or(rec.expected_date),
+    }
+}
+
 fn load_vendor_party(
     db: &TenantDb,
     company: &CompanyCode,
@@ -567,35 +599,7 @@ pub fn render_purchase_order(
             if header_wbs.is_none() && line.wbs_id.is_some() {
                 header_wbs = line.wbs_id.clone();
             }
-            let desc = enrich_po_line_description(
-                if line.description.trim().is_empty() {
-                    line.item_id.as_str()
-                } else {
-                    &line.description
-                },
-                &line.item_category,
-                line.cost_center.as_deref(),
-                line.expense_account.as_deref(),
-                line.work_order_id.as_deref(),
-                line.vendor_confirmed_date.or(line.vendor_promise_date),
-                line.require_mtr_cert,
-            );
-            lines.push(PoLine {
-                line_no: line.line_no,
-                part_id: line.item_id.clone(),
-                description: desc,
-                ordered_qty: line.qty_ordered,
-                received_qty: line.qty_received,
-                invoiced_qty: Decimal::ZERO,
-                unit: line.unit,
-                unit_price: line.unit_cost,
-                weight_kg_per_unit: None,
-                wbs_id: line.wbs_id.clone(),
-                expected_delivery: line
-                    .required_date
-                    .or(rec.required_date)
-                    .or(rec.expected_date),
-            });
+            lines.push(build_hydrated_po_line(line, &rec));
         }
 
         let landed_total: Decimal = rec.landed_cost_charges.iter().map(|c| c.amount).sum();
@@ -1774,6 +1778,57 @@ mod tests {
         assert_eq!(
             conf_doc.promised_ship_date,
             NaiveDate::from_ymd_opt(2026, 6, 25)
+        );
+    }
+
+    #[test]
+    fn unconfirmed_po_line_promise_date_omits_confirmed_tag() {
+        let po: PurchaseOrderRecord = serde_json::from_value(json!({
+            "id": "PO-UNCONF-01",
+            "company": "US01",
+            "plant_id": "P100",
+            "vendor_id": "V-STEEL",
+            "order_date": "2026-06-01",
+            "expected_date": "2026-07-10",
+            "currency": Currency::USD,
+            "status": PurchaseOrderStatus::Issued,
+            "lines": [
+                {
+                    "line_no": 10,
+                    "item_id": "BAR-4140",
+                    "description": "4140 Alloy Steel Bar",
+                    "unit_cost": "25.00",
+                    "unit": Unit::Ea,
+                    "qty_ordered": "10",
+                    "vendor_promise_date": "2026-07-10"
+                },
+                {
+                    "line_no": 20,
+                    "item_id": "SEAL-KIT",
+                    "description": "Hydraulic Seal Kit",
+                    "unit_cost": "14.50",
+                    "unit": Unit::Ea,
+                    "qty_ordered": "5",
+                    "vendor_promise_date": "2026-07-10",
+                    "vendor_confirmed_date": "2026-07-04"
+                }
+            ]
+        }))
+        .expect("po record");
+
+        let unconfirmed = build_hydrated_po_line(&po.lines[0], &po);
+        assert!(
+            !unconfirmed.description.contains("Confirmed:"),
+            "unconfirmed promise date leaked Confirmed tag: {}",
+            unconfirmed.description
+        );
+        assert_eq!(unconfirmed.description, "4140 Alloy Steel Bar");
+
+        let confirmed = build_hydrated_po_line(&po.lines[1], &po);
+        assert!(
+            confirmed.description.contains("Confirmed: 2026-07-04"),
+            "confirmed date missing Confirmed tag: {}",
+            confirmed.description
         );
     }
 }

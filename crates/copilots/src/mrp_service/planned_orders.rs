@@ -15,6 +15,8 @@ use bomcad_master::{
     check_item_mmsta_block_db, has_master_schema,
 };
 use bomcad_mrp::{MrpOutput, PlannedOrderKind, PlanningSegment, run_mrp_v2};
+use bomcad_ops::service::OpsServiceError;
+use bomcad_ops::service::work_orders::evaluate_work_order_availability;
 use bomcad_ops::{
     ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
     SubcontractOperation, WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId,
@@ -69,6 +71,12 @@ pub struct ConvertPlannedOrderRequest {
     pub start_date: Option<String>,
     #[serde(default)]
     pub due_date: Option<String>,
+    #[serde(default)]
+    pub auto_release: Option<bool>,
+    #[serde(default)]
+    pub allow_missing_parts_override: Option<bool>,
+    #[serde(default)]
+    pub override_reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -119,6 +127,12 @@ pub struct BatchConvertItem {
     pub buyer: Option<String>,
     #[serde(default)]
     pub routing_id: Option<String>,
+    #[serde(default)]
+    pub auto_release: Option<bool>,
+    #[serde(default)]
+    pub allow_missing_parts_override: Option<bool>,
+    #[serde(default)]
+    pub override_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +201,17 @@ fn map_master_err(err: bomcad_master::MasterError) -> MrpError {
             MrpError::Validation(message)
         }
         bomcad_master::MasterError::Erp(e) => e.into(),
+    }
+}
+
+fn map_ops_err(err: OpsServiceError) -> MrpError {
+    match err {
+        OpsServiceError::Validation(m) => MrpError::Validation(m),
+        OpsServiceError::Forbidden(m) => MrpError::Forbidden(m),
+        OpsServiceError::NotFound(m) => MrpError::NotFound(m),
+        OpsServiceError::Conflict(m) => MrpError::Conflict(m),
+        OpsServiceError::Unprocessable { message, .. } => MrpError::Conflict(message),
+        OpsServiceError::Erp(e) => e.into(),
     }
 }
 
@@ -623,6 +648,7 @@ pub(crate) fn convert_single_planned_order(
         _ => (None, None),
     };
 
+    let mut pending_master_wo: Option<WorkOrderRecord> = None;
     let (converted_kind, converted_id, created_doc): (&'static str, String, Value) =
         match target_norm.as_str() {
             "pr" | "purchase_requisition" => {
@@ -895,6 +921,7 @@ pub(crate) fn convert_single_planned_order(
                 )
             }
             "wo" | "work_order" => {
+                enforce_tenant_write(caller, company, Some(&plant_id), Permission::WriteDraft)?;
                 enforce_tenant_write(
                     caller,
                     company,
@@ -903,8 +930,8 @@ pub(crate) fn convert_single_planned_order(
                 )?;
                 check_item_mmsta_block_db(db, part_id.as_str(), plant_id.as_str(), "WO")
                     .map_err(map_master_err)?;
-                let seq = db.next_sequence("WO")?;
-                let wo_id = format!("WO-{seq:06}");
+                let auto_release = req.auto_release.unwrap_or(false);
+                let allow_missing_override = req.allow_missing_parts_override.unwrap_or(false);
 
                 let matched_routing = req
                     .routing_id
@@ -1058,57 +1085,23 @@ pub(crate) fn convert_single_planned_order(
                 let reservations =
                     explode_wo_component_reservations(hydrated, &part_id, &plant_id, qty, start_date);
 
-                let wo_outcome = ops.create_work_order(
-                    db,
-                    &caller.actor,
-                    CreateWorkOrderInput {
-                        id: WorkOrderId::new(&wo_id),
-                        company: company.clone(),
-                        plant: plant_id.clone(),
-                        part_id: part_id.clone(),
-                        revision: revision.clone(),
-                        planned_qty: Qty::new(qty, unit),
-                        routing_id,
-                        wbs_id: seg_wbs_id.clone(),
-                        currency: hydrated.currency,
-                        functional_currency: hydrated.currency,
-                        fx_rate: Decimal::ONE,
-                        standard_unit_cost: (unit_cost > Decimal::ZERO).then_some(unit_cost),
-                        planned_start: start_date,
-                        planned_due: due_date,
-                        git_commit: None,
-                        reservations,
-                    },
-                )?;
-                let release_res = ops.release_work_order(
-                    db,
-                    &caller.actor,
-                    &wo_outcome.order.id,
-                    planning_date,
-                );
-                let wo_status = if release_res.is_ok() {
-                    MasterWorkOrderStatus::Released
-                } else {
-                    MasterWorkOrderStatus::Planned
-                };
-
-                let wo_rec = WorkOrderRecord {
-                    id: wo_id.clone(),
+                let mut wo_rec = WorkOrderRecord {
+                    id: String::new(),
                     company: company.clone(),
                     plant_id: plant_id.clone(),
                     item_id: part_id.clone(),
-                    revision,
+                    revision: revision.clone(),
                     qty_ordered: qty,
                     qty_completed: Decimal::ZERO,
                     qty_scrapped: Decimal::ZERO,
                     qty_remake: Decimal::ZERO,
                     sales_order_id: seg_so_id.clone(),
-                    wbs_id: seg_wbs_id,
+                    wbs_id: seg_wbs_id.clone(),
                     bom_id: matched_bom.map(|b| b.id.clone()),
                     routing_id: Some(routing_id_str),
                     start_date,
                     due_date,
-                    status: wo_status,
+                    status: MasterWorkOrderStatus::Planned,
                     cad_commit: None,
                     quoted_total: None,
                     actual_material_cost: Decimal::ZERO,
@@ -1120,17 +1113,62 @@ pub(crate) fn convert_single_planned_order(
                     is_rush: false,
                     components: wo_components,
                 };
-                db.with_writer_tx(|tx| {
-                    MasterStore::create(tx, &wo_rec)?;
-                    Ok(())
-                })?;
-                release_res?;
 
-                (
-                    "work_order",
-                    wo_id,
-                    serde_json::to_value(&wo_rec).unwrap_or(Value::Null),
-                )
+                if auto_release && !allow_missing_override && !wo_rec.components.is_empty() {
+                    let availability =
+                        evaluate_work_order_availability(db, company, &wo_rec, Some(&ops))
+                            .map_err(map_ops_err)?;
+                    if availability.missing_count > 0 {
+                        let summary = availability
+                            .missing_parts
+                            .iter()
+                            .map(|mp| format!("{} (short {})", mp.part_id, mp.shortfall))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(MrpError::Conflict(format!(
+                            "MISSING_PARTS: cannot release work order for '{}' at plant '{}': {} component(s) short of available stock ({}). Convert as Planned (auto_release: false) or pass allow_missing_parts_override: true.",
+                            part_id.as_str(),
+                            plant_id.as_str(),
+                            availability.missing_count,
+                            summary
+                        )));
+                    }
+                }
+
+                let seq = db.next_sequence("WO")?;
+                let wo_id = format!("WO-{seq:06}");
+
+                let wo_outcome = ops.create_work_order(
+                    db,
+                    &caller.actor,
+                    CreateWorkOrderInput {
+                        id: WorkOrderId::new(&wo_id),
+                        company: company.clone(),
+                        plant: plant_id.clone(),
+                        part_id: part_id.clone(),
+                        revision,
+                        planned_qty: Qty::new(qty, unit),
+                        routing_id,
+                        wbs_id: seg_wbs_id,
+                        currency: hydrated.currency,
+                        functional_currency: hydrated.currency,
+                        fx_rate: Decimal::ONE,
+                        standard_unit_cost: (unit_cost > Decimal::ZERO).then_some(unit_cost),
+                        planned_start: start_date,
+                        planned_due: due_date,
+                        git_commit: None,
+                        reservations,
+                    },
+                )?;
+                wo_rec.id = wo_id.clone();
+                if auto_release {
+                    ops.release_work_order(db, &caller.actor, &wo_outcome.order.id, planning_date)?;
+                    wo_rec.status = MasterWorkOrderStatus::Released;
+                }
+                let doc = serde_json::to_value(&wo_rec).unwrap_or(Value::Null);
+                pending_master_wo = Some(wo_rec);
+
+                ("work_order", wo_id, doc)
             }
             other => {
                 return Err(MrpError::Validation(format!(
@@ -1169,6 +1207,9 @@ pub(crate) fn convert_single_planned_order(
         converted_ref: Some(converted_id.clone()),
     };
     db.with_writer_tx(|tx| {
+        if let Some(ref wo_rec) = pending_master_wo {
+            MasterStore::create(tx, wo_rec)?;
+        }
         if let Some(stored) = existing_master {
             MasterStore::update(tx, &updated_plo, stored.version)?;
         } else {
@@ -1213,6 +1254,15 @@ pub fn convert_planned_order(
         &req,
     )?;
 
+    let override_reason = req
+        .override_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let missing_parts_override =
+        req.auto_release.unwrap_or(false) && req.allow_missing_parts_override.unwrap_or(false);
+
     Ok(MrpOutcome {
         data: json!({
             "planned_order_id": outcome.planned_order_id,
@@ -1227,6 +1277,8 @@ pub fn convert_planned_order(
             "planned_order_id": outcome.planned_order_id,
             "target_kind": outcome.converted_kind,
             "target_id": outcome.converted_id,
+            "missing_parts_override": missing_parts_override,
+            "override_reason": override_reason,
             "actor": caller.actor.id,
         })],
     })
@@ -1618,6 +1670,9 @@ pub fn batch_convert_planned_orders(
             qty: None,
             start_date: None,
             due_date: None,
+            auto_release: item.auto_release,
+            allow_missing_parts_override: item.allow_missing_parts_override,
+            override_reason: item.override_reason.clone(),
         };
         match convert_single_planned_order(
             db,
@@ -1843,37 +1898,71 @@ mod tests {
     }
 
     #[test]
-    fn convert_make_order_persists_released_only_after_ops_engine_succeeds() {
+    fn convert_make_order_defaults_planned_and_guards_auto_release_missing_parts() {
         let db = TenantDb::open_in_memory().expect("in-memory db");
         let co = CompanyCode::new("US01");
         seed_planned_orders_tenant(&db);
+        let bom: BomRecord = serde_json::from_value(json!({
+            "id": "BOM-ASM-1",
+            "company": "US01",
+            "plant_id": "P100",
+            "parent_item_id": "ASM-1",
+            "revision": "A",
+            "base_qty": "1",
+            "lines": [{ "component_item_id": "BUY-1", "qty_per": "2", "unit": "ea" }]
+        }))
+        .expect("bom");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &bom)?;
+            Ok(())
+        })
+        .expect("seed bom");
         let planner = caller_for(Role::Planner, false);
 
-        // Invalid date span causes OpsEngine::create_work_order to fail; MasterStore stays empty.
         seed_plo(&db, "PLO-BAD-DATES", "ASM-1", MasterPlannedOrderKind::Make, d(2026, 12, 22), d(2026, 12, 14));
         let err = convert_planned_order(&db, &planner, "PLO-BAD-DATES", conv_req("wo"))
-            .expect_err("invalid date span should fail WO conversion");
+            .expect_err("invalid date span fails conversion");
         assert!(matches!(err, MrpError::Validation(_)), "got {err:?}");
-        let master_wos = db
-            .with_reader(|conn| MasterStore::list::<WorkOrderRecord>(conn, &ListQuery::default()))
-            .expect("list work orders");
-        assert!(master_wos.items.is_empty());
+        assert!(db.with_reader(|c| MasterStore::list::<WorkOrderRecord>(c, &ListQuery::default())).unwrap().items.is_empty());
 
-        // Valid Make planned order creates and releases in both EventStore and MasterStore.
-        seed_plo(&db, "PLO-GOOD-MAKE", "ASM-1", MasterPlannedOrderKind::Make, d(2026, 12, 14), d(2026, 12, 21));
-        let out = convert_planned_order(&db, &planner, "PLO-GOOD-MAKE", conv_req("wo"))
-            .expect("convert Make PLO to WO");
+        seed_plo(&db, "PLO-DEFAULT-MAKE", "ASM-1", MasterPlannedOrderKind::Make, d(2026, 12, 14), d(2026, 12, 21));
+        let out = convert_planned_order(&db, &planner, "PLO-DEFAULT-MAKE", conv_req("wo"))
+            .expect("default Make conversion creates Planned WO");
         let wo_id = out.data["converted_id"].as_str().expect("wo id");
-        let stored_wo = db
-            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, wo_id))
-            .expect("read master WO")
-            .expect("master WO exists")
-            .data;
-        assert_eq!(stored_wo.status, MasterWorkOrderStatus::Released);
-
+        let stored_wo = db.with_reader(|c| MasterStore::get::<WorkOrderRecord>(c, wo_id)).unwrap().unwrap().data;
+        assert_eq!(stored_wo.status, MasterWorkOrderStatus::Planned);
+        let stored_plo = db.with_reader(|c| MasterStore::get::<PlannedOrderRecord>(c, "PLO-DEFAULT-MAKE")).unwrap().unwrap().data;
+        assert_eq!(stored_plo.status, PlannedOrderStatus::Converted);
         let mut ops = OpsEngine::new("verify");
         ops.replay_orders_from_store(&db, Some(&co)).expect("replay ops");
-        let ops_wo = ops.work_order(&WorkOrderId::new(wo_id)).expect("ops WO replayed");
-        assert_eq!(ops_wo.status, OpsWorkOrderStatus::Released);
+        assert_eq!(ops.work_order(&WorkOrderId::new(wo_id)).unwrap().status, OpsWorkOrderStatus::Planned);
+
+        seed_plo(&db, "PLO-SHORT-REL", "ASM-1", MasterPlannedOrderKind::Make, d(2026, 12, 14), d(2026, 12, 21));
+        let mut auto_req = conv_req("wo");
+        auto_req.auto_release = Some(true);
+        let err = convert_planned_order(&db, &planner, "PLO-SHORT-REL", auto_req)
+            .expect_err("auto_release with missing components fails before creating WO");
+        assert!(matches!(err, MrpError::Conflict(ref m) if m.contains("MISSING_PARTS")), "got {err:?}");
+        assert_eq!(db.with_reader(|c| MasterStore::list::<WorkOrderRecord>(c, &ListQuery::default())).unwrap().items.len(), 1);
+        let short_plo = db.with_reader(|c| MasterStore::get::<PlannedOrderRecord>(c, "PLO-SHORT-REL")).unwrap().unwrap().data;
+        assert_eq!(short_plo.status, PlannedOrderStatus::Planned);
+        let mut ops_after_fail = OpsEngine::new("verify-fail");
+        ops_after_fail.replay_orders_from_store(&db, Some(&co)).expect("replay ops");
+        assert_eq!(ops_after_fail.work_orders().len(), 1);
+
+        let mut override_req = conv_req("wo");
+        override_req.auto_release = Some(true);
+        override_req.allow_missing_parts_override = Some(true);
+        override_req.override_reason = Some("Incoming PO arrives before kitting".into());
+        let rel_out = convert_planned_order(&db, &planner, "PLO-SHORT-REL", override_req)
+            .expect("auto_release with override succeeds");
+        let rel_wo_id = rel_out.data["converted_id"].as_str().expect("released wo id");
+        let rel_wo = db.with_reader(|c| MasterStore::get::<WorkOrderRecord>(c, rel_wo_id)).unwrap().unwrap().data;
+        assert_eq!(rel_wo.status, MasterWorkOrderStatus::Released);
+        let rel_plo = db.with_reader(|c| MasterStore::get::<PlannedOrderRecord>(c, "PLO-SHORT-REL")).unwrap().unwrap().data;
+        assert_eq!(rel_plo.status, PlannedOrderStatus::Converted);
+        let mut ops_rel = OpsEngine::new("verify-rel");
+        ops_rel.replay_orders_from_store(&db, Some(&co)).expect("replay ops");
+        assert_eq!(ops_rel.work_order(&WorkOrderId::new(rel_wo_id)).unwrap().status, OpsWorkOrderStatus::Released);
     }
 }

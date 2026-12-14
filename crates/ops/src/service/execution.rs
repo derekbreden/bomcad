@@ -4,22 +4,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    EventFilter, EventStore, JournalEntry, LotId, PartId, Permission, PlantId, Qty, SerialNo,
-    StorageLocation, Unit, WbsId,
+    EventFilter, EventId, EventStore, JournalEntry, LotId, PartId, Permission, PlantId, Qty,
+    SerialNo, StorageLocation, Unit, WbsId,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, build_tenant_ledger_policy, enforce_write,
     enforce_write_any, parse_date_opt, resolve_company_code,
 };
 use bomcad_ledger::{
-    InventoryClass, LedgerService, MovementRequest, MovementType, RemnantService,
+    InventoryClass, LedgerPolicy, LedgerService, MovementRequest, MovementType, RemnantService,
     ReturnRemnantRequest, StockBucket, StockKey, StockLedger,
 };
 use bomcad_master::{
     ItemRecord, MasterStore, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,7 +33,8 @@ use crate::service::{
 };
 use crate::work_order::{
     KitIssueLine, OperationConfirmationInput, OutsideProcessReceiptInput, OutsideProcessSendInput,
-    RemnantReturnInput, ScrapAndRemakeInput, WorkOrderId, WorkOrderStatus as OpsWorkOrderStatus,
+    RemnantReturnInput, ScrapAndRemakeInput, WorkOrder, WorkOrderId,
+    WorkOrderStatus as OpsWorkOrderStatus,
 };
 
 fn default_sloc() -> String {
@@ -416,6 +417,253 @@ fn plan_kit_line_slices(
     )))
 }
 
+struct PlannedIssueTarget {
+    part_id: PartId,
+    qty: Decimal,
+    lot_id: Option<LotId>,
+    unit_cost: Option<Decimal>,
+    unit: Unit,
+    preferred_sloc: StorageLocation,
+    allow_auto_sloc: bool,
+}
+
+struct PostedIssueBatch {
+    stock_event_ids: Vec<EventId>,
+    ledger_jes: Vec<JournalEntry>,
+    kit_lines_for_ops: Vec<KitIssueLine>,
+    issued_by_part: BTreeMap<PartId, Decimal>,
+}
+
+fn collect_remaining_wo_issue_targets(
+    db: &TenantDb,
+    order: &WorkOrder,
+    master_wo_opt: Option<&WorkOrderRecord>,
+    pre_master_issued: &BTreeMap<PartId, Decimal>,
+    override_sloc: Option<(&StorageLocation, bool)>,
+) -> OpsServiceResult<Vec<PlannedIssueTarget>> {
+    let mut out = Vec::new();
+    let mut seen_parts: BTreeSet<PartId> = BTreeSet::new();
+    for r in &order.reservations {
+        seen_parts.insert(r.part_id.clone());
+        let already_issued = r
+            .issued_qty
+            .max(pre_master_issued.get(&r.part_id).copied().unwrap_or(Decimal::ZERO));
+        if already_issued >= r.required_qty.value {
+            continue;
+        }
+        let rem = (r.required_qty.value - already_issued).max(Decimal::ZERO);
+        if rem > Decimal::ZERO {
+            let (preferred_sloc, allow_auto_sloc) = match override_sloc {
+                Some((sloc, auto)) => (sloc.clone(), auto),
+                None => {
+                    let s = r.storage_location.as_str().trim();
+                    let loc = if s.is_empty() {
+                        StorageLocation::new("MAIN")
+                    } else {
+                        StorageLocation::new(s)
+                    };
+                    (loc, true)
+                }
+            };
+            out.push(PlannedIssueTarget {
+                part_id: r.part_id.clone(),
+                qty: rem,
+                lot_id: None,
+                unit_cost: Some(r.unit_standard_cost),
+                unit: r.required_qty.unit,
+                preferred_sloc,
+                allow_auto_sloc,
+            });
+        }
+    }
+    if let Some(mwo) = master_wo_opt {
+        let (fallback_sloc, fallback_auto) = override_sloc
+            .map(|(s, a)| (s.clone(), a))
+            .unwrap_or_else(|| (StorageLocation::new("MAIN"), true));
+        for comp in &mwo.components {
+            if !seen_parts.insert(comp.part_id.clone()) || comp.qty_issued >= comp.qty_required {
+                continue;
+            }
+            let rem = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+            if rem > Decimal::ZERO {
+                let std_cost = db.with_reader(|conn| {
+                    Ok(MasterStore::get::<ItemRecord>(conn, comp.part_id.as_str())?
+                        .map(|i| i.data.standard_unit_cost_6dp)
+                        .filter(|c| *c > Decimal::ZERO))
+                })?;
+                out.push(PlannedIssueTarget {
+                    part_id: comp.part_id.clone(),
+                    qty: rem,
+                    lot_id: None,
+                    unit_cost: std_cost,
+                    unit: comp.unit,
+                    preferred_sloc: fallback_sloc.clone(),
+                    allow_auto_sloc: fallback_auto,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_wo_issue_movements(
+    db: &TenantDb,
+    caller: OpsCaller<'_>,
+    policy: &LedgerPolicy,
+    order: &WorkOrder,
+    wo_id_str: &str,
+    posting_date: NaiveDate,
+    ref_prefix: &str,
+    reason: &str,
+    targets: &[PlannedIssueTarget],
+) -> OpsServiceResult<PostedIssueBatch> {
+    let ledger = StockLedger::project(db, &order.company)?;
+    let mut remaining_avail: BTreeMap<StockKey, Decimal> = ledger
+        .positions()
+        .filter(|pos| pos.key.plant == order.plant && pos.available() > Decimal::ZERO)
+        .map(|pos| (pos.key.clone(), pos.available()))
+        .collect();
+
+    let mut planned_movements: Vec<(usize, Unit, Vec<PlannedKitSlice>)> =
+        Vec::with_capacity(targets.len());
+    for (idx, t) in targets.iter().enumerate() {
+        let part_cfg = policy.part_config_for(&order.company, &t.part_id);
+        let qty_base = part_cfg.to_base_qty(Qty::new(t.qty, t.unit))?;
+        let slices = plan_kit_line_slices(
+            &mut remaining_avail,
+            &order.plant,
+            order.wbs_id.as_ref(),
+            &t.part_id,
+            qty_base.value,
+            t.lot_id.as_ref(),
+            &t.preferred_sloc,
+            t.allow_auto_sloc,
+        )?;
+        planned_movements.push((idx, part_cfg.base_unit, slices));
+    }
+
+    let mut stock_event_ids = Vec::new();
+    let mut ledger_jes = Vec::new();
+    let mut kit_lines_for_ops = Vec::new();
+    let mut issued_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    let res_parts: BTreeSet<PartId> = order
+        .reservations
+        .iter()
+        .map(|r| r.part_id.clone())
+        .collect();
+
+    for (idx, base_unit, slices) in planned_movements {
+        let t = &targets[idx];
+        let single_slice = slices.len() == 1;
+        let mut total_line_amt = Decimal::ZERO;
+
+        for slice in slices {
+            let mvt_qty = if single_slice {
+                Qty::new(t.qty, t.unit)
+            } else {
+                Qty::new(slice.qty_base, base_unit)
+            };
+            let mvt = MovementRequest {
+                movement_type: MovementType::GoodsIssueToOrder,
+                company: order.company.clone(),
+                plant: order.plant.clone(),
+                storage_location: slice.storage_location,
+                part_id: t.part_id.clone(),
+                qty: mvt_qty,
+                posting_date,
+                occurred_at: None,
+                bucket: slice.bucket,
+                dest_plant: None,
+                dest_storage_location: None,
+                dest_bucket: None,
+                unit_cost: t.unit_cost,
+                currency: Some(order.currency),
+                fx_rate: None,
+                lot_id: slice.lot_id,
+                serial_no: slice.serial_no,
+                reference: format!("{ref_prefix}-{wo_id_str}"),
+                order_id: Some(wo_id_str.to_string()),
+                planned_qty: None,
+                wbs_id: order.wbs_id.clone(),
+                cost_center: None,
+                partner_company: None,
+                source_plant: None,
+                source_storage_location: None,
+                consume_reservation: false,
+                reason: Some(reason.to_string()),
+                git_commit: None,
+                correlation_id: None,
+                reverses_event_id: None,
+                service_fee_total: None,
+                dest_inventory_class: None,
+                target_layer_id: None,
+            };
+            let posted = LedgerService::post_movement(db, caller.actor, policy, mvt)?;
+            stock_event_ids.push(posted.stock_event_id);
+            total_line_amt += posted.total_value.amount;
+            if let Some(je) = posted.journal_entry {
+                ledger_jes.push(je);
+            }
+        }
+
+        let resolved_uc = if t.qty > Decimal::ZERO && total_line_amt > Decimal::ZERO {
+            Some((total_line_amt / t.qty).round_dp(6))
+        } else {
+            t.unit_cost
+        };
+        if res_parts.contains(&t.part_id) {
+            kit_lines_for_ops.push(KitIssueLine {
+                part_id: t.part_id.clone(),
+                qty: t.qty,
+                actual_unit_cost: resolved_uc,
+            });
+        }
+        *issued_by_part.entry(t.part_id.clone()).or_insert(Decimal::ZERO) += t.qty;
+    }
+
+    Ok(PostedIssueBatch {
+        stock_event_ids,
+        ledger_jes,
+        kit_lines_for_ops,
+        issued_by_part,
+    })
+}
+
+fn sync_master_wo_issued(
+    db: &TenantDb,
+    wo_id_str: &str,
+    pre_master_issued: &BTreeMap<PartId, Decimal>,
+    issued_by_part: &BTreeMap<PartId, Decimal>,
+) -> OpsServiceResult<()> {
+    if issued_by_part.is_empty() {
+        return Ok(());
+    }
+    db.with_writer_tx(|tx| {
+        if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
+            let mut changed = false;
+            for comp in &mut stored.data.components {
+                if let Some(issued_qty) = issued_by_part.get(&comp.part_id) {
+                    let expected = pre_master_issued
+                        .get(&comp.part_id)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO)
+                        + *issued_qty;
+                    if expected > comp.qty_issued {
+                        comp.qty_issued = expected;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                MasterStore::update(tx, &stored.data, stored.version)?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 pub fn kit_work_order(
     db: &TenantDb,
     caller: OpsCaller<'_>,
@@ -457,97 +705,6 @@ pub fn kit_work_order(
         })
         .unwrap_or_default();
 
-    let had_any_components = !order.reservations.is_empty()
-        || master_wo_opt
-            .as_ref()
-            .is_some_and(|m| !m.components.is_empty());
-    let target_lines: Vec<(PartId, Decimal, Option<LotId>, Option<Decimal>, Unit)> =
-        if !req.lines.is_empty() {
-            let mut out = Vec::with_capacity(req.lines.len());
-            for l in req.lines {
-                let pid = PartId::new(l.item_id.trim());
-                let q = l.qty.parse("qty")?;
-                if q <= Decimal::ZERO {
-                    continue;
-                }
-                let uc = match l.unit_cost {
-                    Some(v) => Some(v.parse("unit_cost")?),
-                    None => None,
-                };
-                let unit = policy.part_config_for(&order.company, &pid).base_unit;
-                out.push((pid, q, l.lot_id.map(LotId::new), uc, unit));
-            }
-            out
-        } else {
-            let mut out = Vec::new();
-            let mut seen_parts: BTreeSet<PartId> = BTreeSet::new();
-            for r in &order.reservations {
-                seen_parts.insert(r.part_id.clone());
-                let already_issued = r
-                    .issued_qty
-                    .max(pre_master_issued.get(&r.part_id).copied().unwrap_or(Decimal::ZERO));
-                if already_issued >= r.required_qty.value {
-                    continue;
-                }
-                let rem = (r.required_qty.value - already_issued).max(Decimal::ZERO);
-                if rem > Decimal::ZERO {
-                    out.push((
-                        r.part_id.clone(),
-                        rem,
-                        None,
-                        Some(r.unit_standard_cost),
-                        r.required_qty.unit,
-                    ));
-                }
-            }
-            if let Some(ref mwo) = master_wo_opt {
-                for comp in &mwo.components {
-                    if !seen_parts.insert(comp.part_id.clone()) {
-                        continue;
-                    }
-                    if comp.qty_issued >= comp.qty_required {
-                        continue;
-                    }
-                    let rem = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
-                    if rem > Decimal::ZERO {
-                        let std_cost = db.with_reader(|conn| {
-                            Ok(MasterStore::get::<ItemRecord>(conn, comp.part_id.as_str())?
-                                .map(|i| i.data.standard_unit_cost_6dp)
-                                .filter(|c| *c > Decimal::ZERO))
-                        })?;
-                        out.push((comp.part_id.clone(), rem, None, std_cost, comp.unit));
-                    }
-                }
-            }
-            out
-        };
-
-    if target_lines.is_empty() {
-        let msg = if had_any_components {
-            format!("All components on work order '{wo_id_str}' have already been kitted.")
-        } else {
-            format!("Work order '{wo_id_str}' has no BOM components or explicit kit lines to issue.")
-        };
-        return Err(OpsServiceError::Validation(msg));
-    }
-
-    if ops.is_order_cancelled(&wo_id) {
-        return Err(OpsServiceError::Validation(format!(
-            "work order '{wo_id_str}' is cancelled and cannot be kitted"
-        )));
-    }
-    if !matches!(
-        order.status,
-        OpsWorkOrderStatus::Released
-            | OpsWorkOrderStatus::Kitted
-            | OpsWorkOrderStatus::InProgress
-    ) {
-        return Err(OpsServiceError::Validation(format!(
-            "work order '{wo_id_str}' cannot be kitted in status {:?}",
-            order.status
-        )));
-    }
-
     let req_sloc_trimmed = req.storage_location.trim();
     let allow_auto_sloc =
         req_sloc_trimmed.is_empty() || req_sloc_trimmed.eq_ignore_ascii_case("MAIN");
@@ -557,142 +714,93 @@ pub fn kit_work_order(
         StorageLocation::new(req_sloc_trimmed)
     };
 
-    let ledger = StockLedger::project(db, &order.company)?;
-    let mut remaining_avail: BTreeMap<StockKey, Decimal> = ledger
-        .positions()
-        .filter(|pos| pos.key.plant == order.plant && pos.available() > Decimal::ZERO)
-        .map(|pos| (pos.key.clone(), pos.available()))
-        .collect();
-
-    let mut planned_movements: Vec<(usize, Unit, Vec<PlannedKitSlice>)> =
-        Vec::with_capacity(target_lines.len());
-    for (idx, (pid, qty, lot_opt, _uc_opt, unit)) in target_lines.iter().enumerate() {
-        let part_cfg = policy.part_config_for(&order.company, pid);
-        let qty_base = part_cfg.to_base_qty(Qty::new(*qty, *unit))?;
-        let slices = plan_kit_line_slices(
-            &mut remaining_avail,
-            &order.plant,
-            order.wbs_id.as_ref(),
-            pid,
-            qty_base.value,
-            lot_opt.as_ref(),
-            &requested_sloc,
-            allow_auto_sloc,
-        )?;
-        planned_movements.push((idx, part_cfg.base_unit, slices));
-    }
-
-    let mut stock_event_ids = Vec::new();
-    let mut ledger_jes = Vec::new();
-    let mut kit_lines_for_ops = Vec::new();
-    let mut kitted_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
-
-    let res_parts: BTreeSet<PartId> = order
-        .reservations
-        .iter()
-        .map(|r| r.part_id.clone())
-        .collect();
-
-    for (idx, base_unit, slices) in planned_movements {
-        let (pid, qty, _lot_opt, uc_opt, unit) = &target_lines[idx];
-        let single_slice = slices.len() == 1;
-        let mut total_line_amt = Decimal::ZERO;
-
-        for slice in slices {
-            let mvt_qty = if single_slice {
-                Qty::new(*qty, *unit)
-            } else {
-                Qty::new(slice.qty_base, base_unit)
-            };
-            let mvt = MovementRequest {
-                movement_type: MovementType::GoodsIssueToOrder,
-                company: order.company.clone(),
-                plant: order.plant.clone(),
-                storage_location: slice.storage_location,
-                part_id: pid.clone(),
-                qty: mvt_qty,
-                posting_date: issue_date,
-                occurred_at: None,
-                bucket: slice.bucket,
-                dest_plant: None,
-                dest_storage_location: None,
-                dest_bucket: None,
-                unit_cost: *uc_opt,
-                currency: Some(order.currency),
-                fx_rate: None,
-                lot_id: slice.lot_id,
-                serial_no: slice.serial_no,
-                reference: format!("KIT-{wo_id_str}"),
-                order_id: Some(wo_id_str.to_string()),
-                planned_qty: None,
-                wbs_id: order.wbs_id.clone(),
-                cost_center: None,
-                partner_company: None,
-                source_plant: None,
-                source_storage_location: None,
-                consume_reservation: false,
-                reason: Some(format!("Kit issue to WO {wo_id_str}")),
-                git_commit: None,
-                correlation_id: None,
-                reverses_event_id: None,
-                service_fee_total: None,
-                dest_inventory_class: None,
-                target_layer_id: None,
-            };
-            let posted = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
-            stock_event_ids.push(posted.stock_event_id);
-            total_line_amt += posted.total_value.amount;
-            if let Some(je) = posted.journal_entry {
-                ledger_jes.push(je);
+    let had_any_components = !order.reservations.is_empty()
+        || master_wo_opt
+            .as_ref()
+            .is_some_and(|m| !m.components.is_empty());
+    let targets: Vec<PlannedIssueTarget> = if !req.lines.is_empty() {
+        let mut out = Vec::with_capacity(req.lines.len());
+        for l in req.lines {
+            let pid = PartId::new(l.item_id.trim());
+            let q = l.qty.parse("qty")?;
+            if q <= Decimal::ZERO {
+                continue;
             }
-        }
-
-        let resolved_uc = if *qty > Decimal::ZERO && total_line_amt > Decimal::ZERO {
-            Some((total_line_amt / *qty).round_dp(6))
-        } else {
-            *uc_opt
-        };
-
-        if res_parts.contains(pid) {
-            kit_lines_for_ops.push(KitIssueLine {
-                part_id: pid.clone(),
-                qty: *qty,
-                actual_unit_cost: resolved_uc,
+            let uc = match l.unit_cost {
+                Some(v) => Some(v.parse("unit_cost")?),
+                None => None,
+            };
+            let unit = policy.part_config_for(&order.company, &pid).base_unit;
+            out.push(PlannedIssueTarget {
+                part_id: pid,
+                qty: q,
+                lot_id: l.lot_id.map(LotId::new),
+                unit_cost: uc,
+                unit,
+                preferred_sloc: requested_sloc.clone(),
+                allow_auto_sloc,
             });
         }
-        *kitted_by_part.entry(pid.clone()).or_insert(Decimal::ZERO) += *qty;
+        out
+    } else {
+        collect_remaining_wo_issue_targets(
+            db,
+            &order,
+            master_wo_opt.as_ref(),
+            &pre_master_issued,
+            Some((&requested_sloc, allow_auto_sloc)),
+        )?
+    };
+
+    if targets.is_empty() {
+        let msg = if had_any_components {
+            format!("All components on work order '{wo_id_str}' have already been kitted.")
+        } else {
+            format!("Work order '{wo_id_str}' has no BOM components or explicit kit lines to issue.")
+        };
+        return Err(OpsServiceError::Validation(msg));
+    }
+    if ops.is_order_cancelled(&wo_id) {
+        return Err(OpsServiceError::Validation(format!(
+            "work order '{wo_id_str}' is cancelled and cannot be kitted"
+        )));
+    }
+    if !matches!(
+        order.status,
+        OpsWorkOrderStatus::Released | OpsWorkOrderStatus::Kitted | OpsWorkOrderStatus::InProgress
+    ) {
+        return Err(OpsServiceError::Validation(format!(
+            "work order '{wo_id_str}' cannot be kitted in status {:?}",
+            order.status
+        )));
     }
 
-    let final_order = if !kit_lines_for_ops.is_empty() {
-        let out = ops.issue_kit(db, caller.actor, &wo_id, issue_date, Some(kit_lines_for_ops))?;
+    let batch = post_wo_issue_movements(
+        db,
+        caller,
+        &policy,
+        &order,
+        wo_id_str,
+        issue_date,
+        "KIT",
+        &format!("Kit issue to WO {wo_id_str}"),
+        &targets,
+    )?;
+
+    let final_order = if !batch.kit_lines_for_ops.is_empty() {
+        let out = ops.issue_kit(
+            db,
+            caller.actor,
+            &wo_id,
+            issue_date,
+            Some(batch.kit_lines_for_ops),
+        )?;
         sync_wo_to_master(db, &ops, &out.order);
-        if !kitted_by_part.is_empty() {
-            db.with_writer_tx(|tx| {
-                if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
-                    let mut changed = false;
-                    for comp in &mut stored.data.components {
-                        if let Some(kitted_qty) = kitted_by_part.get(&comp.part_id) {
-                            let expected = pre_master_issued
-                                .get(&comp.part_id)
-                                .copied()
-                                .unwrap_or(Decimal::ZERO)
-                                + *kitted_qty;
-                            if expected > comp.qty_issued {
-                                comp.qty_issued = expected;
-                                changed = true;
-                            }
-                        }
-                    }
-                    if changed {
-                        MasterStore::update(tx, &stored.data, stored.version)?;
-                    }
-                }
-                Ok(())
-            })?;
-        }
+        sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &batch.issued_by_part)?;
         out.order
     } else {
-        let issued_val: Decimal = ledger_jes
+        let issued_val: Decimal = batch
+            .ledger_jes
             .iter()
             .flat_map(|je| je.lines.iter())
             .filter(|l| l.account.as_str() == "1310")
@@ -707,36 +815,25 @@ pub fn kit_work_order(
                 ) {
                     stored.data.status = MasterWorkOrderStatus::InProgress;
                 }
-                for comp in &mut stored.data.components {
-                    if let Some(kitted_qty) = kitted_by_part.get(&comp.part_id) {
-                        let expected = pre_master_issued
-                            .get(&comp.part_id)
-                            .copied()
-                            .unwrap_or(Decimal::ZERO)
-                            + *kitted_qty;
-                        if expected > comp.qty_issued {
-                            comp.qty_issued = expected;
-                        }
-                    }
-                }
                 MasterStore::update(tx, &stored.data, stored.version)?;
             }
             Ok(())
         })?;
+        sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &batch.issued_by_part)?;
         order
     };
 
     Ok(OpsOutcome::with_event(
         json!({
             "work_order": final_order,
-            "stock_event_ids": stock_event_ids,
-            "journal_entries": ledger_jes,
+            "stock_event_ids": batch.stock_event_ids,
+            "journal_entries": batch.ledger_jes,
         }),
         json!({
             "kind": "wo.kitted",
             "company": company.as_str(),
             "work_order_id": wo_id_str,
-            "stock_event_count": stock_event_ids.len(),
+            "stock_event_count": batch.stock_event_ids.len(),
             "actor": caller.actor.id,
         }),
     ))
@@ -1217,18 +1314,96 @@ pub fn complete_work_order(
         Some(v) => v.parse("scrap_qty")?,
         None => Decimal::ZERO,
     };
+    if scrap_qty < Decimal::ZERO {
+        return Err(OpsServiceError::Validation(
+            "scrap_qty must be non-negative".into(),
+        ));
+    }
+    if ops.is_order_cancelled(&wo_id) {
+        return Err(OpsServiceError::Validation(format!(
+            "work order '{wo_id_str}' is cancelled and cannot be completed"
+        )));
+    }
+    if !matches!(
+        order.status,
+        OpsWorkOrderStatus::Released | OpsWorkOrderStatus::Kitted | OpsWorkOrderStatus::InProgress
+    ) {
+        return Err(OpsServiceError::Validation(format!(
+            "work order '{wo_id_str}' cannot be completed in status {:?}",
+            order.status
+        )));
+    }
+    if let Some(hold) = ops.eco_hold_for(&wo_id) {
+        return Err(OpsServiceError::Validation(format!(
+            "work order '{wo_id_str}' cannot be completed while on ECO stop-work hold '{}' ({})",
+            hold.eco_id, hold.reason
+        )));
+    }
     let completion_date = parse_date_opt(req.completion_date.as_deref(), "completion_date")?
         .unwrap_or_else(|| Utc::now().date_naive());
+    let policy = build_tenant_ledger_policy(db, &order.company, "ops-complete")?;
 
-    let out = ops.complete_order(
+    let mut backflush_stock_event_ids: Vec<EventId> = Vec::new();
+    let mut backflush_jes: Vec<JournalEntry> = Vec::new();
+    let mut pre_master_issued: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    let mut backflushed_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+    if req.backflush_remaining.unwrap_or(false) {
+        let master_wo_opt: Option<WorkOrderRecord> = db.with_reader(|conn| {
+            Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id_str)?.map(|s| s.data))
+        })?;
+        pre_master_issued = master_wo_opt
+            .as_ref()
+            .map(|m| {
+                m.components
+                    .iter()
+                    .map(|c| (c.part_id.clone(), c.qty_issued))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let targets = collect_remaining_wo_issue_targets(
+            db,
+            &order,
+            master_wo_opt.as_ref(),
+            &pre_master_issued,
+            None,
+        )?;
+        if !targets.is_empty() {
+            let batch = post_wo_issue_movements(
+                db,
+                caller,
+                &policy,
+                &order,
+                wo_id_str,
+                completion_date,
+                "BF",
+                &format!("Backflush issue to WO {wo_id_str}"),
+                &targets,
+            )?;
+            if !batch.kit_lines_for_ops.is_empty() {
+                let _ = ops.issue_kit(
+                    db,
+                    caller.actor,
+                    &wo_id,
+                    completion_date,
+                    Some(batch.kit_lines_for_ops),
+                )?;
+            }
+            backflush_stock_event_ids = batch.stock_event_ids;
+            backflush_jes = batch.ledger_jes;
+            backflushed_by_part = batch.issued_by_part;
+        }
+    }
+
+    let out = ops.complete_order_with_scrap(
         db,
         caller.actor,
         &wo_id,
         CompleteOrderInput {
             good_qty,
             completion_date,
-            backflush_remaining: req.backflush_remaining.unwrap_or(false),
+            backflush_remaining: false,
         },
+        scrap_qty,
     )?;
 
     let fg_unit_cost = if good_qty > Decimal::ZERO && out.order.wip_completed_fg_cost > Decimal::ZERO
@@ -1244,7 +1419,6 @@ pub fn complete_work_order(
         })?
     };
 
-    let policy = build_tenant_ledger_policy(db, &out.order.company, "ops-complete")?;
     let base_unit = policy
         .part_config_for(&out.order.company, &out.order.part_id)
         .base_unit;
@@ -1328,15 +1502,7 @@ pub fn complete_work_order(
     }
 
     sync_wo_to_master(db, &ops, &final_order);
-    if scrap_qty > Decimal::ZERO {
-        let _ = db.with_writer_tx(|tx| {
-            if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
-                stored.data.qty_scrapped += scrap_qty;
-                let _ = MasterStore::update(tx, &stored.data, stored.version);
-            }
-            Ok(())
-        });
-    }
+    sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &backflushed_by_part)?;
 
     Ok(OpsOutcome::with_event(
         json!({
@@ -1344,12 +1510,15 @@ pub fn complete_work_order(
             "stock_event_id": mvt_res.stock_event_id,
             "fg_journal_entry": mvt_res.journal_entry,
             "extra_journal_entries": extra_jes,
+            "backflush_stock_event_ids": backflush_stock_event_ids,
+            "backflush_journal_entries": backflush_jes,
         }),
         json!({
             "kind": "wo.completed",
             "company": company.as_str(),
             "work_order_id": wo_id_str,
             "good_qty": good_qty.to_string(),
+            "scrap_qty": scrap_qty.to_string(),
             "stock_event_id": mvt_res.stock_event_id,
             "actor": caller.actor.id,
         }),

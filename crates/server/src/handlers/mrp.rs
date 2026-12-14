@@ -290,6 +290,9 @@ impl ApiSchema for ConvertPlannedOrderRequest {
                 ("qty", String::schema(r), false),
                 ("start_date", String::schema(r), false),
                 ("due_date", String::schema(r), false),
+                ("auto_release", bool::schema(r), false),
+                ("allow_missing_parts_override", bool::schema(r), false),
+                ("override_reason", String::schema(r), false),
             ])
         })
     }
