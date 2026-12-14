@@ -297,6 +297,9 @@ impl SapCutoverImporter {
                     credit_hold: false,
                     delivery_block: None,
                     billing_block: None,
+                    contacts: Vec::new(),
+                    customer_tier: None,
+                    price_list_id: None,
                 });
             }
         }
@@ -873,6 +876,9 @@ fn to_master_plant_mrp(m: &LtmcPlantMrpSettings) -> PlantMrpSettings {
                 lead_time_days: p.lead_time_days,
             })
             .collect(),
+        purchasing_group: None,
+        procurement_type: None,
+        material_status: None,
     }
 }
 
@@ -911,6 +917,10 @@ fn to_master_item(i: &LtmcItemRecord) -> ItemRecord {
         total_shelf_life_days: None,
         valuation_method: None,
         plant_mrp,
+        revision: None,
+        material_status: None,
+        purchasing_group: None,
+        procurement_type: None,
     }
 }
 

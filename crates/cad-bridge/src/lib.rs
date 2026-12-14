@@ -453,6 +453,10 @@ pub fn sync_cad_project_to_master(
                 .as_ref()
                 .and_then(|e| e.data.valuation_method.clone()),
             plant_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         };
 
         let action = match existing {

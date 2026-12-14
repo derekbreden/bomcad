@@ -500,6 +500,20 @@ pub struct CustomerProperty {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerContactRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomerRecord {
     pub id: CustomerId,
     pub company: CompanyCode,
@@ -537,6 +551,12 @@ pub struct CustomerRecord {
     pub delivery_block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing_block: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<CustomerContactRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_list_id: Option<String>,
 }
 
 impl MasterEntity for CustomerRecord {
@@ -855,6 +875,12 @@ pub struct PlantMrpSettings {
     pub preferred_vendor_id: Option<VendorId>,
     #[serde(default)]
     pub pir_price_breaks: Vec<PirBreak>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchasing_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procurement_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -898,6 +924,14 @@ pub struct ItemRecord {
     pub valuation_method: Option<String>,
     #[serde(default)]
     pub plant_mrp: BTreeMap<String, PlantMrpSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchasing_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procurement_type: Option<String>,
 }
 
 impl MasterEntity for ItemRecord {
@@ -1261,7 +1295,7 @@ impl SalesOrderStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SalesOrderLineRecord {
     pub line_no: u32,
     pub item_id: PartId,
@@ -1277,6 +1311,14 @@ pub struct SalesOrderLineRecord {
     pub requested_date: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_file_id: Option<String>,
+    #[serde(default)]
+    pub is_configured_mto: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1289,10 +1331,20 @@ pub struct SalesOrderPartners {
     pub bill_to_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bill_to_customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_customer_id: Option<String>,
 }
 
 fn default_so_note_kind() -> String {
     "note".to_string()
+}
+
+fn default_note_status() -> String {
+    "open".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1307,9 +1359,21 @@ pub struct SalesOrderNoteRecord {
     pub body: String,
     #[serde(default)]
     pub resolved: bool,
+    #[serde(default = "default_note_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_blocker_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workaround_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SalesOrderRecord {
     pub id: String,
     pub company: CompanyCode,
@@ -1719,6 +1783,14 @@ pub struct PoLineRecord {
     pub cost_center: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_promise_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_confirmed_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1745,6 +1817,18 @@ pub struct LandedCostLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoExpediteNoteRecord {
+    pub id: String,
+    pub created_at: String,
+    pub author: String,
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurchaseOrderRecord {
     pub id: String,
     pub company: CompanyCode,
@@ -1764,6 +1848,18 @@ pub struct PurchaseOrderRecord {
     pub lines: Vec<PoLineRecord>,
     #[serde(default)]
     pub landed_cost_charges: Vec<LandedCostLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_confirmed_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_ack_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expedite_notes: Vec<PoExpediteNoteRecord>,
 }
 
 impl MasterEntity for PurchaseOrderRecord {
@@ -1855,6 +1951,16 @@ pub struct PurchaseRequisitionRecord {
     pub status: PurchaseRequisitionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converted_po_id: Option<String>,
+    #[serde(default = "default_po_item_category")]
+    pub item_category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expense_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_order_id: Option<String>,
 }
 
 impl MasterEntity for PurchaseRequisitionRecord {
@@ -2631,6 +2737,32 @@ pub struct EcoBomChangeRecord {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoRoutingChangeRecord {
+    pub action: String,
+    pub seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_center: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub setup_min: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub run_min_per_unit: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Persisted Engineering Change Order (`ECM`), stored in `proj_ecos`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EcoRecord {
@@ -2658,6 +2790,38 @@ pub struct EcoRecord {
     pub stale_nc_programs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bom_changes: Vec<EcoBomChangeRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_changes: Vec<EcoRoutingChangeRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ncr_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_capa_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_issue_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes_requested_note: Option<String>,
 }
 
 fn default_eco_status() -> String {

@@ -9,17 +9,20 @@ pub mod registry;
 pub mod sqlite_pool;
 
 pub use migrations::{
-    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATIONS,
-    Migration, applied_migrations, apply_custom_migration, current_schema_version, run_migrations,
+    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL,
+    MIGRATIONS, Migration, applied_migrations, apply_custom_migration, current_schema_version,
+    run_migrations,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{POSTGRES_MIGRATION_V1, PostgresTenantDb};
 pub use projections::{
-    BankLineRow, CompanyProjectionRow, DocumentRow, EcoRow, GlBalanceRow, GlEntryRow,
-    HanaBaselineSnapshotRow, MrpExceptionTriageRow, MrpPirRow, MrpQuotaArrangementRow,
-    MrpSourceListRow, PlannedOrderRow, PmOutageRow, ProposalRow, PurchaseOrderProjRow,
-    RequisitionProjRow, SalesOrderProjRow, StoRow, StockPositionRow, TenantFileRow,
-    TenantHealthStats, WebhookIdempotencyRow, WorkOrderProjRow, stock_position_key_hash,
+    BankLineRow, CadFitRuleRow, CadFitRunRow, CompanyProjectionRow, DocumentRow, DrawingBalloonRow,
+    EcoChecklistItemRow, EcoCommentRow, EcoRow, EcoSignoffRow, EcoWorkflowRow, FilePdmFieldsUpdate,
+    GlBalanceRow, GlEntryRow, HanaBaselineSnapshotRow, MrpExceptionTriageRow, MrpPirRow,
+    MrpQuotaArrangementRow, MrpSourceListRow, PlannedOrderRow, PmOutageRow, ProposalRow,
+    PurchaseOrderProjRow, RequisitionProjRow, SalesOrderProjRow, StoRow, StockPositionRow,
+    TenantFileRow, TenantHealthStats, WebhookIdempotencyRow, WorkOrderProjRow,
+    stock_position_key_hash,
 };
 pub use registry::{
     MAX_ATTACHED_TENANTS, TENANT_BACKUP_FORMAT_VERSION, TENANT_DB_FILENAME, TenantBackupManifest,
@@ -1028,7 +1031,7 @@ mod tests {
         let db = registry
             .create_tenant("farm_v2", Some("ag_farm"))
             .expect("create tenant");
-        assert_eq!(db.health_stats().unwrap().schema_version, 2);
+        assert_eq!(db.health_stats().unwrap().schema_version, LATEST_SCHEMA_VERSION);
 
         let co = CompanyCode::new("FARM01");
         // Atomic append_events_in_tx + vfdat/hsdat on proj_stock_positions + PO/WO/SO/PR projections.
@@ -1167,6 +1170,13 @@ mod tests {
             linked_entity_id: Some("BRACKET-01".into()),
             uploaded_by: "eng".into(),
             created_at: Utc::now().to_rfc3339(),
+            doc_number: Some("DOC-BRK-01".into()),
+            revision: Some("A".into()),
+            pdm_state: "in_work".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
         })
         .unwrap();
         assert_eq!(db.list_tenant_files(&co, Some("BRACKET-01")).unwrap().len(), 1);
@@ -1241,5 +1251,193 @@ mod tests {
             std::fs::read(rdir.join("vault_credentials.json")).unwrap(),
             b"{\"stripe\":\"enc\"}"
         );
+    }
+
+    #[test]
+    fn migration_v3_eco_workflows_cad_fit_balloons_and_file_pdm_crud() {
+        let db = TenantDb::open_in_memory().expect("open in-memory db");
+        assert_eq!(db.health_stats().unwrap().schema_version, LATEST_SCHEMA_VERSION);
+        let co = CompanyCode::new("US01");
+        let now = Utc::now().to_rfc3339();
+
+        // 1. ECO Workflows
+        let wf = EcoWorkflowRow {
+            workflow_id: "WF-STD".into(),
+            company: co.clone(),
+            name: "Standard Production ECO".into(),
+            lane: "standard".into(),
+            stages_json: r#"[{"id":"eng","name":"Engineering","role":"engineer"}]"#.into(),
+            required_checklist_json: r#"["3D fit check","Drawing updated"]"#.into(),
+            required_artifacts_json: r#"["step","drawing_pdf"]"#.into(),
+            block_self_approval: true,
+            is_default: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db.upsert_eco_workflow(&wf).unwrap();
+        assert_eq!(db.list_eco_workflows(&co, Some("standard")).unwrap().len(), 1);
+        assert_eq!(db.get_eco_workflow("WF-STD").unwrap().unwrap().name, "Standard Production ECO");
+
+        // 2. ECO Signoffs, Checklists, Comments
+        db.insert_eco_signoff(&EcoSignoffRow {
+            id: "SOFF-1".into(),
+            eco_id: "ECO-100".into(),
+            company: co.clone(),
+            stage_id: "eng".into(),
+            stage_name: "Engineering".into(),
+            role: "engineer".into(),
+            actor_id: "u-eng".into(),
+            actor_name: "Kelly Engineer".into(),
+            decision: "approved".into(),
+            comment: Some("Tolerance stack verified".into()),
+            created_at: now.clone(),
+        })
+        .unwrap();
+        assert_eq!(db.list_eco_signoffs(&co, "ECO-100").unwrap().len(), 1);
+
+        db.upsert_eco_checklist_item(&EcoChecklistItemRow {
+            id: "CHK-1".into(),
+            eco_id: "ECO-100".into(),
+            company: co.clone(),
+            label: "Run 3D fit clearance check".into(),
+            required: true,
+            completed: true,
+            completed_by: Some("u-eng".into()),
+            completed_at: Some(now.clone()),
+            linked_rule_id: Some("FIT-1".into()),
+        })
+        .unwrap();
+        assert_eq!(db.list_eco_checklist_items(&co, "ECO-100").unwrap().len(), 1);
+
+        db.insert_eco_comment(&EcoCommentRow {
+            id: "CMT-1".into(),
+            eco_id: "ECO-100".into(),
+            company: co.clone(),
+            author_id: "u-eng".into(),
+            author_name: "Kelly Engineer".into(),
+            body: "Ready for manufacturing review @austin".into(),
+            mentions_json: r#"["austin"]"#.into(),
+            created_at: now.clone(),
+        })
+        .unwrap();
+        assert_eq!(db.list_eco_comments(&co, "ECO-100").unwrap().len(), 1);
+
+        // 3. CAD Fit Rules & Runs
+        db.upsert_cad_fit_rule(&CadFitRuleRow {
+            rule_id: "FIT-1".into(),
+            company: co.clone(),
+            part_id: "P-100".into(),
+            name: "Housing-to-Shaft Clearance".into(),
+            solid_a: "housing".into(),
+            solid_b: "shaft".into(),
+            min_clearance_mm: 0.25,
+            max_clearance_mm: Some(1.0),
+            gate_eco: true,
+            created_at: now.clone(),
+        })
+        .unwrap();
+        assert_eq!(db.list_cad_fit_rules(&co, Some("P-100")).unwrap().len(), 1);
+
+        db.insert_cad_fit_run(&CadFitRunRow {
+            run_id: "RUN-1".into(),
+            company: co.clone(),
+            file_id: "FILE-2".into(),
+            part_id: "P-100".into(),
+            verdict: "pass".into(),
+            results_json: r#"[{"rule_id":"FIT-1","min_gap_mm":0.42,"pass":true}]"#.into(),
+            created_at: now.clone(),
+            actor_id: "u-eng".into(),
+        })
+        .unwrap();
+        assert_eq!(db.list_cad_fit_runs(&co, Some("P-100"), Some("FILE-2")).unwrap().len(), 1);
+
+        // 4. Drawing Balloons
+        db.upsert_drawing_balloon(&DrawingBalloonRow {
+            id: "BAL-1".into(),
+            file_id: "FILE-2".into(),
+            company: co.clone(),
+            plan_id: Some("PLAN-1".into()),
+            characteristic_id: Some("CHAR-1".into()),
+            balloon_no: 1,
+            page: 1,
+            x_pct: 42.5,
+            y_pct: 61.0,
+            label: "Ø12.00 ±0.05".into(),
+            created_at: now.clone(),
+        })
+        .unwrap();
+        assert_eq!(db.list_drawing_balloons(&co, "FILE-2").unwrap().len(), 1);
+        assert!(db.delete_drawing_balloon("BAL-1").unwrap());
+        assert!(db.list_drawing_balloons(&co, "FILE-2").unwrap().is_empty());
+
+        // 5. File PDM fields, revision history, and entity queries
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-1".into(),
+            company: co.clone(),
+            filename: "housing_rev_a.step".into(),
+            mime_type: "model/step".into(),
+            sha256: "aaa111".into(),
+            size_bytes: 100,
+            storage_rel_path: "files/aaa111".into(),
+            linked_entity_kind: Some("item".into()),
+            linked_entity_id: Some("P-100".into()),
+            uploaded_by: "u-eng".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            doc_number: Some("DWG-100".into()),
+            revision: Some("A".into()),
+            pdm_state: "released".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        })
+        .unwrap();
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-2".into(),
+            company: co.clone(),
+            filename: "housing_rev_b.step".into(),
+            mime_type: "model/step".into(),
+            sha256: "bbb222".into(),
+            size_bytes: 110,
+            storage_rel_path: "files/bbb222".into(),
+            linked_entity_kind: Some("item".into()),
+            linked_entity_id: Some("P-100".into()),
+            uploaded_by: "u-eng".into(),
+            created_at: "2026-01-02T00:00:00Z".into(),
+            doc_number: Some("DWG-100".into()),
+            revision: Some("B".into()),
+            pdm_state: "in_work".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: Some("FILE-1".into()),
+            eco_id: Some("ECO-100".into()),
+        })
+        .unwrap();
+
+        let updated = db
+            .update_file_pdm_fields(
+                "FILE-2",
+                &FilePdmFieldsUpdate {
+                    pdm_state: Some("in_review".into()),
+                    checked_out_by: Some(Some("u-eng".into())),
+                    checked_out_at: Some(Some(now.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("updated file");
+        assert_eq!(updated.pdm_state, "in_review");
+        assert_eq!(updated.checked_out_by.as_deref(), Some("u-eng"));
+
+        let hist = db.list_file_history(&co, "FILE-2").unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].file_id, "FILE-2");
+        assert_eq!(hist[1].file_id, "FILE-1");
+
+        let linked = db.list_files_for_entity(&co, Some("item"), "P-100").unwrap();
+        assert_eq!(linked.len(), 2);
+
+        assert!(db.delete_cad_fit_rule("FIT-1").unwrap());
+        assert!(db.delete_eco_workflow("WF-STD").unwrap());
     }
 }

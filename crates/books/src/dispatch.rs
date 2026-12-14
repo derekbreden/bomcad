@@ -9,15 +9,17 @@ use serde_json::{Value, json};
 use bomcad_erp_core::{ErpError, ErpResult};
 
 use crate::accounts::{
-    CreateAccountV2Request, create_account, list_accounts, record_opening_balances,
-    record_transfer, rename_account, set_account_active,
+    CreateAccountV2Request, create_account, get_company_branding, list_accounts,
+    record_opening_balances, record_transfer, rename_account, set_account_active, update_account,
+    update_company_branding,
 };
 use crate::ag_domain::{
-    crop_share_landlord_statement, list_ccc_loans, list_crop_share_leases, list_grain_bins,
-    list_grain_contracts, list_grain_tickets, list_patronage_dividends, record_ccc_loan,
-    record_crop_share_split, record_grain_bin_deposit, record_grain_scale_ticket,
-    record_patronage_dividend, redeem_coop_equity, settle_ccc_loan, upsert_crop_share_lease,
-    upsert_grain_contract,
+    crop_share_landlord_statement, list_ccc_loan_settlements, list_ccc_loans,
+    list_coop_equity_redemptions, list_crop_share_leases, list_crop_share_splits,
+    list_crop_share_statements, list_grain_bins, list_grain_contracts, list_grain_tickets,
+    list_patronage_dividends, record_ccc_loan, record_crop_share_split, record_grain_bin_deposit,
+    record_grain_scale_ticket, record_patronage_dividend, redeem_coop_equity, settle_ccc_loan,
+    upsert_crop_share_lease, upsert_grain_contract,
 };
 use crate::assets_loans::{
     DisposeFixedAssetV2Request, PostDepreciationRunV2Request, RegisterFixedAssetV2Request,
@@ -30,6 +32,7 @@ use crate::banking::{
     ImportStatementOptionsRequest, complete_reconciliation, create_and_match_from_statement,
     create_split_and_match_from_statement, import_statement_with_options, list_payee_rules,
     list_statement_lines, list_undeposited_receipts, match_statement_line, match_undeposited_batch,
+    paper_reconcile_complete, paper_reconcile_status, paper_reconcile_toggle,
     reconciliation_status, reopen_reconciliation, suggest_statement_categorizations,
     unmatch_statement_line, upsert_payee_rule,
 };
@@ -56,15 +59,15 @@ use crate::export_zip::{
 };
 use crate::pdf::render_domestic_invoice_pdf;
 use crate::purchasing::{
-    CreatePoV2Request, PayBillV2Request, ReceivePoV2Request, RecordBillV2Request,
-    create_purchase_order, list_goods_receipts, list_purchase_orders, list_vendor_bills,
+    CreatePoV3Request, PayBillV2Request, ReceivePoV2Request, RecordBillV2Request,
+    create_purchase_order_v3, list_goods_receipts, list_purchase_orders, list_vendor_bills,
     pay_vendor_bill_v2, receive_purchase_order, record_vendor_bill, record_vendor_credit,
 };
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
-    close_month, dimension_profit_and_loss, evaluate_future_quote, export_accountant_package,
-    financial_statements, list_future_quotes, list_journal_entries, owner_dashboard,
-    post_manual_journal, reopen_month, reverse_journal,
+    PostManualJournalV2Request, close_month, dimension_profit_and_loss, evaluate_future_quote,
+    export_accountant_package, financial_statements, list_future_quotes, list_journal_entries,
+    owner_dashboard, post_manual_journal_v2, reopen_month, reverse_journal,
 };
 use crate::tax_payroll::{
     BoundedUsTaxV2Request, PayrollRegisterImportV2Request, calculate_bounded_us_tax_v2,
@@ -103,6 +106,9 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.statements.rules.list"
             | "books.statements.suggest"
             | "books.reconcile.status"
+            | "books.reconcile.paper_status"
+            | "books.company.branding"
+            | "books.company.branding.get"
             | "books.checks.list"
             | "books.checks.next_number"
             | "books.checks.pdf"
@@ -134,12 +140,21 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.export.accountant"
             | "books.export.accountant_zip"
             | "books.ag.grain.bins"
+            | "books.ag.grain.bins.list"
             | "books.ag.grain.tickets"
+            | "books.ag.grain.tickets.list"
             | "books.ag.grain.contracts"
+            | "books.ag.grain.contracts.list"
             | "books.ag.patronage.list"
+            | "books.ag.patronage.redemptions.list"
             | "books.ag.ccc_loan.list"
+            | "books.ag.ccc_loan.settlements.list"
             | "books.ag.crop_share.leases"
+            | "books.ag.crop_share.leases.list"
+            | "books.ag.crop_share.list"
+            | "books.ag.crop_share.splits.list"
             | "books.ag.crop_share.statement"
+            | "books.ag.crop_share.summary"
     )
 }
 
@@ -211,16 +226,23 @@ pub fn dispatch_json_with_workspace(
                 create_account(ws, r)
             })
         }
+        "books.company.branding" | "books.company.branding.get" => {
+            to_val(get_company_branding(ws))
+        }
+        "books.company.branding.set" | "books.company.branding.update" => {
+            post_ws(ws, &params, update_company_branding)
+        }
         "books.accounts.rename" => post_ws(ws, &params, rename_account),
+        "books.accounts.update" => post_ws(ws, &params, update_account),
         "books.accounts.deactivate" => post_ws(ws, &params, set_account_active),
         "books.opening.record" => post_ws(ws, &params, record_opening_balances),
         "books.transfer.record" => post_ws(ws, &params, record_transfer),
         "books.journal.list" => to_val(list_journal_entries(ws, parse_req(&params)?)?),
-        "books.journal.post" => post_ws(ws, &params, post_manual_journal),
+        "books.journal.post" => {
+            post_ws::<PostManualJournalV2Request, _>(ws, &params, post_manual_journal_v2)
+        }
         "books.journal.reverse" => post_ws(ws, &params, reverse_journal),
-        "books.po.create" => post_ws(ws, &params, |ws, r: CreatePoV2Request| {
-            create_purchase_order(ws, r)
-        }),
+        "books.po.create" => post_ws::<CreatePoV3Request, _>(ws, &params, create_purchase_order_v3),
         "books.po.list" => to_val(list_purchase_orders(ws)?),
         "books.po.receive" => post_ws(ws, &params, |ws, r: ReceivePoV2Request| {
             receive_purchase_order(ws, r)
@@ -318,6 +340,9 @@ pub fn dispatch_json_with_workspace(
         "books.reconcile.status" => to_val(reconciliation_status(ws, parse_req(&params)?)?),
         "books.reconcile.complete" => post_ws(ws, &params, complete_reconciliation),
         "books.reconcile.reopen" => post_ws(ws, &params, reopen_reconciliation),
+        "books.reconcile.paper_status" => to_val(paper_reconcile_status(ws, parse_req(&params)?)?),
+        "books.reconcile.paper_toggle" => post_ws(ws, &params, paper_reconcile_toggle),
+        "books.reconcile.paper_complete" => post_ws(ws, &params, paper_reconcile_complete),
         "books.checks.write" => post_ws::<WriteCheckV2Request, _>(ws, &params, write_check_v2),
         "books.checks.void" => post_ws(ws, &params, void_check),
         "books.checks.list" => to_val(list_checks(ws)?),
@@ -587,12 +612,16 @@ pub fn dispatch_json_with_workspace(
             )?)
         }
         // Agricultural / Farm Domain (`ag_domain.rs`)
-        "books.ag.grain.deposit" => post_ws(ws, &params, record_grain_bin_deposit),
-        "books.ag.grain.bins" => to_val(list_grain_bins(ws)?),
+        "books.ag.grain.deposit" | "books.ag.grain.bin.deposit" => {
+            post_ws(ws, &params, record_grain_bin_deposit)
+        }
+        "books.ag.grain.bins" | "books.ag.grain.bins.list" => to_val(list_grain_bins(ws)?),
         "books.ag.grain.contract.upsert" => post_ws(ws, &params, upsert_grain_contract),
-        "books.ag.grain.contracts" => to_val(list_grain_contracts(ws)?),
+        "books.ag.grain.contracts" | "books.ag.grain.contracts.list" => {
+            to_val(list_grain_contracts(ws)?)
+        }
         "books.ag.grain.ticket.record" => post_ws(ws, &params, record_grain_scale_ticket),
-        "books.ag.grain.tickets" => {
+        "books.ag.grain.tickets" | "books.ag.grain.tickets.list" => {
             let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
             to_val(list_grain_tickets(ws, year)?)
         }
@@ -602,18 +631,41 @@ pub fn dispatch_json_with_workspace(
             let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
             to_val(list_patronage_dividends(ws, year)?)
         }
+        "books.ag.patronage.redemptions.list" => {
+            let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
+            to_val(list_coop_equity_redemptions(ws, year)?)
+        }
         "books.ag.ccc_loan.record" => post_ws(ws, &params, record_ccc_loan),
         "books.ag.ccc_loan.settle" => post_ws(ws, &params, settle_ccc_loan),
         "books.ag.ccc_loan.list" => to_val(list_ccc_loans(ws)?),
+        "books.ag.ccc_loan.settlements.list" => {
+            let loan_id = opt_str(&params, "loan_id");
+            to_val(list_ccc_loan_settlements(ws, loan_id.as_deref())?)
+        }
         "books.ag.crop_share.lease.upsert" => post_ws(ws, &params, upsert_crop_share_lease),
-        "books.ag.crop_share.leases" => to_val(list_crop_share_leases(ws)?),
-        "books.ag.crop_share.split.record" => post_ws(ws, &params, record_crop_share_split),
+        "books.ag.crop_share.leases"
+        | "books.ag.crop_share.leases.list"
+        | "books.ag.crop_share.list" => to_val(list_crop_share_leases(ws)?),
+        "books.ag.crop_share.split.record" | "books.ag.crop_share.record" => {
+            post_ws(ws, &params, record_crop_share_split)
+        }
+        "books.ag.crop_share.splits.list" => {
+            let lease_id = opt_str(&params, "lease_id");
+            let year = opt_i32(&params, "tax_year")?.or(opt_i32(&params, "year")?);
+            to_val(list_crop_share_splits(ws, lease_id.as_deref(), year)?)
+        }
         "books.ag.crop_share.statement" => {
             let lease_id = req_str(&params, "lease_id")?;
             let year = opt_i32(&params, "tax_year")?
                 .or(opt_i32(&params, "year")?)
                 .unwrap_or_else(|| today_utc().year());
             to_val(crop_share_landlord_statement(ws, &lease_id, year)?)
+        }
+        "books.ag.crop_share.summary" => {
+            let year = opt_i32(&params, "tax_year")?
+                .or(opt_i32(&params, "year")?)
+                .unwrap_or_else(|| today_utc().year());
+            to_val(list_crop_share_statements(ws, year)?)
         }
         other => Err(ErpError::NotFound(format!(
             "unknown Books operation '{other}'"

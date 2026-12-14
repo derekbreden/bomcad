@@ -25,6 +25,7 @@ use bomcad_erp_core::{
     AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventFilter, EventStore,
     FiscalPeriod, JournalEntry, JournalLine, accounts,
 };
+use bomcad_master::BusinessProfile;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,11 @@ use zip::{CompressionMethod, ZipWriter};
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
     load_accounts_catalog, require_active_account, resolve_account_in_catalog, small_biz_accounts,
+};
+use crate::ag_domain::{
+    crop_share_landlord_statement, list_ccc_loan_settlements, list_ccc_loans,
+    list_coop_equity_redemptions, list_crop_share_leases, list_crop_share_splits, list_grain_bins,
+    list_grain_contracts, list_grain_tickets, list_patronage_dividends,
 };
 use crate::assets_loans::{
     Form1099Type, compute_1099_summary, fixed_asset_schedule, list_fixed_assets, list_loan_draws,
@@ -136,8 +142,14 @@ pub fn build_accountant_zip_bytes_extended(
     // Build cross-referenced Payee / Check# metadata lookup tables from vault events.
     let enrich = build_gl_enrichment(ws, &all_entries)?;
 
-    let mut ordered_files: Vec<(String, Vec<u8>)> =
-        Vec::with_capacity(if include_supplemental { 15 } else { 11 });
+    let is_ag_farm = matches!(profile_norm.as_str(), "ag_farm" | "farm" | "schedule_f")
+        || ws.business_profile() == Some(BusinessProfile::AgFarm);
+
+    let mut ordered_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(if include_supplemental {
+        if is_ag_farm { 19 } else { 15 }
+    } else {
+        11
+    });
 
     // 01. Cash-Basis P&L grouped by tax_line_hint (driven by canonical `reports.rs` cash engine).
     let pl_cash = build_cash_basis_pl_csv(ws, &catalog, from, to, &profile_norm)?;
@@ -240,6 +252,36 @@ pub fn build_accountant_zip_bytes_extended(
             "14_loan_loc_interest_schedule.csv".into(),
             loan_csv.into_bytes(),
         ));
+
+        if is_ag_farm {
+            // 15. Grain Scale Tickets, Marketing Contracts & On-Farm Bin Balances.
+            let grain_csv = build_grain_tickets_and_contracts_csv(ws, from, to)?;
+            ordered_files.push((
+                "15_grain_tickets_and_contracts.csv".into(),
+                grain_csv.into_bytes(),
+            ));
+
+            // 16. Co-op Patronage Dividends (IRS Form 1099-PATR) & Retained Equity Redemptions.
+            let patr_csv = build_patronage_1099_patr_csv(ws, from, to)?;
+            ordered_files.push((
+                "16_patronage_1099_patr.csv".into(),
+                patr_csv.into_bytes(),
+            ));
+
+            // 17. USDA FSA / CCC Commodity Marketing Loans, MLG & LDP Schedule.
+            let ccc_csv = build_ccc_loans_and_mlg_csv(ws, from, to)?;
+            ordered_files.push((
+                "17_ccc_loans_and_mlg.csv".into(),
+                ccc_csv.into_bytes(),
+            ));
+
+            // 18. Crop-Share Landlord Leases & IRS Form 4835 Summary.
+            let cs_csv = build_form_4835_crop_share_csv(ws, from, to)?;
+            ordered_files.push((
+                "18_form_4835_crop_share.csv".into(),
+                cs_csv.into_bytes(),
+            ));
+        }
     }
 
     // Final file: manifest.json — SHA-256 of every file inside the `.zip`.
@@ -2165,6 +2207,474 @@ fn build_loan_loc_interest_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<
 }
 
 // =============================================================================
+// 15..18 — Extended Farm CPA Tax Schedules (`ag_farm` + `include_supplemental`)
+// =============================================================================
+
+fn build_grain_tickets_and_contracts_csv(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let tickets = list_grain_tickets(ws, None)?;
+    let contracts = list_grain_contracts(ws)?;
+    let bins = list_grain_bins(ws)?;
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "record_type",
+        "id",
+        "date",
+        "counterparty_or_bin",
+        "commodity",
+        "crop_year",
+        "contract_kind_or_ref",
+        "gross_bushels",
+        "shrink_bushels",
+        "net_or_contracted_bushels",
+        "delivered_or_sold_bushels",
+        "remaining_or_on_hand_bushels",
+        "price_per_bushel",
+        "gross_proceeds",
+        "total_deductions",
+        "net_settlement_amount",
+        "is_deferred_sec451d",
+        "deferred_payment_date",
+        "enterprise_tag",
+        "field_tract",
+        "status",
+        "notes",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    for t in tickets.into_iter().filter(|t| t.date >= from && t.date <= to) {
+        let def_date = t
+            .deferred_payment_date
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        wtr.write_record([
+            "scale_ticket",
+            &t.ticket_id,
+            &t.date.to_string(),
+            &t.elevator_name,
+            &t.commodity,
+            &t.crop_year.to_string(),
+            t.contract_id.as_deref().unwrap_or(""),
+            &t.gross_bushels.to_string(),
+            &t.shrink_bushels.to_string(),
+            &t.net_bushels.to_string(),
+            &t.net_bushels.to_string(),
+            "0",
+            &t.price_per_bushel.to_string(),
+            &fmt_money_2(t.gross_proceeds),
+            &fmt_money_2(t.total_deductions),
+            &fmt_money_2(t.net_settlement_amount),
+            if t.is_deferred_payment { "true" } else { "false" },
+            &def_date,
+            t.enterprise_tag.as_deref().unwrap_or(""),
+            t.field_tract.as_deref().unwrap_or(""),
+            if t.is_deferred_payment {
+                "deferred_sec451d"
+            } else {
+                "settled"
+            },
+            &t.notes,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    for c in contracts {
+        let def_date = c
+            .deferred_payment_date
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        let price_str = c
+            .cash_price
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let kind_str = format!("{:?}", c.contract_kind);
+        wtr.write_record([
+            "marketing_contract",
+            &c.contract_id,
+            &c.delivery_start.to_string(),
+            &c.buyer_name,
+            &c.commodity,
+            &c.crop_year.to_string(),
+            &kind_str,
+            "",
+            "",
+            &c.contracted_bushels.to_string(),
+            &c.delivered_bushels.to_string(),
+            &c.remaining_bushels.to_string(),
+            &price_str,
+            "",
+            "",
+            "",
+            if c.deferred_payment_date.is_some() {
+                "true"
+            } else {
+                "false"
+            },
+            &def_date,
+            c.enterprise_tag.as_deref().unwrap_or(""),
+            "",
+            &c.status,
+            &c.notes,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    for b in bins {
+        let moist_note = b
+            .weighted_moisture_pct
+            .map(|m| format!("Weighted moisture: {m}%"))
+            .unwrap_or_default();
+        wtr.write_record([
+            "grain_bin",
+            &b.bin_id,
+            &to.to_string(),
+            &b.bin_id,
+            &b.commodity,
+            &b.crop_year.to_string(),
+            "on_farm_storage",
+            "",
+            "",
+            &b.total_deposited_bushels.to_string(),
+            &b.total_sold_bushels.to_string(),
+            &b.on_hand_bushels.to_string(),
+            "",
+            "",
+            "",
+            "",
+            "false",
+            "",
+            &b.commodity,
+            "",
+            "on_hand",
+            &moist_note,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    csv_into_string(wtr)
+}
+
+fn build_patronage_1099_patr_csv(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let dividends = list_patronage_dividends(ws, None)?;
+    let redemptions = list_coop_equity_redemptions(ws, None)?;
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "record_type",
+        "id",
+        "date",
+        "tax_year",
+        "coop_name",
+        "coop_tin",
+        "cash_amount",
+        "qualified_retained_equity",
+        "nonqualified_retained_equity",
+        "taxable_patronage_income",
+        "section_199a_g_dpad",
+        "journal_entry_id",
+        "notes",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    let mut total_cash = Decimal::ZERO;
+    let mut total_qual = Decimal::ZERO;
+    let mut total_nonqual = Decimal::ZERO;
+    let mut total_taxable = Decimal::ZERO;
+    let mut total_dpad = Decimal::ZERO;
+    let mut wrote_any = false;
+
+    for d in dividends
+        .into_iter()
+        .filter(|d| (d.date >= from && d.date <= to) || (d.tax_year >= from.year() && d.tax_year <= to.year()))
+    {
+        total_cash += d.cash_amount;
+        total_qual += d.qualified_retained_equity;
+        total_nonqual += d.nonqualified_retained_equity;
+        total_taxable += d.taxable_patronage_income;
+        total_dpad += d.section_199a_g_dpad;
+        wrote_any = true;
+        wtr.write_record([
+            "patronage_dividend",
+            &d.dividend_id,
+            &d.date.to_string(),
+            &d.tax_year.to_string(),
+            &d.coop_name,
+            d.coop_tin.as_deref().unwrap_or(""),
+            &fmt_money_2(d.cash_amount),
+            &fmt_money_2(d.qualified_retained_equity),
+            &fmt_money_2(d.nonqualified_retained_equity),
+            &fmt_money_2(d.taxable_patronage_income),
+            &fmt_money_2(d.section_199a_g_dpad),
+            d.journal_entry_id.as_deref().unwrap_or(""),
+            &d.notes,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    for r in redemptions
+        .into_iter()
+        .filter(|r| r.date >= from && r.date <= to)
+    {
+        total_cash += r.total_cash_received;
+        total_taxable += r.nonqualified_redemption_amount;
+        wrote_any = true;
+        wtr.write_record([
+            "equity_redemption",
+            &r.redemption_id,
+            &r.date.to_string(),
+            &r.date.year().to_string(),
+            &r.coop_name,
+            "",
+            &fmt_money_2(r.total_cash_received),
+            &fmt_money_2(-r.qualified_redemption_amount),
+            &fmt_money_2(-r.nonqualified_redemption_amount),
+            &fmt_money_2(r.nonqualified_redemption_amount),
+            "0.00",
+            &r.journal_entry_id,
+            &r.notes,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    if wrote_any {
+        wtr.write_record([
+            "total",
+            "PATR_TOTAL",
+            &to.to_string(),
+            &to.year().to_string(),
+            "Form 1099-PATR Annual Summary",
+            "",
+            &fmt_money_2(total_cash),
+            &fmt_money_2(total_qual),
+            &fmt_money_2(total_nonqual),
+            &fmt_money_2(total_taxable),
+            &fmt_money_2(total_dpad),
+            "",
+            "Schedule F Line 3a/3b & IRC Sec. 199A(g) DPAD pass-through",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    csv_into_string(wtr)
+}
+
+fn build_ccc_loans_and_mlg_csv(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let loans = list_ccc_loans(ws)?;
+    let settlements = list_ccc_loan_settlements(ws, None)?;
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "record_type",
+        "id",
+        "loan_id",
+        "date",
+        "maturity_date",
+        "commodity",
+        "crop_year",
+        "tax_election_or_kind",
+        "pledged_bushels",
+        "loan_rate_per_bushel",
+        "principal_amount",
+        "remaining_principal",
+        "cash_amount",
+        "interest_paid",
+        "marketing_loan_gain",
+        "status",
+        "journal_entry_id",
+        "enterprise_tag",
+        "notes",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    for l in loans {
+        let elec_str = format!("{:?}", l.tax_election);
+        wtr.write_record([
+            "ccc_loan",
+            &l.loan_id,
+            &l.loan_id,
+            &l.date.to_string(),
+            &l.maturity_date.to_string(),
+            &l.commodity,
+            &l.crop_year.to_string(),
+            &elec_str,
+            &l.pledged_bushels.to_string(),
+            &l.loan_rate_per_bushel.to_string(),
+            &fmt_money_2(l.principal_amount),
+            &fmt_money_2(l.remaining_principal),
+            "0.00",
+            "0.00",
+            &fmt_money_2(l.total_marketing_loan_gain),
+            &l.status,
+            &l.origination_journal_id,
+            l.enterprise_tag.as_deref().unwrap_or(""),
+            &l.notes,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    for s in settlements
+        .into_iter()
+        .filter(|s| s.date >= from && s.date <= to)
+    {
+        let kind_str = format!("{:?}", s.settlement_kind);
+        wtr.write_record([
+            "ccc_settlement",
+            &s.settlement_id,
+            &s.loan_id,
+            &s.date.to_string(),
+            "",
+            "",
+            "",
+            &kind_str,
+            "",
+            "",
+            &fmt_money_2(s.principal_retired),
+            "",
+            &fmt_money_2(s.cash_amount),
+            &fmt_money_2(s.interest_paid),
+            &fmt_money_2(s.marketing_loan_gain),
+            "settled",
+            &s.journal_entry_id,
+            "",
+            &s.notes,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    csv_into_string(wtr)
+}
+
+fn build_form_4835_crop_share_csv(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let leases = list_crop_share_leases(ws)?;
+    let splits = list_crop_share_splits(ws, None, None)?;
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "record_type",
+        "lease_id",
+        "split_id",
+        "date",
+        "landlord_id",
+        "landlord_name",
+        "field_tract",
+        "acres",
+        "operator_share_pct",
+        "landlord_share_pct",
+        "entry_kind",
+        "item_description",
+        "total_amount",
+        "operator_amount",
+        "landlord_amount",
+        "landlord_net_form_4835",
+        "form_1099_misc_exempt",
+        "journal_entry_id",
+        "notes",
+    ])
+    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+
+    let lease_by_id: BTreeMap<String, _> = leases
+        .iter()
+        .map(|l| (l.lease_id.clone(), l))
+        .collect();
+
+    for s in splits
+        .into_iter()
+        .filter(|s| s.date >= from && s.date <= to)
+    {
+        let lease_opt = lease_by_id.get(&s.lease_id);
+        let acres = lease_opt.map(|l| l.acres.to_string()).unwrap_or_default();
+        let op_pct = lease_opt
+            .map(|l| l.operator_share_pct.to_string())
+            .unwrap_or_default();
+        let ll_pct = lease_opt
+            .map(|l| l.landlord_share_pct.to_string())
+            .unwrap_or_default();
+        let kind_str = format!("{:?}", s.entry_kind);
+        wtr.write_record([
+            "crop_share_split",
+            &s.lease_id,
+            &s.split_id,
+            &s.date.to_string(),
+            &s.landlord_id,
+            &s.landlord_name,
+            &s.field_tract,
+            &acres,
+            &op_pct,
+            &ll_pct,
+            &kind_str,
+            &s.item_description,
+            &fmt_money_2(s.total_amount),
+            &fmt_money_2(s.operator_amount),
+            &fmt_money_2(s.landlord_amount),
+            "",
+            if s.form_1099_misc_exempt {
+                "true"
+            } else {
+                "false"
+            },
+            s.journal_entry_id.as_deref().unwrap_or(""),
+            &s.notes,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    for lease in &leases {
+        if let Ok(stmt) = crop_share_landlord_statement(ws, &lease.lease_id, to.year()) {
+            let summary_desc = format!(
+                "TY{} Form 4835 Summary — Gross Crop {}, Shared Inputs {}",
+                stmt.tax_year,
+                fmt_money_2(stmt.landlord_gross_crop_income),
+                fmt_money_2(stmt.landlord_shared_input_expenses)
+            );
+            wtr.write_record([
+                "landlord_form_4835_summary",
+                &lease.lease_id,
+                "",
+                &to.to_string(),
+                &lease.landlord_id,
+                &lease.landlord_name,
+                &lease.field_tract,
+                &lease.acres.to_string(),
+                &lease.operator_share_pct.to_string(),
+                &lease.landlord_share_pct.to_string(),
+                "Form4835Summary",
+                &summary_desc,
+                &fmt_money_2(stmt.landlord_gross_crop_income + stmt.operator_gross_crop_income),
+                &fmt_money_2(stmt.operator_gross_crop_income - stmt.operator_shared_input_expenses),
+                &fmt_money_2(stmt.landlord_gross_crop_income),
+                &fmt_money_2(stmt.landlord_net_form_4835_income),
+                if lease.form_1099_misc_exempt {
+                    "true"
+                } else {
+                    "false"
+                },
+                "",
+                &stmt.irs_compliance_note,
+            ])
+            .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+        }
+    }
+
+    csv_into_string(wtr)
+}
+
+// =============================================================================
 // 09 — Printable CPA Bank Reconciliation PDF
 // =============================================================================
 
@@ -2766,8 +3276,18 @@ mod tests {
             "08_fixed_assets_depreciation.csv must include Form 4797 Part I/III columns"
         );
 
-        // Baseline ZIP remains EXACTLY 11 files (T2!), while extended ZIP adds 4 supplemental schedules (15 files)!
+        // Baseline ZIP remains EXACTLY 11 files (T2!), while extended ZIP adds 4 standard schedules
+        // (15 files for non-farm profiles) plus 4 farm schedules (19 files for `ag_farm`)!
         assert_eq!(artifact2.files.len(), 11);
+        let ext_smb = build_accountant_zip_bytes_extended(
+            &ws,
+            nd(2026, 1, 1),
+            nd(2026, 3, 31),
+            "smb_general",
+            true,
+        )
+        .expect("extended non-farm accountant zip");
+        assert_eq!(ext_smb.files.len(), 15);
         let ext = build_accountant_zip_bytes_extended(
             &ws,
             nd(2026, 1, 1),
@@ -2775,12 +3295,16 @@ mod tests {
             "ag_farm",
             true,
         )
-        .expect("extended accountant zip");
-        assert_eq!(ext.files.len(), 15);
+        .expect("extended ag_farm accountant zip");
+        assert_eq!(ext.files.len(), 19);
         assert!(ext.files.iter().any(|f| f == "11_cash_to_accrual_bridge.csv"));
         assert!(ext.files.iter().any(|f| f == "12_form_4136_fuel_credit.csv"));
         assert!(ext.files.iter().any(|f| f == "13_form_943_payroll_summary.csv"));
         assert!(ext.files.iter().any(|f| f == "14_loan_loc_interest_schedule.csv"));
+        assert!(ext.files.iter().any(|f| f == "15_grain_tickets_and_contracts.csv"));
+        assert!(ext.files.iter().any(|f| f == "16_patronage_1099_patr.csv"));
+        assert!(ext.files.iter().any(|f| f == "17_ccc_loans_and_mlg.csv"));
+        assert!(ext.files.iter().any(|f| f == "18_form_4835_crop_share.csv"));
 
         // Cash-basis P&L CSV driven directly from reports::compute_cash_basis_income_statement!
         let cash_csv =

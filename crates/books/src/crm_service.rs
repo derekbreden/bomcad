@@ -849,6 +849,9 @@ fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) 
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let _ = tenant_db.with_writer_tx(|tx| {
         match MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)? {

@@ -9,13 +9,14 @@
 //!   whenever zero physical QA inspection measurements exist — NEVER fabricating passing data.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use bomcad_books::{
     InvoiceLineTraceMeta, InvoiceRenderOptions, build_voucher_check_doc, is_live_payment_url,
     render_domestic_invoice_pdf_with_options,
@@ -24,32 +25,36 @@ use bomcad_docs_pdf::{
     Align, As9102Characteristic, As9102FaiDoc, As9102Form1, As9102Form2, As9102MaterialRecord,
     As9102SpecialProcessRecord, AsBuiltComponentLot, BadgeStyle, CellContent,
     CertificateOfConformanceData, CommercialInvoiceData, DocumentMeta, PackingSlipData, PageSize,
-    PartDimensionsMm, PartyAddress, PdfDocument, QaSignOff, QuotePdfDoc, TableColumn, TableRow,
-    TravelerContext, VoucherCheckDoc, merge_pdf_bytes, render_as9102_fai_pdf, render_coc_pdf,
-    render_commercial_invoice_pdf, render_packing_slip_pdf, render_quote_pdf,
-    render_shop_floor_traveler_pdf, render_voucher_check_pdf, validate_coc_doc,
+    PartDimensionsMm, PartyAddress, PdfDocument, PurchaseOrderDocContext, QaSignOff, QuotePdfDoc,
+    TableColumn, TableRow, TravelerContext, VoucherCheckDoc, merge_pdf_bytes,
+    render_as9102_fai_pdf, render_coc_pdf, render_commercial_invoice_pdf, render_packing_slip_pdf,
+    render_purchase_order_pdf, render_quote_pdf, render_shop_floor_traveler_pdf,
+    render_voucher_check_pdf, validate_coc_doc,
 };
 use bomcad_erp_core::{
     CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, LotId, PartId, PlantId, Qty,
-    Revision, SerialNo, Unit, WbsId,
+    Revision, SerialNo, Unit, VendorId, WbsId,
 };
 use bomcad_ledger::{RemnantLedger, StockEventPayload};
 use bomcad_master::{
-    CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, RoutingRecord,
-    SalesOrderRecord, WorkCenterRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord,
+    PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord, SalesOrderRecord, VendorRecord,
+    WorkCenterRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::{
     OpsEngine, OutsideProcessRecord, Routing, RoutingId, RoutingOperation, WorkCenterId, WorkOrder,
     WorkOrderId, WorkOrderStatus,
 };
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{TenantDb, TenantFileRow};
+use bomcad_procure::{PoLine, PoStatus, PurchaseOrder};
 use bomcad_quality::{InspectionRecord, QualityEngine};
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::ops_api::{deserialize_decimal_flex, deserialize_opt_decimal_flex};
 use crate::v2::finance_routes::{
     enforce_tenant_read, open_synced_books_workspace, resolve_company_code,
 };
@@ -442,6 +447,9 @@ pub struct CertPacketRequest {
     pub company: Option<String>,
     #[serde(default)]
     pub packet_id: Option<String>,
+    /// Optional Work Order ID whose linked `tenant_files` MTR/cert PDFs should also be merged.
+    #[serde(default)]
+    pub work_order_id: Option<String>,
     #[serde(default)]
     pub packing_slip: Option<PackingSlipData>,
     #[serde(default)]
@@ -451,15 +459,23 @@ pub struct CertPacketRequest {
     /// Inline base64-encoded MTR / special-process / cert PDF bytes to merge into the packet.
     #[serde(default)]
     pub mtr_pdfs_base64: Vec<String>,
-    /// Attachment IDs stored inside the tenant's isolated Books vault (`<vault>/attachments/`).
+    /// Attachment IDs resolved across BOTH `tenant_files` (`file_id`) and the Books vault (`attachments/`).
     #[serde(default)]
     pub mtr_attachment_ids: Vec<String>,
+    /// Optional CAD/drawing `tenant_files` IDs attached to an external supplier packet (gated by SolidWorks PDM release state).
+    #[serde(default)]
+    pub drawing_file_ids: Vec<String>,
+    /// When `true`, allows unreleased/obsolete drawings for internal draft review only.
+    #[serde(default)]
+    pub internal_draft_preview: bool,
 }
 
 /// `POST /api/v2/tenants/{tenant}/docs/cert-packet`
 ///
 /// Merges Packing Slip + Honest CoC (fail-closed `422 COC_EVIDENCE_MISSING` on 0 inspections) +
-/// AS9102 FAI + MTR PDFs into one printable customer certification packet via [`merge_pdf_bytes`].
+/// AS9102 FAI + MTR PDFs (resolved across BOTH `tenant_files` and Books attachments) + released
+/// supplier drawings (fail-closed `422 PDM_UNRELEASED_FILE` on unreleased/obsolete CAD/drawings
+/// unless `internal_draft_preview: true`) into one printable PDF packet via [`merge_pdf_bytes`].
 pub async fn post_docs_cert_packet(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -475,6 +491,7 @@ pub async fn post_docs_cert_packet(
     enforce_tenant_read(&principal, &company)?;
 
     let mut rendered_pdfs: Vec<Vec<u8>> = Vec::new();
+    let mut seen_attachment_hashes: BTreeSet<String> = BTreeSet::new();
 
     if let Some(ref slip) = req.packing_slip {
         let bytes = render_packing_slip_pdf(slip).map_err(|e| {
@@ -499,6 +516,32 @@ pub async fn post_docs_cert_packet(
         rendered_pdfs.push(bytes);
     }
 
+    // Fail-closed SolidWorks PDM gate for explicitly attached supplier drawings/models.
+    let mut explicit_drawing_rows: Vec<TenantFileRow> = Vec::new();
+    for fid in &req.drawing_file_ids {
+        let trimmed = fid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row = db
+            .get_tenant_file(trimmed)
+            .map_err(map_erp_err_v2)?
+            .filter(|r| r.company == company)
+            .ok_or_else(|| {
+                ApiV2Err::not_found(format!("drawing file '{trimmed}' not found"))
+            })?;
+        explicit_drawing_rows.push(row);
+    }
+    let explicit_refs: Vec<&TenantFileRow> = explicit_drawing_rows.iter().collect();
+    enforce_pdm_release_gate(&explicit_refs, req.internal_draft_preview, true)?;
+    for row in &explicit_drawing_rows {
+        if is_pdf_tenant_file(row)
+            && let Some(bytes) = read_tenant_file_bytes(&state, &tenant, row)
+        {
+            push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
+        }
+    }
+
     for (idx, b64) in req.mtr_pdfs_base64.iter().enumerate() {
         let raw = decode_base64_standard(b64).map_err(|e| {
             ApiV2Err::validation(format!("mtr_pdfs_base64[{idx}]: {}", e.message))
@@ -508,25 +551,61 @@ pub async fn post_docs_cert_packet(
                 "mtr_pdfs_base64[{idx}] is not a valid PDF document (missing %PDF- header)"
             )));
         }
-        rendered_pdfs.push(raw);
+        push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, raw);
+    }
+
+    if let Some(wo_id) = req
+        .work_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut wo_files = collect_entity_tenant_files(&db, &company, Some("work_order"), wo_id);
+        for extra in collect_entity_tenant_files(&db, &company, None, wo_id) {
+            if !wo_files.iter().any(|existing| existing.file_id == extra.file_id) {
+                wo_files.push(extra);
+            }
+        }
+        let wo_file_refs: Vec<&TenantFileRow> = wo_files.iter().collect();
+        enforce_pdm_release_gate(&wo_file_refs, req.internal_draft_preview, false)?;
+        for row in &wo_files {
+            if is_pdf_tenant_file(row)
+                && let Some(bytes) = read_tenant_file_bytes(&state, &tenant, row)
+            {
+                push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
+            }
+        }
     }
 
     if !req.mtr_attachment_ids.is_empty() {
-        let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+        let mut ws_cache = None;
         for att_id in &req.mtr_attachment_ids {
-            let (_meta, bytes) = ws.read_attachment(att_id).map_err(map_erp_err_v2)?;
-            if !bytes.starts_with(b"%PDF-") {
-                return Err(ApiV2Err::validation(format!(
-                    "attachment '{att_id}' is not a PDF document"
-                )));
+            let trimmed = att_id.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            rendered_pdfs.push(bytes);
+            let bytes = resolve_attachment_pdf_bytes(
+                &state,
+                &tenant,
+                &db,
+                &company,
+                &mut ws_cache,
+                trimmed,
+                req.internal_draft_preview,
+                true,
+            )?
+            .ok_or_else(|| {
+                ApiV2Err::not_found(format!(
+                    "attachment '{trimmed}' not found in tenant files or Books vault"
+                ))
+            })?;
+            push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
         }
     }
 
     if rendered_pdfs.is_empty() {
         return Err(ApiV2Err::validation(
-            "cert-packet requires at least one document (packing_slip, coc, fai, mtr_pdfs_base64, or mtr_attachment_ids)",
+            "cert-packet requires at least one document (packing_slip, coc, fai, mtr_pdfs_base64, mtr_attachment_ids, or drawing_file_ids)",
         ));
     }
 
@@ -1258,6 +1337,10 @@ pub async fn post_docs_invoice(
 struct HydratedPdfQuery {
     #[serde(default)]
     company: Option<String>,
+    #[serde(default)]
+    internal_draft_preview: bool,
+    #[serde(default)]
+    include_drawings: bool,
 }
 
 struct HydratedWorkOrderContext {
@@ -1804,66 +1887,1033 @@ fn build_hydrated_coc_doc(
     })
 }
 
-fn load_linked_tenant_pdf_certs(
+// ============================================================================
+// Fail-Closed SolidWorks PDM Gate & Dual MTR Attachment Resolver
+// ============================================================================
+
+fn is_pdf_tenant_file(row: &TenantFileRow) -> bool {
+    row.mime_type.eq_ignore_ascii_case("application/pdf")
+        || row.filename.to_ascii_lowercase().ends_with(".pdf")
+}
+
+/// Returns `true` when a `TenantFileRow.pdm_state` is unreleased or obsolete and therefore
+/// forbidden in external customer/supplier document packets unless `internal_draft_preview: true`.
+fn is_blocked_pdm_state(pdm_state: &str) -> bool {
+    let norm = pdm_state.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "in_work"
+            | "in_review"
+            | "pending_approval"
+            | "pending"
+            | "draft"
+            | "obsolete"
+            | "superseded"
+            | "rejected"
+            | "wip"
+            | "under_change"
+    ) || norm.contains("in_work")
+        || norm.contains("pending")
+        || norm.contains("obsolete")
+}
+
+/// Identifies SolidWorks / CAD models and controlled engineering drawings so plain MTR / QA
+/// certificates without PDM doc numbers or drawing tags are not mistaken for CAD drawings.
+fn is_cad_or_drawing_file(row: &TenantFileRow) -> bool {
+    let fname = row.filename.trim().to_ascii_lowercase();
+    let cad_exts = [
+        ".sldprt", ".sldasm", ".slddrw", ".step", ".stp", ".iges", ".igs", ".dwg", ".dxf",
+        ".mesh", ".stl", ".3mf", ".glb", ".gltf", ".obj", ".catpart", ".catproduct", ".prt",
+        ".asm", ".drw", ".ipt", ".iam", ".idw", ".f3d",
+    ];
+    if cad_exts.iter().any(|ext| fname.ends_with(ext)) {
+        return true;
+    }
+
+    if let Some(kind) = row
+        .linked_entity_kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        && matches!(
+            kind.as_str(),
+            "drawing"
+                | "cad"
+                | "cad_model"
+                | "cad_drawing"
+                | "engineering_drawing"
+                | "model"
+                | "blueprint"
+        )
+    {
+        return true;
+    }
+
+    if row
+        .doc_number
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || row.revision.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || row.eco_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+
+    let looks_like_cert = fname.contains("mtr")
+        || fname.contains("cert")
+        || fname.contains("coc")
+        || fname.contains("fai")
+        || fname.contains("mill")
+        || fname.contains("anodize")
+        || fname.contains("plating")
+        || fname.contains("rohs")
+        || fname.contains("reach");
+    if looks_like_cert {
+        return false;
+    }
+
+    fname.contains("drawing")
+        || fname.contains("_dwg")
+        || fname.contains("-dwg")
+        || fname.contains("drw")
+        || fname.contains("blueprint")
+}
+
+/// Enforces the fail-closed SolidWorks PDM release gate for external supplier/customer packets.
+///
+/// When `explicit_drawing_selection` is `true` (e.g. caller passed `drawing_file_ids`), every
+/// file in `files` is checked regardless of filename heuristics. Otherwise only CAD/drawing files
+/// (`is_cad_or_drawing_file`) are gated.
+fn enforce_pdm_release_gate(
+    files: &[&TenantFileRow],
+    internal_draft_preview: bool,
+    explicit_drawing_selection: bool,
+) -> Result<(), ApiV2Err> {
+    if internal_draft_preview {
+        return Ok(());
+    }
+    let mut blocked_details = Vec::new();
+    let mut blocked_labels = Vec::new();
+    for row in files {
+        if (explicit_drawing_selection || is_cad_or_drawing_file(row))
+            && is_blocked_pdm_state(&row.pdm_state)
+        {
+            blocked_labels.push(format!("{} ({})", row.filename, row.pdm_state));
+            blocked_details.push(json!({
+                "file_id": &row.file_id,
+                "filename": &row.filename,
+                "doc_number": &row.doc_number,
+                "revision": &row.revision,
+                "pdm_state": &row.pdm_state,
+            }));
+        }
+    }
+    if !blocked_details.is_empty() {
+        return Err(ApiV2Err {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "PDM_UNRELEASED_FILE",
+            message: format!(
+                "Only released drawings/models can be included in external supplier packets (blocked: {})",
+                blocked_labels.join(", ")
+            ),
+            details: json!({
+                "blocked_files": blocked_details,
+            }),
+        });
+    }
+    Ok(())
+}
+
+fn read_tenant_file_bytes(state: &V2State, tenant: &str, row: &TenantFileRow) -> Option<Vec<u8>> {
+    let tenant_dir = state.tenants.tenant_dir(tenant).ok()?;
+    let canon_root = tenant_dir.canonicalize().ok()?;
+    let candidate = tenant_dir.join(&row.storage_rel_path);
+    let canon = candidate.canonicalize().ok()?;
+    if !canon.starts_with(&canon_root) {
+        return None;
+    }
+    std::fs::read(&canon).ok()
+}
+
+fn push_unique_pdf(out: &mut Vec<Vec<u8>>, seen_hashes: &mut BTreeSet<String>, bytes: Vec<u8>) {
+    if !bytes.starts_with(b"%PDF-") {
+        return;
+    }
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    if seen_hashes.insert(sha) {
+        out.push(bytes);
+    }
+}
+
+fn collect_entity_tenant_files(
+    db: &TenantDb,
+    company: &CompanyCode,
+    entity_kind: Option<&str>,
+    entity_id: &str,
+) -> Vec<TenantFileRow> {
+    db.list_files_for_entity(company, entity_kind, entity_id)
+        .unwrap_or_default()
+}
+
+/// Resolves an MTR/cert attachment ID across **BOTH** `tenant_files` (`db.get_tenant_file`) AND
+/// the isolated Books vault (`ws.read_attachment`), enforcing the PDM release gate whenever the
+/// attachment resolves to a CAD/drawing `TenantFileRow`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_attachment_pdf_bytes(
     state: &V2State,
     tenant: &str,
     db: &TenantDb,
     company: &CompanyCode,
-    linked_ids: &[String],
-) -> Vec<Vec<u8>> {
-    if linked_ids.is_empty() {
-        return Vec::new();
-    }
-    let Ok(tenant_dir) = state.tenants.tenant_dir(tenant) else {
-        return Vec::new();
-    };
-    let Ok(canon_root) = tenant_dir.canonicalize() else {
-        return Vec::new();
-    };
-    let rel_paths: Vec<String> = db
-        .with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT storage_rel_path, mime_type, filename, linked_entity_id
-                 FROM tenant_files
-                 WHERE company = ?1
-                 ORDER BY created_at ASC",
-            )?;
-            let mut out = Vec::new();
-            let rows = stmt.query_map([company.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })?;
-            for row in rows.flatten() {
-                let (rel, mime, fname, lid_opt) = row;
-                let is_pdf = mime.eq_ignore_ascii_case("application/pdf")
-                    || fname.to_ascii_lowercase().ends_with(".pdf");
-                if is_pdf
-                    && let Some(lid) = lid_opt
-                    && linked_ids.iter().any(|x| x == &lid)
-                {
-                    out.push(rel);
-                }
+    ws_cache: &mut Option<bomcad_books::BooksWorkspace>,
+    att_id: &str,
+    internal_draft_preview: bool,
+    strict_pdf: bool,
+) -> Result<Option<Vec<u8>>, ApiV2Err> {
+    if let Ok(Some(row)) = db.get_tenant_file(att_id)
+        && row.company == *company
+    {
+        enforce_pdm_release_gate(&[&row], internal_draft_preview, false)?;
+        if let Some(bytes) = read_tenant_file_bytes(state, tenant, &row) {
+            if bytes.starts_with(b"%PDF-") {
+                return Ok(Some(bytes));
             }
-            Ok(out)
-        })
-        .unwrap_or_default();
-
-    let mut pdfs = Vec::new();
-    for rel in rel_paths {
-        let candidate = tenant_dir.join(&rel);
-        if let Ok(canon) = candidate.canonicalize()
-            && canon.starts_with(&canon_root)
-            && let Ok(bytes) = std::fs::read(&canon)
-            && bytes.starts_with(b"%PDF-")
-        {
-            pdfs.push(bytes);
+            if strict_pdf {
+                return Err(ApiV2Err::validation(format!(
+                    "attachment '{att_id}' is not a PDF document"
+                )));
+            }
+            return Ok(None);
         }
     }
-    pdfs
+
+    if ws_cache.is_none()
+        && let Ok(ws) = open_synced_books_workspace(state, tenant, db, company)
+    {
+        *ws_cache = Some(ws);
+    }
+    if let Some(ws) = ws_cache.as_ref()
+        && let Ok((_meta, bytes)) = ws.read_attachment(att_id)
+    {
+        if bytes.starts_with(b"%PDF-") {
+            return Ok(Some(bytes));
+        }
+        if strict_pdf {
+            return Err(ApiV2Err::validation(format!(
+                "attachment '{att_id}' is not a PDF document"
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
+// ============================================================================
+// White-Label Purchase Order PDF (`POST /docs/purchase-order`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct StandalonePoLineInput {
+    #[serde(default)]
+    pub line_no: Option<u32>,
+    #[serde(alias = "item_id")]
+    pub part_id: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(
+        alias = "qty",
+        alias = "qty_ordered",
+        deserialize_with = "deserialize_decimal_flex"
+    )]
+    pub ordered_qty: Decimal,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(alias = "unit_cost", deserialize_with = "deserialize_decimal_flex")]
+    pub unit_price: Decimal,
+    #[serde(default)]
+    pub item_category: Option<String>,
+    #[serde(default)]
+    pub cost_center: Option<String>,
+    #[serde(default)]
+    pub expense_account: Option<String>,
+    #[serde(default)]
+    pub work_order_id: Option<String>,
+    #[serde(default)]
+    pub wbs_id: Option<String>,
+    #[serde(default, alias = "expected_delivery")]
+    pub required_date: Option<String>,
+    #[serde(default)]
+    pub vendor_confirmed_date: Option<String>,
+    #[serde(default)]
+    pub require_mtr_cert: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PurchaseOrderPdfRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    /// Live PO ID hydrated from `MasterStore` (`PurchaseOrderRecord`, `VendorRecord`, `PlantRecord`).
+    #[serde(default, alias = "purchase_order_id")]
+    pub po_id: Option<String>,
+    /// Optional explicit `bomcad_procure::PurchaseOrder` struct.
+    #[serde(default)]
+    pub purchase_order: Option<PurchaseOrder>,
+    /// Optional explicit `PurchaseOrderDocContext`; defaults automatically from tenant branding/vendor/plant.
+    #[serde(default)]
+    pub context: Option<PurchaseOrderDocContext>,
+    #[serde(default, alias = "id")]
+    pub po_number: Option<String>,
+    #[serde(default)]
+    pub vendor_id: Option<String>,
+    #[serde(default)]
+    pub vendor_name: Option<String>,
+    #[serde(default)]
+    pub plant_id: Option<String>,
+    #[serde(default)]
+    pub order_date: Option<String>,
+    #[serde(default)]
+    pub required_date: Option<String>,
+    #[serde(default)]
+    pub vendor_confirmed_date: Option<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub parent_wo_id: Option<String>,
+    #[serde(default)]
+    pub is_subcontract: bool,
+    #[serde(default)]
+    pub payment_terms: Option<String>,
+    #[serde(default)]
+    pub delivery_terms: Option<String>,
+    #[serde(default)]
+    pub shipping_method: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal_flex")]
+    pub freight_amount: Option<Decimal>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal_flex")]
+    pub tax_amount: Option<Decimal>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub lines: Vec<StandalonePoLineInput>,
+    /// Optional `tenant_files` drawing/model IDs to attach (gated by SolidWorks PDM release state).
+    #[serde(default)]
+    pub drawing_file_ids: Vec<String>,
+    /// When `true` with `po_id`, inspects & attaches released PDF drawings linked to the PO or its items.
+    #[serde(default)]
+    pub include_linked_drawings: bool,
+    /// Explicitly allows unreleased/obsolete drawings for internal review drafts only.
+    #[serde(default)]
+    pub internal_draft_preview: bool,
+    #[serde(default)]
+    pub page_size_a4: bool,
+}
+
+fn parse_opt_naive_date(raw: Option<&str>, field: &str) -> Result<Option<NaiveDate>, ApiV2Err> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| {
+                ApiV2Err::validation(format!(
+                    "invalid date '{s}' for '{field}'; expected YYYY-MM-DD"
+                ))
+            }),
+    }
+}
+
+fn naive_date_to_utc(d: NaiveDate) -> DateTime<Utc> {
+    let ndt = d.and_hms_opt(0, 0, 0).unwrap_or_else(|| Utc::now().naive_utc());
+    DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc)
+}
+
+fn map_master_po_status(status: PurchaseOrderStatus) -> PoStatus {
+    match status {
+        PurchaseOrderStatus::Draft => PoStatus::Draft,
+        PurchaseOrderStatus::Issued => PoStatus::Approved,
+        PurchaseOrderStatus::PartiallyReceived => PoStatus::PartiallyReceived,
+        PurchaseOrderStatus::Received => PoStatus::Received,
+        PurchaseOrderStatus::Closed => PoStatus::Closed,
+        PurchaseOrderStatus::Cancelled => PoStatus::Cancelled,
+    }
+}
+
+fn parse_po_status_str(raw: Option<&str>) -> PoStatus {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "draft" => PoStatus::Draft,
+        "partially_received" | "partial" => PoStatus::PartiallyReceived,
+        "received" => PoStatus::Received,
+        "invoiced" => PoStatus::Invoiced,
+        "closed" => PoStatus::Closed,
+        "cancelled" | "canceled" => PoStatus::Cancelled,
+        _ => PoStatus::Approved,
+    }
+}
+
+fn enrich_po_line_description(
+    base_desc: &str,
+    item_category: &str,
+    cost_center: Option<&str>,
+    expense_account: Option<&str>,
+    work_order_id: Option<&str>,
+    vendor_confirmed_date: Option<NaiveDate>,
+    require_mtr_cert: bool,
+) -> String {
+    let cat_label = match item_category.trim().to_ascii_lowercase().as_str() {
+        "non_stock" | "non-stock" | "nonstock" => "Non-Stock",
+        "service" => "Service",
+        _ => "Stock",
+    };
+    let mut tags = vec![format!("[{cat_label}]")];
+    if let Some(conf) = vendor_confirmed_date {
+        tags.push(format!("Confirmed: {conf}"));
+    }
+    if let Some(cc) = cost_center.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(format!("CC: {cc}"));
+    }
+    if let Some(acct) = expense_account.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(format!("Acct: {acct}"));
+    }
+    if let Some(wo) = work_order_id.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(format!("WO: {wo}"));
+    }
+    if require_mtr_cert {
+        tags.push("MTR Required".to_string());
+    }
+    format!("{} {}", base_desc.trim(), tags.join(" · "))
+}
+
+fn load_vendor_party(
+    db: &TenantDb,
+    company: &CompanyCode,
+    vendor_id: &str,
+    fallback_name: Option<&str>,
+) -> Result<(PartyAddress, Option<VendorRecord>), ApiV2Err> {
+    let rec: Option<VendorRecord> = db
+        .with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<VendorRecord>(conn, vendor_id)?
+                && s.data.company == *company
+            {
+                return Ok(Some(s.data));
+            }
+            if let Some(s) =
+                MasterStore::get_by_code::<VendorRecord>(conn, company.as_str(), vendor_id)?
+            {
+                return Ok(Some(s.data));
+            }
+            Ok(None)
+        })
+        .map_err(map_erp_err_v2)?;
+
+    let party = match &rec {
+        Some(v) => {
+            let addr = v.address.as_ref();
+            PartyAddress {
+                name: if v.name.trim().is_empty() {
+                    v.id.as_str().to_string()
+                } else {
+                    v.name.clone()
+                },
+                attention: None,
+                street: addr.map(|a| a.street.clone()).unwrap_or_default(),
+                city: addr.map(|a| a.city.clone()).unwrap_or_default(),
+                state: addr.map(|a| a.state.clone()).unwrap_or_default(),
+                postal_code: addr.map(|a| a.postal_code.clone()).unwrap_or_default(),
+                country_iso2: addr
+                    .map(|a| a.country_iso2.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "US".to_string()),
+                tax_id: v.tax_id_tin.clone(),
+                email: v.email.clone(),
+                phone: v.phone.clone(),
+            }
+        }
+        None => PartyAddress {
+            name: fallback_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(vendor_id)
+                .to_string(),
+            attention: None,
+            street: String::new(),
+            city: String::new(),
+            state: String::new(),
+            postal_code: String::new(),
+            country_iso2: "US".to_string(),
+            tax_id: None,
+            email: None,
+            phone: None,
+        },
+    };
+    Ok((party, rec))
+}
+
+fn load_plant_ship_to(
+    db: &TenantDb,
+    company: &CompanyCode,
+    plant_id: &PlantId,
+    buyer: &PartyAddress,
+) -> Result<PartyAddress, ApiV2Err> {
+    let plant_opt: Option<PlantRecord> = db
+        .with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<PlantRecord>(conn, plant_id.as_str())?
+                && s.data.company == *company
+            {
+                return Ok(Some(s.data));
+            }
+            Ok(None)
+        })
+        .map_err(map_erp_err_v2)?;
+
+    Ok(match plant_opt {
+        Some(p) => {
+            let has_addr =
+                !p.address.street.trim().is_empty() || !p.address.city.trim().is_empty();
+            PartyAddress {
+                name: format!("{} — {}", buyer.name, p.name),
+                attention: Some("Receiving Dock".to_string()),
+                street: if has_addr {
+                    p.address.street
+                } else {
+                    buyer.street.clone()
+                },
+                city: if has_addr {
+                    p.address.city
+                } else {
+                    buyer.city.clone()
+                },
+                state: if has_addr {
+                    p.address.state
+                } else {
+                    buyer.state.clone()
+                },
+                postal_code: if has_addr {
+                    p.address.postal_code
+                } else {
+                    buyer.postal_code.clone()
+                },
+                country_iso2: if !p.country_iso2.trim().is_empty() {
+                    p.country_iso2
+                } else {
+                    buyer.country_iso2.clone()
+                },
+                tax_id: None,
+                email: buyer.email.clone(),
+                phone: buyer.phone.clone(),
+            }
+        }
+        None => {
+            let mut copy = buyer.clone();
+            copy.attention = Some(format!("Receiving — Plant {}", plant_id.as_str()));
+            copy
+        }
+    })
+}
+
+/// `POST /api/v2/tenants/{tenant}/docs/purchase-order`
+///
+/// Renders a crisp white-label Purchase Order PDF via [`render_purchase_order_pdf`] displaying
+/// PO #, Vendor, Required/Confirmed Dates, Stock/Non-Stock/Service lines, Cost Center / Expense
+/// Account / WO / WBS references, landed costs, totals, and tenant company branding. Enforces the
+/// fail-closed SolidWorks PDM release gate (`422 PDM_UNRELEASED_FILE`) on any attached drawings.
+pub async fn post_docs_purchase_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: PurchaseOrderPdfRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let branding = company_branding_from_master(&db, &company)?;
+    let buyer = party_from_branding(&branding);
+    let functional_ccy = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                .map(|s| s.data.base_currency))
+        })
+        .map_err(map_erp_err_v2)?
+        .unwrap_or(Currency::USD);
+
+    let mut linked_po_item_ids: Vec<String> = Vec::new();
+    let mut hydrated_po_id: Option<String> = None;
+
+    let (po, ctx) = if let Some(po_id_raw) = req
+        .po_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let rec: PurchaseOrderRecord = db
+            .with_reader(|conn| {
+                Ok(MasterStore::get::<PurchaseOrderRecord>(conn, po_id_raw)?.map(|s| s.data))
+            })
+            .map_err(map_erp_err_v2)?
+            .filter(|r| r.company == company)
+            .ok_or_else(|| {
+                ApiV2Err::not_found(format!("purchase order '{po_id_raw}' not found"))
+            })?;
+
+        if !principal
+            .actor
+            .can_access_scope(&company, Some(&rec.plant_id))
+        {
+            return Err(ApiV2Err::forbidden(
+                "purchase order plant is outside caller scope",
+            ));
+        }
+
+        hydrated_po_id = Some(rec.id.clone());
+        let (vendor_party, vendor_rec) = load_vendor_party(
+            &db,
+            &company,
+            rec.vendor_id.as_str(),
+            req.vendor_name.as_deref(),
+        )?;
+        let ship_to = load_plant_ship_to(&db, &company, &rec.plant_id, &buyer)?;
+
+        let mut lines = Vec::with_capacity(rec.lines.len());
+        let mut header_wbs: Option<WbsId> = None;
+        for line in &rec.lines {
+            linked_po_item_ids.push(line.item_id.as_str().to_string());
+            if header_wbs.is_none() && line.wbs_id.is_some() {
+                header_wbs = line.wbs_id.clone();
+            }
+            let desc = enrich_po_line_description(
+                if line.description.trim().is_empty() {
+                    line.item_id.as_str()
+                } else {
+                    &line.description
+                },
+                &line.item_category,
+                line.cost_center.as_deref(),
+                line.expense_account.as_deref(),
+                line.work_order_id.as_deref(),
+                line.vendor_confirmed_date.or(line.vendor_promise_date),
+                line.require_mtr_cert,
+            );
+            lines.push(PoLine {
+                line_no: line.line_no,
+                part_id: line.item_id.clone(),
+                description: desc,
+                ordered_qty: line.qty_ordered,
+                received_qty: line.qty_received,
+                invoiced_qty: Decimal::ZERO,
+                unit: line.unit,
+                unit_price: line.unit_cost,
+                weight_kg_per_unit: None,
+                wbs_id: line.wbs_id.clone(),
+                expected_delivery: line
+                    .required_date
+                    .or(rec.required_date)
+                    .or(rec.expected_date),
+            });
+        }
+
+        let landed_total: Decimal = rec
+            .landed_cost_charges
+            .iter()
+            .map(|c| c.amount)
+            .sum();
+
+        let mut notes = Vec::new();
+        if let Some(req_d) = rec.required_date.or(rec.expected_date) {
+            notes.push(format!("Required Delivery Date: {req_d}"));
+        }
+        if let Some(conf_d) = rec.vendor_confirmed_date {
+            let ack = rec
+                .vendor_ack_status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            notes.push(format!("Vendor Confirmed Date: {conf_d}{ack}"));
+        }
+        if let Some(ref wo_id) = rec.parent_wo_id {
+            notes.push(format!("Linked Work Order: {wo_id}"));
+        }
+        if rec.is_subcontract {
+            notes.push(
+                "Subcontract / Outside Processing Order: include process certification & lot traceability on return shipment."
+                    .to_string(),
+            );
+        }
+        if let Some(ref tracking) = rec.tracking_number {
+            let carrier = rec
+                .carrier
+                .as_deref()
+                .map(|c| format!("{c} — "))
+                .unwrap_or_default();
+            notes.push(format!("Shipment Tracking: {carrier}{tracking}"));
+        }
+        for charge in &rec.landed_cost_charges {
+            notes.push(format!(
+                "Landed Cost ({}): {} — {} {}",
+                charge.charge_type,
+                charge.description,
+                charge.amount.round_dp(2),
+                charge.currency
+            ));
+        }
+        notes.extend(req.notes.iter().cloned());
+
+        let payment_terms = req.payment_terms.clone().unwrap_or_else(|| {
+            let days = vendor_rec.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
+            if days == 0 {
+                "Due Upon Receipt".to_string()
+            } else {
+                format!("Net {days}")
+            }
+        });
+        let delivery_terms = req
+            .delivery_terms
+            .clone()
+            .unwrap_or_else(|| "FOB Destination".to_string());
+
+        let proc_po = PurchaseOrder {
+            id: rec.id.clone(),
+            company: rec.company.clone(),
+            plant: rec.plant_id.clone(),
+            vendor_id: rec.vendor_id.clone(),
+            currency: rec.currency,
+            functional_currency: functional_ccy,
+            fx_rate_to_functional: Decimal::ONE,
+            status: map_master_po_status(rec.status),
+            rfq_id: None,
+            created_by: principal.actor.id.clone(),
+            approved_by: if matches!(
+                rec.status,
+                PurchaseOrderStatus::Issued
+                    | PurchaseOrderStatus::PartiallyReceived
+                    | PurchaseOrderStatus::Received
+                    | PurchaseOrderStatus::Closed
+            ) {
+                Some(principal.display_name.clone())
+            } else {
+                None
+            },
+            created_at: naive_date_to_utc(rec.order_date),
+            approved_at: if rec.status != PurchaseOrderStatus::Draft {
+                Some(naive_date_to_utc(rec.order_date))
+            } else {
+                None
+            },
+            lines,
+            receipts: Vec::new(),
+            cancel_reason: None,
+        };
+
+        let ctx = req.context.unwrap_or(PurchaseOrderDocContext {
+            buyer,
+            vendor: vendor_party,
+            ship_to,
+            wbs_id: header_wbs,
+            payment_terms,
+            delivery_terms,
+            shipping_method: req.shipping_method.or(rec.carrier),
+            freight_amount: req.freight_amount.unwrap_or(landed_total),
+            tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
+            notes,
+            qr_uri_override: None,
+            page_size_a4: req.page_size_a4,
+        });
+        (proc_po, ctx)
+    } else if let Some(proc_po) = req.purchase_order {
+        let ctx = match req.context {
+            Some(c) => c,
+            None => {
+                let (vendor_party, vendor_rec) = load_vendor_party(
+                    &db,
+                    &company,
+                    proc_po.vendor_id.as_str(),
+                    req.vendor_name.as_deref(),
+                )?;
+                let ship_to = load_plant_ship_to(&db, &company, &proc_po.plant, &buyer)?;
+                let payment_terms = req.payment_terms.unwrap_or_else(|| {
+                    let days = vendor_rec.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
+                    format!("Net {days}")
+                });
+                PurchaseOrderDocContext {
+                    buyer,
+                    vendor: vendor_party,
+                    ship_to,
+                    wbs_id: None,
+                    payment_terms,
+                    delivery_terms: req
+                        .delivery_terms
+                        .unwrap_or_else(|| "FOB Destination".to_string()),
+                    shipping_method: req.shipping_method,
+                    freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
+                    tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
+                    notes: req.notes,
+                    qr_uri_override: None,
+                    page_size_a4: req.page_size_a4,
+                }
+            }
+        };
+        (proc_po, ctx)
+    } else {
+        // Standalone flat JSON payload
+        let po_num = req
+            .po_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiV2Err::validation(
+                    "provide po_id, purchase_order, or po_number with vendor_id and lines",
+                )
+            })?
+            .to_string();
+        let vendor_id_str = req
+            .vendor_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                req.vendor_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| ApiV2Err::validation("vendor_id or vendor_name is required"))?;
+        if req.lines.is_empty() {
+            return Err(ApiV2Err::validation(
+                "purchase order must include at least one line item",
+            ));
+        }
+
+        let plant_id = PlantId::new(
+            req.plant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("US-01"),
+        );
+        let ccy = match req
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(c) => Currency::from_str(c).map_err(map_erp_err_v2)?,
+            None => functional_ccy,
+        };
+        let order_date = parse_opt_naive_date(req.order_date.as_deref(), "order_date")?
+            .unwrap_or_else(|| Utc::now().date_naive());
+        let header_req_date = parse_opt_naive_date(req.required_date.as_deref(), "required_date")?;
+        let header_conf_date = parse_opt_naive_date(
+            req.vendor_confirmed_date.as_deref(),
+            "vendor_confirmed_date",
+        )?;
+
+        let (vendor_party, vendor_rec) =
+            load_vendor_party(&db, &company, vendor_id_str, req.vendor_name.as_deref())?;
+        let ship_to = load_plant_ship_to(&db, &company, &plant_id, &buyer)?;
+
+        let mut lines = Vec::with_capacity(req.lines.len());
+        let mut header_wbs: Option<WbsId> = None;
+        for (idx, inp) in req.lines.iter().enumerate() {
+            let line_no = inp.line_no.unwrap_or((idx + 1) as u32);
+            let unit = match inp.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(u) => Unit::from_str(u).map_err(map_erp_err_v2)?,
+                None => Unit::Ea,
+            };
+            let req_d =
+                parse_opt_naive_date(inp.required_date.as_deref(), "line.required_date")?
+                    .or(header_req_date);
+            let conf_d = parse_opt_naive_date(
+                inp.vendor_confirmed_date.as_deref(),
+                "line.vendor_confirmed_date",
+            )?;
+            let wbs = inp
+                .wbs_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(WbsId::new);
+            if header_wbs.is_none() && wbs.is_some() {
+                header_wbs = wbs.clone();
+            }
+            let desc = enrich_po_line_description(
+                inp.description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(inp.part_id.trim()),
+                inp.item_category.as_deref().unwrap_or("stock"),
+                inp.cost_center.as_deref(),
+                inp.expense_account.as_deref(),
+                inp.work_order_id.as_deref(),
+                conf_d,
+                inp.require_mtr_cert,
+            );
+            lines.push(PoLine {
+                line_no,
+                part_id: PartId::new(inp.part_id.trim()),
+                description: desc,
+                ordered_qty: inp.ordered_qty,
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit,
+                unit_price: inp.unit_price,
+                weight_kg_per_unit: None,
+                wbs_id: wbs,
+                expected_delivery: req_d,
+            });
+        }
+
+        let mut notes = Vec::new();
+        if let Some(d) = header_req_date {
+            notes.push(format!("Required Delivery Date: {d}"));
+        }
+        if let Some(d) = header_conf_date {
+            notes.push(format!("Vendor Confirmed Date: {d}"));
+        }
+        if let Some(ref wo) = req.parent_wo_id
+            && !wo.trim().is_empty()
+        {
+            notes.push(format!("Linked Work Order: {}", wo.trim()));
+        }
+        if req.is_subcontract {
+            notes.push(
+                "Subcontract / Outside Processing Order: include process certification & lot traceability on return shipment."
+                    .to_string(),
+            );
+        }
+        notes.extend(req.notes.iter().cloned());
+
+        let payment_terms = req.payment_terms.unwrap_or_else(|| {
+            let days = vendor_rec.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
+            format!("Net {days}")
+        });
+        let status = parse_po_status_str(req.status.as_deref());
+
+        let proc_po = PurchaseOrder {
+            id: po_num,
+            company: company.clone(),
+            plant: plant_id,
+            vendor_id: VendorId::new(vendor_id_str),
+            currency: ccy,
+            functional_currency: functional_ccy,
+            fx_rate_to_functional: Decimal::ONE,
+            status,
+            rfq_id: None,
+            created_by: principal.actor.id.clone(),
+            approved_by: if status != PoStatus::Draft {
+                Some(principal.display_name.clone())
+            } else {
+                None
+            },
+            created_at: naive_date_to_utc(order_date),
+            approved_at: if status != PoStatus::Draft {
+                Some(naive_date_to_utc(order_date))
+            } else {
+                None
+            },
+            lines,
+            receipts: Vec::new(),
+            cancel_reason: None,
+        };
+        let ctx = req.context.unwrap_or(PurchaseOrderDocContext {
+            buyer,
+            vendor: vendor_party,
+            ship_to,
+            wbs_id: header_wbs,
+            payment_terms,
+            delivery_terms: req
+                .delivery_terms
+                .unwrap_or_else(|| "FOB Destination".to_string()),
+            shipping_method: req.shipping_method,
+            freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
+            tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
+            notes,
+            qr_uri_override: None,
+            page_size_a4: req.page_size_a4,
+        });
+        (proc_po, ctx)
+    };
+
+    // Fail-closed SolidWorks PDM release gate for attached supplier drawings.
+    let mut explicit_drawing_rows: Vec<TenantFileRow> = Vec::new();
+    for fid in &req.drawing_file_ids {
+        let trimmed = fid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row = db
+            .get_tenant_file(trimmed)
+            .map_err(map_erp_err_v2)?
+            .filter(|r| r.company == company)
+            .ok_or_else(|| ApiV2Err::not_found(format!("drawing file '{trimmed}' not found")))?;
+        explicit_drawing_rows.push(row);
+    }
+    let explicit_refs: Vec<&TenantFileRow> = explicit_drawing_rows.iter().collect();
+    enforce_pdm_release_gate(&explicit_refs, req.internal_draft_preview, true)?;
+
+    let mut linked_drawing_rows: Vec<TenantFileRow> = Vec::new();
+    if req.include_linked_drawings {
+        let mut seen_ids: BTreeSet<String> = explicit_drawing_rows
+            .iter()
+            .map(|r| r.file_id.clone())
+            .collect();
+        if let Some(ref pid) = hydrated_po_id {
+            for row in collect_entity_tenant_files(&db, &company, None, pid) {
+                if is_cad_or_drawing_file(&row) && seen_ids.insert(row.file_id.clone()) {
+                    linked_drawing_rows.push(row);
+                }
+            }
+        }
+        for item_id in &linked_po_item_ids {
+            for row in collect_entity_tenant_files(&db, &company, None, item_id) {
+                if is_cad_or_drawing_file(&row) && seen_ids.insert(row.file_id.clone()) {
+                    linked_drawing_rows.push(row);
+                }
+            }
+        }
+        let linked_refs: Vec<&TenantFileRow> = linked_drawing_rows.iter().collect();
+        enforce_pdm_release_gate(&linked_refs, req.internal_draft_preview, false)?;
+    }
+
+    let po_bytes = render_purchase_order_pdf(&po, &ctx)
+        .map_err(|e| ApiV2Err::validation(format!("Purchase Order PDF rendering failed: {e}")))?;
+
+    let mut pdfs = vec![po_bytes];
+    let mut seen_hashes = BTreeSet::new();
+    for row in explicit_drawing_rows
+        .iter()
+        .chain(linked_drawing_rows.iter())
+    {
+        if is_pdf_tenant_file(row)
+            && let Some(bytes) = read_tenant_file_bytes(&state, &tenant, row)
+        {
+            push_unique_pdf(&mut pdfs, &mut seen_hashes, bytes);
+        }
+    }
+
+    let final_bytes = if pdfs.len() == 1 {
+        pdfs.into_iter().next().unwrap_or_default()
+    } else {
+        let slices: Vec<&[u8]> = pdfs.iter().map(Vec::as_slice).collect();
+        merge_pdf_bytes(&slices).map_err(|e| {
+            ApiV2Err::validation(format!("merging Purchase Order supplier drawings failed: {e}"))
+        })?
+    };
+
+    pdf_response(final_bytes, &format!("po-{}", po.id))
 }
 
 /// `GET /api/v2/tenants/{tenant}/books/checks/{id}/pdf`
@@ -1975,27 +3025,103 @@ async fn get_work_order_cert_packet_pdf(
         .map_err(|e| ApiV2Err::validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
 
     let mut rendered_pdfs = vec![coc_bytes, fai_bytes];
+    let mut seen_attachment_hashes: BTreeSet<String> = BTreeSet::new();
 
-    // Merge attached MTR / anodize / special-process PDF certificates from `tenant_files`.
-    let mut linked_ids = vec![ctx.wo_id.clone(), ctx.part_id.as_str().to_string()];
-    linked_ids.extend(ctx.remnant_ids.iter().cloned());
-    rendered_pdfs.extend(load_linked_tenant_pdf_certs(
-        &state,
-        &tenant,
-        &db,
-        &company,
-        &linked_ids,
-    ));
+    // Collect linked files from `tenant_files` via `list_files_for_entity` across the Work Order,
+    // part, consumed bar-stock remnants, and outside-process cert/PO references.
+    let mut collected_files: Vec<TenantFileRow> = Vec::new();
+    let mut seen_file_ids: BTreeSet<String> = BTreeSet::new();
+    let mut push_file = |row: TenantFileRow| {
+        if row.company == company && seen_file_ids.insert(row.file_id.clone()) {
+            collected_files.push(row);
+        }
+    };
 
-    // Also merge any Books vault MTR attachments linked to consumed bar-stock remnants.
-    if !ctx.mtr_attachment_ids.is_empty()
-        && let Ok(ws) = open_synced_books_workspace(&state, &tenant, &db, &company)
-    {
-        for att_id in &ctx.mtr_attachment_ids {
-            if let Ok((_meta, bytes)) = ws.read_attachment(att_id)
-                && bytes.starts_with(b"%PDF-")
-            {
-                rendered_pdfs.push(bytes);
+    for row in collect_entity_tenant_files(&db, &company, Some("work_order"), &ctx.wo_id) {
+        push_file(row);
+    }
+    for row in collect_entity_tenant_files(&db, &company, None, &ctx.wo_id) {
+        push_file(row);
+    }
+    for row in collect_entity_tenant_files(&db, &company, None, ctx.part_id.as_str()) {
+        push_file(row);
+    }
+    for rem_id in &ctx.remnant_ids {
+        for row in collect_entity_tenant_files(&db, &company, None, rem_id) {
+            push_file(row);
+        }
+    }
+    let mut extra_att_ids: Vec<String> = ctx.mtr_attachment_ids.clone();
+    for op in &ctx.outside_processes {
+        if let Some(ref cert_ref) = op.cert_ref
+            && !cert_ref.trim().is_empty()
+        {
+            if !extra_att_ids.contains(cert_ref) {
+                extra_att_ids.push(cert_ref.clone());
+            }
+            for row in collect_entity_tenant_files(&db, &company, None, cert_ref) {
+                push_file(row);
+            }
+        }
+        if let Some(ref po_ref) = op.po_ref
+            && !po_ref.trim().is_empty()
+        {
+            for row in collect_entity_tenant_files(&db, &company, None, po_ref) {
+                push_file(row);
+            }
+        }
+    }
+
+    // Fail-closed SolidWorks PDM gate on external supplier/customer packets:
+    // - Always gate any PDF CAD/drawing being merged AND any CAD/drawing linked directly to the WO.
+    // - When `include_drawings=true`, gate all linked CAD/drawing models & drawings on the part/WO.
+    let files_to_gate: Vec<&TenantFileRow> = collected_files
+        .iter()
+        .filter(|row| {
+            if query.include_drawings {
+                is_cad_or_drawing_file(row)
+            } else {
+                let directly_linked_to_wo = row
+                    .linked_entity_kind
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("work_order"))
+                    || row.linked_entity_id.as_deref() == Some(ctx.wo_id.as_str());
+                (is_pdf_tenant_file(row) || directly_linked_to_wo) && is_cad_or_drawing_file(row)
+            }
+        })
+        .collect();
+    enforce_pdm_release_gate(&files_to_gate, query.internal_draft_preview, false)?;
+
+    // Merge all linked PDF certificates / released drawings from `tenant_files`.
+    for row in &collected_files {
+        if is_pdf_tenant_file(row)
+            && let Some(bytes) = read_tenant_file_bytes(&state, &tenant, row)
+        {
+            push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
+        }
+    }
+
+    // Resolve `ctx.mtr_attachment_ids` (and outside-process `cert_ref`s) across BOTH
+    // `tenant_files` (`db.get_tenant_file`) AND Books vault attachments (`ws.read_attachment`),
+    // deduplicating by SHA-256 so every MTR PDF page is merged cleanly once.
+    if !extra_att_ids.is_empty() {
+        let mut ws_cache = None;
+        for att_id in &extra_att_ids {
+            let trimmed = att_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(bytes) = resolve_attachment_pdf_bytes(
+                &state,
+                &tenant,
+                &db,
+                &company,
+                &mut ws_cache,
+                trimmed,
+                query.internal_draft_preview,
+                false,
+            )? {
+                push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
             }
         }
     }
@@ -2006,9 +3132,10 @@ async fn get_work_order_cert_packet_pdf(
     pdf_response(merged, &format!("cert-packet-{wo_id}"))
 }
 
-/// Extension router hook populated by Wave 2 (`BE-W2-C`) for hydrated PDF routes.
+/// Extension router hook populated for hydrated PDF & Purchase Order routes.
 pub fn extra_router() -> axum::Router<Arc<V2State>> {
     axum::Router::new()
+        .route("/tenants/{tenant}/docs/purchase-order", post(post_docs_purchase_order))
         .route("/tenants/{tenant}/books/checks/{id}/pdf", get(get_books_check_pdf))
         .route(
             "/tenants/{tenant}/ops/work-orders/{id}/fai.pdf",
@@ -2022,4 +3149,99 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
             "/tenants/{tenant}/ops/work-orders/{id}/cert-packet.pdf",
             get(get_work_order_cert_packet_pdf),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_file(
+        filename: &str,
+        mime: &str,
+        linked_kind: Option<&str>,
+        doc_number: Option<&str>,
+        revision: Option<&str>,
+        pdm_state: &str,
+    ) -> TenantFileRow {
+        TenantFileRow {
+            file_id: "FILE-0001".to_string(),
+            company: CompanyCode::new("CO1"),
+            filename: filename.to_string(),
+            mime_type: mime.to_string(),
+            sha256: "deadbeef".to_string(),
+            size_bytes: 128,
+            storage_rel_path: "files/deadbeef".to_string(),
+            linked_entity_kind: linked_kind.map(ToOwned::to_owned),
+            linked_entity_id: Some("WO-001".to_string()),
+            uploaded_by: "eng-1".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            doc_number: doc_number.map(ToOwned::to_owned),
+            revision: revision.map(ToOwned::to_owned),
+            pdm_state: pdm_state.to_string(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        }
+    }
+
+    #[test]
+    fn pdm_gate_blocks_unreleased_drawings_and_allows_released_or_draft_preview() {
+        let draft_dwg = sample_file(
+            "ACT-HSG-204-DWG.pdf",
+            "application/pdf",
+            Some("drawing"),
+            Some("DWG-204"),
+            Some("C"),
+            "in_work",
+        );
+        let pending_step = sample_file(
+            "ACT-HSG-204.step",
+            "application/octet-stream",
+            Some("item"),
+            None,
+            None,
+            "pending_approval",
+        );
+        let obsolete_dwg = sample_file(
+            "ACT-HSG-204-RevA.pdf",
+            "application/pdf",
+            Some("item"),
+            Some("DWG-204"),
+            Some("A"),
+            "obsolete",
+        );
+        let released_dwg = sample_file(
+            "ACT-HSG-204-RevC.pdf",
+            "application/pdf",
+            Some("drawing"),
+            Some("DWG-204"),
+            Some("C"),
+            "released",
+        );
+        let plain_mtr = sample_file(
+            "MTR-7075-T6.pdf",
+            "application/pdf",
+            Some("work_order"),
+            None,
+            None,
+            "in_work",
+        );
+
+        assert!(is_cad_or_drawing_file(&draft_dwg));
+        assert!(is_cad_or_drawing_file(&pending_step));
+        assert!(is_cad_or_drawing_file(&obsolete_dwg));
+        assert!(is_cad_or_drawing_file(&released_dwg));
+        assert!(!is_cad_or_drawing_file(&plain_mtr));
+
+        let err = enforce_pdm_release_gate(&[&draft_dwg], false, false).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "PDM_UNRELEASED_FILE");
+
+        assert!(enforce_pdm_release_gate(&[&pending_step], false, false).is_err());
+        assert!(enforce_pdm_release_gate(&[&obsolete_dwg], false, false).is_err());
+        assert!(enforce_pdm_release_gate(&[&released_dwg], false, false).is_ok());
+        assert!(enforce_pdm_release_gate(&[&plain_mtr], false, false).is_ok());
+        assert!(enforce_pdm_release_gate(&[&draft_dwg, &obsolete_dwg], true, true).is_ok());
+    }
 }

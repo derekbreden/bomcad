@@ -5,16 +5,17 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    AccountCode, AccountType, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
-    FiscalPeriod, JournalEntry, JournalLine, accounts,
+    AccountCode, AccountType, CompanyBranding, ErpError, ErpResult, EventEnvelope, EventFilter,
+    EventStore, FiscalPeriod, JournalEntry, JournalLine, accounts,
 };
 use bomcad_finance::{AccountDef, ChartOfAccounts, FinanceEngine, PostedJournal};
-use bomcad_master::{MasterStore, UpsertAccountInput};
+use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore, UpsertAccountInput};
 
+use crate::pdf::company_branding_from_workspace;
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, fmt_money_2, round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::vault::{BooksWorkspace, CompanyVaultMeta};
 
 /// Extended small-business account codes built cleanly alongside `bomcad_erp_core::accounts`.
 pub mod small_biz_accounts {
@@ -357,6 +358,36 @@ struct AccountDeactivatedEvent {
     active: bool,
 }
 
+fn de_double_option_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AccountUpdatedEvent {
+    code: AccountCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<AccountRole>,
+    #[serde(
+        default,
+        deserialize_with = "de_double_option_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tax_line_hint: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "de_double_option_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    parent_code: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<bool>,
+}
+
 /// Request to add a custom small-business account or expense category.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAccountRequest {
@@ -412,6 +443,84 @@ pub struct DeactivateAccountRequest {
     pub code: String,
     #[serde(default)]
     pub active: bool,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Request to update an account's name, semantic role, Schedule F / Schedule C `tax_line_hint`,
+/// `parent_code` hierarchy, or active flag in both EventStore and `MasterStore`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateAccountRequest {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AccountRole>,
+    #[serde(
+        default,
+        deserialize_with = "de_double_option_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tax_line_hint: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "de_double_option_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_code: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Request to update company legal identity, tax ID/EIN, postal address, and document branding.
+/// Persists to EventStore (`books_branding`) and syncs onto `MasterStore::CompanyRecord` (or
+/// `vault.json` on standalone vaults) so IRS 1099-IRIS exports and PDFs read them immediately.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateCompanyBrandingRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legal_name: Option<String>,
+    #[serde(
+        default,
+        alias = "tin",
+        alias = "ein",
+        alias = "payer_tin",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tax_id: Option<String>,
+    #[serde(
+        default,
+        alias = "address",
+        alias = "address_line1",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub street: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(
+        default,
+        alias = "zip",
+        alias = "zip_code",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub postal_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_iso2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remit_to_note: Option<String>,
+    #[serde(default, alias = "logo_base64", skip_serializing_if = "Option::is_none")]
+    pub logo_png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_barcode: Option<bool>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
 }
@@ -733,6 +842,26 @@ pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountC
                     a.active = p.active;
                 }
             }
+            "books.account_updated" => {
+                let p: AccountUpdatedEvent = serde_json::from_value(ev.payload)?;
+                if let Some(a) = accounts_map.get_mut(&p.code) {
+                    if let Some(name) = p.name {
+                        a.name = name;
+                    }
+                    if let Some(role) = p.role {
+                        a.role = role;
+                    }
+                    if let Some(hint) = p.tax_line_hint {
+                        a.tax_line_hint = hint;
+                    }
+                    if let Some(parent) = p.parent_code {
+                        a.parent_code = parent.map(AccountCode::new);
+                    }
+                    if let Some(active) = p.active {
+                        a.active = active;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -983,6 +1112,327 @@ pub fn set_account_active(
     acct.active = req.active;
     sync_account_to_master_store(ws, acct)?;
     Ok(acct.clone())
+}
+
+/// Updates an existing account's name, semantic role, Schedule F / Schedule C `tax_line_hint`,
+/// `parent_code` hierarchy, and/or active status in EventStore AND syncs to `MasterStore`.
+pub fn update_account(ws: &BooksWorkspace, req: UpdateAccountRequest) -> ErpResult<BooksAccount> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.accounts.update")?;
+    let code_str = req.code.trim();
+    if code_str.is_empty() {
+        return Err(ErpError::Validation("account code must not be empty".into()));
+    }
+    let mut catalog = load_accounts_catalog(ws)?;
+    let code = AccountCode::from(code_str);
+    if !catalog.contains_key(&code) {
+        return Err(ErpError::NotFound(format!("account '{code_str}' not found")));
+    }
+
+    let next_name = match req.name {
+        Some(ref raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Err(ErpError::Validation("account name must not be empty".into()));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+
+    let next_hint: Option<Option<String>> = req.tax_line_hint.map(|opt| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
+
+    let next_parent: Option<Option<String>> = match req.parent_code {
+        Some(opt) => match opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p_str) => {
+                if p_str == code_str {
+                    return Err(ErpError::Validation(format!(
+                        "account '{code_str}' cannot be its own parent_code"
+                    )));
+                }
+                let p_code = AccountCode::from(p_str);
+                if !catalog.contains_key(&p_code) {
+                    return Err(ErpError::NotFound(format!(
+                        "parent account '{p_str}' not found"
+                    )));
+                }
+                Some(Some(p_str.to_string()))
+            }
+            None => Some(None),
+        },
+        None => None,
+    };
+
+    if let Some(false) = req.active {
+        let acct_ref = &catalog[&code];
+        let engine = build_finance_engine(ws)?;
+        let tb = engine.trial_balance(ws.store(), ws.company(), NaiveDate::MAX)?;
+        let bal = tb.account_debit_minus_credit(code_str);
+        let is_balance_sheet = !matches!(
+            acct_ref.account_type,
+            AccountType::Revenue | AccountType::Expense
+        );
+        if !bal.is_zero() && (acct_ref.is_system || is_balance_sheet) {
+            return Err(ErpError::Validation(format!(
+                "cannot deactivate account '{code_str}' ({}) while it carries a non-zero balance ({})",
+                acct_ref.name,
+                fmt_money_2(bal.abs())
+            )));
+        }
+    }
+
+    let payload = AccountUpdatedEvent {
+        code: code.clone(),
+        name: next_name.clone(),
+        role: req.role,
+        tax_line_hint: next_hint.clone(),
+        parent_code: next_parent.clone(),
+        active: req.active,
+    };
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_account",
+        code_str,
+        "books.account_updated",
+        serde_json::to_value(&payload)?,
+    );
+    ws.store().append(&[ev])?;
+
+    let acct = catalog
+        .get_mut(&code)
+        .expect("verified account existence above");
+    if let Some(name) = next_name {
+        acct.name = name;
+    }
+    if let Some(role) = req.role {
+        acct.role = role;
+    }
+    if let Some(hint) = next_hint {
+        acct.tax_line_hint = hint;
+    }
+    if let Some(parent) = next_parent {
+        acct.parent_code = parent.map(AccountCode::new);
+    }
+    if let Some(active) = req.active {
+        acct.active = active;
+    }
+    sync_account_to_master_store(ws, acct)?;
+    Ok(acct.clone())
+}
+
+/// Returns the workspace's active company identity, TIN/EIN, postal address, and branding.
+pub fn get_company_branding(ws: &BooksWorkspace) -> CompanyBranding {
+    let mut branding = company_branding_from_workspace(ws);
+    if let Some(db) = ws.tenant_db()
+        && let Ok(Some(stored)) =
+            db.with_reader(|conn| MasterStore::get::<CompanyRecord>(conn, ws.company().as_str()))
+    {
+        let c = stored.data;
+        if branding.phone.trim().is_empty()
+            && let Some(p) = c.phone
+        {
+            branding.phone = p;
+        }
+        if branding.email.trim().is_empty()
+            && let Some(e) = c.email
+        {
+            branding.email = e;
+        }
+        if branding.website.trim().is_empty()
+            && let Some(w) = c.website
+        {
+            branding.website = w;
+        }
+        if branding.remit_to_note.trim().is_empty()
+            && let Some(r) = c.remit_to_note
+        {
+            branding.remit_to_note = r;
+        }
+        if branding.logo_png_base64.is_none() {
+            branding.logo_png_base64 = c.logo_base64;
+        }
+        if !branding.show_barcode {
+            branding.show_barcode = c.show_barcode;
+        }
+    }
+    branding
+}
+
+/// Updates company legal name, tax ID/EIN, postal address, and document branding (`books.company.branding.set`).
+/// Persists to EventStore AND syncs to `MasterStore::CompanyRecord` (or `vault.json` on standalone
+/// vaults) so `payer_from_workspace` in 1099-IRIS and all PDFs read the updated values immediately.
+pub fn update_company_branding(
+    ws: &BooksWorkspace,
+    req: UpdateCompanyBrandingRequest,
+) -> ErpResult<CompanyBranding> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.company.branding.set")?;
+
+    let mut branding = get_company_branding(ws);
+    if let Some(v) = req.legal_name {
+        let t = v.trim();
+        if !t.is_empty() {
+            branding.legal_name = t.to_string();
+        }
+    }
+    if let Some(v) = req.tax_id {
+        branding.tax_id = v.trim().to_string();
+    }
+    if let Some(v) = req.street {
+        branding.street = v.trim().to_string();
+    }
+    if let Some(v) = req.city {
+        branding.city = v.trim().to_string();
+    }
+    if let Some(v) = req.state {
+        let t = v.trim();
+        branding.state = if t.len() == 2 {
+            t.to_ascii_uppercase()
+        } else {
+            t.to_string()
+        };
+    }
+    if let Some(v) = req.postal_code {
+        branding.postal_code = v.trim().to_string();
+    }
+    if let Some(v) = req.country_iso2 {
+        let t = v.trim();
+        branding.country_iso2 = if t.is_empty() {
+            "US".to_string()
+        } else {
+            t.to_ascii_uppercase()
+        };
+    }
+    if branding.country_iso2.trim().is_empty() {
+        branding.country_iso2 = "US".to_string();
+    }
+    if let Some(v) = req.phone {
+        branding.phone = v.trim().to_string();
+    }
+    if let Some(v) = req.email {
+        branding.email = v.trim().to_string();
+    }
+    if let Some(v) = req.website {
+        branding.website = v.trim().to_string();
+    }
+    if let Some(v) = req.remit_to_note {
+        branding.remit_to_note = v.trim().to_string();
+    }
+    if let Some(v) = req.logo_png_base64 {
+        let t = v.trim();
+        branding.logo_png_base64 = if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        };
+    }
+    if let Some(v) = req.show_barcode {
+        branding.show_barcode = v;
+    }
+
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_branding",
+        ws.company().as_str(),
+        "books.branding_updated",
+        serde_json::to_value(&branding)?,
+    );
+    ws.store().append(&[ev])?;
+
+    let opt_str = |s: &str| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+
+    if let Some(db) = ws.tenant_db() {
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            if let Some(existing) = MasterStore::get::<CompanyRecord>(tx, ws.company().as_str())? {
+                let mut rec = existing.data;
+                if !branding.legal_name.trim().is_empty() {
+                    rec.legal_name = branding.legal_name.clone();
+                }
+                rec.tax_id = branding.tax_id.clone();
+                rec.street = branding.street.clone();
+                rec.city = branding.city.clone();
+                rec.state = branding.state.clone();
+                rec.postal_code = branding.postal_code.clone();
+                rec.country_iso2 = branding.country_iso2.clone();
+                rec.phone = opt_str(&branding.phone);
+                rec.email = opt_str(&branding.email);
+                rec.website = opt_str(&branding.website);
+                rec.remit_to_note = opt_str(&branding.remit_to_note);
+                rec.logo_base64 = branding.logo_png_base64.clone();
+                rec.show_barcode = branding.show_barcode;
+                MasterStore::update(tx, &rec, existing.version)?;
+            } else {
+                let rec = CompanyRecord {
+                    company_code: ws.company().clone(),
+                    legal_name: if branding.legal_name.trim().is_empty() {
+                        ws.meta().legal_name.clone()
+                    } else {
+                        branding.legal_name.clone()
+                    },
+                    business_profile: ws.business_profile().unwrap_or(BusinessProfile::SmbGeneral),
+                    base_currency: ws.currency(),
+                    fiscal_year_start_month: ws.meta().fiscal_year_start_month,
+                    tax_id: branding.tax_id.clone(),
+                    street: branding.street.clone(),
+                    city: branding.city.clone(),
+                    state: branding.state.clone(),
+                    postal_code: branding.postal_code.clone(),
+                    country_iso2: branding.country_iso2.clone(),
+                    phone: opt_str(&branding.phone),
+                    email: opt_str(&branding.email),
+                    website: opt_str(&branding.website),
+                    remit_to_note: opt_str(&branding.remit_to_note),
+                    logo_base64: branding.logo_png_base64.clone(),
+                    show_barcode: branding.show_barcode,
+                    multi_entity_group_id: None,
+                };
+                MasterStore::create(tx, &rec)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        let meta_path = ws.root().join("vault.json");
+        if meta_path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&meta_path)
+            && let Ok(mut meta) = serde_json::from_str::<CompanyVaultMeta>(&raw)
+        {
+            if !branding.legal_name.trim().is_empty() {
+                meta.legal_name = branding.legal_name.clone();
+            }
+            meta.tax_id = opt_str(&branding.tax_id);
+            meta.street = opt_str(&branding.street);
+            meta.city = opt_str(&branding.city);
+            meta.state = opt_str(&branding.state);
+            meta.postal_code = opt_str(&branding.postal_code);
+            meta.country_iso2 = branding.country_iso2.clone();
+            if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+                let _ = std::fs::write(&meta_path, bytes);
+            }
+        }
+    }
+
+    Ok(branding)
 }
 
 pub fn require_active_account(

@@ -370,6 +370,10 @@ pub struct HanaBaselineSnapshotRow {
     pub captured_at: String,
 }
 
+fn default_pdm_state() -> String {
+    "in_work".to_string()
+}
+
 /// Persisted tenant file vault metadata row (`tenant_files`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantFileRow {
@@ -380,9 +384,152 @@ pub struct TenantFileRow {
     pub sha256: String,
     pub size_bytes: u64,
     pub storage_rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_entity_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_entity_id: Option<String>,
     pub uploaded_by: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default = "default_pdm_state")]
+    pub pdm_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco_id: Option<String>,
+}
+
+/// Partial update patch for PDM & entity-link fields on `tenant_files`.
+///
+/// Outer `None` leaves the column unchanged; `Some(None)` clears the column to SQL `NULL`;
+/// `Some(Some(val))` sets the column to `val`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePdmFieldsUpdate {
+    pub doc_number: Option<Option<String>>,
+    pub revision: Option<Option<String>>,
+    pub pdm_state: Option<String>,
+    pub checked_out_by: Option<Option<String>>,
+    pub checked_out_at: Option<Option<String>>,
+    pub supersedes_file_id: Option<Option<String>>,
+    pub eco_id: Option<Option<String>>,
+    pub linked_entity_kind: Option<Option<String>>,
+    pub linked_entity_id: Option<Option<String>>,
+}
+
+/// Configurable ECO approval workflow template (`eco_workflows`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoWorkflowRow {
+    pub workflow_id: String,
+    pub company: CompanyCode,
+    pub name: String,
+    pub lane: String,
+    pub stages_json: String,
+    pub required_checklist_json: String,
+    pub required_artifacts_json: String,
+    pub block_self_approval: bool,
+    pub is_default: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// ECO stage sign-off audit record (`eco_signoffs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoSignoffRow {
+    pub id: String,
+    pub eco_id: String,
+    pub company: CompanyCode,
+    pub stage_id: String,
+    pub stage_name: String,
+    pub role: String,
+    pub actor_id: String,
+    pub actor_name: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub created_at: String,
+}
+
+/// ECO checklist item (`eco_checklist_items`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoChecklistItemRow {
+    pub id: String,
+    pub eco_id: String,
+    pub company: CompanyCode,
+    pub label: String,
+    pub required: bool,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_rule_id: Option<String>,
+}
+
+/// ECO threaded comment / review discussion item (`eco_comments`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoCommentRow {
+    pub id: String,
+    pub eco_id: String,
+    pub company: CompanyCode,
+    pub author_id: String,
+    pub author_name: String,
+    pub body: String,
+    pub mentions_json: String,
+    pub created_at: String,
+}
+
+/// Saved 3D CAD fit clearance rule (`cad_fit_rules`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CadFitRuleRow {
+    pub rule_id: String,
+    pub company: CompanyCode,
+    pub part_id: String,
+    pub name: String,
+    pub solid_a: String,
+    pub solid_b: String,
+    pub min_clearance_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clearance_mm: Option<f64>,
+    pub gate_eco: bool,
+    pub created_at: String,
+}
+
+/// Persisted 3D CAD fit verification run result (`cad_fit_runs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CadFitRunRow {
+    pub run_id: String,
+    pub company: CompanyCode,
+    pub file_id: String,
+    pub part_id: String,
+    pub verdict: String,
+    pub results_json: String,
+    pub created_at: String,
+    pub actor_id: String,
+}
+
+/// 2D engineering drawing inspection balloon annotation (`drawing_balloons`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingBalloonRow {
+    pub id: String,
+    pub file_id: String,
+    pub company: CompanyCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characteristic_id: Option<String>,
+    pub balloon_no: u32,
+    pub page: u32,
+    pub x_pct: f64,
+    pub y_pct: f64,
+    pub label: String,
     pub created_at: String,
 }
 
@@ -4318,17 +4465,65 @@ pub(crate) fn update_webhook_idempotency(
     Ok(())
 }
 
+const TENANT_FILE_SELECT_COLS: &str = "\
+    file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
+    linked_entity_kind, linked_entity_id, uploaded_by, created_at, \
+    doc_number, revision, pdm_state, checked_out_by, checked_out_at, \
+    supersedes_file_id, eco_id";
+
+fn map_tenant_file_row(r: &Row<'_>) -> rusqlite::Result<TenantFileRow> {
+    let pdm_state = r
+        .get::<_, Option<String>>(13)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_pdm_state);
+    Ok(TenantFileRow {
+        file_id: r.get(0)?,
+        company: CompanyCode(r.get(1)?),
+        filename: r.get(2)?,
+        mime_type: r.get(3)?,
+        sha256: r.get(4)?,
+        size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+        storage_rel_path: r.get(6)?,
+        linked_entity_kind: r.get(7)?,
+        linked_entity_id: r.get(8)?,
+        uploaded_by: r.get(9)?,
+        created_at: r.get(10)?,
+        doc_number: r.get(11)?,
+        revision: r.get(12)?,
+        pdm_state,
+        checked_out_by: r.get(14)?,
+        checked_out_at: r.get(15)?,
+        supersedes_file_id: r.get(16)?,
+        eco_id: r.get(17)?,
+    })
+}
+
 pub(crate) fn insert_tenant_file_row(conn: &Connection, row: &TenantFileRow) -> ErpResult<()> {
+    let pdm_state = if row.pdm_state.trim().is_empty() {
+        "in_work"
+    } else {
+        row.pdm_state.trim()
+    };
     conn.execute(
         "INSERT INTO tenant_files \
          (file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
-          linked_entity_kind, linked_entity_id, uploaded_by, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+          linked_entity_kind, linked_entity_id, uploaded_by, created_at, \
+          doc_number, revision, pdm_state, checked_out_by, checked_out_at, \
+          supersedes_file_id, eco_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
          ON CONFLICT(file_id) DO UPDATE SET \
             filename = excluded.filename, \
             mime_type = excluded.mime_type, \
             linked_entity_kind = COALESCE(excluded.linked_entity_kind, tenant_files.linked_entity_kind), \
-            linked_entity_id = COALESCE(excluded.linked_entity_id, tenant_files.linked_entity_id)",
+            linked_entity_id = COALESCE(excluded.linked_entity_id, tenant_files.linked_entity_id), \
+            doc_number = COALESCE(excluded.doc_number, tenant_files.doc_number), \
+            revision = COALESCE(excluded.revision, tenant_files.revision), \
+            pdm_state = COALESCE(NULLIF(excluded.pdm_state, ''), tenant_files.pdm_state), \
+            checked_out_by = COALESCE(excluded.checked_out_by, tenant_files.checked_out_by), \
+            checked_out_at = COALESCE(excluded.checked_out_at, tenant_files.checked_out_at), \
+            supersedes_file_id = COALESCE(excluded.supersedes_file_id, tenant_files.supersedes_file_id), \
+            eco_id = COALESCE(excluded.eco_id, tenant_files.eco_id)",
         params![
             row.file_id,
             row.company.as_str(),
@@ -4341,6 +4536,13 @@ pub(crate) fn insert_tenant_file_row(conn: &Connection, row: &TenantFileRow) -> 
             row.linked_entity_id,
             row.uploaded_by,
             row.created_at,
+            row.doc_number,
+            row.revision,
+            pdm_state,
+            row.checked_out_by,
+            row.checked_out_at,
+            row.supersedes_file_id,
+            row.eco_id,
         ],
     )?;
     Ok(())
@@ -4350,28 +4552,9 @@ pub(crate) fn read_tenant_file_by_id(
     conn: &Connection,
     file_id: &str,
 ) -> ErpResult<Option<TenantFileRow>> {
+    let sql = format!("SELECT {TENANT_FILE_SELECT_COLS} FROM tenant_files WHERE file_id = ?1");
     let row = conn
-        .query_row(
-            "SELECT file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
-             linked_entity_kind, linked_entity_id, uploaded_by, created_at \
-             FROM tenant_files WHERE file_id = ?1",
-            params![file_id],
-            |r| {
-                Ok(TenantFileRow {
-                    file_id: r.get(0)?,
-                    company: CompanyCode(r.get(1)?),
-                    filename: r.get(2)?,
-                    mime_type: r.get(3)?,
-                    sha256: r.get(4)?,
-                    size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
-                    storage_rel_path: r.get(6)?,
-                    linked_entity_kind: r.get(7)?,
-                    linked_entity_id: r.get(8)?,
-                    uploaded_by: r.get(9)?,
-                    created_at: r.get(10)?,
-                })
-            },
-        )
+        .query_row(&sql, params![file_id], map_tenant_file_row)
         .optional()?;
     Ok(row)
 }
@@ -4381,28 +4564,11 @@ pub(crate) fn read_tenant_file_by_sha256(
     company: &str,
     sha256: &str,
 ) -> ErpResult<Option<TenantFileRow>> {
+    let sql = format!(
+        "SELECT {TENANT_FILE_SELECT_COLS} FROM tenant_files WHERE company = ?1 AND sha256 = ?2 LIMIT 1"
+    );
     let row = conn
-        .query_row(
-            "SELECT file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
-             linked_entity_kind, linked_entity_id, uploaded_by, created_at \
-             FROM tenant_files WHERE company = ?1 AND sha256 = ?2 LIMIT 1",
-            params![company, sha256],
-            |r| {
-                Ok(TenantFileRow {
-                    file_id: r.get(0)?,
-                    company: CompanyCode(r.get(1)?),
-                    filename: r.get(2)?,
-                    mime_type: r.get(3)?,
-                    sha256: r.get(4)?,
-                    size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
-                    storage_rel_path: r.get(6)?,
-                    linked_entity_kind: r.get(7)?,
-                    linked_entity_id: r.get(8)?,
-                    uploaded_by: r.get(9)?,
-                    created_at: r.get(10)?,
-                })
-            },
-        )
+        .query_row(&sql, params![company, sha256], map_tenant_file_row)
         .optional()?;
     Ok(row)
 }
@@ -4412,11 +4578,7 @@ pub(crate) fn read_tenant_files(
     company: &str,
     linked_entity_id: Option<&str>,
 ) -> ErpResult<Vec<TenantFileRow>> {
-    let mut sql = String::from(
-        "SELECT file_id, company, filename, mime_type, sha256, size_bytes, storage_rel_path, \
-         linked_entity_kind, linked_entity_id, uploaded_by, created_at \
-         FROM tenant_files WHERE company = ?",
-    );
+    let mut sql = format!("SELECT {TENANT_FILE_SELECT_COLS} FROM tenant_files WHERE company = ?");
     let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
     if let Some(lid) = linked_entity_id {
         sql.push_str(" AND linked_entity_id = ?");
@@ -4424,18 +4586,344 @@ pub(crate) fn read_tenant_files(
     }
     sql.push_str(" ORDER BY created_at DESC, file_id ASC");
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
-        Ok(TenantFileRow {
-            file_id: r.get(0)?,
-            company: CompanyCode(r.get(1)?),
-            filename: r.get(2)?,
-            mime_type: r.get(3)?,
-            sha256: r.get(4)?,
-            size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
-            storage_rel_path: r.get(6)?,
-            linked_entity_kind: r.get(7)?,
-            linked_entity_id: r.get(8)?,
-            uploaded_by: r.get(9)?,
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_tenant_file_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn update_tenant_file_pdm_fields(
+    conn: &Connection,
+    file_id: &str,
+    update: &FilePdmFieldsUpdate,
+) -> ErpResult<Option<TenantFileRow>> {
+    let Some(mut row) = read_tenant_file_by_id(conn, file_id)? else {
+        return Ok(None);
+    };
+    if let Some(ref v) = update.doc_number {
+        row.doc_number = v.clone();
+    }
+    if let Some(ref v) = update.revision {
+        row.revision = v.clone();
+    }
+    if let Some(ref v) = update.pdm_state {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            row.pdm_state = trimmed.to_string();
+        }
+    }
+    if let Some(ref v) = update.checked_out_by {
+        row.checked_out_by = v.clone();
+    }
+    if let Some(ref v) = update.checked_out_at {
+        row.checked_out_at = v.clone();
+    }
+    if let Some(ref v) = update.supersedes_file_id {
+        row.supersedes_file_id = v.clone();
+    }
+    if let Some(ref v) = update.eco_id {
+        row.eco_id = v.clone();
+    }
+    if let Some(ref v) = update.linked_entity_kind {
+        row.linked_entity_kind = v.clone();
+    }
+    if let Some(ref v) = update.linked_entity_id {
+        row.linked_entity_id = v.clone();
+    }
+    conn.execute(
+        "UPDATE tenant_files SET \
+            doc_number = ?1, \
+            revision = ?2, \
+            pdm_state = ?3, \
+            checked_out_by = ?4, \
+            checked_out_at = ?5, \
+            supersedes_file_id = ?6, \
+            eco_id = ?7, \
+            linked_entity_kind = ?8, \
+            linked_entity_id = ?9 \
+         WHERE file_id = ?10",
+        params![
+            row.doc_number,
+            row.revision,
+            row.pdm_state,
+            row.checked_out_by,
+            row.checked_out_at,
+            row.supersedes_file_id,
+            row.eco_id,
+            row.linked_entity_kind,
+            row.linked_entity_id,
+            file_id,
+        ],
+    )?;
+    Ok(Some(row))
+}
+
+pub(crate) fn read_tenant_file_history(
+    conn: &Connection,
+    company: &str,
+    file_id: &str,
+) -> ErpResult<Vec<TenantFileRow>> {
+    let Some(anchor) = read_tenant_file_by_id(conn, file_id)? else {
+        return Ok(Vec::new());
+    };
+    if anchor.company.as_str() != company {
+        return Ok(Vec::new());
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut history: Vec<TenantFileRow> = Vec::new();
+
+    if let Some(doc_no) = anchor
+        .doc_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sql = format!(
+            "SELECT {TENANT_FILE_SELECT_COLS} FROM tenant_files \
+             WHERE company = ?1 AND doc_number = ?2 \
+             ORDER BY created_at DESC, file_id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![company, doc_no], map_tenant_file_row)?;
+        for r in rows {
+            let row = r?;
+            if seen.insert(row.file_id.clone()) {
+                history.push(row);
+            }
+        }
+    }
+
+    // Also traverse the `supersedes_file_id` lineage (both ancestors and descendants) so files
+    // without a shared `doc_number` still return their complete revision chain.
+    let mut frontier: Vec<TenantFileRow> = if history.is_empty() {
+        seen.insert(anchor.file_id.clone());
+        history.push(anchor.clone());
+        vec![anchor]
+    } else {
+        history.clone()
+    };
+
+    let child_sql = format!(
+        "SELECT {TENANT_FILE_SELECT_COLS} FROM tenant_files \
+         WHERE company = ?1 AND supersedes_file_id = ?2 \
+         ORDER BY created_at DESC, file_id DESC"
+    );
+    while let Some(cur) = frontier.pop() {
+        if let Some(prev_id) = cur
+            .supersedes_file_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !seen.contains(prev_id)
+            && let Some(prev) = read_tenant_file_by_id(conn, prev_id)?
+            && prev.company.as_str() == company
+        {
+            seen.insert(prev.file_id.clone());
+            history.push(prev.clone());
+            frontier.push(prev);
+        }
+        let mut stmt = conn.prepare(&child_sql)?;
+        let children = stmt.query_map(params![company, &cur.file_id], map_tenant_file_row)?;
+        for c in children {
+            let child = c?;
+            if seen.insert(child.file_id.clone()) {
+                history.push(child.clone());
+                frontier.push(child);
+            }
+        }
+    }
+
+    history.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.file_id.cmp(&a.file_id))
+    });
+    Ok(history)
+}
+
+pub(crate) fn read_tenant_files_for_entity(
+    conn: &Connection,
+    company: &str,
+    linked_entity_kind: Option<&str>,
+    linked_entity_id: &str,
+) -> ErpResult<Vec<TenantFileRow>> {
+    let mut sql = format!(
+        "SELECT {TENANT_FILE_SELECT_COLS} FROM tenant_files \
+         WHERE company = ? AND linked_entity_id = ?"
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![
+        company.to_string().into(),
+        linked_entity_id.to_string().into(),
+    ];
+    if let Some(kind) = linked_entity_kind.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND linked_entity_kind = ?");
+        vals.push(kind.to_string().into());
+    }
+    sql.push_str(" ORDER BY created_at DESC, file_id DESC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_tenant_file_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+// ---- Migration v3 Companion Tables: ECO Workflows, Signoffs, Checklists, Comments, CAD Fit & Balloons ----
+
+pub(crate) fn upsert_eco_workflow_row(conn: &Connection, row: &EcoWorkflowRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO eco_workflows \
+         (workflow_id, company, name, lane, stages_json, required_checklist_json, \
+          required_artifacts_json, block_self_approval, is_default, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(workflow_id) DO UPDATE SET \
+            name = excluded.name, \
+            lane = excluded.lane, \
+            stages_json = excluded.stages_json, \
+            required_checklist_json = excluded.required_checklist_json, \
+            required_artifacts_json = excluded.required_artifacts_json, \
+            block_self_approval = excluded.block_self_approval, \
+            is_default = excluded.is_default, \
+            updated_at = excluded.updated_at",
+        params![
+            row.workflow_id,
+            row.company.as_str(),
+            row.name,
+            row.lane,
+            row.stages_json,
+            row.required_checklist_json,
+            row.required_artifacts_json,
+            i64::from(row.block_self_approval),
+            i64::from(row.is_default),
+            row.created_at,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_eco_workflow_row(r: &Row<'_>) -> rusqlite::Result<EcoWorkflowRow> {
+    Ok(EcoWorkflowRow {
+        workflow_id: r.get(0)?,
+        company: CompanyCode(r.get(1)?),
+        name: r.get(2)?,
+        lane: r.get(3)?,
+        stages_json: r.get(4)?,
+        required_checklist_json: r.get(5)?,
+        required_artifacts_json: r.get(6)?,
+        block_self_approval: r.get::<_, i64>(7)? != 0,
+        is_default: r.get::<_, i64>(8)? != 0,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+pub(crate) fn read_eco_workflow_by_id(
+    conn: &Connection,
+    workflow_id: &str,
+) -> ErpResult<Option<EcoWorkflowRow>> {
+    let row = conn
+        .query_row(
+            "SELECT workflow_id, company, name, lane, stages_json, required_checklist_json, \
+             required_artifacts_json, block_self_approval, is_default, created_at, updated_at \
+             FROM eco_workflows WHERE workflow_id = ?1",
+            params![workflow_id],
+            map_eco_workflow_row,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub(crate) fn read_eco_workflows(
+    conn: &Connection,
+    company: &str,
+    lane: Option<&str>,
+) -> ErpResult<Vec<EcoWorkflowRow>> {
+    let mut sql = String::from(
+        "SELECT workflow_id, company, name, lane, stages_json, required_checklist_json, \
+         required_artifacts_json, block_self_approval, is_default, created_at, updated_at \
+         FROM eco_workflows WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(ln) = lane.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND lane = ?");
+        vals.push(ln.to_string().into());
+    }
+    sql.push_str(" ORDER BY is_default DESC, name ASC, workflow_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_eco_workflow_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn delete_eco_workflow_row(conn: &Connection, workflow_id: &str) -> ErpResult<bool> {
+    let n = conn.execute(
+        "DELETE FROM eco_workflows WHERE workflow_id = ?1",
+        params![workflow_id],
+    )?;
+    Ok(n > 0)
+}
+
+pub(crate) fn insert_eco_signoff_row(conn: &Connection, row: &EcoSignoffRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO eco_signoffs \
+         (id, eco_id, company, stage_id, stage_name, role, actor_id, actor_name, decision, comment, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(id) DO UPDATE SET \
+            stage_id = excluded.stage_id, \
+            stage_name = excluded.stage_name, \
+            role = excluded.role, \
+            actor_id = excluded.actor_id, \
+            actor_name = excluded.actor_name, \
+            decision = excluded.decision, \
+            comment = excluded.comment",
+        params![
+            row.id,
+            row.eco_id,
+            row.company.as_str(),
+            row.stage_id,
+            row.stage_name,
+            row.role,
+            row.actor_id,
+            row.actor_name,
+            row.decision,
+            row.comment,
+            row.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_eco_signoffs(
+    conn: &Connection,
+    company: &str,
+    eco_id: &str,
+) -> ErpResult<Vec<EcoSignoffRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, eco_id, company, stage_id, stage_name, role, actor_id, actor_name, \
+         decision, comment, created_at \
+         FROM eco_signoffs WHERE company = ?1 AND eco_id = ?2 \
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![company, eco_id], |r| {
+        Ok(EcoSignoffRow {
+            id: r.get(0)?,
+            eco_id: r.get(1)?,
+            company: CompanyCode(r.get(2)?),
+            stage_id: r.get(3)?,
+            stage_name: r.get(4)?,
+            role: r.get(5)?,
+            actor_id: r.get(6)?,
+            actor_name: r.get(7)?,
+            decision: r.get(8)?,
+            comment: r.get(9)?,
             created_at: r.get(10)?,
         })
     })?;
@@ -4444,6 +4932,335 @@ pub(crate) fn read_tenant_files(
         out.push(r?);
     }
     Ok(out)
+}
+
+pub(crate) fn upsert_eco_checklist_item_row(
+    conn: &Connection,
+    row: &EcoChecklistItemRow,
+) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO eco_checklist_items \
+         (id, eco_id, company, label, required, completed, completed_by, completed_at, linked_rule_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT(id) DO UPDATE SET \
+            label = excluded.label, \
+            required = excluded.required, \
+            completed = excluded.completed, \
+            completed_by = excluded.completed_by, \
+            completed_at = excluded.completed_at, \
+            linked_rule_id = excluded.linked_rule_id",
+        params![
+            row.id,
+            row.eco_id,
+            row.company.as_str(),
+            row.label,
+            i64::from(row.required),
+            i64::from(row.completed),
+            row.completed_by,
+            row.completed_at,
+            row.linked_rule_id,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_eco_checklist_items(
+    conn: &Connection,
+    company: &str,
+    eco_id: &str,
+) -> ErpResult<Vec<EcoChecklistItemRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, eco_id, company, label, required, completed, completed_by, completed_at, linked_rule_id \
+         FROM eco_checklist_items WHERE company = ?1 AND eco_id = ?2 \
+         ORDER BY required DESC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![company, eco_id], |r| {
+        Ok(EcoChecklistItemRow {
+            id: r.get(0)?,
+            eco_id: r.get(1)?,
+            company: CompanyCode(r.get(2)?),
+            label: r.get(3)?,
+            required: r.get::<_, i64>(4)? != 0,
+            completed: r.get::<_, i64>(5)? != 0,
+            completed_by: r.get(6)?,
+            completed_at: r.get(7)?,
+            linked_rule_id: r.get(8)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn delete_eco_checklist_item_row(conn: &Connection, id: &str) -> ErpResult<bool> {
+    let n = conn.execute("DELETE FROM eco_checklist_items WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+pub(crate) fn insert_eco_comment_row(conn: &Connection, row: &EcoCommentRow) -> ErpResult<()> {
+    let mentions_json = if row.mentions_json.trim().is_empty() {
+        "[]"
+    } else {
+        row.mentions_json.as_str()
+    };
+    conn.execute(
+        "INSERT INTO eco_comments \
+         (id, eco_id, company, author_id, author_name, body, mentions_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(id) DO UPDATE SET \
+            body = excluded.body, \
+            mentions_json = excluded.mentions_json",
+        params![
+            row.id,
+            row.eco_id,
+            row.company.as_str(),
+            row.author_id,
+            row.author_name,
+            row.body,
+            mentions_json,
+            row.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_eco_comments(
+    conn: &Connection,
+    company: &str,
+    eco_id: &str,
+) -> ErpResult<Vec<EcoCommentRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, eco_id, company, author_id, author_name, body, mentions_json, created_at \
+         FROM eco_comments WHERE company = ?1 AND eco_id = ?2 \
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![company, eco_id], |r| {
+        Ok(EcoCommentRow {
+            id: r.get(0)?,
+            eco_id: r.get(1)?,
+            company: CompanyCode(r.get(2)?),
+            author_id: r.get(3)?,
+            author_name: r.get(4)?,
+            body: r.get(5)?,
+            mentions_json: r.get(6)?,
+            created_at: r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_cad_fit_rule_row(conn: &Connection, row: &CadFitRuleRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO cad_fit_rules \
+         (rule_id, company, part_id, name, solid_a, solid_b, min_clearance_mm, max_clearance_mm, gate_eco, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(rule_id) DO UPDATE SET \
+            part_id = excluded.part_id, \
+            name = excluded.name, \
+            solid_a = excluded.solid_a, \
+            solid_b = excluded.solid_b, \
+            min_clearance_mm = excluded.min_clearance_mm, \
+            max_clearance_mm = excluded.max_clearance_mm, \
+            gate_eco = excluded.gate_eco",
+        params![
+            row.rule_id,
+            row.company.as_str(),
+            row.part_id,
+            row.name,
+            row.solid_a,
+            row.solid_b,
+            row.min_clearance_mm,
+            row.max_clearance_mm,
+            i64::from(row.gate_eco),
+            row.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_cad_fit_rules(
+    conn: &Connection,
+    company: &str,
+    part_id: Option<&str>,
+) -> ErpResult<Vec<CadFitRuleRow>> {
+    let mut sql = String::from(
+        "SELECT rule_id, company, part_id, name, solid_a, solid_b, min_clearance_mm, \
+         max_clearance_mm, gate_eco, created_at \
+         FROM cad_fit_rules WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(pid) = part_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND part_id = ?");
+        vals.push(pid.to_string().into());
+    }
+    sql.push_str(" ORDER BY part_id ASC, name ASC, rule_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(CadFitRuleRow {
+            rule_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            part_id: r.get(2)?,
+            name: r.get(3)?,
+            solid_a: r.get(4)?,
+            solid_b: r.get(5)?,
+            min_clearance_mm: r.get(6)?,
+            max_clearance_mm: r.get(7)?,
+            gate_eco: r.get::<_, i64>(8)? != 0,
+            created_at: r.get(9)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn delete_cad_fit_rule_row(conn: &Connection, rule_id: &str) -> ErpResult<bool> {
+    let n = conn.execute(
+        "DELETE FROM cad_fit_rules WHERE rule_id = ?1",
+        params![rule_id],
+    )?;
+    Ok(n > 0)
+}
+
+pub(crate) fn insert_cad_fit_run_row(conn: &Connection, row: &CadFitRunRow) -> ErpResult<()> {
+    conn.execute(
+        "INSERT INTO cad_fit_runs \
+         (run_id, company, file_id, part_id, verdict, results_json, created_at, actor_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(run_id) DO UPDATE SET \
+            verdict = excluded.verdict, \
+            results_json = excluded.results_json",
+        params![
+            row.run_id,
+            row.company.as_str(),
+            row.file_id,
+            row.part_id,
+            row.verdict,
+            row.results_json,
+            row.created_at,
+            row.actor_id,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_cad_fit_runs(
+    conn: &Connection,
+    company: &str,
+    part_id: Option<&str>,
+    file_id: Option<&str>,
+) -> ErpResult<Vec<CadFitRunRow>> {
+    let mut sql = String::from(
+        "SELECT run_id, company, file_id, part_id, verdict, results_json, created_at, actor_id \
+         FROM cad_fit_runs WHERE company = ?",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];
+    if let Some(pid) = part_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND part_id = ?");
+        vals.push(pid.to_string().into());
+    }
+    if let Some(fid) = file_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND file_id = ?");
+        vals.push(fid.to_string().into());
+    }
+    sql.push_str(" ORDER BY created_at DESC, run_id DESC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok(CadFitRunRow {
+            run_id: r.get(0)?,
+            company: CompanyCode(r.get(1)?),
+            file_id: r.get(2)?,
+            part_id: r.get(3)?,
+            verdict: r.get(4)?,
+            results_json: r.get(5)?,
+            created_at: r.get(6)?,
+            actor_id: r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn upsert_drawing_balloon_row(
+    conn: &Connection,
+    row: &DrawingBalloonRow,
+) -> ErpResult<()> {
+    let page = row.page.max(1);
+    conn.execute(
+        "INSERT INTO drawing_balloons \
+         (id, file_id, company, plan_id, characteristic_id, balloon_no, page, x_pct, y_pct, label, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(id) DO UPDATE SET \
+            plan_id = excluded.plan_id, \
+            characteristic_id = excluded.characteristic_id, \
+            balloon_no = excluded.balloon_no, \
+            page = excluded.page, \
+            x_pct = excluded.x_pct, \
+            y_pct = excluded.y_pct, \
+            label = excluded.label",
+        params![
+            row.id,
+            row.file_id,
+            row.company.as_str(),
+            row.plan_id,
+            row.characteristic_id,
+            i64::from(row.balloon_no),
+            i64::from(page),
+            row.x_pct,
+            row.y_pct,
+            row.label,
+            row.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_drawing_balloons(
+    conn: &Connection,
+    company: &str,
+    file_id: &str,
+) -> ErpResult<Vec<DrawingBalloonRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, file_id, company, plan_id, characteristic_id, balloon_no, page, x_pct, y_pct, label, created_at \
+         FROM drawing_balloons WHERE company = ?1 AND file_id = ?2 \
+         ORDER BY page ASC, balloon_no ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![company, file_id], |r| {
+        Ok(DrawingBalloonRow {
+            id: r.get(0)?,
+            file_id: r.get(1)?,
+            company: CompanyCode(r.get(2)?),
+            plan_id: r.get(3)?,
+            characteristic_id: r.get(4)?,
+            balloon_no: r.get::<_, i64>(5)?.max(0) as u32,
+            page: r.get::<_, i64>(6)?.max(1) as u32,
+            x_pct: r.get(7)?,
+            y_pct: r.get(8)?,
+            label: r.get(9)?,
+            created_at: r.get(10)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn delete_drawing_balloon_row(conn: &Connection, id: &str) -> ErpResult<bool> {
+    let n = conn.execute("DELETE FROM drawing_balloons WHERE id = ?1", params![id])?;
+    Ok(n > 0)
 }
 
 fn sqlite_table_exists(conn: &Connection, table: &str) -> ErpResult<bool> {

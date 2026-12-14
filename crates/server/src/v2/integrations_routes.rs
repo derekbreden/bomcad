@@ -62,7 +62,7 @@ use bomcad_integrations::adapters::{
     AdapterError, build_adapter_status_catalog, sha256_hex as adapter_sha256_hex, xml_escape,
 };
 use bomcad_integrations::vault::{CredentialSecret, VaultError};
-use bomcad_master::{CompanyRecord, CustomerRecord, ListQuery, MasterStore};
+use bomcad_master::{CompanyRecord, CustomerRecord, EcoRecord, ListQuery, MasterStore};
 use bomcad_platform_db::{TenantDb, WebhookIdempotencyRow};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -134,6 +134,10 @@ pub fn router() -> Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/integrations/payments/link",
             post(post_create_payment_link),
+        )
+        .route(
+            "/tenants/{tenant}/integrations/jira/export-eco",
+            post(post_jira_export_eco),
         )
         .route(
             "/tenants/{tenant}/webhooks/{provider}",
@@ -2630,6 +2634,355 @@ pub async fn post_global_webhook(
             "unsupported webhook provider '{provider}'"
         ))),
     }
+}
+
+// ============================================================================
+// Optional JIRA ECO Export / Webhook Payload Builder
+// ============================================================================
+
+fn default_true_stamp_issue_key() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct JiraExportEcoBody {
+    #[serde(default)]
+    company: Option<String>,
+    eco_id: String,
+    #[serde(default)]
+    project_key: Option<String>,
+    #[serde(default)]
+    issue_type: Option<String>,
+    #[serde(default)]
+    webhook_url: Option<String>,
+    #[serde(default)]
+    external_issue_key: Option<String>,
+    #[serde(default = "default_true_stamp_issue_key")]
+    stamp_issue_key: bool,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+fn jira_priority_name(priority: Option<&str>) -> &'static str {
+    match priority
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "critical" | "urgent" | "highest" | "p0" => "Highest",
+        "high" | "p1" => "High",
+        "low" | "p3" => "Low",
+        "lowest" | "p4" => "Lowest",
+        _ => "Medium",
+    }
+}
+
+/// `POST /api/v2/tenants/{tenant}/integrations/jira/export-eco`
+///
+/// Formats a JIRA-compatible issue JSON payload (summary, BOM/routing redlines, labels, priority,
+/// and Bomcad deep-link) for an Engineering Change Order, optionally stamping `external_issue_key`
+/// onto the persisted `EcoRecord`.
+pub async fn post_jira_export_eco(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: JiraExportEcoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let eco_id = req.eco_id.trim();
+    if eco_id.is_empty() {
+        return Err(ApiV2Err::validation("eco_id must not be empty"));
+    }
+
+    let project_key_raw = req
+        .project_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ENG");
+    let project_key: String = project_key_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if project_key.is_empty() {
+        return Err(ApiV2Err::validation(
+            "project_key must contain alphanumeric characters (e.g. ENG)",
+        ));
+    }
+
+    let issue_type = req
+        .issue_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Task")
+        .to_string();
+
+    let webhook_url = req
+        .webhook_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref url) = webhook_url
+        && !(url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return Err(ApiV2Err::validation(
+            "webhook_url must start with https:// or http://",
+        ));
+    }
+
+    let eco_row = db
+        .list_ecos(&company, None, None)
+        .map_err(map_erp_err_v2)?
+        .into_iter()
+        .find(|r| r.eco_id == eco_id)
+        .ok_or_else(|| ApiV2Err::not_found(format!("ECO '{eco_id}' not found")))?;
+
+    let mut eco: EcoRecord = serde_json::from_str(&eco_row.payload_json).map_err(|e| {
+        ApiV2Err::internal(format!("decoding persisted ECO '{eco_id}' record: {e}"))
+    })?;
+    eco.eco_id = eco_row.eco_id;
+    if !eco_row.status.trim().is_empty() {
+        eco.status = eco_row.status;
+    }
+
+    let deep_link_path = format!("/t/{tenant}/engineering/ecos/{}", eco.eco_id);
+    let deep_link = match req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(base) => format!("{}{}", base.trim_end_matches('/'), deep_link_path),
+        None => deep_link_path,
+    };
+
+    let mut desc_lines: Vec<String> = vec![
+        format!("*Bomcad ECO:* {} ({})", eco.eco_id, eco.status),
+        format!(
+            "*Part:* {} | *Revision:* {} -> {}",
+            eco.part_id.as_str(),
+            eco.from_rev.as_str(),
+            eco.to_rev.as_str()
+        ),
+        format!("*Bomcad Link:* {}", deep_link),
+    ];
+    if let Some(ref reason) = eco.reason {
+        desc_lines.push(format!("*Reason:* {reason}"));
+    }
+    if let Some(eff) = eco.effective_date {
+        desc_lines.push(format!("*Effectivity Date (DATUV):* {eff}"));
+    }
+    if let Some(ref lane) = eco.lane {
+        desc_lines.push(format!("*Lane:* {lane}"));
+    }
+    if let Some(ref wf) = eco.workflow_id {
+        desc_lines.push(format!("*Workflow:* {wf}"));
+    }
+    if let Some(ref so) = eco.sales_order_id {
+        desc_lines.push(format!("*Sales Order:* {so}"));
+    }
+    if let Some(ref ncr) = eco.source_ncr_id {
+        desc_lines.push(format!("*Source NCR:* {ncr}"));
+    }
+    if let Some(ref capa) = eco.source_capa_id {
+        desc_lines.push(format!("*Source CAPA:* {capa}"));
+    }
+
+    if !eco.bom_changes.is_empty() {
+        desc_lines.push(String::new());
+        desc_lines.push("h3. BOM Redlines".to_string());
+        for ch in &eco.bom_changes {
+            let mut line = format!("- [{}] {}", ch.action, ch.part_id.as_str());
+            if let Some(ref repl) = ch.replacement_part_id {
+                line.push_str(&format!(" -> {}", repl.as_str()));
+            }
+            if let Some(q) = ch.qty_per {
+                line.push_str(&format!(" (qty: {q}"));
+                if let Some(u) = ch.unit {
+                    line.push_str(&format!(" {u}"));
+                }
+                line.push(')');
+            }
+            if let Some(ref note) = ch.note {
+                line.push_str(&format!(" — {note}"));
+            }
+            desc_lines.push(line);
+        }
+    }
+
+    if !eco.routing_changes.is_empty() {
+        desc_lines.push(String::new());
+        desc_lines.push("h3. Routing Redlines".to_string());
+        for ch in &eco.routing_changes {
+            let mut line = format!("- [{}] Op {}", ch.action, ch.seq);
+            if let Some(ref name) = ch.op_name {
+                line.push_str(&format!(" ({name})"));
+            }
+            if let Some(ref wc) = ch.work_center {
+                line.push_str(&format!(" @ {wc}"));
+            }
+            if let Some(setup) = ch.setup_min {
+                line.push_str(&format!(" setup={setup}m"));
+            }
+            if let Some(run) = ch.run_min_per_unit {
+                line.push_str(&format!(" run={run}m/ea"));
+            }
+            if let Some(ref note) = ch.note {
+                line.push_str(&format!(" — {note}"));
+            }
+            desc_lines.push(line);
+        }
+    }
+
+    if !eco.held_work_orders.is_empty() {
+        desc_lines.push(String::new());
+        desc_lines.push(format!(
+            "*Held Work Orders:* {}",
+            eco.held_work_orders.join(", ")
+        ));
+    }
+    if !eco.stale_nc_programs.is_empty() {
+        desc_lines.push(format!(
+            "*Stale NC Programs:* {}",
+            eco.stale_nc_programs.join(", ")
+        ));
+    }
+
+    let mut labels = vec!["bomcad".to_string(), "eco".to_string()];
+    if let Some(ref lane) = eco.lane {
+        labels.push(lane.replace(' ', "-"));
+    }
+    if let Some(ref pk) = eco.process_kind {
+        labels.push(pk.replace(' ', "-"));
+    }
+    if eco.source_ncr_id.is_some() || eco.source_capa_id.is_some() {
+        labels.push("quality-capa".to_string());
+    }
+
+    let summary = format!(
+        "[{}] {} ({} Rev {} -> {})",
+        eco.eco_id,
+        eco.title,
+        eco.part_id.as_str(),
+        eco.from_rev.as_str(),
+        eco.to_rev.as_str()
+    );
+    let priority_name = jira_priority_name(eco.priority.as_deref());
+
+    let mut fields = serde_json::Map::new();
+    fields.insert("project".to_string(), json!({ "key": project_key }));
+    fields.insert("issuetype".to_string(), json!({ "name": issue_type }));
+    fields.insert("summary".to_string(), json!(summary));
+    fields.insert("description".to_string(), json!(desc_lines.join("\n")));
+    fields.insert("priority".to_string(), json!({ "name": priority_name }));
+    fields.insert("labels".to_string(), json!(labels));
+    if let Some(due) = eco.due_date {
+        fields.insert("duedate".to_string(), json!(due.to_string()));
+    }
+
+    let resolved_issue_key = if let Some(explicit) = req
+        .external_issue_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit.to_string())
+    } else if eco.external_issue_key.is_some() {
+        eco.external_issue_key.clone()
+    } else if req.stamp_issue_key {
+        let seq = db
+            .next_sequence(&format!("JIRA-{}-{project_key}", company.as_str()))
+            .map_err(map_erp_err_v2)?;
+        Some(format!("{project_key}-{seq}"))
+    } else {
+        None
+    };
+
+    let mut stamped = false;
+    if req.stamp_issue_key
+        && let Some(ref key) = resolved_issue_key
+        && eco.external_issue_key.as_deref() != Some(key.as_str())
+    {
+        eco.external_issue_key = Some(key.clone());
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+            .map_err(map_erp_err_v2)?;
+        stamped = true;
+    }
+
+    let jira_payload = json!({
+        "fields": Value::Object(fields),
+        "bomcad": {
+            "tenant": tenant,
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "part_id": eco.part_id.as_str(),
+            "from_rev": eco.from_rev.as_str(),
+            "to_rev": eco.to_rev.as_str(),
+            "status": eco.status,
+            "deep_link": deep_link,
+            "external_issue_key": resolved_issue_key,
+        }
+    });
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        "v2-integrations",
+        "eco",
+        &eco.eco_id,
+        "eco.jira_exported",
+        json!({
+            "eco_id": eco.eco_id,
+            "project_key": project_key,
+            "external_issue_key": resolved_issue_key,
+            "webhook_url": webhook_url,
+            "stamped": stamped,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.jira_exported",
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "external_issue_key": resolved_issue_key,
+            "actor": principal.user_id,
+        }),
+    );
+
+    let export_status = if webhook_url.is_some() {
+        "webhook_payload_ready"
+    } else {
+        "payload_generated"
+    };
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "eco_id": eco.eco_id,
+        "project_key": project_key,
+        "issue_type": issue_type,
+        "external_issue_key": resolved_issue_key,
+        "stamped": stamped,
+        "deep_link": deep_link,
+        "webhook_url": webhook_url,
+        "export_status": export_status,
+        "payload": jira_payload,
+        "eco": eco,
+    }))
 }
 
 #[cfg(test)]

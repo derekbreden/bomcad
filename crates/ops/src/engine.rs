@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bomcad_erp_core::{
     accounts, Actor, Authorizer, CompanyCode, CostCenter, Currency, ErpError, ErpResult,
     EventEnvelope, EventFilter, EventStore, FiscalPeriod, JournalEntry, JournalLine, PartId,
-    Permission, PlantId, Qty, Revision, WbsId,
+    Permission, PlantId, Qty, Revision, StorageLocation, Unit, WbsId,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -208,6 +208,32 @@ struct WoQuoteLinkedPayload {
     quoted_cost_total: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quote_ref: Option<String>,
+}
+
+fn default_unit_ea() -> Unit {
+    Unit::Ea
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WoComponentUpdateItem {
+    part_id: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    qty_required: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    qty_issued: Decimal,
+    #[serde(default = "default_unit_ea")]
+    unit: Unit,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    unit_standard_cost: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WoComponentsUpdatedPayload {
+    work_order_id: WorkOrderId,
+    #[serde(default)]
+    components: Vec<WoComponentUpdateItem>,
+    #[serde(default)]
+    components_replaced: Option<bool>,
 }
 
 struct StagedKitIssue {
@@ -3384,6 +3410,67 @@ impl OpsEngine {
                         o.status = WorkOrderStatus::Closed;
                         replayed_eco_holds.remove(&o.id);
                         replayed_cancelled.insert(o.id.clone(), p.cancellation);
+                    }
+                }
+                "wo.components_updated" => {
+                    let Ok(p) =
+                        serde_json::from_value::<WoComponentsUpdatedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if p.components_replaced == Some(false)
+                        || (p.components_replaced.is_none() && p.components.is_empty())
+                    {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        let existing_by_part: BTreeMap<PartId, ComponentReservation> = o
+                            .reservations
+                            .iter()
+                            .map(|r| (r.part_id.clone(), r.clone()))
+                            .collect();
+                        let default_sloc = o
+                            .reservations
+                            .first()
+                            .map(|r| r.storage_location.clone())
+                            .unwrap_or_else(|| StorageLocation::new("MAIN"));
+                        let mut next_reservations = Vec::with_capacity(p.components.len());
+                        let mut seen_parts = BTreeSet::new();
+                        for comp in p.components {
+                            if comp.qty_required <= Decimal::ZERO
+                                || !seen_parts.insert(comp.part_id.clone())
+                            {
+                                continue;
+                            }
+                            let prev = existing_by_part.get(&comp.part_id);
+                            let issued_qty = prev
+                                .map(|r| r.issued_qty.max(comp.qty_issued))
+                                .unwrap_or(comp.qty_issued)
+                                .max(Decimal::ZERO);
+                            let unit_standard_cost = comp
+                                .unit_standard_cost
+                                .or_else(|| prev.map(|r| r.unit_standard_cost))
+                                .unwrap_or(Decimal::ZERO);
+                            let storage_location = prev
+                                .map(|r| r.storage_location.clone())
+                                .unwrap_or_else(|| default_sloc.clone());
+                            let backflush = prev.is_some_and(|r| r.backflush);
+                            next_reservations.push(ComponentReservation {
+                                part_id: comp.part_id,
+                                required_qty: Qty::new(comp.qty_required, comp.unit),
+                                issued_qty,
+                                unit_standard_cost,
+                                storage_location,
+                                backflush,
+                            });
+                        }
+                        o.reservations = next_reservations;
                     }
                 }
                 "wo.eco_hold_placed" => {

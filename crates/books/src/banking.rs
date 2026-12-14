@@ -2636,6 +2636,651 @@ pub fn reopen_reconciliation(
     }))
 }
 
+// ============================================================================
+// Classic Paper-Statement Reconciliation (Check-Off Without CSV/OFX Upload)
+// ============================================================================
+
+/// Read-only request for classic paper-statement reconciliation (`books.reconcile.paper_status`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperReconcileStatusRequest {
+    pub account_code: String,
+    #[serde(alias = "cutoff_date")]
+    pub statement_date: NaiveDate,
+    #[serde(alias = "statement_closing", deserialize_with = "de_decimal_flex")]
+    pub ending_balance: Decimal,
+    #[serde(
+        default,
+        alias = "statement_opening",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub opening_balance: Option<Decimal>,
+}
+
+/// Single GL entry touching a reconcilable account on or before the paper statement date.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperReconcileEntry {
+    pub journal_entry_id: String,
+    pub date: NaiveDate,
+    pub reference: String,
+    pub description: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub cleared: bool,
+}
+
+/// Live status report for classic paper-statement reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperReconcileStatusReport {
+    pub account_code: AccountCode,
+    pub account_name: String,
+    pub statement_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub opening_cleared_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ending_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cleared_entries_total: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cleared_balance: Decimal,
+    /// `ending_balance - cleared_balance` (must be `0.00` to complete reconciliation).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub difference: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub books_balance: Decimal,
+    pub cleared_entry_ids: Vec<String>,
+    pub uncleared_entries: Vec<PaperReconcileEntry>,
+    pub all_entries: Vec<PaperReconcileEntry>,
+    pub is_balanced: bool,
+    pub is_completed: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_id: Option<String>,
+}
+
+/// Request to check or uncheck a GL entry in the active paper-statement reconciliation session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperReconcileToggleRequest {
+    pub account_code: String,
+    #[serde(alias = "cutoff_date")]
+    pub statement_date: NaiveDate,
+    #[serde(alias = "entry_id")]
+    pub journal_entry_id: String,
+    /// Explicit target state (`true` = cleared, `false` = uncleared). Toggles when omitted.
+    #[serde(default)]
+    pub cleared: Option<bool>,
+    #[serde(
+        default,
+        alias = "statement_closing",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub ending_balance: Option<Decimal>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+/// Result returned after toggling a GL entry's cleared checkbox in paper reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperReconcileToggleResult {
+    pub account_code: AccountCode,
+    pub statement_date: NaiveDate,
+    pub journal_entry_id: String,
+    pub cleared: bool,
+    pub cleared_entry_ids: Vec<String>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub opening_cleared_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cleared_balance: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub difference: Option<Decimal>,
+}
+
+/// Request to finalize and lock a classic paper-statement reconciliation (`books.reconcile.paper_complete`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperReconcileCompleteRequest {
+    #[serde(default)]
+    pub reconciliation_id: Option<String>,
+    pub account_code: String,
+    #[serde(alias = "cutoff_date")]
+    pub statement_date: NaiveDate,
+    #[serde(alias = "statement_closing", deserialize_with = "de_decimal_flex")]
+    pub ending_balance: Decimal,
+    #[serde(
+        default,
+        alias = "statement_opening",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub opening_balance: Option<Decimal>,
+    /// Optional explicit set of cleared GL entry IDs (when provided, overrides draft toggles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_entry_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PaperReconcileTogglePayload {
+    account_code: AccountCode,
+    statement_date: NaiveDate,
+    journal_entry_id: String,
+    cleared: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PaperReconciliationCompletedPayload {
+    reconciliation_id: String,
+    account_code: AccountCode,
+    statement_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    opening_cleared_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    ending_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    cleared_balance: Decimal,
+    cleared_entry_ids: Vec<String>,
+}
+
+#[derive(Default)]
+struct PaperReconcileState {
+    session_cleared: BTreeSet<String>,
+    completed: Vec<PaperReconciliationCompletedPayload>,
+}
+
+fn load_paper_reconcile_state(
+    ws: &BooksWorkspace,
+    account: &AccountCode,
+    statement_date: NaiveDate,
+) -> ErpResult<PaperReconcileState> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_paper_reconciliation".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+
+    let mut state = PaperReconcileState::default();
+    for ev in events {
+        match ev.event_type.as_str() {
+            "books.paper_reconcile_toggled" => {
+                if let Ok(t) = serde_json::from_value::<PaperReconcileTogglePayload>(ev.payload)
+                    && &t.account_code == account
+                    && t.statement_date == statement_date
+                {
+                    if t.cleared {
+                        state.session_cleared.insert(t.journal_entry_id);
+                    } else {
+                        state.session_cleared.remove(&t.journal_entry_id);
+                    }
+                }
+            }
+            "books.paper_reconciliation_completed" => {
+                if let Ok(c) =
+                    serde_json::from_value::<PaperReconciliationCompletedPayload>(ev.payload)
+                    && &c.account_code == account
+                {
+                    state.completed.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(state)
+}
+
+fn paper_reconcile_baseline(
+    ws: &BooksWorkspace,
+    code: &AccountCode,
+    statement_date: NaiveDate,
+    gl_entries: &[GlAccountMovement],
+    paper_state: &PaperReconcileState,
+    explicit_opening: Option<Decimal>,
+) -> ErpResult<(Decimal, BTreeSet<String>, Option<PaperReconciliationCompletedPayload>)> {
+    let ccy = ws.currency();
+    let stmt_state = load_statement_state(ws, code)?;
+
+    let current_completed = paper_state
+        .completed
+        .iter()
+        .rev()
+        .find(|c| c.statement_date == statement_date)
+        .cloned();
+
+    // Permanently locked entries from any completed paper OR imported reconciliation strictly
+    // prior to `statement_date`.
+    let mut prior_locked_ids: BTreeSet<String> = BTreeSet::new();
+    let mut latest_prior: Option<(NaiveDate, Decimal)> = None;
+
+    for c in &paper_state.completed {
+        if c.statement_date < statement_date {
+            prior_locked_ids.extend(c.cleared_entry_ids.iter().cloned());
+            if latest_prior.is_none_or(|(d, _)| c.statement_date >= d) {
+                latest_prior = Some((c.statement_date, c.ending_balance));
+            }
+        }
+    }
+    for r in stmt_state.active_reconciliations.values() {
+        if r.cutoff_date < statement_date {
+            prior_locked_ids.extend(r.cleared_journal_ids.iter().cloned());
+            if latest_prior.is_none_or(|(d, _)| r.cutoff_date >= d) {
+                latest_prior = Some((r.cutoff_date, r.statement_closing));
+            }
+        }
+    }
+
+    let opening_cleared = if let Some(exp) = explicit_opening {
+        round_ccy(exp, ccy)
+    } else if let Some(ref done) = current_completed {
+        done.opening_cleared_balance
+    } else if let Some((_, prev_ending)) = latest_prior {
+        prev_ending
+    } else {
+        // First reconciliation ever: fold opening balance entries (`OPEN-*`) on/before statement_date
+        // into opening_cleared_balance so owners only check off operating transactions!
+        let open_sum: Decimal = gl_entries
+            .iter()
+            .filter(|g| g.posting_date <= statement_date && g.journal_entry_id.starts_with("OPEN-"))
+            .map(|g| g.signed_impact)
+            .sum();
+        round_ccy(open_sum, ccy)
+    };
+
+    Ok((opening_cleared, prior_locked_ids, current_completed))
+}
+
+/// Computes live Classic Paper-Statement Reconciliation status (`books.reconcile.paper_status`)
+/// without requiring any CSV or OFX statement upload.
+pub fn paper_reconcile_status(
+    ws: &BooksWorkspace,
+    req: PaperReconcileStatusRequest,
+) -> ErpResult<PaperReconcileStatusReport> {
+    let code = AccountCode::from(req.account_code.trim());
+    let catalog = load_accounts_catalog(ws)?;
+    let acct = catalog
+        .get(&code)
+        .ok_or_else(|| ErpError::NotFound(format!("account '{}' not found", req.account_code)))?;
+    if !is_account_reconcilable(acct) {
+        return Err(ErpError::Validation(format!(
+            "account '{}' ({}) is not a reconcilable Bank, Credit Card, Operating LOC, or Loan account",
+            acct.code.as_str(),
+            acct.name
+        )));
+    }
+
+    let ccy = ws.currency();
+    let ending_balance = round_ccy(req.ending_balance, ccy);
+    let engine = build_finance_engine(ws)?;
+    let tb = engine.trial_balance(ws.store(), ws.company(), req.statement_date)?;
+    let books_balance = match acct.account_type {
+        AccountType::Asset => round_ccy(tb.account_debit_minus_credit(code.as_str()), ccy),
+        AccountType::Liability => round_ccy(-tb.account_debit_minus_credit(code.as_str()), ccy),
+        _ => round_ccy(tb.account_debit_minus_credit(code.as_str()), ccy),
+    };
+
+    let gl_entries = load_account_gl_entries(ws, &code, acct.account_type)?;
+    let paper_state = load_paper_reconcile_state(ws, &code, req.statement_date)?;
+    let (opening_cleared_balance, prior_locked_ids, current_completed) = paper_reconcile_baseline(
+        ws,
+        &code,
+        req.statement_date,
+        &gl_entries,
+        &paper_state,
+        req.opening_balance,
+    )?;
+
+    let active_cleared_set: BTreeSet<String> = match &current_completed {
+        Some(done) => done.cleared_entry_ids.iter().cloned().collect(),
+        None => paper_state.session_cleared.clone(),
+    };
+
+    let mut all_entries = Vec::new();
+    let mut uncleared_entries = Vec::new();
+    let mut cleared_entry_ids = Vec::new();
+    let mut cleared_entries_total = Decimal::ZERO;
+
+    let mut eligible: Vec<&GlAccountMovement> = gl_entries
+        .iter()
+        .filter(|g| {
+            g.posting_date <= req.statement_date
+                && !g.journal_entry_id.starts_with("OPEN-")
+                && !prior_locked_ids.contains(&g.journal_entry_id)
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        a.posting_date
+            .cmp(&b.posting_date)
+            .then(a.journal_entry_id.cmp(&b.journal_entry_id))
+    });
+
+    for g in eligible {
+        let is_cleared = active_cleared_set.contains(&g.journal_entry_id);
+        let desc = if g.memo.trim().is_empty() {
+            g.reference.clone()
+        } else {
+            g.memo.clone()
+        };
+        let row = PaperReconcileEntry {
+            journal_entry_id: g.journal_entry_id.clone(),
+            date: g.posting_date,
+            reference: g.reference.clone(),
+            description: desc,
+            amount: round_ccy(g.signed_impact, ccy),
+            cleared: is_cleared,
+        };
+        if is_cleared {
+            cleared_entries_total = round_ccy(cleared_entries_total + row.amount, ccy);
+            cleared_entry_ids.push(row.journal_entry_id.clone());
+        } else {
+            uncleared_entries.push(row.clone());
+        }
+        all_entries.push(row);
+    }
+
+    let cleared_balance = round_ccy(opening_cleared_balance + cleared_entries_total, ccy);
+    let difference = normalize_zero(round_ccy(ending_balance - cleared_balance, ccy));
+    let is_balanced = difference.is_zero();
+    let is_completed = current_completed.is_some();
+    let status = if is_completed {
+        "completed".to_string()
+    } else if is_balanced {
+        "ready_to_complete".to_string()
+    } else {
+        "in_progress".to_string()
+    };
+
+    Ok(PaperReconcileStatusReport {
+        account_code: code,
+        account_name: acct.name.clone(),
+        statement_date: req.statement_date,
+        opening_cleared_balance,
+        ending_balance,
+        cleared_entries_total,
+        cleared_balance,
+        difference,
+        books_balance,
+        cleared_entry_ids,
+        uncleared_entries,
+        all_entries,
+        is_balanced,
+        is_completed,
+        status,
+        reconciliation_id: current_completed.map(|c| c.reconciliation_id),
+    })
+}
+
+/// Checks or unchecks a GL journal entry in an active Classic Paper-Statement Reconciliation session
+/// (`books.reconcile.paper_toggle`).
+pub fn paper_reconcile_toggle(
+    ws: &BooksWorkspace,
+    req: PaperReconcileToggleRequest,
+) -> ErpResult<PaperReconcileToggleResult> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.reconcile.paper_toggle")?;
+    let code = AccountCode::from(req.account_code.trim());
+    let je_id = req.journal_entry_id.trim();
+    if je_id.is_empty() {
+        return Err(ErpError::Validation(
+            "journal_entry_id must not be empty".into(),
+        ));
+    }
+
+    let catalog = load_accounts_catalog(ws)?;
+    let acct = catalog
+        .get(&code)
+        .ok_or_else(|| ErpError::NotFound(format!("account '{}' not found", req.account_code)))?;
+    if !is_account_reconcilable(acct) {
+        return Err(ErpError::Validation(format!(
+            "account '{}' ({}) is not a reconcilable Bank, Credit Card, Operating LOC, or Loan account",
+            acct.code.as_str(),
+            acct.name
+        )));
+    }
+
+    let gl_entries = load_account_gl_entries(ws, &code, acct.account_type)?;
+    let paper_state = load_paper_reconcile_state(ws, &code, req.statement_date)?;
+    let (opening_cleared_balance, prior_locked_ids, current_completed) = paper_reconcile_baseline(
+        ws,
+        &code,
+        req.statement_date,
+        &gl_entries,
+        &paper_state,
+        None,
+    )?;
+
+    if let Some(done) = current_completed {
+        return Err(ErpError::Validation(format!(
+            "paper reconciliation '{}' for account '{}' on {} is already locked",
+            done.reconciliation_id,
+            code.as_str(),
+            req.statement_date
+        )));
+    }
+    if prior_locked_ids.contains(je_id) {
+        return Err(ErpError::Validation(format!(
+            "journal entry '{je_id}' was already reconciled in a prior statement"
+        )));
+    }
+    let touches_on_or_before = gl_entries.iter().any(|g| {
+        g.journal_entry_id == je_id
+            && g.posting_date <= req.statement_date
+            && !g.journal_entry_id.starts_with("OPEN-")
+    });
+    if !touches_on_or_before {
+        return Err(ErpError::NotFound(format!(
+            "eligible uncleared journal entry '{je_id}' touching account '{}' on or before {} not found",
+            code.as_str(),
+            req.statement_date
+        )));
+    }
+
+    let currently_cleared = paper_state.session_cleared.contains(je_id);
+    let new_cleared = req.cleared.unwrap_or(!currently_cleared);
+
+    let payload = PaperReconcileTogglePayload {
+        account_code: code.clone(),
+        statement_date: req.statement_date,
+        journal_entry_id: je_id.to_string(),
+        cleared: new_cleared,
+    };
+    let session_agg_id = format!("{}::{}", code.as_str(), req.statement_date);
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_paper_reconciliation",
+        &session_agg_id,
+        "books.paper_reconcile_toggled",
+        serde_json::to_value(&payload)?,
+    )
+    .with_occurred_at(date_to_utc(req.statement_date));
+    ws.store().append(&[ev])?;
+
+    let mut next_cleared = paper_state.session_cleared;
+    if new_cleared {
+        next_cleared.insert(je_id.to_string());
+    } else {
+        next_cleared.remove(je_id);
+    }
+
+    let ccy = ws.currency();
+    let cleared_sum: Decimal = gl_entries
+        .iter()
+        .filter(|g| g.posting_date <= req.statement_date && next_cleared.contains(&g.journal_entry_id))
+        .map(|g| round_ccy(g.signed_impact, ccy))
+        .sum();
+    let cleared_balance = round_ccy(opening_cleared_balance + cleared_sum, ccy);
+    let difference = req
+        .ending_balance
+        .map(|end| normalize_zero(round_ccy(round_ccy(end, ccy) - cleared_balance, ccy)));
+
+    Ok(PaperReconcileToggleResult {
+        account_code: code,
+        statement_date: req.statement_date,
+        journal_entry_id: je_id.to_string(),
+        cleared: new_cleared,
+        cleared_entry_ids: next_cleared.into_iter().collect(),
+        opening_cleared_balance,
+        cleared_balance,
+        difference,
+    })
+}
+
+/// Finalizes and locks a Classic Paper-Statement Reconciliation (`books.reconcile.paper_complete`).
+/// Fails closed (HTTP 422) if `ending_balance - cleared_balance != 0.00`.
+pub fn paper_reconcile_complete(
+    ws: &BooksWorkspace,
+    req: PaperReconcileCompleteRequest,
+) -> ErpResult<PaperReconcileStatusReport> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.reconcile.paper_complete")?;
+    let code = AccountCode::from(req.account_code.trim());
+    let catalog = load_accounts_catalog(ws)?;
+    let acct = catalog
+        .get(&code)
+        .ok_or_else(|| ErpError::NotFound(format!("account '{}' not found", req.account_code)))?;
+    if !is_account_reconcilable(acct) {
+        return Err(ErpError::Validation(format!(
+            "account '{}' ({}) is not a reconcilable Bank, Credit Card, Operating LOC, or Loan account",
+            acct.code.as_str(),
+            acct.name
+        )));
+    }
+
+    let ccy = ws.currency();
+    let ending_balance = round_ccy(req.ending_balance, ccy);
+    let gl_entries = load_account_gl_entries(ws, &code, acct.account_type)?;
+    let paper_state = load_paper_reconcile_state(ws, &code, req.statement_date)?;
+    let (opening_cleared_balance, prior_locked_ids, current_completed) = paper_reconcile_baseline(
+        ws,
+        &code,
+        req.statement_date,
+        &gl_entries,
+        &paper_state,
+        req.opening_balance,
+    )?;
+
+    let recon_id = req
+        .reconciliation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("PAPER-RECON-{}-{}", code.as_str(), req.statement_date));
+
+    if let Some(done) = current_completed {
+        if done.ending_balance == ending_balance {
+            return paper_reconcile_status(
+                ws,
+                PaperReconcileStatusRequest {
+                    account_code: req.account_code,
+                    statement_date: req.statement_date,
+                    ending_balance,
+                    opening_balance: Some(done.opening_cleared_balance),
+                },
+            );
+        }
+        return Err(ErpError::Validation(format!(
+            "paper reconciliation '{}' for account '{}' on {} is already locked with ending balance {}",
+            done.reconciliation_id,
+            code.as_str(),
+            req.statement_date,
+            fmt_money_2(done.ending_balance)
+        )));
+    }
+
+    let eligible_by_id: BTreeMap<String, &GlAccountMovement> = gl_entries
+        .iter()
+        .filter(|g| {
+            g.posting_date <= req.statement_date
+                && !g.journal_entry_id.starts_with("OPEN-")
+                && !prior_locked_ids.contains(&g.journal_entry_id)
+        })
+        .map(|g| (g.journal_entry_id.clone(), g))
+        .collect();
+
+    let cleared_set: BTreeSet<String> = match req.cleared_entry_ids {
+        Some(explicit_ids) => {
+            let mut set = BTreeSet::new();
+            for raw_id in explicit_ids {
+                let id = raw_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if !eligible_by_id.contains_key(id) {
+                    return Err(ErpError::Validation(format!(
+                        "journal entry '{id}' is not an eligible uncleared entry for account '{}' on or before {}",
+                        code.as_str(),
+                        req.statement_date
+                    )));
+                }
+                set.insert(id.to_string());
+            }
+            set
+        }
+        None => paper_state
+            .session_cleared
+            .into_iter()
+            .filter(|id| eligible_by_id.contains_key(id))
+            .collect(),
+    };
+
+    let cleared_entries_total: Decimal = cleared_set
+        .iter()
+        .filter_map(|id| eligible_by_id.get(id))
+        .map(|g| round_ccy(g.signed_impact, ccy))
+        .sum();
+    let cleared_balance = round_ccy(opening_cleared_balance + cleared_entries_total, ccy);
+    let difference = normalize_zero(round_ccy(ending_balance - cleared_balance, ccy));
+
+    if !difference.is_zero() {
+        return Err(ErpError::Validation(format!(
+            "cannot complete paper reconciliation for account '{}' as of {}: difference is {} (statement ending balance {} vs cleared balance {})",
+            code.as_str(),
+            req.statement_date,
+            fmt_money_2(difference),
+            fmt_money_2(ending_balance),
+            fmt_money_2(cleared_balance)
+        )));
+    }
+
+    let payload = PaperReconciliationCompletedPayload {
+        reconciliation_id: recon_id.clone(),
+        account_code: code.clone(),
+        statement_date: req.statement_date,
+        opening_cleared_balance,
+        ending_balance,
+        cleared_balance,
+        cleared_entry_ids: cleared_set.into_iter().collect(),
+    };
+    let ev = EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_paper_reconciliation",
+        &recon_id,
+        "books.paper_reconciliation_completed",
+        serde_json::to_value(&payload)?,
+    )
+    .with_occurred_at(date_to_utc(req.statement_date));
+    ws.store().append(&[ev])?;
+
+    paper_reconcile_status(
+        ws,
+        PaperReconcileStatusRequest {
+            account_code: req.account_code,
+            statement_date: req.statement_date,
+            ending_balance,
+            opening_balance: Some(opening_cleared_balance),
+        },
+    )
+}
+
 /// Shared helper returning a live map of `journal_entry_id -> statement_line_id` for all currently
 /// matched (not unmatched) statement lines across the company (used by `checks.rs` for `Cleared` status).
 pub(crate) fn active_matched_journals_map(

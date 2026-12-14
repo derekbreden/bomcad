@@ -922,6 +922,9 @@ fn seed_hardware_d2c_workspace(
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
 
     let mut pcba_mrp = BTreeMap::new();
@@ -965,6 +968,10 @@ fn seed_hardware_d2c_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("SP-PCBA-01"),
@@ -988,6 +995,10 @@ fn seed_hardware_d2c_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: pcba_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("SP-CLAMP-01"),
@@ -1012,6 +1023,10 @@ fn seed_hardware_d2c_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("SP-CORE-01"),
@@ -1035,6 +1050,10 @@ fn seed_hardware_d2c_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("SP-UNIT-01"),
@@ -1058,6 +1077,10 @@ fn seed_hardware_d2c_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
     ];
 
@@ -1272,6 +1295,9 @@ fn seed_ag_farm_workspace(
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
         CustomerRecord {
             id: CustomerId::new("C-CIDERY"),
@@ -1292,6 +1318,9 @@ fn seed_ag_farm_workspace(
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
     ];
     let vendors = vec![
@@ -1706,6 +1735,9 @@ fn seed_cnc_job_shop_workspace(
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let vendor = VendorRecord {
         id: VendorId::new("V-METALS"),
@@ -1758,6 +1790,10 @@ fn seed_cnc_job_shop_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("BAR-174PH-15IN"),
@@ -1790,6 +1826,10 @@ fn seed_cnc_job_shop_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("RP-MANIFOLD-01"),
@@ -1814,6 +1854,10 @@ fn seed_cnc_job_shop_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
     ];
 
@@ -2662,6 +2706,9 @@ fn seed_enterprise_mfg_workspace(
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let vendor = VendorRecord {
         id: VendorId::new("V-FORGE"),
@@ -2779,6 +2826,10 @@ fn seed_enterprise_mfg_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: cast_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("MHC-SPOOL-01"),
@@ -2803,6 +2854,10 @@ fn seed_enterprise_mfg_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: spool_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("MHC-SOL-01"),
@@ -2826,6 +2881,10 @@ fn seed_enterprise_mfg_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: sol_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("MHC-VALVE-ASSY"),
@@ -2849,6 +2908,10 @@ fn seed_enterprise_mfg_workspace(
             total_shelf_life_days: None,
             valuation_method: Some("fifo".to_string()),
             plant_mrp: valve_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
     ];
 
@@ -3032,8 +3095,18 @@ fn seed_enterprise_mfg_workspace(
             expense_account: None,
             cost_center: None,
             vendor_promise_date: None,
+            work_order_id: None,
+            wbs_id: None,
+            required_date: None,
+            vendor_confirmed_date: None,
         }],
         landed_cost_charges: Vec::new(),
+        required_date: None,
+        vendor_confirmed_date: None,
+        vendor_ack_status: None,
+        carrier: None,
+        tracking_number: None,
+        expedite_notes: Vec::new(),
     };
 
     let so_due = today + ChronoDuration::days(14);
@@ -3060,6 +3133,10 @@ fn seed_enterprise_mfg_workspace(
             unit_price: dec("590.00"),
             requested_date: Some(so_due),
             wbs_id: None,
+            configuration_json: None,
+            configured_sku: None,
+            configured_file_id: None,
+            is_configured_mto: false,
         }],
         delivery_block: None,
         billing_block: None,

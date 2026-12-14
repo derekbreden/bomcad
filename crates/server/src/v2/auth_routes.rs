@@ -2,17 +2,22 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::routing::{get, put};
 use bomcad_auth::{
-    format_clear_session_cookie, format_session_set_cookie,
+    AuthMode, format_clear_session_cookie, format_session_set_cookie, generate_random_token,
+    normalize_email,
 };
 use bomcad_erp_core::{CompanyCode, ErpError, PlantId, Role};
 use chrono::{DateTime, Duration, Utc};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, authenticate_user, authorized_tenant_slugs,
@@ -410,6 +415,586 @@ pub async fn auth_revoke_token(
     ok_v2(json!({
         "token_id": token_id,
         "revoked": revoked,
+    }))
+}
+
+// ============================================================================
+// Team & CCB Roles Administration (`/api/v2/tenants/{tenant}/members`)
+// ============================================================================
+
+/// Mounts Admin-only tenant team membership CRUD routes under `/tenants/{tenant}/members`.
+///
+/// Coordinator mounts this router via `.merge(auth_routes::members_router())` in `v2/mod.rs`.
+pub fn members_router() -> Router<Arc<V2State>> {
+    Router::new()
+        .route(
+            "/tenants/{tenant}/members",
+            get(list_tenant_members).post(add_tenant_member),
+        )
+        .route(
+            "/tenants/{tenant}/members/{user_id}",
+            put(update_tenant_member).delete(delete_tenant_member),
+        )
+}
+
+#[derive(Debug, Clone)]
+struct TenantMemberView {
+    user_id: String,
+    email: String,
+    display_name: String,
+    is_active: bool,
+    created_at: String,
+    roles: Vec<Role>,
+    allowed_companies: Vec<CompanyCode>,
+    allowed_plants: Vec<PlantId>,
+    is_local_owner: bool,
+}
+
+fn parse_member_role(raw: &str) -> Result<Role, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "admin" | "administrator" | "owner" => Ok(Role::Admin),
+        "engineer" | "engineering" => Ok(Role::Engineer),
+        "quality" | "quality_inspector" | "qa" => Ok(Role::QualityInspector),
+        "manufacturing" | "mfg" | "planner" => Ok(Role::Planner),
+        "buyer" | "purchasing" | "procurement" => Ok(Role::Buyer),
+        "accountant" | "finance" => Ok(Role::Accountant),
+        "sales_rep" | "sales" => Ok(Role::SalesRep),
+        "operator" | "shop_floor_operator" | "shop_floor" => Ok(Role::ShopFloorOperator),
+        "warehouse" | "warehouse_operator" => Ok(Role::WarehouseOperator),
+        "viewer" | "auditor" | "read_only" => Ok(Role::Auditor),
+        "agent" => Err(ApiV2Err::validation(
+            "Human team memberships cannot use the agent role; create a scoped agent token instead",
+        )),
+        other => Err(ApiV2Err::validation(format!(
+            "Unsupported role '{other}'. Choose one of: admin, engineer, quality, manufacturing, planner, buyer, accountant, sales_rep, operator, warehouse_operator, or viewer."
+        ))),
+    }
+}
+
+fn parse_member_roles(
+    single: Option<&str>,
+    many: &[String],
+) -> Result<Vec<Role>, ApiV2Err> {
+    let mut parsed = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(r) = single.map(str::trim).filter(|s| !s.is_empty()) {
+        let role = parse_member_role(r)?;
+        if seen.insert(role) {
+            parsed.push(role);
+        }
+    }
+    for raw in many {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let role = parse_member_role(trimmed)?;
+        if seen.insert(role) {
+            parsed.push(role);
+        }
+    }
+    if parsed.is_empty() {
+        return Err(ApiV2Err::validation(
+            "Please select at least one role for this team member",
+        ));
+    }
+    Ok(parsed)
+}
+
+fn format_friendly_role(role: Role) -> &'static str {
+    match role {
+        Role::Admin => "admin",
+        Role::Engineer => "engineer",
+        Role::QualityInspector => "quality",
+        Role::Planner => "planner",
+        Role::Buyer => "buyer",
+        Role::Accountant => "accountant",
+        Role::SalesRep => "sales_rep",
+        Role::ShopFloorOperator => "operator",
+        Role::WarehouseOperator => "warehouse_operator",
+        Role::Auditor => "viewer",
+        Role::Agent => "agent",
+    }
+}
+
+fn serialize_member(m: &TenantMemberView) -> Value {
+    let primary_role = m
+        .roles
+        .first()
+        .copied()
+        .map(format_friendly_role)
+        .unwrap_or("viewer");
+    let friendly_roles: Vec<&'static str> = m.roles.iter().copied().map(format_friendly_role).collect();
+    json!({
+        "user_id": m.user_id,
+        "email": m.email,
+        "display_name": m.display_name,
+        "is_active": m.is_active,
+        "created_at": m.created_at,
+        "role": primary_role,
+        "roles": m.roles,
+        "role_labels": friendly_roles,
+        "allowed_companies": m.allowed_companies,
+        "allowed_plants": m.allowed_plants,
+        "is_local_owner": m.is_local_owner,
+    })
+}
+
+fn require_tenant_admin(
+    state: &V2State,
+    headers: &HeaderMap,
+    tenant: &str,
+) -> Result<bomcad_auth::AuthenticatedPrincipal, ApiV2Err> {
+    let principal = authenticate_for_tenant(state, headers, tenant)?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "Agent tokens cannot manage workspace team members",
+        ));
+    }
+    if !principal.actor.roles.contains(&Role::Admin) {
+        return Err(ApiV2Err::forbidden(
+            "Managing team members requires an Admin role on this workspace",
+        ));
+    }
+    Ok(principal)
+}
+
+fn load_tenant_members_view(
+    state: &V2State,
+    tenant: &str,
+) -> Result<Vec<TenantMemberView>, ApiV2Err> {
+    let mut members = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    if let Some(db_path) = state.auth.store().path() {
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| ApiV2Err::internal(format!("opening auth database: {e}")))?;
+        let _ = conn.busy_timeout(StdDuration::from_secs(5));
+        let mut stmt = conn
+            .prepare(
+                "SELECT u.user_id, u.email, u.display_name, u.is_active, u.created_at, \
+                        m.roles_json, m.allowed_companies_json, m.allowed_plants_json \
+                 FROM memberships m \
+                 INNER JOIN users u ON u.user_id = m.user_id \
+                 WHERE m.tenant_slug = ?1 \
+                 ORDER BY u.display_name ASC, u.email ASC",
+            )
+            .map_err(|e| ApiV2Err::internal(format!("querying workspace members: {e}")))?;
+        let rows = stmt
+            .query_map(params![tenant], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(|e| ApiV2Err::internal(format!("reading workspace members: {e}")))?;
+        for row in rows {
+            let (user_id, email, display_name, is_active, created_at, roles_json, cos_json, plants_json) =
+                row.map_err(|e| ApiV2Err::internal(format!("decoding member row: {e}")))?;
+            let roles: Vec<Role> = serde_json::from_str(&roles_json).unwrap_or_default();
+            let allowed_companies: Vec<CompanyCode> =
+                serde_json::from_str(&cos_json).unwrap_or_default();
+            let allowed_plants: Vec<PlantId> =
+                serde_json::from_str(&plants_json).unwrap_or_default();
+            let is_local_owner = matches!(
+                state.auth.mode(),
+                AuthMode::LocalSingleOwner { owner_user_id, .. } if owner_user_id == &user_id
+            );
+            seen_ids.insert(user_id.clone());
+            members.push(TenantMemberView {
+                user_id,
+                email,
+                display_name,
+                is_active,
+                created_at,
+                roles,
+                allowed_companies,
+                allowed_plants,
+                is_local_owner,
+            });
+        }
+    }
+
+    if let AuthMode::LocalSingleOwner {
+        owner_user_id,
+        owner_display_name,
+        ..
+    } = state.auth.mode()
+        && !seen_ids.contains(owner_user_id)
+    {
+        let user_opt = state
+            .auth
+            .store()
+            .get_user_by_id(owner_user_id)
+            .map_err(map_erp_err_v2)?;
+        let (email, display_name, is_active, created_at) = match user_opt {
+            Some(u) => (u.email, u.display_name, u.is_active, u.created_at.to_rfc3339()),
+            None => (
+                format!("{owner_user_id}@local.bomcad"),
+                owner_display_name.clone(),
+                true,
+                Utc::now().to_rfc3339(),
+            ),
+        };
+        members.insert(
+            0,
+            TenantMemberView {
+                user_id: owner_user_id.clone(),
+                email,
+                display_name,
+                is_active,
+                created_at,
+                roles: vec![Role::Admin],
+                allowed_companies: Vec::new(),
+                allowed_plants: Vec::new(),
+                is_local_owner: true,
+            },
+        );
+    }
+
+    Ok(members)
+}
+
+#[derive(Debug, Deserialize)]
+struct AddTenantMemberBody {
+    email: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    allowed_companies: Vec<CompanyCode>,
+    #[serde(default)]
+    allowed_plants: Vec<PlantId>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTenantMemberBody {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    allowed_companies: Option<Vec<CompanyCode>>,
+    #[serde(default)]
+    allowed_plants: Option<Vec<PlantId>>,
+    #[serde(default)]
+    is_active: Option<bool>,
+}
+
+/// `GET /api/v2/tenants/{tenant}/members` — lists workspace team members and their RBAC / CCB roles.
+pub async fn list_tenant_members(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+) -> ApiV2Result {
+    let _principal = require_tenant_admin(&state, &headers, &tenant)?;
+    let members = load_tenant_members_view(&state, &tenant)?;
+    let serialized: Vec<Value> = members.iter().map(serialize_member).collect();
+    ok_v2(json!({
+        "tenant": tenant,
+        "members": serialized,
+        "available_roles": [
+            "admin",
+            "engineer",
+            "quality",
+            "manufacturing",
+            "planner",
+            "buyer",
+            "accountant",
+            "sales_rep",
+            "operator",
+            "warehouse_operator",
+            "viewer"
+        ],
+    }))
+}
+
+/// `POST /api/v2/tenants/{tenant}/members` — adds or invites a team member with an assigned role.
+pub async fn add_tenant_member(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = require_tenant_admin(&state, &headers, &tenant)?;
+    let req: AddTenantMemberBody = parse_json_body(&body)?;
+    let normalized_email = normalize_email(&req.email).map_err(map_erp_err_v2)?;
+    let roles = parse_member_roles(req.role.as_deref(), &req.roles)?;
+
+    let mut created_user = false;
+    let mut temporary_password_generated = false;
+
+    let user = match state
+        .auth
+        .store()
+        .get_user_by_email(&normalized_email)
+        .map_err(map_erp_err_v2)?
+    {
+        Some(existing) => existing,
+        None => {
+            let display_name = req
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    normalized_email
+                        .split('@')
+                        .next()
+                        .unwrap_or("Team Member")
+                        .to_string()
+                });
+            let password = match req
+                .password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(pw) => pw.to_string(),
+                None => {
+                    temporary_password_generated = true;
+                    generate_random_token("invite_")
+                }
+            };
+            created_user = true;
+            state
+                .auth
+                .register_user(&normalized_email, &display_name, &password)
+                .map_err(map_erp_err_v2)?
+        }
+    };
+
+    let membership = state
+        .auth
+        .grant_membership(
+            &user.user_id,
+            &tenant,
+            roles,
+            req.allowed_companies,
+            req.allowed_plants,
+        )
+        .map_err(map_erp_err_v2)?;
+
+    let view = TenantMemberView {
+        user_id: user.user_id.clone(),
+        email: user.email.clone(),
+        display_name: user.display_name.clone(),
+        is_active: user.is_active,
+        created_at: user.created_at.to_rfc3339(),
+        roles: membership.roles,
+        allowed_companies: membership.allowed_companies,
+        allowed_plants: membership.allowed_plants,
+        is_local_owner: false,
+    };
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "team.member_added",
+            "user_id": view.user_id,
+            "email": view.email,
+            "roles": view.roles,
+            "actor": principal.user_id,
+        }),
+    );
+
+    created_v2(json!({
+        "member": serialize_member(&view),
+        "created_user": created_user,
+        "temporary_password_generated": temporary_password_generated,
+    }))
+}
+
+/// `PUT /api/v2/tenants/{tenant}/members/{user_id}` — updates a team member's role(s) or scope.
+pub async fn update_tenant_member(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, user_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = require_tenant_admin(&state, &headers, &tenant)?;
+    let req: UpdateTenantMemberBody = parse_json_body(&body)?;
+
+    let user = state
+        .auth
+        .store()
+        .get_user_by_id(&user_id)
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("Team member '{user_id}' not found")))?;
+
+    let is_local_owner = matches!(
+        state.auth.mode(),
+        AuthMode::LocalSingleOwner { owner_user_id, .. } if owner_user_id == &user_id
+    );
+    let existing_membership = state
+        .auth
+        .store()
+        .get_membership(&user_id, &tenant)
+        .map_err(map_erp_err_v2)?;
+
+    if existing_membership.is_none() && !is_local_owner {
+        return Err(ApiV2Err::not_found(format!(
+            "Team member '{user_id}' is not a member of workspace '{tenant}'"
+        )));
+    }
+
+    let current_roles = existing_membership
+        .as_ref()
+        .map(|m| m.roles.clone())
+        .unwrap_or_else(|| vec![Role::Admin]);
+    let next_roles = if req.role.is_some() || !req.roles.is_empty() {
+        parse_member_roles(req.role.as_deref(), &req.roles)?
+    } else {
+        current_roles.clone()
+    };
+
+    let currently_admin = current_roles.contains(&Role::Admin) || is_local_owner;
+    let next_is_admin = next_roles.contains(&Role::Admin);
+    let next_is_active = req.is_active.unwrap_or(user.is_active);
+
+    if is_local_owner && (!next_is_admin || !next_is_active) {
+        return Err(ApiV2Err::conflict(
+            "Cannot remove Admin access from the local workspace owner",
+        ));
+    }
+    if currently_admin && (!next_is_admin || !next_is_active) {
+        let all_members = load_tenant_members_view(&state, &tenant)?;
+        let other_active_admins = all_members
+            .iter()
+            .filter(|m| m.user_id != user_id && m.is_active && m.roles.contains(&Role::Admin))
+            .count();
+        if other_active_admins == 0 {
+            return Err(ApiV2Err::conflict(
+                "Cannot demote or deactivate the last remaining Admin on this workspace",
+            ));
+        }
+    }
+
+    let next_companies = req.allowed_companies.unwrap_or_else(|| {
+        existing_membership
+            .as_ref()
+            .map(|m| m.allowed_companies.clone())
+            .unwrap_or_default()
+    });
+    let next_plants = req.allowed_plants.unwrap_or_else(|| {
+        existing_membership
+            .as_ref()
+            .map(|m| m.allowed_plants.clone())
+            .unwrap_or_default()
+    });
+
+    let membership = state
+        .auth
+        .grant_membership(&user_id, &tenant, next_roles, next_companies, next_plants)
+        .map_err(map_erp_err_v2)?;
+
+    if let Some(active) = req.is_active {
+        let _ = state
+            .auth
+            .store()
+            .set_user_active(&user_id, active)
+            .map_err(map_erp_err_v2)?;
+    }
+
+    let view = TenantMemberView {
+        user_id: user.user_id,
+        email: user.email,
+        display_name: user.display_name,
+        is_active: next_is_active,
+        created_at: user.created_at.to_rfc3339(),
+        roles: membership.roles,
+        allowed_companies: membership.allowed_companies,
+        allowed_plants: membership.allowed_plants,
+        is_local_owner,
+    };
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "team.member_updated",
+            "user_id": view.user_id,
+            "roles": view.roles,
+            "is_active": view.is_active,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "member": serialize_member(&view),
+    }))
+}
+
+/// `DELETE /api/v2/tenants/{tenant}/members/{user_id}` — removes a user's membership from the workspace.
+pub async fn delete_tenant_member(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, user_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> ApiV2Result {
+    let principal = require_tenant_admin(&state, &headers, &tenant)?;
+
+    if matches!(
+        state.auth.mode(),
+        AuthMode::LocalSingleOwner { owner_user_id, .. } if owner_user_id == &user_id
+    ) {
+        return Err(ApiV2Err::conflict(
+            "Cannot remove the local workspace owner",
+        ));
+    }
+
+    let existing = state
+        .auth
+        .store()
+        .get_membership(&user_id, &tenant)
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "Team member '{user_id}' is not a member of workspace '{tenant}'"
+            ))
+        })?;
+
+    if existing.roles.contains(&Role::Admin) {
+        let all_members = load_tenant_members_view(&state, &tenant)?;
+        let other_active_admins = all_members
+            .iter()
+            .filter(|m| m.user_id != user_id && m.is_active && m.roles.contains(&Role::Admin))
+            .count();
+        if other_active_admins == 0 {
+            return Err(ApiV2Err::conflict(
+                "Cannot remove the last remaining Admin from this workspace",
+            ));
+        }
+    }
+
+    let removed = state
+        .auth
+        .revoke_membership(&user_id, &tenant)
+        .map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "team.member_removed",
+            "user_id": user_id,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "removed": removed,
+        "tenant": tenant,
+        "user_id": user_id,
     }))
 }
 

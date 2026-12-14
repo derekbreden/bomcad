@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{ErpError, ErpResult};
 
 /// Current built-in schema version applied by `bomcad-platform-db`.
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 /// Static versioned SQL migration definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,6 +482,123 @@ CREATE INDEX IF NOT EXISTS idx_tenant_files_company_linked
     ON tenant_files(company, linked_entity_id);
 "#;
 
+/// Migration v3: configurable ECO approval workflows, sign-offs, checklists, comments,
+/// CAD fit clearance rules & run history, drawing inspection balloons, and PDM columns
+/// on `tenant_files`.
+pub const MIGRATION_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS eco_workflows (
+    workflow_id             TEXT    PRIMARY KEY,
+    company                 TEXT    NOT NULL,
+    name                    TEXT    NOT NULL,
+    lane                    TEXT    NOT NULL,
+    stages_json             TEXT    NOT NULL,
+    required_checklist_json TEXT    NOT NULL,
+    required_artifacts_json TEXT    NOT NULL,
+    block_self_approval     INTEGER NOT NULL DEFAULT 1,
+    is_default              INTEGER NOT NULL DEFAULT 0,
+    created_at              TEXT    NOT NULL,
+    updated_at              TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eco_workflows_company_lane
+    ON eco_workflows(company, lane);
+
+CREATE TABLE IF NOT EXISTS eco_signoffs (
+    id         TEXT PRIMARY KEY,
+    eco_id     TEXT NOT NULL,
+    company    TEXT NOT NULL,
+    stage_id   TEXT NOT NULL,
+    stage_name TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    actor_id   TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    decision   TEXT NOT NULL,
+    comment    TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eco_signoffs_company_eco
+    ON eco_signoffs(company, eco_id, created_at);
+
+CREATE TABLE IF NOT EXISTS eco_checklist_items (
+    id             TEXT    PRIMARY KEY,
+    eco_id         TEXT    NOT NULL,
+    company        TEXT    NOT NULL,
+    label          TEXT    NOT NULL,
+    required       INTEGER NOT NULL DEFAULT 1,
+    completed      INTEGER NOT NULL DEFAULT 0,
+    completed_by   TEXT,
+    completed_at   TEXT,
+    linked_rule_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_eco_checklist_company_eco
+    ON eco_checklist_items(company, eco_id);
+
+CREATE TABLE IF NOT EXISTS eco_comments (
+    id            TEXT PRIMARY KEY,
+    eco_id        TEXT NOT NULL,
+    company       TEXT NOT NULL,
+    author_id     TEXT NOT NULL,
+    author_name   TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eco_comments_company_eco
+    ON eco_comments(company, eco_id, created_at);
+
+CREATE TABLE IF NOT EXISTS cad_fit_rules (
+    rule_id          TEXT    PRIMARY KEY,
+    company          TEXT    NOT NULL,
+    part_id          TEXT    NOT NULL,
+    name             TEXT    NOT NULL,
+    solid_a          TEXT    NOT NULL,
+    solid_b          TEXT    NOT NULL,
+    min_clearance_mm REAL    NOT NULL,
+    max_clearance_mm REAL,
+    gate_eco         INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cad_fit_rules_company_part
+    ON cad_fit_rules(company, part_id);
+
+CREATE TABLE IF NOT EXISTS cad_fit_runs (
+    run_id       TEXT PRIMARY KEY,
+    company      TEXT NOT NULL,
+    file_id      TEXT NOT NULL,
+    part_id      TEXT NOT NULL,
+    verdict      TEXT NOT NULL,
+    results_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    actor_id     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cad_fit_runs_company_part
+    ON cad_fit_runs(company, part_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_cad_fit_runs_company_file
+    ON cad_fit_runs(company, file_id, created_at);
+
+CREATE TABLE IF NOT EXISTS drawing_balloons (
+    id                TEXT    PRIMARY KEY,
+    file_id           TEXT    NOT NULL,
+    company           TEXT    NOT NULL,
+    plan_id           TEXT,
+    characteristic_id TEXT,
+    balloon_no        INTEGER NOT NULL,
+    page              INTEGER NOT NULL DEFAULT 1,
+    x_pct             REAL    NOT NULL,
+    y_pct             REAL    NOT NULL,
+    label             TEXT    NOT NULL,
+    created_at        TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_drawing_balloons_company_file
+    ON drawing_balloons(company, file_id, page, balloon_no);
+"#;
+
 /// Ordered built-in schema migrations.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -493,6 +610,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "v2_execution_mrp_files_and_hana_snapshot",
         sql: MIGRATION_V2_SQL,
+    },
+    Migration {
+        version: 3,
+        name: "v3_eco_workflows_cad_fit_balloons_and_pdm",
+        sql: MIGRATION_V3_SQL,
     },
 ];
 
@@ -590,6 +712,30 @@ fn apply_migration_if_pending(
         ensure_column_exists(&tx, "proj_stock_positions", "vfdat", "TEXT")?;
         ensure_column_exists(&tx, "proj_stock_positions", "hsdat", "TEXT")?;
     }
+    if version == 3 {
+        ensure_column_exists(&tx, "tenant_files", "doc_number", "TEXT")?;
+        ensure_column_exists(&tx, "tenant_files", "revision", "TEXT")?;
+        ensure_column_exists(
+            &tx,
+            "tenant_files",
+            "pdm_state",
+            "TEXT NOT NULL DEFAULT 'in_work'",
+        )?;
+        ensure_column_exists(&tx, "tenant_files", "checked_out_by", "TEXT")?;
+        ensure_column_exists(&tx, "tenant_files", "checked_out_at", "TEXT")?;
+        ensure_column_exists(&tx, "tenant_files", "supersedes_file_id", "TEXT")?;
+        ensure_column_exists(&tx, "tenant_files", "eco_id", "TEXT")?;
+        ensure_column_exists(&tx, "tenant_files", "linked_entity_kind", "TEXT")?;
+        ensure_column_exists(&tx, "tenant_files", "linked_entity_id", "TEXT")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tenant_files_company_doc
+                 ON tenant_files(company, doc_number, revision);
+             CREATE INDEX IF NOT EXISTS idx_tenant_files_company_eco
+                 ON tenant_files(company, eco_id);
+             CREATE INDEX IF NOT EXISTS idx_tenant_files_company_entity
+                 ON tenant_files(company, linked_entity_kind, linked_entity_id);",
+        )?;
+    }
     tx.execute(
         "INSERT INTO _schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
         params![version, name, Utc::now().to_rfc3339()],
@@ -615,8 +761,11 @@ fn ensure_column_exists(
             return Ok(());
         }
     }
-    conn.execute_batch(&format!(
+    match conn.execute_batch(&format!(
         "ALTER TABLE {table} ADD COLUMN {column} {col_type};"
-    ))?;
-    Ok(())
+    )) {
+        Ok(()) => Ok(()),
+        Err(e) if e.to_string().to_ascii_lowercase().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }

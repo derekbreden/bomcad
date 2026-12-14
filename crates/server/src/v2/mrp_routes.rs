@@ -1245,13 +1245,23 @@ pub(crate) fn hydrate_live_tenant_mrp(
                     continue;
                 }
                 let due_date = if master_is_newer {
-                    master_stored
-                        .and_then(|m| m.data.expected_date)
+                    m_line
+                        .and_then(|ml| ml.vendor_confirmed_date.or(ml.vendor_promise_date))
+                        .or_else(|| {
+                            master_stored
+                                .and_then(|m| m.data.vendor_confirmed_date.or(m.data.expected_date))
+                        })
                         .or(line.expected_delivery)
                         .unwrap_or(planning_date)
                 } else {
                     line.expected_delivery
-                        .or_else(|| master_stored.and_then(|m| m.data.expected_date))
+                        .or_else(|| {
+                            m_line.and_then(|ml| ml.vendor_confirmed_date.or(ml.vendor_promise_date))
+                        })
+                        .or_else(|| {
+                            master_stored
+                                .and_then(|m| m.data.vendor_confirmed_date.or(m.data.expected_date))
+                        })
                         .unwrap_or(planning_date)
                 };
                 let rcpt_id = format!("{}-L{}", po.id, line.line_no);
@@ -1296,7 +1306,9 @@ pub(crate) fn hydrate_live_tenant_mrp(
                 plant: po.plant_id.clone(),
                 source: SupplySource::PurchaseOrder,
                 due_date: line
-                    .vendor_promise_date
+                    .vendor_confirmed_date
+                    .or(line.vendor_promise_date)
+                    .or(po.vendor_confirmed_date)
                     .or(po.expected_date)
                     .unwrap_or(planning_date),
                 qty: open_qty,
@@ -2019,6 +2031,12 @@ pub(crate) fn hydrate_live_tenant_mrp(
             .with_pm_outages(pm_outages.clone());
         for (wc_id, ext) in wc_ext_map {
             cfg.set_wc_extensions(wc_id, ext);
+        }
+        for (wo_id, (priority, is_rush)) in &wo_priority_by_id {
+            cfg.set_order_priority(
+                wo_id.clone(),
+                ApsConfig::priority_rank_from_label(priority, *is_rush),
+            );
         }
         for rt in &master_routings {
             if rt.ops.is_empty() {
@@ -2944,48 +2962,54 @@ pub async fn post_mrp_exception_execute(
                             "{action_norm} on PO '{base_po_id}' requires target_date (YYYY-MM-DD)"
                         ))
                     })?;
-                    let ev_id = if let Some(mut po) = event_po {
-                        let ev = if let Some(ln) = line_no_opt {
-                            po.reschedule(
-                                &[(ln, new_date)],
-                                &reason,
-                                &principal.actor,
-                                db.as_ref(),
-                                "v2-mrp-exception",
-                            )
-                            .map_err(map_erp_err_v2)?
-                        } else {
-                            po.reschedule_all_lines(
-                                new_date,
-                                &reason,
-                                &principal.actor,
-                                db.as_ref(),
-                                "v2-mrp-exception",
-                            )
-                            .map_err(map_erp_err_v2)?
-                        };
-                        Some(ev.id.to_string())
-                    } else {
-                        let ev = EventEnvelope::new(
-                            company.clone(),
-                            Some(plant_id.clone()),
-                            &principal.actor.id,
+                    let (mut po, _) = crate::v2::ops_routes::ensure_po_in_event_store(
+                        &db,
+                        &principal.actor,
+                        &company,
+                        base_po_id,
+                    )?;
+                    let ev = if let Some(ln) = line_no_opt
+                        && po.lines.iter().any(|l| l.line_no == ln)
+                    {
+                        po.reschedule(
+                            &[(ln, new_date)],
+                            &reason,
+                            &principal.actor,
+                            db.as_ref(),
                             "v2-mrp-exception",
-                            "po",
-                            base_po_id,
-                            "po.rescheduled",
-                            json!({
-                                "po_id": base_po_id,
-                                "new_expected_delivery": new_date.to_string(),
-                                "reason": reason,
-                            }),
-                        );
-                        let appended = db.append(&[ev]).map_err(map_erp_err_v2)?;
-                        appended.first().map(|e| e.id.to_string())
+                        )
+                        .map_err(map_erp_err_v2)?
+                    } else {
+                        po.reschedule_all_lines(
+                            new_date,
+                            &reason,
+                            &principal.actor,
+                            db.as_ref(),
+                            "v2-mrp-exception",
+                        )
+                        .map_err(map_erp_err_v2)?
                     };
+                    let ev_id = Some(ev.id.to_string());
+                    let is_expedite = action_norm == "expedite";
                     let doc = if let Some(stored) = master_po {
                         let mut updated = stored.data;
                         updated.expected_date = Some(new_date);
+                        if is_expedite || updated.vendor_confirmed_date.is_some() {
+                            updated.vendor_confirmed_date = Some(new_date);
+                        }
+                        if is_expedite && updated.vendor_ack_status.is_none() {
+                            updated.vendor_ack_status = Some("expedited".to_string());
+                        }
+                        for line in &mut updated.lines {
+                            let open = line.qty_ordered > line.qty_received;
+                            let matches_line = line_no_opt.is_none_or(|ln| line.line_no == ln);
+                            if open && matches_line {
+                                line.vendor_promise_date = Some(new_date);
+                                if is_expedite || line.vendor_confirmed_date.is_some() {
+                                    line.vendor_confirmed_date = Some(new_date);
+                                }
+                            }
+                        }
                         db.with_writer_tx(|tx| {
                             MasterStore::update(tx, &updated, stored.version)?;
                             Ok(())
@@ -3372,15 +3396,7 @@ fn build_cm25_response(
     let bottleneck_work_centers: Vec<Value> = bottlenecks.into_iter().map(|(_, v)| v).collect();
 
     let priority_rank = |priority: &str, is_rush: bool| -> u8 {
-        if is_rush || priority.eq_ignore_ascii_case("rush") {
-            0
-        } else if priority.eq_ignore_ascii_case("high") {
-            1
-        } else if priority.eq_ignore_ascii_case("low") {
-            3
-        } else {
-            2
-        }
+        ApsConfig::priority_rank_from_label(priority, is_rush)
     };
     let scheduled_operations: Vec<Value> = aps_opt
         .as_ref()
@@ -3433,6 +3449,7 @@ fn build_cm25_response(
                         "active_minutes": op.active_minutes.to_string(),
                         "daily_allocations": op.daily_allocations,
                         "priority": priority,
+                        "priority_rank": priority_rank(&priority, is_rush),
                         "is_rush": is_rush,
                         "on_time": ctp.map(|c| c.on_time),
                         "delay_days": ctp.map(|c| c.delay_days),
@@ -4247,6 +4264,11 @@ fn convert_single_planned_order(
                     buyer: req.buyer.clone().or_else(|| Some(principal.actor.id.clone())),
                     status: PurchaseRequisitionStatus::Open,
                     converted_po_id: None,
+                    item_category: "stock".to_string(),
+                    description: None,
+                    expense_account: None,
+                    cost_center: None,
+                    work_order_id: None,
                 };
                 db.with_writer_tx(|tx| {
                     MasterStore::create(tx, &pr_rec)?;
@@ -4302,8 +4324,18 @@ fn convert_single_planned_order(
                         expense_account: None,
                         cost_center: None,
                         vendor_promise_date: None,
+                        work_order_id: None,
+                        wbs_id: None,
+                        required_date: None,
+                        vendor_confirmed_date: None,
                     }],
                     landed_cost_charges: Vec::new(),
+                    required_date: None,
+                    vendor_confirmed_date: None,
+                    vendor_ack_status: None,
+                    carrier: None,
+                    tracking_number: None,
+                    expedite_notes: Vec::new(),
                 };
                 db.with_writer_tx(|tx| {
                     MasterStore::create(tx, &po_rec)?;
@@ -5464,6 +5496,10 @@ mod tests {
                     total_shelf_life_days: None,
                     valuation_method: None,
                     plant_mrp: valve_mrp,
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: None,
                 },
             )?;
 
@@ -5504,6 +5540,10 @@ mod tests {
                     total_shelf_life_days: None,
                     valuation_method: None,
                     plant_mrp: body_mrp,
+                    revision: None,
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: None,
                 },
             )?;
 
@@ -5616,6 +5656,10 @@ mod tests {
                         unit_price: Decimal::from(500),
                         requested_date: Some(d_due),
                         wbs_id: None,
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
                     }],
                     delivery_block: None,
                     billing_block: None,

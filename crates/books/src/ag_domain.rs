@@ -647,7 +647,8 @@ pub fn record_grain_scale_ticket(
         .with_custom("grain_ticket_id", tid)
         .with_custom("commodity", &commodity_norm)
         .with_custom("crop_year", req.crop_year.to_string())
-        .with_custom("net_bushels", net_bushels.to_string());
+        .with_custom("net_bushels", net_bushels.to_string())
+        .with_custom("unit", "bu");
     if let Some(ref e) = ent_tag {
         base_dims = base_dims.with_enterprise(e.clone());
     }
@@ -1377,6 +1378,28 @@ pub fn list_patronage_dividends(
     Ok(out)
 }
 
+/// Lists all recorded cooperative retained-equity redemptions, optionally filtered by `tax_year`.
+pub fn list_coop_equity_redemptions(
+    ws: &BooksWorkspace,
+    tax_year: Option<i32>,
+) -> ErpResult<Vec<CoopEquityRedemptionRecord>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_ag_patronage".to_string()),
+        event_type: Some("books.ag.coop_equity_redeemed".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let mut out = Vec::new();
+    for ev in events {
+        let rec: CoopEquityRedemptionRecord = serde_json::from_value(ev.payload)?;
+        if tax_year.is_none_or(|y| rec.date.year() == y) {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
 // ============================================================================
 // 3. USDA FSA / CCC Commodity Marketing Loans (Balance Sheet vs IRC § 77)
 // ============================================================================
@@ -1935,6 +1958,30 @@ pub fn list_ccc_loans(ws: &BooksWorkspace) -> ErpResult<Vec<CccLoanRecord>> {
     Ok(map.into_values().collect())
 }
 
+/// Lists all recorded USDA CCC commodity loan settlements (Cash Repayment/MLG, LDP, Forfeiture),
+/// optionally filtered by `loan_id`.
+pub fn list_ccc_loan_settlements(
+    ws: &BooksWorkspace,
+    loan_id: Option<&str>,
+) -> ErpResult<Vec<CccLoanSettlementRecord>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_ag_ccc_loan".to_string()),
+        event_type: Some("books.ag.ccc_loan_settled".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let filter_id = loan_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for ev in events {
+        let rec: CccLoanSettlementRecord = serde_json::from_value(ev.payload)?;
+        if filter_id.is_none_or(|id| rec.loan_id == id) {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
 // ============================================================================
 // 4. 50/50 Crop-Share Landlord Leases & Splits (IRS Form 4835 — Exempt 1099-MISC)
 // ============================================================================
@@ -2322,6 +2369,47 @@ pub fn crop_share_landlord_statement(
         splits,
         irs_compliance_note: "Crop-Share Arrangement (IRS Form 4835) — Landlord's share of crop sales and shared expenses is reported on Form 4835 and is EXEMPT from Form 1099-MISC Box 1 rent reporting per Treas. Reg. § 1.6041-3.".to_string(),
     })
+}
+
+/// Lists all recorded crop-share splits, optionally filtered by `lease_id` and/or `tax_year`.
+pub fn list_crop_share_splits(
+    ws: &BooksWorkspace,
+    lease_id: Option<&str>,
+    tax_year: Option<i32>,
+) -> ErpResult<Vec<CropShareSplitRecord>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_ag_crop_share".to_string()),
+        event_type: Some("books.ag.crop_share_split_recorded".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let filter_lease = lease_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for ev in events {
+        let rec: CropShareSplitRecord = serde_json::from_value(ev.payload)?;
+        if filter_lease.is_some_and(|id| rec.lease_id != id) {
+            continue;
+        }
+        if tax_year.is_some_and(|y| rec.date.year() != y) {
+            continue;
+        }
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+/// Generates Form 4835 landlord statements for ALL active crop-share leases in `tax_year`.
+pub fn list_crop_share_statements(
+    ws: &BooksWorkspace,
+    tax_year: i32,
+) -> ErpResult<Vec<CropShareLandlordStatement>> {
+    let leases = list_crop_share_leases(ws)?;
+    let mut out = Vec::with_capacity(leases.len());
+    for lease in leases {
+        out.push(crop_share_landlord_statement(ws, &lease.lease_id, tax_year)?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

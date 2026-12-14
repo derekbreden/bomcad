@@ -577,6 +577,9 @@ async fn gate1_multi_user_tenant_isolation_backup_and_agent_token_rbac() {
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let (st_cust, _, created_cust) = send_json(
         &app,
@@ -1056,6 +1059,9 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let mut cust2 = cust1.clone();
     cust2.payment_terms_days = 15;
@@ -1107,6 +1113,10 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         total_shelf_life_days: None,
         valuation_method: None,
         plant_mrp: BTreeMap::new(),
+        revision: None,
+        material_status: None,
+        purchasing_group: None,
+        procurement_type: None,
     };
     let mut item2 = item1.clone();
     item2.standard_unit_cost_6dp = d("1.525000");
@@ -1301,6 +1311,12 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         status: PurchaseOrderStatus::Issued,
         lines: vec![],
         landed_cost_charges: vec![],
+        required_date: None,
+        vendor_confirmed_date: None,
+        vendor_ack_status: None,
+        carrier: None,
+        tracking_number: None,
+        expedite_notes: Vec::new(),
     };
     let mut po2 = po1.clone();
     po2.status = PurchaseOrderStatus::Received;
@@ -1320,6 +1336,11 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         buyer: Some("owner".into()),
         status: PurchaseRequisitionStatus::Open,
         converted_po_id: None,
+        item_category: "stock".to_string(),
+        description: None,
+        expense_account: None,
+        cost_center: None,
+        work_order_id: None,
     };
     let mut pr2 = pr1.clone();
     pr2.status = PurchaseRequisitionStatus::Approved;

@@ -2361,6 +2361,10 @@ fn test_item_record(
         total_shelf_life_days: None,
         valuation_method: None,
         plant_mrp: std::collections::BTreeMap::new(),
+        revision: None,
+        material_status: None,
+        purchasing_group: None,
+        procurement_type: None,
     }
 }
 
@@ -2852,6 +2856,10 @@ fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
                     unit_price: Decimal::from(10),
                     requested_date: Some(NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()),
                     wbs_id: None,
+                    configuration_json: None,
+                    configured_sku: None,
+                    configured_file_id: None,
+                    is_configured_mto: false,
                 }],
                 delivery_block: None,
                 billing_block: None,
@@ -3177,6 +3185,10 @@ M30\n\
                     unit_price: Decimal::from(500),
                     requested_date: Some(NaiveDate::from_ymd_opt(2026, 6, 25).unwrap()),
                     wbs_id: None,
+                    configuration_json: None,
+                    configured_sku: None,
+                    configured_file_id: None,
+                    is_configured_mto: false,
                 }],
                 delivery_block: None,
                 billing_block: None,

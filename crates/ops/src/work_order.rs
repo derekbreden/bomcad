@@ -204,6 +204,32 @@ pub struct OrderTimeSummary {
     pub run_variance_minutes: Decimal,
 }
 
+/// Canonical finite-capacity APS scheduling priority ranks (`0 = Rush`, `1 = High`, `2 = Normal`, `3 = Low`).
+pub const PRIORITY_RUSH: u8 = 0;
+pub const PRIORITY_HIGH: u8 = 1;
+pub const PRIORITY_NORMAL: u8 = 2;
+pub const PRIORITY_LOW: u8 = 3;
+
+/// Default APS scheduling priority rank (`Normal = 2`).
+pub fn default_priority_rank() -> u8 {
+    PRIORITY_NORMAL
+}
+
+/// Maps a work-order priority string (`"rush" | "high" | "normal" | "low"`) and `is_rush` flag
+/// into a sortable APS priority rank (`0` preempts `1`, `2`, `3`).
+pub fn priority_rank_from_label(priority: &str, is_rush: bool) -> u8 {
+    let norm = priority.trim();
+    if is_rush || norm.eq_ignore_ascii_case("rush") {
+        PRIORITY_RUSH
+    } else if norm.eq_ignore_ascii_case("high") {
+        PRIORITY_HIGH
+    } else if norm.eq_ignore_ascii_case("low") {
+        PRIORITY_LOW
+    } else {
+        PRIORITY_NORMAL
+    }
+}
+
 /// Manufacturing Work Order tracking reservations, WIP costs, confirmations, and lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkOrder {
@@ -256,6 +282,10 @@ pub struct WorkOrder {
 }
 
 impl WorkOrder {
+    pub fn priority_rank_from_label(priority: &str, is_rush: bool) -> u8 {
+        priority_rank_from_label(priority, is_rush)
+    }
+
     pub fn total_wip_in(&self) -> Decimal {
         self.wip_material_cost
             .saturating_add(self.wip_labor_cost)

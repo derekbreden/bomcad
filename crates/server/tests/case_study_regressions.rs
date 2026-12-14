@@ -1292,8 +1292,8 @@ TOTAL,,,,,,,0.00,
     let z15_files = read_zip_entries(&z15_bytes);
     assert_eq!(
         z15_files.len(),
-        15,
-        "extended CPA zip must contain 15 files (11 + 4 supplemental): {:?}",
+        19,
+        "ag_farm extended CPA zip must contain 19 files (11 + 4 standard supplemental + 4 farm supplemental): {:?}",
         z15_files.keys().collect::<Vec<_>>()
     );
     for extra in [
@@ -1301,6 +1301,10 @@ TOTAL,,,,,,,0.00,
         "12_form_4136_fuel_credit.csv",
         "13_form_943_payroll_summary.csv",
         "14_loan_loc_interest_schedule.csv",
+        "15_grain_tickets_and_contracts.csv",
+        "16_patronage_1099_patr.csv",
+        "17_ccc_loans_and_mlg.csv",
+        "18_form_4835_crop_share.csv",
     ] {
         assert!(
             z15_files.contains_key(extra),
@@ -1450,6 +1454,9 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let (s, _, r) = send_json(
         &app,
@@ -1539,6 +1546,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
                     ..Default::default()
                 },
             )]),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("CAST-HOUSING"),
@@ -1583,6 +1594,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
                     },
                 ),
             ]),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("SPOOL-CHROME"),
@@ -1616,6 +1631,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
                     ..Default::default()
                 },
             )]),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("FORG-4140"),
@@ -1649,6 +1668,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
                     ..Default::default()
                 },
             )]),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("SEAL-VITON"),
@@ -1685,6 +1708,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
                     ..Default::default()
                 },
             )]),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
         ItemRecord {
             id: PartId::new("SWARF-BRASS"),
@@ -1715,6 +1742,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
                     ..Default::default()
                 },
             )]),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         },
     ];
     for item in &items {
@@ -1867,8 +1898,18 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
             expense_account: None,
             cost_center: None,
             vendor_promise_date: None,
+            work_order_id: None,
+            wbs_id: None,
+            required_date: None,
+            vendor_confirmed_date: None,
         }],
         landed_cost_charges: vec![],
+        required_date: None,
+        vendor_confirmed_date: None,
+        vendor_ack_status: None,
+        carrier: None,
+        tracking_number: None,
+        expedite_notes: Vec::new(),
     };
     let (s, _, r) = send_json(
         &app,
@@ -1904,6 +1945,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
             unit_price: d("890.00"),
             requested_date: Some(date(2026, 6, 16)),
             wbs_id: None,
+            configuration_json: None,
+            configured_sku: None,
+            configured_file_id: None,
+            is_configured_mto: false,
         }],
         delivery_block: None,
         billing_block: None,
@@ -2368,6 +2413,9 @@ async fn r2_03_toby_driftsense_gizmo_live_http_replay() {
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let (s, _, r) = send_json(
         &app,
@@ -2416,6 +2464,10 @@ async fn r2_03_toby_driftsense_gizmo_live_http_replay() {
                     ..Default::default()
                 },
             )]),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         };
         let (s, _, r) = send_json(
             &app,
@@ -2619,8 +2671,18 @@ async fn r2_03_toby_driftsense_gizmo_live_http_replay() {
             expense_account: None,
             cost_center: None,
             vendor_promise_date: None,
+            work_order_id: None,
+            wbs_id: None,
+            required_date: None,
+            vendor_confirmed_date: None,
         }],
         landed_cost_charges: vec![],
+        required_date: None,
+        vendor_confirmed_date: None,
+        vendor_ack_status: None,
+        carrier: None,
+        tracking_number: None,
+        expedite_notes: Vec::new(),
     };
     let (s, _, r) = send_json(
         &app,
@@ -3563,6 +3625,9 @@ async fn r2_05_ridgeway_cnc_machinist_live_http_replay() {
         credit_hold: false,
         delivery_block: None,
         billing_block: None,
+        contacts: Vec::new(),
+        customer_tier: None,
+        price_list_id: None,
     };
     let (s, _, r) = send_json(
         &app,
@@ -3649,6 +3714,10 @@ async fn r2_05_ridgeway_cnc_machinist_live_http_replay() {
         total_shelf_life_days: None,
         valuation_method: None,
         plant_mrp: BTreeMap::new(),
+        revision: None,
+        material_status: None,
+        purchasing_group: None,
+        procurement_type: None,
     };
     let (s, _, r) = send_json(
         &app,

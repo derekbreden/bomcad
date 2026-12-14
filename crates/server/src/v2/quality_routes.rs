@@ -8,27 +8,29 @@
 //! - Non-Conformance Reports (`GET/POST /quality/ncrs` — posts quarantine GL JE when valued)
 //! - Corrective & Preventive Actions (`GET/POST /quality/capas`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use bomcad_erp_core::{
     CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, JournalEntry, LotId,
     PartId, Permission, PlantId, Qty, Revision, SerialNo, Unit, WbsId, accounts,
 };
 use bomcad_master::{
-    CompanyRecord, ListQuery, MasterEntity, MasterStore, PlantRecord, WorkOrderRecord,
+    CompanyRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemRecord, ListQuery,
+    MasterEntity, MasterStore, PlantRecord, WorkOrderRecord,
 };
 use bomcad_platform_db::TenantDb;
 use bomcad_quality::{
     AttributeMeasurement, Capa, CapaId, Characteristic, CharacteristicKind, CorrectiveAction,
-    DigitalCheckEvidence, DigitalCheckKind, GaugeRecord, InspectionPlan, InspectionPlanId,
-    InspectionRecord, InspectionStage, InspectionVerdict, Ncr, NcrId, NcrSeverity, OpenCapaInput,
-    OpenNcrInput, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
+    DigitalCheckEvidence, DigitalCheckKind, Disposition, DispositionDecision,
+    EffectivenessVerification, GaugeRecord, InspectionPlan, InspectionPlanId, InspectionRecord,
+    InspectionStage, InspectionVerdict, Ncr, NcrId, NcrSeverity, OpenCapaInput, OpenNcrInput,
+    PassFailVerdict, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
 };
 use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -46,6 +48,7 @@ const QUALITY_WRITER_ID: &str = "v2-quality";
 const EVENT_PLAN_REGISTERED: &str = "qm.plan_registered";
 const EVENT_GAUGE_META: &str = "qm.gauge_meta";
 const EVENT_NCR_META: &str = "qm.ncr_meta";
+const EVENT_CAPA_META: &str = "qm.capa_meta";
 
 pub fn router() -> Router<Arc<V2State>> {
     Router::new()
@@ -70,8 +73,28 @@ pub fn router() -> Router<Arc<V2State>> {
             get(get_quality_ncrs).post(post_quality_ncr),
         )
         .route(
+            "/tenants/{tenant}/quality/ncrs/{id}/disposition",
+            post(post_quality_ncr_disposition),
+        )
+        .route(
+            "/tenants/{tenant}/quality/ncrs/{id}/spawn-eco",
+            post(post_quality_ncr_spawn_eco),
+        )
+        .route(
             "/tenants/{tenant}/quality/capas",
             get(get_quality_capas).post(post_quality_capa),
+        )
+        .route(
+            "/tenants/{tenant}/quality/capas/{id}/actions/{action_id}/complete",
+            post(post_quality_capa_complete_action),
+        )
+        .route(
+            "/tenants/{tenant}/quality/capas/{id}/verify-close",
+            post(post_quality_capa_verify_close),
+        )
+        .route(
+            "/tenants/{tenant}/quality/capas/{id}/spawn-eco",
+            post(post_quality_capa_spawn_eco),
         )
 }
 
@@ -93,6 +116,13 @@ struct NcrMetaRecord {
     ncr_id: String,
     #[serde(default)]
     work_order_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct CapaMetaRecord {
+    capa_id: String,
+    #[serde(default)]
+    linked_eco_id: Option<String>,
 }
 
 /// Replays registered inspection plans (`qm.plan_registered`) plus all canonical `QualityEngine`
@@ -163,6 +193,48 @@ fn load_ncr_meta(
         }
     }
     Ok(out)
+}
+
+fn load_capa_meta(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<BTreeMap<String, CapaMetaRecord>, ApiV2Err> {
+    let events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("capa".to_string()),
+            event_type: Some(EVENT_CAPA_META.to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    let mut out = BTreeMap::new();
+    for ev in events {
+        if let Ok(meta) = serde_json::from_value::<CapaMetaRecord>(ev.payload) {
+            out.insert(meta.capa_id.clone(), meta);
+        }
+    }
+    Ok(out)
+}
+
+fn bump_quality_rev(current: &str) -> String {
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return "B".to_string();
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return (n + 1).to_string();
+    }
+    if trimmed.len() == 1
+        && let Some(ch) = trimmed.chars().next()
+        && ch.is_ascii_alphabetic()
+    {
+        let upper = ch.to_ascii_uppercase();
+        if upper == 'Z' {
+            return "AA".to_string();
+        }
+        return (((upper as u8) + 1) as char).to_string();
+    }
+    format!("{trimmed}.1")
 }
 
 fn list_all_master<T: MasterEntity>(
@@ -487,8 +559,15 @@ fn serialize_ncr(ncr: &Ncr, meta: Option<&NcrMetaRecord>) -> Value {
     })
 }
 
-fn serialize_capa(capa: &Capa) -> Value {
+fn serialize_capa(capa: &Capa, meta: Option<&CapaMetaRecord>) -> Value {
     let first_action = capa.corrective_actions.first();
+    let linked_eco_id = meta
+        .and_then(|m| m.linked_eco_id.as_deref())
+        .or_else(|| {
+            capa.corrective_actions
+                .iter()
+                .find_map(|a| a.linked_eco_id.as_deref())
+        });
     json!({
         "capa_id": capa.id.as_str(),
         "id": capa.id.as_str(),
@@ -507,6 +586,7 @@ fn serialize_capa(capa: &Capa) -> Value {
         "opened_by": capa.opened_by,
         "opened_at": capa.opened_at.to_string(),
         "verification": capa.verification,
+        "linked_eco_id": linked_eco_id,
     })
 }
 
@@ -1046,11 +1126,23 @@ struct ListInspectionsQuery {
 struct MeasurementInput {
     characteristic_id: String,
     #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
     sample_no: Option<u32>,
     #[serde(default)]
     gauge_id: Option<String>,
     #[serde(alias = "measured")]
     measured_value: FlexDecimal,
+    #[serde(default, alias = "nominal")]
+    nominal_mm: Option<FlexDecimal>,
+    #[serde(default, alias = "upper_tol")]
+    tol_plus_mm: Option<FlexDecimal>,
+    #[serde(default)]
+    tol_minus_mm: Option<FlexDecimal>,
+    #[serde(default)]
+    lower_tol: Option<FlexDecimal>,
+    #[serde(default)]
+    passed: Option<bool>,
     #[serde(default)]
     unit: Option<String>,
     #[serde(default)]
@@ -1067,13 +1159,18 @@ struct CreateInspectionBody {
     plant: Option<String>,
     #[serde(default, alias = "id")]
     inspection_id: Option<String>,
-    plan_id: String,
+    #[serde(default)]
+    plan_id: Option<String>,
     #[serde(default)]
     work_order_id: Option<String>,
     #[serde(default)]
     purchase_order_id: Option<String>,
     #[serde(default)]
     part_id: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    stage: Option<String>,
     #[serde(default)]
     lot_id: Option<String>,
     #[serde(default)]
@@ -1142,21 +1239,21 @@ async fn post_quality_inspection(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
-    // Inherit plant from referenced work order if caller omitted `plant`.
-    let wo_plant = if let Some(wo_id) = req
+    // Inherit plant, part, and revision from referenced work order if caller omitted them.
+    let wo_rec = if let Some(wo_id) = req
         .work_order_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        db.with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id)?.map(|s| s.data.plant_id)))
+        db.with_reader(|conn| Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id)?.map(|s| s.data)))
             .map_err(map_erp_err_v2)?
     } else {
         None
     };
     let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => PlantId::new(p),
-        None => match wo_plant {
+        None => match wo_rec.as_ref().map(|w| w.plant_id.clone()) {
             Some(p) => p,
             None => default_plant(&db, &company, None)?,
         },
@@ -1166,10 +1263,169 @@ async fn post_quality_inspection(
     let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
     let gauge_meta = load_gauge_meta(&db, &company)?;
 
-    let plan_id = InspectionPlanId::new(req.plan_id.trim());
-    let plan = qe.plan(&plan_id).cloned().ok_or_else(|| {
-        ApiV2Err::not_found(format!("inspection plan '{}' not found", plan_id.as_str()))
-    })?;
+    let raw_plan_id = req.plan_id.as_deref().map(str::trim).unwrap_or("");
+    let is_adhoc_request = raw_plan_id.is_empty()
+        || raw_plan_id.eq_ignore_ascii_case("PLAN-ADHOC")
+        || raw_plan_id.to_ascii_uppercase().starts_with("PLAN-ADHOC-");
+
+    let mut attribute_measurements = req.attribute_measurements;
+    let mut materialized_plan: Option<InspectionPlan> = None;
+
+    let (plan_id, plan) = if !raw_plan_id.is_empty()
+        && let Some(existing) = qe.plan(&InspectionPlanId::new(raw_plan_id)).cloned()
+    {
+        (existing.id.clone(), existing)
+    } else if is_adhoc_request {
+        let adhoc_plan_id = if raw_plan_id.is_empty()
+            || raw_plan_id.eq_ignore_ascii_case("PLAN-ADHOC")
+        {
+            let seq = db
+                .next_sequence(&format!("PLAN-ADHOC-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            InspectionPlanId::new(format!("PLAN-ADHOC-{seq:04}"))
+        } else {
+            InspectionPlanId::new(raw_plan_id)
+        };
+        let part_id = req
+            .part_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PartId::new)
+            .or_else(|| wo_rec.as_ref().map(|w| w.item_id.clone()))
+            .unwrap_or_else(|| PartId::new("PART-ADHOC"));
+        let revision = req
+            .revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Revision::new)
+            .or_else(|| wo_rec.as_ref().map(|w| w.revision.clone()))
+            .unwrap_or_else(|| Revision::new("A"));
+        let stage = parse_inspection_stage(req.stage.as_deref())?;
+
+        let mut characteristics: Vec<Characteristic> = Vec::new();
+        let mut seen_chars: BTreeSet<String> = BTreeSet::new();
+
+        for (idx, m) in req.measurements.iter().enumerate() {
+            let ch_id = if m.characteristic_id.trim().is_empty() {
+                format!("DIM-{}", idx + 1)
+            } else {
+                m.characteristic_id.trim().to_string()
+            };
+            if !seen_chars.insert(ch_id.clone()) {
+                continue;
+            }
+            let unit = match m.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(u) => Unit::parse(u).map_err(map_erp_err_v2)?,
+                None => Unit::Mm,
+            };
+            let measured_val = m.measured_value.parse("measured_value")?;
+            let mut nominal = match m.nominal_mm.as_ref() {
+                Some(n) => n.parse("nominal_mm")?,
+                None => measured_val,
+            };
+            let (lower_tol, upper_tol) = if m.tol_plus_mm.is_some()
+                || m.tol_minus_mm.is_some()
+                || m.lower_tol.is_some()
+            {
+                let upper = match m.tol_plus_mm.as_ref() {
+                    Some(v) => v.parse("tol_plus_mm")?.abs(),
+                    None => Decimal::new(1, 1),
+                };
+                let lower = if let Some(lt) = m.lower_tol.as_ref() {
+                    let v = lt.parse("lower_tol")?;
+                    if v > Decimal::ZERO { -v } else { v }
+                } else if let Some(tm) = m.tol_minus_mm.as_ref() {
+                    -tm.parse("tol_minus_mm")?.abs()
+                } else {
+                    -upper
+                };
+                (lower, upper)
+            } else if m.passed == Some(false) && m.nominal_mm.is_none() {
+                // Ad-hoc explicit failure without explicit tolerance band: offset nominal so
+                // QualityEngine evaluates this characteristic deterministically as failed.
+                nominal = measured_val + Decimal::ONE;
+                (Decimal::new(-1, 1), Decimal::new(1, 1))
+            } else {
+                (Decimal::new(-5, 2), Decimal::new(5, 2))
+            };
+            let label = m
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| ch_id.clone());
+            characteristics.push(Characteristic::bilateral(
+                ch_id, label, nominal, lower_tol, upper_tol, unit,
+            ));
+        }
+
+        for am in &attribute_measurements {
+            let ch_id = am.characteristic_id.trim();
+            if !ch_id.is_empty() && seen_chars.insert(ch_id.to_string()) {
+                characteristics.push(Characteristic::visual_finish(
+                    ch_id,
+                    ch_id,
+                    "Ad-hoc attribute check",
+                ));
+            }
+        }
+
+        if characteristics.is_empty() {
+            characteristics.push(Characteristic::visual_finish(
+                "VISUAL-1",
+                "Ad-Hoc Visual & Dimensional Verification",
+                "Ad-hoc inspection sign-off",
+            ));
+            attribute_measurements.push(AttributeMeasurement {
+                characteristic_id: "VISUAL-1".to_string(),
+                sample_no: 1,
+                verdict: PassFailVerdict {
+                    passed: true,
+                    gauge_used: "VISUAL".to_string(),
+                    note: "Ad-hoc inspection sign-off".to_string(),
+                },
+                gauge_id: None,
+            });
+        }
+
+        let adhoc_plan = InspectionPlan {
+            id: adhoc_plan_id.clone(),
+            part_id: part_id.clone(),
+            revision,
+            stage,
+            title: format!("Ad-Hoc Inspection Plan ({})", part_id.as_str()),
+            characteristics,
+            required_digital_checks: Vec::new(),
+            atex_certificate_ref: None,
+        };
+        adhoc_plan.validate().map_err(map_quality_err)?;
+        qe.register_plan(adhoc_plan.clone())
+            .map_err(map_quality_err)?;
+
+        let plan_env = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "qm",
+            adhoc_plan.id.as_str(),
+            EVENT_PLAN_REGISTERED,
+            json!({ "plan": adhoc_plan }),
+        );
+        db.append(&[plan_env]).map_err(map_erp_err_v2)?;
+        materialized_plan = Some(adhoc_plan.clone());
+        (adhoc_plan_id, adhoc_plan)
+    } else {
+        return Err(ApiV2Err::not_found(format!(
+            "Inspection plan '{}' not found",
+            raw_plan_id
+        )));
+    };
+
+    let was_adhoc_materialized = materialized_plan.is_some();
 
     if let Some(req_part) = req
         .part_id
@@ -1190,13 +1446,17 @@ async fn post_quality_inspection(
     };
 
     // Enforce calibrated-gauge check strictly against `GaugeRegistry` whenever any gauge_id is
-    // provided OR gauges are registered in the tenant.
+    // provided OR gauges are registered in the tenant (for formal plans).
     let mut measurements = Vec::with_capacity(req.measurements.len());
     let mut sample_counters: BTreeMap<String, u32> = BTreeMap::new();
     let mut any_gauge_referenced = false;
 
-    for m in req.measurements {
-        let ch_id = m.characteristic_id.trim().to_string();
+    for (idx, m) in req.measurements.into_iter().enumerate() {
+        let ch_id = if m.characteristic_id.trim().is_empty() && was_adhoc_materialized {
+            format!("DIM-{}", idx + 1)
+        } else {
+            m.characteristic_id.trim().to_string()
+        };
         if ch_id.is_empty() {
             return Err(ApiV2Err::validation(
                 "measurement characteristic_id must not be empty",
@@ -1247,8 +1507,27 @@ async fn post_quality_inspection(
         });
     }
 
-    // Strict fail-closed gauge enforcement whenever gauges are referenced or registered.
-    if any_gauge_referenced || !qe.gauge_registry().is_empty() {
+    for am in &attribute_measurements {
+        if let Some(gid) = am.gauge_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            any_gauge_referenced = true;
+            if gauge_meta
+                .get(gid)
+                .and_then(|gm| gm.status.as_deref())
+                .is_some_and(|s| s.eq_ignore_ascii_case("out_of_service"))
+            {
+                return Err(ApiV2Err {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "GAUGE_OUT_OF_SERVICE",
+                    message: format!("gauge '{gid}' is marked out_of_service and cannot record measurements"),
+                    details: json!({ "gauge_id": gid }),
+                });
+            }
+        }
+    }
+
+    // Strict fail-closed gauge enforcement whenever gauges are referenced, or whenever gauges are
+    // registered in the tenant for formal inspection plans.
+    if any_gauge_referenced || (!was_adhoc_materialized && !qe.gauge_registry().is_empty()) {
         qe.set_require_registered_gauges(true);
     }
 
@@ -1320,7 +1599,7 @@ async fn post_quality_inspection(
     };
 
     let out = qe
-        .record_inspection_with_attributes(db.as_ref(), &actor, input, req.attribute_measurements)
+        .record_inspection_with_attributes(db.as_ref(), &actor, input, attribute_measurements)
         .map_err(map_quality_err)?;
 
     state.publish_tenant_event(
@@ -1337,6 +1616,7 @@ async fn post_quality_inspection(
 
     created_v2(json!({
         "inspection": serialize_inspection(&out.record),
+        "materialized_plan": materialized_plan.as_ref().map(serialize_plan),
     }))
 }
 
@@ -1669,6 +1949,7 @@ async fn get_quality_capas(
         .filter(|s| !s.is_empty());
 
     let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let capa_meta = load_capa_meta(&db, &company)?;
     let mut list: Vec<&Capa> = qe
         .capas()
         .values()
@@ -1677,7 +1958,10 @@ async fn get_quality_capas(
         .collect();
     list.sort_by(|a, b| b.opened_at.cmp(&a.opened_at).then(a.id.cmp(&b.id)));
 
-    let capas: Vec<Value> = list.into_iter().map(serialize_capa).collect();
+    let capas: Vec<Value> = list
+        .into_iter()
+        .map(|c| serialize_capa(c, capa_meta.get(c.id.as_str())))
+        .collect();
     ok_v2(json!({
         "company": company.as_str(),
         "capas": capas,
@@ -1808,6 +2092,638 @@ async fn post_quality_capa(
     );
 
     created_v2(json!({
-        "capa": serialize_capa(&out.capa),
+        "capa": serialize_capa(&out.capa, None),
+    }))
+}
+
+// ============================================================================
+// 6. Closed-Loop MRB Disposition, CAPA Lifecycle & 1-Click Spawn ECO
+// ============================================================================
+
+fn parse_mrb_disposition(raw: &str) -> Result<Disposition, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "use_as_is" | "use-as-is" | "concession" => Ok(Disposition::UseAsIs),
+        "rework" => Ok(Disposition::Rework),
+        "scrap" => Ok(Disposition::Scrap),
+        "return_to_vendor" | "return-to-vendor" | "rtv" => Ok(Disposition::ReturnToVendor),
+        other => Err(ApiV2Err::validation(format!(
+            "invalid MRB disposition '{other}'; expected use_as_is, rework, scrap, or return_to_vendor"
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DispositionNcrBody {
+    #[serde(default)]
+    company: Option<String>,
+    disposition: String,
+    #[serde(default, alias = "notes", alias = "mrb_notes")]
+    rationale: Option<String>,
+    #[serde(default, alias = "authority", alias = "approved_by")]
+    concession_approver: Option<String>,
+    #[serde(default)]
+    rework_routing_id: Option<String>,
+    #[serde(default)]
+    vendor_rma_ref: Option<String>,
+    #[serde(default)]
+    decided_at: Option<String>,
+}
+
+async fn post_quality_ncr_disposition(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: DispositionNcrBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let ncr_id = NcrId::new(id.trim());
+    let existing = qe
+        .ncr(&ncr_id)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("NCR '{}' not found", ncr_id.as_str())))?;
+    enforce_tenant_write(&principal, &company, Some(&existing.plant), Permission::PostStock)?;
+
+    let disposition = parse_mrb_disposition(&req.disposition)?;
+    let rationale = req
+        .rationale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiV2Err::validation("Please provide an MRB rationale for this disposition")
+        })?
+        .to_string();
+    let decided_at = match req.decided_at.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "decided_at")?,
+        _ => Utc::now().date_naive(),
+    };
+
+    let clean_opt = |opt: Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let concession_approver = clean_opt(req.concession_approver).or_else(|| {
+        (disposition == Disposition::UseAsIs).then(|| principal.display_name.clone())
+    });
+    let rework_routing_id = clean_opt(req.rework_routing_id).or_else(|| {
+        (disposition == Disposition::Rework).then(|| format!("RWK-{}", existing.part_id.as_str()))
+    });
+    let vendor_rma_ref = clean_opt(req.vendor_rma_ref).or_else(|| {
+        (disposition == Disposition::ReturnToVendor)
+            .then(|| format!("RMA-{}", existing.id.as_str()))
+    });
+
+    let decision = DispositionDecision {
+        disposition,
+        decided_by: principal.actor.id.clone(),
+        decided_at,
+        rationale,
+        concession_approver,
+        rework_routing_id,
+        vendor_rma_ref,
+        financial_impact: None,
+    };
+
+    let out = qe
+        .disposition_ncr(db.as_ref(), &principal.actor, &ncr_id, decision)
+        .map_err(map_quality_err)?;
+
+    if let Some(ref je) = out.journal_entry {
+        append_journal_entry(&db, &principal.actor.id, Some(&out.ncr.plant), je)?;
+    }
+
+    let ncr_meta = load_ncr_meta(&db, &company)?;
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "ncr.dispositioned",
+            "company": company.as_str(),
+            "ncr_id": out.ncr.id.as_str(),
+            "disposition": disposition,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "ncr": serialize_ncr(&out.ncr, ncr_meta.get(out.ncr.id.as_str())),
+        "journal_entry": out.journal_entry,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CompleteCapaActionBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    linked_eco_id: Option<String>,
+}
+
+async fn post_quality_capa_complete_action(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, id, action_id)): AxumPath<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CompleteCapaActionBody = if body.is_empty() {
+        CompleteCapaActionBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let capa_id = CapaId::new(id.trim());
+    let existing = qe
+        .capa(&capa_id)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
+    enforce_tenant_write(&principal, &company, Some(&existing.plant), Permission::PostStock)?;
+
+    let completed_at = match req.completed_at.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "completed_at")?,
+        _ => Utc::now().date_naive(),
+    };
+    let linked_eco_id = req
+        .linked_eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let updated = qe
+        .complete_corrective_action(
+            db.as_ref(),
+            &principal.actor,
+            &capa_id,
+            action_id.trim(),
+            completed_at,
+            linked_eco_id.clone(),
+        )
+        .map_err(map_quality_err)?
+        .clone();
+
+    if let Some(ref eco_id) = linked_eco_id {
+        let meta = CapaMetaRecord {
+            capa_id: capa_id.as_str().to_string(),
+            linked_eco_id: Some(eco_id.clone()),
+        };
+        let meta_env = EventEnvelope::new(
+            company.clone(),
+            Some(existing.plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "capa",
+            capa_id.as_str(),
+            EVENT_CAPA_META,
+            serde_json::to_value(&meta)
+                .map_err(|e| ApiV2Err::internal(format!("serializing CAPA meta: {e}")))?,
+        );
+        db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+    }
+
+    let capa_meta = load_capa_meta(&db, &company)?;
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "capa.action_completed",
+            "company": company.as_str(),
+            "capa_id": updated.id.as_str(),
+            "action_id": action_id.trim(),
+            "linked_eco_id": linked_eco_id,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str())),
+    }))
+}
+
+fn default_true_effective() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VerifyCloseCapaBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    verified_by: Option<String>,
+    #[serde(default)]
+    verified_at: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default = "default_true_effective")]
+    effective: bool,
+    #[serde(default)]
+    evidence_inspection_ids: Vec<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+async fn post_quality_capa_verify_close(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: VerifyCloseCapaBody = if body.is_empty() {
+        VerifyCloseCapaBody {
+            effective: true,
+            ..Default::default()
+        }
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let mut qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let capa_id = CapaId::new(id.trim());
+    let existing = qe
+        .capa(&capa_id)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
+    enforce_tenant_write(&principal, &company, Some(&existing.plant), Permission::PostStock)?;
+
+    let verified_at = match req.verified_at.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => parse_flexible_date(s, "verified_at")?,
+        _ => Utc::now().date_naive(),
+    };
+    let verification = EffectivenessVerification {
+        verified_by: req
+            .verified_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&principal.actor.id)
+            .to_string(),
+        verified_at,
+        method: req
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Audit & inspection verification")
+            .to_string(),
+        effective: req.effective,
+        evidence_inspection_ids: req.evidence_inspection_ids,
+        notes: req.notes.unwrap_or_default().trim().to_string(),
+    };
+
+    let out = qe
+        .verify_and_close_capa(db.as_ref(), &principal.actor, &capa_id, verification)
+        .map_err(map_quality_err)?;
+
+    let capa_meta = load_capa_meta(&db, &company)?;
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "capa.closed",
+            "company": company.as_str(),
+            "capa_id": out.capa.id.as_str(),
+            "closed_ncrs": out.closed_ncrs,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "capa": serialize_capa(&out.capa, capa_meta.get(out.capa.id.as_str())),
+        "closed_ncrs": out.closed_ncrs,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SpawnQualityEcoBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    eco_id: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(default)]
+    from_rev: Option<String>,
+    #[serde(default)]
+    to_rev: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    affected_op_seq: Option<u32>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    assignee: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    bom_changes: Vec<EcoBomChangeRecord>,
+    #[serde(default)]
+    routing_changes: Vec<EcoRoutingChangeRecord>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_eco_from_quality(
+    state: &V2State,
+    tenant: &str,
+    db: &TenantDb,
+    company: &CompanyCode,
+    plant: &PlantId,
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+    req: SpawnQualityEcoBody,
+    default_part_id: PartId,
+    default_from_rev: Revision,
+    default_title: String,
+    source_ncr_id: Option<String>,
+    source_capa_id: Option<String>,
+    wbs_id: Option<WbsId>,
+) -> Result<EcoRecord, ApiV2Err> {
+    let part_id = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PartId::new)
+        .unwrap_or(default_part_id);
+
+    let item_rev = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<ItemRecord>(conn, part_id.as_str())?
+                .and_then(|s| s.data.revision))
+        })
+        .map_err(map_erp_err_v2)?;
+    let from_rev = req
+        .from_rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Revision::new)
+        .or(item_rev)
+        .unwrap_or(default_from_rev);
+    let to_rev = req
+        .to_rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Revision::new)
+        .unwrap_or_else(|| Revision::new(bump_quality_rev(from_rev.as_str())));
+
+    let eco_id = match req
+        .eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("ECO-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("ECO-{}-{seq:04}", Utc::now().format("%Y"))
+        }
+    };
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(default_title);
+    let workflow_id = req
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "WF-CAPA-FIX".to_string());
+
+    let eco = EcoRecord {
+        eco_id: eco_id.clone(),
+        company: company.clone(),
+        part_id: part_id.clone(),
+        from_rev,
+        to_rev,
+        title,
+        reason: Some("quality_defect".to_string()),
+        status: "draft".to_string(),
+        process_kind: Some("subtractive_cnc".to_string()),
+        before_file_id: None,
+        after_file_id: None,
+        affected_op_seq: req.affected_op_seq,
+        held_work_orders: Vec::new(),
+        stale_nc_programs: Vec::new(),
+        bom_changes: req.bom_changes,
+        effective_date: None,
+        routing_changes: req.routing_changes,
+        sales_order_id: None,
+        customer_id: None,
+        wbs_id,
+        source_ncr_id: source_ncr_id.clone(),
+        source_capa_id: source_capa_id.clone(),
+        workflow_id: Some(workflow_id),
+        lane: Some("quality_capa_fix".to_string()),
+        priority: req
+            .priority
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| Some("high".to_string())),
+        assignee: req
+            .assignee
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        due_date: None,
+        external_issue_key: None,
+        drafted_by: Some(principal.user_id.clone()),
+        rejected_reason: None,
+        changes_requested_note: None,
+    };
+
+    db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+        .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &principal.actor.id,
+        QUALITY_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.created",
+        serde_json::to_value(&eco)
+            .map_err(|e| ApiV2Err::internal(format!("serializing eco.created: {e}")))?,
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    if let Some(ref cid) = source_capa_id {
+        let meta = CapaMetaRecord {
+            capa_id: cid.clone(),
+            linked_eco_id: Some(eco_id.clone()),
+        };
+        let meta_env = EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "capa",
+            cid,
+            EVENT_CAPA_META,
+            serde_json::to_value(&meta)
+                .map_err(|e| ApiV2Err::internal(format!("serializing CAPA meta: {e}")))?,
+        );
+        db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+    }
+
+    state.publish_tenant_event(
+        tenant,
+        json!({
+            "kind": "eco.created",
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "part_id": part_id.as_str(),
+            "source_ncr_id": source_ncr_id,
+            "source_capa_id": source_capa_id,
+            "actor": principal.user_id,
+        }),
+    );
+
+    Ok(eco)
+}
+
+async fn post_quality_ncr_spawn_eco(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: SpawnQualityEcoBody = if body.is_empty() {
+        SpawnQualityEcoBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let ncr_id = NcrId::new(id.trim());
+    let ncr = qe
+        .ncr(&ncr_id)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("NCR '{}' not found", ncr_id.as_str())))?;
+    enforce_tenant_write(&principal, &company, Some(&ncr.plant), Permission::WriteDraft)?;
+
+    let default_title = format!(
+        "Quality Fix for {} ({}): {}",
+        ncr.id.as_str(),
+        ncr.part_id.as_str(),
+        ncr.description
+    );
+    let source_capa_id = ncr.capa_id.as_ref().map(|c| c.as_str().to_string());
+    let eco = spawn_eco_from_quality(
+        &state,
+        &tenant,
+        &db,
+        &company,
+        &ncr.plant,
+        &principal,
+        req,
+        ncr.part_id.clone(),
+        ncr.revision.clone(),
+        default_title,
+        Some(ncr.id.as_str().to_string()),
+        source_capa_id,
+        ncr.wbs_id.clone(),
+    )?;
+
+    let ncr_meta = load_ncr_meta(&db, &company)?;
+    created_v2(json!({
+        "eco": eco,
+        "linked_eco_id": eco.eco_id,
+        "ncr": serialize_ncr(&ncr, ncr_meta.get(ncr.id.as_str())),
+    }))
+}
+
+async fn post_quality_capa_spawn_eco(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: SpawnQualityEcoBody = if body.is_empty() {
+        SpawnQualityEcoBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let qe = hydrate_quality_engine(&db, &company, QUALITY_WRITER_ID)?;
+    let capa_id = CapaId::new(id.trim());
+    let capa = qe
+        .capa(&capa_id)
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("CAPA '{}' not found", capa_id.as_str())))?;
+    enforce_tenant_write(&principal, &company, Some(&capa.plant), Permission::WriteDraft)?;
+
+    let linked_ncr = capa.ncr_ids.first().and_then(|nid| qe.ncr(nid)).cloned();
+    let default_part = linked_ncr
+        .as_ref()
+        .map(|n| n.part_id.clone())
+        .unwrap_or_else(|| PartId::new("PART-CAPA"));
+    let default_rev = linked_ncr
+        .as_ref()
+        .map(|n| n.revision.clone())
+        .unwrap_or_else(|| Revision::new("A"));
+    let default_title = format!("CAPA Fix ({}): {}", capa.id.as_str(), capa.root_cause);
+    let source_ncr_id = linked_ncr.as_ref().map(|n| n.id.as_str().to_string());
+    let wbs_id = linked_ncr.and_then(|n| n.wbs_id);
+
+    let eco = spawn_eco_from_quality(
+        &state,
+        &tenant,
+        &db,
+        &company,
+        &capa.plant,
+        &principal,
+        req,
+        default_part,
+        default_rev,
+        default_title,
+        source_ncr_id,
+        Some(capa.id.as_str().to_string()),
+        wbs_id,
+    )?;
+
+    let capa_meta = load_capa_meta(&db, &company)?;
+    created_v2(json!({
+        "eco": eco,
+        "linked_eco_id": eco.eco_id,
+        "capa": serialize_capa(&capa, capa_meta.get(capa.id.as_str())),
     }))
 }

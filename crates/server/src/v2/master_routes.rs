@@ -8,6 +8,7 @@
 //! - Compare-and-swap optimistic concurrency control (`expected_version` -> `409 CONFLICT` on stale).
 //! - Emits a per-tenant SSE notification on every committed master write.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -21,8 +22,8 @@ use bomcad_master::{
     FixedAssetRecord, ItemRecord, ListPage, ListQuery, LoanRecord, MasterEntity, MasterStore,
     PlannedOrderRecord, PlantRecord, PurchaseOrderRecord, PurchaseRequisitionRecord,
     QuoteEstimateRecord, RecurringScheduleRecord, RoutingRecord, SalesOrderRecord,
-    ServiceItemRecord, StoredEntity, TaxProfileRecord, UpsertAccountInput, VendorRecord,
-    WarehouseBinRecord, WorkCenterRecord, WorkOrderRecord,
+    SalesOrderStatus, ServiceItemRecord, StoredEntity, TaxProfileRecord, UpsertAccountInput,
+    VendorRecord, WarehouseBinRecord, WorkCenterRecord, WorkOrderRecord, WorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
@@ -134,6 +135,12 @@ pub struct AccountsListParams {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AccountCompanyParam {
+    #[serde(default)]
+    pub company: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ItemWhereUsedQuery {
     #[serde(default)]
     pub company: Option<String>,
 }
@@ -1010,6 +1017,290 @@ pub async fn next_sequence_number(
     }))
 }
 
+// ============================================================================
+// Multi-Level Reverse-BOM Where-Used (SAP CS15)
+// ============================================================================
+
+fn list_all_for_company<T: MasterEntity>(
+    db: &TenantDb,
+    company: &str,
+) -> Result<Vec<T>, ApiV2Err> {
+    db.with_reader(|conn| {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let limit = 1_000usize;
+        loop {
+            let page = MasterStore::list::<T>(
+                conn,
+                &ListQuery {
+                    company: Some(company.to_string()),
+                    include_archived: false,
+                    limit: Some(limit),
+                    offset,
+                    ..Default::default()
+                },
+            )?;
+            let fetched = page.items.len();
+            out.extend(page.items.into_iter().map(|e| e.data));
+            offset += fetched;
+            if fetched < limit || (offset as u64) >= page.total {
+                break;
+            }
+        }
+        Ok(out)
+    })
+    .map_err(map_erp_err_v2)
+}
+
+#[derive(Debug, Clone)]
+struct ReverseBomEdge {
+    bom_id: String,
+    parent_part_id: String,
+    parent_rev: String,
+    qty_per: Decimal,
+    effective_qty_per: Decimal,
+    unit: String,
+}
+
+/// Computes multi-level reverse-BOM where-used (`CS15`) via cycle-safe BFS up to 16 levels,
+/// enriched with parent item metadata and open Work Order / Sales Order impact counts.
+pub fn compute_item_where_used(
+    db: &TenantDb,
+    company: &str,
+    part_id: &str,
+) -> Result<Value, ApiV2Err> {
+    let trimmed_id = part_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(ApiV2Err::validation("item id must not be empty"));
+    }
+
+    let items = list_all_for_company::<ItemRecord>(db, company)?;
+    let boms = list_all_for_company::<BomRecord>(db, company)?;
+    let work_orders = list_all_for_company::<WorkOrderRecord>(db, company)?;
+    let sales_orders = list_all_for_company::<SalesOrderRecord>(db, company)?;
+
+    let item_by_id: BTreeMap<&str, &ItemRecord> = items
+        .iter()
+        .map(|i| (i.id.as_str(), i))
+        .collect();
+
+    // Resolve canonical PartId (allowing either item ID or SKU lookup).
+    let root_part_id = if item_by_id.contains_key(trimmed_id) {
+        trimmed_id.to_string()
+    } else if let Some(by_sku) = items
+        .iter()
+        .find(|i| i.sku.eq_ignore_ascii_case(trimmed_id))
+    {
+        by_sku.id.as_str().to_string()
+    } else {
+        trimmed_id.to_string()
+    };
+
+    // Index live open Work Orders and open Sales Orders per parent part ID.
+    let mut open_wo_ids_by_part: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for wo in &work_orders {
+        if matches!(
+            wo.status,
+            WorkOrderStatus::Planned
+                | WorkOrderStatus::Released
+                | WorkOrderStatus::InProgress
+                | WorkOrderStatus::OnHold
+        ) {
+            open_wo_ids_by_part
+                .entry(wo.item_id.as_str().to_string())
+                .or_default()
+                .push(wo.id.clone());
+        }
+    }
+    for ids in open_wo_ids_by_part.values_mut() {
+        ids.sort();
+        ids.dedup();
+    }
+
+    let mut open_so_ids_by_part: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for so in &sales_orders {
+        if !matches!(
+            so.status,
+            SalesOrderStatus::Draft
+                | SalesOrderStatus::Confirmed
+                | SalesOrderStatus::InProduction
+                | SalesOrderStatus::PartiallyShipped
+        ) {
+            continue;
+        }
+        let mut seen_parts_in_so: BTreeSet<String> = BTreeSet::new();
+        for line in &so.lines {
+            if line.qty_ordered > line.qty_shipped
+                && seen_parts_in_so.insert(line.item_id.as_str().to_string())
+            {
+                open_so_ids_by_part
+                    .entry(line.item_id.as_str().to_string())
+                    .or_default()
+                    .push(so.id.clone());
+            }
+        }
+    }
+    for ids in open_so_ids_by_part.values_mut() {
+        ids.sort();
+        ids.dedup();
+    }
+
+    // Build reverse adjacency map: child_part_id -> Vec<ReverseBomEdge>.
+    let mut parents_by_child: BTreeMap<String, Vec<ReverseBomEdge>> = BTreeMap::new();
+    for bom in &boms {
+        let base = if bom.base_qty > Decimal::ZERO {
+            bom.base_qty
+        } else {
+            Decimal::ONE
+        };
+        for line in &bom.lines {
+            if line.is_by_product || line.qty_per <= Decimal::ZERO {
+                continue;
+            }
+            let norm_qty = (line.qty_per / base).round_dp(6);
+            let scrap_mult = Decimal::ONE + (line.component_scrap_pct / Decimal::from(100));
+            let eff_qty = (norm_qty * scrap_mult).round_dp(6);
+            parents_by_child
+                .entry(line.component_item_id.as_str().to_string())
+                .or_default()
+                .push(ReverseBomEdge {
+                    bom_id: bom.id.clone(),
+                    parent_part_id: bom.parent_item_id.as_str().to_string(),
+                    parent_rev: bom.revision.as_str().to_string(),
+                    qty_per: norm_qty,
+                    effective_qty_per: eff_qty,
+                    unit: line.unit.to_string(),
+                });
+        }
+    }
+    for edges in parents_by_child.values_mut() {
+        edges.sort_by(|a, b| {
+            a.parent_part_id
+                .cmp(&b.parent_part_id)
+                .then_with(|| a.bom_id.cmp(&b.bom_id))
+        });
+    }
+
+    // Cycle-safe multi-level BFS (max depth 16).
+    let mut parents: Vec<Value> = Vec::new();
+    let mut visited_edges: BTreeSet<(String, String, u32)> = BTreeSet::new();
+    let mut expanded_nodes: BTreeSet<String> = BTreeSet::new();
+    expanded_nodes.insert(root_part_id.clone());
+    let mut queue: VecDeque<(String, u32, Decimal)> = VecDeque::new();
+    queue.push_back((root_part_id.clone(), 0, Decimal::ONE));
+
+    while let Some((cur, depth, cum_qty)) = queue.pop_front() {
+        if depth >= 16 {
+            continue;
+        }
+        if let Some(edges) = parents_by_child.get(&cur) {
+            for edge in edges {
+                if edge.parent_part_id == root_part_id {
+                    continue;
+                }
+                let next_depth = depth + 1;
+                let next_cum = (cum_qty * edge.effective_qty_per).round_dp(6);
+                if visited_edges.insert((
+                    edge.bom_id.clone(),
+                    edge.parent_part_id.clone(),
+                    next_depth,
+                )) {
+                    let parent_item = item_by_id.get(edge.parent_part_id.as_str()).copied();
+                    let parent_name = parent_item
+                        .map(|i| {
+                            if !i.name.trim().is_empty() {
+                                i.name.clone()
+                            } else {
+                                i.id.as_str().to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| edge.parent_part_id.clone());
+                    let parent_rev = if !edge.parent_rev.trim().is_empty() {
+                        edge.parent_rev.clone()
+                    } else {
+                        parent_item
+                            .and_then(|i| i.revision.as_ref().map(|r| r.as_str().to_string()))
+                            .unwrap_or_else(|| "A".to_string())
+                    };
+                    let wo_ids = open_wo_ids_by_part
+                        .get(edge.parent_part_id.as_str())
+                        .cloned()
+                        .unwrap_or_default();
+                    let so_ids = open_so_ids_by_part
+                        .get(edge.parent_part_id.as_str())
+                        .cloned()
+                        .unwrap_or_default();
+                    parents.push(json!({
+                        "parent_part_id": edge.parent_part_id,
+                        "parent_name": parent_name,
+                        "parent_rev": parent_rev,
+                        "via_child_part_id": cur,
+                        "depth": next_depth,
+                        "qty_per": edge.qty_per.normalize().to_string(),
+                        "effective_qty_per": edge.effective_qty_per.normalize().to_string(),
+                        "cumulative_qty_per": next_cum.normalize().to_string(),
+                        "unit": edge.unit,
+                        "bom_id": edge.bom_id,
+                        "open_work_orders": wo_ids.len(),
+                        "open_sales_orders": so_ids.len(),
+                        "open_work_order_ids": wo_ids,
+                        "open_sales_order_ids": so_ids,
+                    }));
+                }
+                if expanded_nodes.insert(edge.parent_part_id.clone()) {
+                    queue.push_back((edge.parent_part_id.clone(), next_depth, next_cum));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "part_id": root_part_id,
+        "company": company,
+        "total_parents": parents.len(),
+        "parents": parents,
+    }))
+}
+
+/// `GET /api/v2/tenants/{tenant}/master/items/{id}/where-used?company=`
+///
+/// Multi-level reverse-BOM (`CS15`) where-used explosion with cycle protection and live
+/// open Work Order / Sales Order impact counts.
+pub async fn get_item_where_used(
+    State(state): State<Arc<V2State>>,
+    headers: HeaderMap,
+    AxumPath((tenant, part_id)): AxumPath<(String, String)>,
+    Query(params): Query<ItemWhereUsedQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if !principal.actor.has_permission(Permission::ReadAll) {
+        return Err(ApiV2Err::forbidden("insufficient permission: read_all"));
+    }
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+
+    let item_company_hint: Option<String> = if params
+        .company
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        db.with_reader(|conn| Ok(MasterStore::get::<ItemRecord>(conn, part_id.trim())?.map(|s| s.company.as_str().to_string())))
+            .map_err(map_erp_err_v2)?
+    } else {
+        None
+    };
+
+    let requested_co = params.company.as_deref().or(item_company_hint.as_deref());
+    let company = resolve_company_for_accounts(&db, &principal, requested_co, Permission::ReadAll)?
+        .ok_or_else(|| ApiV2Err::validation("company query parameter is required"))?;
+
+    let payload = compute_item_where_used(&db, &company, &part_id)?;
+    ok_v2(payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,5 +1428,167 @@ mod tests {
                 .iter()
                 .any(|item| item["id"] == "CUST-RST-1" && item["version"] == 3)
         );
+    }
+
+    #[tokio::test]
+    async fn item_where_used_traverses_multi_level_boms_with_cycle_protection_and_open_orders() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "cs15-co",
+                "company_code": "CS15",
+                "legal_name": "CS15 Test Co"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        for (id, name, kind) in [
+            ("RAW-BOLT", "M6 Titanium Bolt", "purchased"),
+            ("SUB-MOUNT", "Gimbal Mount Subassembly", "manufactured"),
+            ("FG-DRONE", "Recon Drone Rev C", "manufactured"),
+        ] {
+            let (s, r) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/cs15-co/master/items",
+                &owner_tok,
+                Some(&json!({
+                    "id": id,
+                    "company": "CS15",
+                    "sku": id,
+                    "name": name,
+                    "kind": kind,
+                    "base_unit": "ea",
+                    "standard_unit_cost_6dp": "10.000000",
+                    "default_sell_price": "25.00"
+                })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::CREATED, "{r}");
+        }
+
+        // Multi-level BOM: RAW-BOLT -> SUB-MOUNT (qty 4) -> FG-DRONE (qty 2), plus cycle FG-DRONE -> RAW-BOLT
+        for bom in [
+            json!({
+                "id": "BOM-SUB-MOUNT",
+                "company": "CS15",
+                "plant_id": "CS15-01",
+                "parent_item_id": "SUB-MOUNT",
+                "revision": "B",
+                "base_qty": "1",
+                "lines": [{ "component_item_id": "RAW-BOLT", "qty_per": "4", "unit": "ea" }]
+            }),
+            json!({
+                "id": "BOM-FG-DRONE",
+                "company": "CS15",
+                "plant_id": "CS15-01",
+                "parent_item_id": "FG-DRONE",
+                "revision": "C",
+                "base_qty": "1",
+                "lines": [{ "component_item_id": "SUB-MOUNT", "qty_per": "2", "unit": "ea" }]
+            }),
+            json!({
+                "id": "BOM-CYCLE-GUARD",
+                "company": "CS15",
+                "plant_id": "CS15-01",
+                "parent_item_id": "RAW-BOLT",
+                "revision": "A",
+                "base_qty": "1",
+                "lines": [{ "component_item_id": "FG-DRONE", "qty_per": "1", "unit": "ea" }]
+            }),
+        ] {
+            let (s, r) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/cs15-co/master/boms",
+                &owner_tok,
+                Some(&bom),
+            )
+            .await;
+            assert_eq!(s, StatusCode::CREATED, "{r}");
+        }
+
+        // Open WO on SUB-MOUNT + open SO on FG-DRONE
+        let (s_wo, r_wo) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/cs15-co/master/work-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "WO-CS15-1",
+                "company": "CS15",
+                "plant_id": "CS15-01",
+                "item_id": "SUB-MOUNT",
+                "revision": "B",
+                "qty_ordered": "10",
+                "start_date": "2026-06-01",
+                "due_date": "2026-06-10",
+                "status": "released"
+            })),
+        )
+        .await;
+        assert_eq!(s_wo, StatusCode::CREATED, "{r_wo}");
+
+        let (s_so, r_so) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/cs15-co/master/sales-orders",
+            &owner_tok,
+            Some(&json!({
+                "id": "SO-CS15-1",
+                "company": "CS15",
+                "plant_id": "CS15-01",
+                "customer_id": "CUST-1",
+                "order_date": "2026-06-01",
+                "currency": "USD",
+                "status": "confirmed",
+                "lines": [{
+                    "line_no": 10,
+                    "item_id": "FG-DRONE",
+                    "description": "Recon Drone",
+                    "qty_ordered": "5",
+                    "unit": "ea",
+                    "unit_price": "500.00"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s_so, StatusCode::CREATED, "{r_so}");
+
+        let db = state.open_tenant_for_master("cs15-co").expect("tenant db");
+        let res = compute_item_where_used(&db, "CS15", "RAW-BOLT").expect("where-used");
+        assert_eq!(res["part_id"], "RAW-BOLT");
+        assert_eq!(res["company"], "CS15");
+        assert_eq!(res["total_parents"], 2);
+        let parents = res["parents"].as_array().expect("parents array");
+        let sub = parents
+            .iter()
+            .find(|p| p["parent_part_id"] == "SUB-MOUNT")
+            .expect("direct parent SUB-MOUNT");
+        assert_eq!(sub["depth"], 1);
+        assert_eq!(sub["qty_per"], "4");
+        assert_eq!(sub["parent_rev"], "B");
+        assert_eq!(sub["bom_id"], "BOM-SUB-MOUNT");
+        assert_eq!(sub["open_work_orders"], 1);
+        assert_eq!(sub["open_sales_orders"], 0);
+
+        let fg = parents
+            .iter()
+            .find(|p| p["parent_part_id"] == "FG-DRONE")
+            .expect("grandparent FG-DRONE");
+        assert_eq!(fg["depth"], 2);
+        assert_eq!(fg["qty_per"], "2");
+        assert_eq!(fg["cumulative_qty_per"], "8");
+        assert_eq!(fg["parent_rev"], "C");
+        assert_eq!(fg["open_work_orders"], 0);
+        assert_eq!(fg["open_sales_orders"], 1);
     }
 }

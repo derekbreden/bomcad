@@ -15,6 +15,11 @@ fn default_capacity_share() -> Decimal {
     Decimal::ONE
 }
 
+/// Default finite-capacity APS order priority rank (`0 = Rush`, `1 = High`, `2 = Normal`, `3 = Low`).
+pub fn default_priority_rank() -> u8 {
+    bomcad_ops::work_order::default_priority_rank()
+}
+
 mod serde_plant_part_routings_map {
     use super::*;
     use serde::{Deserializer, Serializer};
@@ -111,6 +116,10 @@ pub struct ApsConfig {
     /// `machine_count`, `shifts_per_day`, `setup_rate_per_hr`) enabling capacity scaling & overflow leveling.
     #[serde(default)]
     pub wc_extensions: BTreeMap<String, WorkCenterExtensions>,
+    /// Side-map of R9-safe scheduling priority ranks keyed by order ID
+    /// (`0 = Rush`, `1 = High`, `2 = Normal`, `3 = Low`; default `2`).
+    #[serde(default)]
+    pub order_priorities: BTreeMap<String, u8>,
 }
 
 impl ApsConfig {
@@ -129,7 +138,40 @@ impl ApsConfig {
             order_material_arrivals: BTreeMap::new(),
             plant_routings: BTreeMap::new(),
             wc_extensions: BTreeMap::new(),
+            order_priorities: BTreeMap::new(),
         }
+    }
+
+    /// Maps a work-order priority string (`"rush" | "high" | "normal" | "low"`) and `is_rush` flag
+    /// into a sortable APS priority rank (`0 = Rush`, `1 = High`, `2 = Normal`, `3 = Low`).
+    pub fn priority_rank_from_label(priority: &str, is_rush: bool) -> u8 {
+        bomcad_ops::work_order::priority_rank_from_label(priority, is_rush)
+    }
+
+    /// Sets the finite-capacity scheduling priority rank (`0 = Rush`, `1 = High`, `2 = Normal`,
+    /// `3 = Low`) for an order ID.
+    pub fn set_order_priority(&mut self, order_id: impl Into<String>, priority_rank: u8) {
+        self.order_priorities.insert(order_id.into(), priority_rank);
+    }
+
+    /// Builder variant of [`Self::set_order_priority`].
+    pub fn with_order_priority(mut self, order_id: impl Into<String>, priority_rank: u8) -> Self {
+        self.set_order_priority(order_id, priority_rank);
+        self
+    }
+
+    /// Builder attaching multiple order priority ranks to this [`ApsConfig`].
+    pub fn with_order_priorities(mut self, priorities: BTreeMap<String, u8>) -> Self {
+        self.order_priorities.extend(priorities);
+        self
+    }
+
+    /// Resolves the scheduling priority rank for `order_id`, defaulting to `2` (`Normal`).
+    pub fn priority_rank_for(&self, order_id: &str) -> u8 {
+        self.order_priorities
+            .get(order_id)
+            .copied()
+            .unwrap_or_else(default_priority_rank)
     }
 
     /// Appends a primary or alternate [`Routing`] for `(plant, part_id)`.
@@ -368,6 +410,7 @@ struct SchedulableOrder {
     part_id: PartId,
     qty: Decimal,
     llc: u32,
+    priority_rank: u8,
     earliest_start: NaiveDate,
     requested_due: NaiveDate,
     confirmed_seqs: BTreeSet<u32>,
@@ -441,6 +484,7 @@ pub fn schedule_finite_capacity(
                 part_id: wo.part_id.clone(),
                 qty: wo.remaining_qty_to_produce(),
                 llc: u32::MAX,
+                priority_rank: config.priority_rank_for(wo.id.as_str()),
                 earliest_start: wo.planned_start.max(planning_date),
                 requested_due: wo.planned_due,
                 confirmed_seqs,
@@ -448,8 +492,9 @@ pub fn schedule_finite_capacity(
         })
         .collect();
     firm_orders.sort_by(|a, b| {
-        a.requested_due
-            .cmp(&b.requested_due)
+        a.priority_rank
+            .cmp(&b.priority_rank)
+            .then_with(|| a.requested_due.cmp(&b.requested_due))
             .then_with(|| a.order_id.cmp(&b.order_id))
     });
 
@@ -463,6 +508,7 @@ pub fn schedule_finite_capacity(
             part_id: plo.part_id.clone(),
             qty: plo.qty,
             llc: plo.llc,
+            priority_rank: config.priority_rank_for(&plo.id),
             earliest_start: plo.start_date.max(planning_date),
             requested_due: plo.due_date,
             confirmed_seqs: BTreeSet::new(),
@@ -471,6 +517,7 @@ pub fn schedule_finite_capacity(
     make_planned.sort_by(|a, b| {
         Reverse(a.llc)
             .cmp(&Reverse(b.llc))
+            .then_with(|| a.priority_rank.cmp(&b.priority_rank))
             .then_with(|| a.requested_due.cmp(&b.requested_due))
             .then_with(|| a.order_id.cmp(&b.order_id))
     });
@@ -1728,4 +1775,120 @@ fn next_working_or_override_day(
 
 fn round_pct(val: Decimal) -> Decimal {
     val.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{BusinessCalendar, CompanyCode, Currency, Qty, Revision};
+    use bomcad_ops::{RoutingId, RoutingOperation, WorkCenterKind, WorkOrderId, WorkOrderStatus};
+
+    fn ymd(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("valid test date")
+    }
+
+    fn make_firm_wo(
+        id: &str,
+        part_id: &str,
+        start: NaiveDate,
+        due: NaiveDate,
+    ) -> WorkOrder {
+        WorkOrder {
+            id: WorkOrderId::new(id),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            part_id: PartId::new(part_id),
+            revision: Revision::new("A"),
+            planned_qty: Qty::each(8),
+            completed_qty: Decimal::ZERO,
+            scrapped_qty: Decimal::ZERO,
+            status: WorkOrderStatus::Released,
+            routing_id: RoutingId::new("RTG-MILL"),
+            wbs_id: None,
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: Decimal::from(100),
+            planned_start: start,
+            planned_due: due,
+            actual_start: None,
+            actual_finish: None,
+            git_commit: None,
+            reservations: Vec::new(),
+            confirmations: Vec::new(),
+            wip_material_cost: Decimal::ZERO,
+            wip_labor_cost: Decimal::ZERO,
+            wip_machine_cost: Decimal::ZERO,
+            wip_scrapped_cost: Decimal::ZERO,
+            wip_completed_fg_cost: Decimal::ZERO,
+            variance_posted: Decimal::ZERO,
+            wip_functional_balance: Decimal::ZERO,
+        }
+    }
+
+    #[test]
+    fn rush_work_order_with_later_due_date_preempts_normal_job_on_bottleneck_wc() {
+        let planning_date = ymd(2026, 6, 1); // Monday
+        let cal = BusinessCalendar::standard_mon_fri("STD");
+        let wc = WorkCenter::new(
+            "WC-MILL-01",
+            "US-01",
+            "5-Axis Bottleneck Mill",
+            WorkCenterKind::Cnc,
+            480,
+            Decimal::from(75),
+            Decimal::from(110),
+            cal,
+        );
+        // Each 8-unit WO consumes 480 min (1 full shift) on WC-MILL-01.
+        let rtg = Routing {
+            id: RoutingId::new("RTG-MILL"),
+            part_id: PartId::new("BRACKET-TI"),
+            revision: Revision::new("A"),
+            plant: PlantId::new("US-01"),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-MILL-01"),
+                description: "CNC rough & finish".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(60),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        };
+
+        // Normal job has EARLIER due date (Jun 2); Rush job has LATER due date (Jun 12).
+        let wo_normal = make_firm_wo("WO-NORMAL", "BRACKET-TI", planning_date, ymd(2026, 6, 2));
+        let wo_rush = make_firm_wo("WO-RUSH", "BRACKET-TI", planning_date, ymd(2026, 6, 12));
+
+        let routings = BTreeMap::from([(PartId::new("BRACKET-TI"), rtg)]);
+
+        // Baseline (equal default Normal priority): earlier due date runs first.
+        let base_cfg = ApsConfig::new(
+            vec![wc.clone()],
+            routings.clone(),
+            vec![wo_normal.clone(), wo_rush.clone()],
+        );
+        let base_sched = schedule_finite_capacity(planning_date, &base_cfg, &[], &[]).unwrap();
+        assert_eq!(base_sched.order_ctps["WO-NORMAL"].finite_start_date, ymd(2026, 6, 1));
+        assert_eq!(base_sched.order_ctps["WO-RUSH"].finite_start_date, ymd(2026, 6, 2));
+
+        // With Rush priority (rank 0) vs Normal (rank 2): Rush preempts Normal onto Monday Jun 1!
+        let rush_cfg = ApsConfig::new(vec![wc], routings, vec![wo_normal, wo_rush])
+            .with_order_priority("WO-RUSH", ApsConfig::priority_rank_from_label("rush", true))
+            .with_order_priority("WO-NORMAL", ApsConfig::priority_rank_from_label("normal", false));
+        let rush_sched = schedule_finite_capacity(planning_date, &rush_cfg, &[], &[]).unwrap();
+        let rush_ctp = &rush_sched.order_ctps["WO-RUSH"];
+        let normal_ctp = &rush_sched.order_ctps["WO-NORMAL"];
+
+        assert_eq!(rush_ctp.finite_start_date, ymd(2026, 6, 1));
+        assert_eq!(rush_ctp.ctp_date, ymd(2026, 6, 1));
+        assert_eq!(normal_ctp.finite_start_date, ymd(2026, 6, 2));
+        assert_eq!(normal_ctp.ctp_date, ymd(2026, 6, 2));
+        assert!(
+            rush_ctp.finite_start_date < normal_ctp.finite_start_date
+                && rush_ctp.ctp_date < normal_ctp.ctp_date,
+            "Rush WO must preempt Normal WO on the bottleneck work center"
+        );
+    }
 }

@@ -19,6 +19,7 @@ use bomcad_ledger::{
 };
 use bomcad_master::{
     ListQuery, MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    VendorRecord,
 };
 
 use crate::accounts::{build_finance_engine, load_accounts_catalog, require_active_account};
@@ -133,6 +134,59 @@ pub struct CreatePoV2Request {
     pub lines: Vec<PoLineInput>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
+}
+
+/// Extended v3 Purchase Order request adding optional explicit `expected_date` (which alone
+/// populates `vendor_promise_date` on `MasterStore::PurchaseOrderRecord` — never stamping order date).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatePoV3Request {
+    pub po_id: String,
+    pub date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_date: Option<NaiveDate>,
+    #[serde(default = "default_vendor_id")]
+    pub vendor_id: String,
+    #[serde(default = "default_vendor_name")]
+    pub vendor_name: String,
+    #[serde(default)]
+    pub part_id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub quantity: Option<Decimal>,
+    #[serde(default, alias = "unit_cost", deserialize_with = "de_opt_decimal_flex")]
+    pub unit_price: Option<Decimal>,
+    #[serde(default, deserialize_with = "de_opt_unit_flex")]
+    pub unit: Option<Unit>,
+    #[serde(default)]
+    pub lines: Vec<PoLineInput>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<CreatePoV2Request> for CreatePoV3Request {
+    fn from(r: CreatePoV2Request) -> Self {
+        Self {
+            po_id: r.po_id,
+            date: r.date,
+            expected_date: None,
+            vendor_id: r.vendor_id,
+            vendor_name: r.vendor_name,
+            part_id: r.part_id,
+            description: r.description,
+            quantity: r.quantity,
+            unit_price: r.unit_price,
+            unit: r.unit,
+            lines: r.lines,
+            sign_off: r.sign_off,
+        }
+    }
+}
+
+impl From<CreatePoRequest> for CreatePoV3Request {
+    fn from(r: CreatePoRequest) -> Self {
+        CreatePoV2Request::from(r).into()
+    }
 }
 
 impl From<CreatePoRequest> for CreatePoV2Request {
@@ -538,7 +592,14 @@ pub fn create_purchase_order(
     ws: &BooksWorkspace,
     req: impl Into<CreatePoV2Request>,
 ) -> ErpResult<BooksPurchaseOrder> {
-    let req = req.into();
+    create_purchase_order_v3(ws, req.into().into())
+}
+
+/// Extended v3 Purchase Order creation supporting explicit optional `expected_date`.
+pub fn create_purchase_order_v3(
+    ws: &BooksWorkspace,
+    req: CreatePoV3Request,
+) -> ErpResult<BooksPurchaseOrder> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.po.create")?;
@@ -616,7 +677,7 @@ pub fn create_purchase_order(
 
     let existing = list_purchase_orders(ws)?;
     if let Some(found) = existing.into_iter().find(|p| p.po_id == po_id) {
-        sync_po_to_master(ws, &found);
+        sync_po_to_master(ws, &found, req.expected_date);
         return Ok(found);
     }
 
@@ -655,14 +716,18 @@ pub fn create_purchase_order(
     )
     .with_occurred_at(date_to_utc(req.date));
     ws.store().append(&[ev])?;
-    sync_po_to_master(ws, &po);
+    sync_po_to_master(ws, &po, req.expected_date);
     Ok(po)
 }
 
 /// Mirrors a Books purchase order (and live received quantities / status) into `MasterStore`
 /// whenever the workspace is mounted on a canonical v2 `TenantDb`, so MD04 / MD07 and purchasing
 /// views immediately see every Books PO as live supply.
-fn sync_po_to_master(ws: &BooksWorkspace, po: &BooksPurchaseOrder) {
+fn sync_po_to_master(
+    ws: &BooksWorkspace,
+    po: &BooksPurchaseOrder,
+    expected_date: Option<NaiveDate>,
+) {
     let Some(tenant_db) = ws.tenant_db() else {
         return;
     };
@@ -676,6 +741,16 @@ fn sync_po_to_master(ws: &BooksWorkspace, po: &BooksPurchaseOrder) {
     let _ = tenant_db.with_writer_tx(|tx| {
         if let Some(existing) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.po_id)? {
             let mut updated = existing.data;
+            if let Some(exp) = expected_date {
+                if updated.expected_date.is_none() {
+                    updated.expected_date = Some(exp);
+                }
+                for ml in &mut updated.lines {
+                    if ml.vendor_promise_date.is_none() {
+                        ml.vendor_promise_date = Some(exp);
+                    }
+                }
+            }
             if po.lines.is_empty() {
                 if let Some(ml) = updated.lines.iter_mut().find(|l| l.item_id == po.part_id) {
                     ml.qty_received = ml.qty_received.max(po.received_qty);
@@ -731,7 +806,11 @@ fn sync_po_to_master(ws: &BooksWorkspace, po: &BooksPurchaseOrder) {
                     item_category: "stock".to_string(),
                     expense_account: None,
                     cost_center: None,
-                    vendor_promise_date: Some(po.date),
+                    vendor_promise_date: expected_date,
+                    work_order_id: None,
+                    wbs_id: None,
+                    required_date: None,
+                    vendor_confirmed_date: None,
                 }]
             } else {
                 po.lines
@@ -748,7 +827,11 @@ fn sync_po_to_master(ws: &BooksWorkspace, po: &BooksPurchaseOrder) {
                         item_category: "stock".to_string(),
                         expense_account: None,
                         cost_center: None,
-                        vendor_promise_date: Some(po.date),
+                        vendor_promise_date: expected_date,
+                        work_order_id: None,
+                        wbs_id: None,
+                        required_date: None,
+                        vendor_confirmed_date: None,
                     })
                     .collect()
             };
@@ -764,13 +847,19 @@ fn sync_po_to_master(ws: &BooksWorkspace, po: &BooksPurchaseOrder) {
                 plant_id,
                 vendor_id: VendorId::new(vendor_str),
                 order_date: po.date,
-                expected_date: Some(po.date),
+                expected_date,
                 currency: ws.currency(),
                 is_subcontract: false,
                 parent_wo_id: None,
                 status,
                 lines,
                 landed_cost_charges: Vec::new(),
+                required_date: None,
+                vendor_confirmed_date: None,
+                vendor_ack_status: None,
+                carrier: None,
+                tracking_number: None,
+                expedite_notes: Vec::new(),
             };
             let _ = MasterStore::create(tx, &rec)?;
         }
@@ -778,7 +867,9 @@ fn sync_po_to_master(ws: &BooksWorkspace, po: &BooksPurchaseOrder) {
     });
 }
 
-/// Lists all purchase orders with live received quantities derived from `books.po_received` events.
+/// Lists all purchase orders merging EventStore `books_po` records with `MasterStore::PurchaseOrderRecord`
+/// (from Operations Purchasing / Shortage POs) deduplicated by `po_id`, with live received quantities
+/// reconciled across both Books `books.po_received` events and Operations receipts.
 pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseOrder>> {
     let po_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -792,7 +883,30 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
             map.insert(po.po_id.clone(), po);
         }
     }
+
     let rec_events = list_goods_receipts(ws)?;
+    let mut books_rec_by_po_part: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    let mut books_rec_total_by_po: BTreeMap<String, Decimal> = BTreeMap::new();
+    for rec in &rec_events {
+        if !rec.lines.is_empty() {
+            for rl in &rec.lines {
+                *books_rec_by_po_part
+                    .entry((rec.po_id.clone(), rl.part_id.as_str().to_string()))
+                    .or_insert(Decimal::ZERO) += rl.quantity;
+                *books_rec_total_by_po
+                    .entry(rec.po_id.clone())
+                    .or_insert(Decimal::ZERO) += rl.quantity;
+            }
+        } else {
+            *books_rec_by_po_part
+                .entry((rec.po_id.clone(), rec.part_id.as_str().to_string()))
+                .or_insert(Decimal::ZERO) += rec.quantity;
+            *books_rec_total_by_po
+                .entry(rec.po_id.clone())
+                .or_insert(Decimal::ZERO) += rec.quantity;
+        }
+    }
+
     for rec in rec_events {
         if let Some(po) = map.get_mut(&rec.po_id) {
             if !rec.lines.is_empty() {
@@ -815,6 +929,154 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
             }
         }
     }
+
+    if let Some(tenant_db) = ws.tenant_db() {
+        let ccy = ws.currency();
+        let query = ListQuery {
+            company: Some(ws.company().as_str().to_string()),
+            include_archived: false,
+            limit: Some(2_000),
+            ..Default::default()
+        };
+        let master_data = tenant_db.with_reader(|conn| {
+            let pos = MasterStore::list::<PurchaseOrderRecord>(conn, &query)
+                .map(|p| p.items)
+                .unwrap_or_default();
+            let vendors = MasterStore::list::<VendorRecord>(conn, &query)
+                .map(|v| v.items)
+                .unwrap_or_default();
+            Ok((pos, vendors))
+        });
+        if let Ok((master_pos, master_vendors)) = master_data {
+            let mut vendor_names: BTreeMap<String, String> = BTreeMap::new();
+            for v in master_vendors {
+                let name = v.data.name.trim().to_string();
+                if !name.is_empty() {
+                    vendor_names.insert(v.data.id.as_str().trim().to_string(), name.clone());
+                    if !v.data.code.trim().is_empty() {
+                        vendor_names
+                            .entry(v.data.code.trim().to_string())
+                            .or_insert(name);
+                    }
+                }
+            }
+
+            let map_master_status = |st: PurchaseOrderStatus, qty: Decimal, rec_qty: Decimal| -> String {
+                match st {
+                    PurchaseOrderStatus::Cancelled => "cancelled".to_string(),
+                    PurchaseOrderStatus::Closed => "closed".to_string(),
+                    PurchaseOrderStatus::Received => "received".to_string(),
+                    _ if qty > Decimal::ZERO && rec_qty >= qty => "received".to_string(),
+                    PurchaseOrderStatus::PartiallyReceived => "partially_received".to_string(),
+                    _ if rec_qty > Decimal::ZERO => "partially_received".to_string(),
+                    _ => "open".to_string(),
+                }
+            };
+
+            for stored in master_pos {
+                let mpo = stored.data;
+                if let Some(existing) = map.get_mut(&mpo.id) {
+                    if (existing.vendor_name.trim().is_empty()
+                        || existing.vendor_name.trim() == existing.vendor_id.trim())
+                        && let Some(vn) = vendor_names.get(mpo.vendor_id.as_str().trim())
+                    {
+                        existing.vendor_name = vn.clone();
+                    }
+                    let mut master_rec_sum = Decimal::ZERO;
+                    for ml in &mpo.lines {
+                        master_rec_sum += ml.qty_received;
+                        if let Some(pl) = existing
+                            .lines
+                            .iter_mut()
+                            .find(|l| l.line_no == ml.line_no || l.part_id == ml.item_id)
+                        {
+                            pl.received_qty = pl.received_qty.max(ml.qty_received);
+                        }
+                    }
+                    existing.received_qty = existing.received_qty.max(master_rec_sum);
+                    existing.status =
+                        map_master_status(mpo.status, existing.quantity, existing.received_qty);
+                } else {
+                    let vid = mpo.vendor_id.as_str().trim().to_string();
+                    let vname = vendor_names
+                        .get(&vid)
+                        .cloned()
+                        .unwrap_or_else(|| vid.clone());
+
+                    let lines: Vec<BooksPoLine> = mpo
+                        .lines
+                        .iter()
+                        .map(|ml| {
+                            let books_rec = books_rec_by_po_part
+                                .get(&(mpo.id.clone(), ml.item_id.as_str().to_string()))
+                                .copied()
+                                .unwrap_or(Decimal::ZERO);
+                            let eff_rec = ml.qty_received.max(books_rec);
+                            let line_total = round_ccy(ml.qty_ordered * ml.unit_cost, ccy);
+                            BooksPoLine {
+                                line_no: ml.line_no,
+                                part_id: ml.item_id.clone(),
+                                description: if ml.description.trim().is_empty() {
+                                    format!("Purchase {} ({})", ml.item_id.as_str(), mpo.id)
+                                } else {
+                                    ml.description.trim().to_string()
+                                },
+                                quantity: ml.qty_ordered,
+                                unit: ml.unit,
+                                unit_cost: ml.unit_cost,
+                                line_total,
+                                received_qty: eff_rec,
+                            }
+                        })
+                        .collect();
+
+                    let total_qty: Decimal = lines.iter().map(|l| l.quantity).sum();
+                    let total_amount: Decimal = lines.iter().map(|l| l.line_total).sum();
+                    let line_rec_sum: Decimal = lines.iter().map(|l| l.received_qty).sum();
+                    let books_rec_total = books_rec_total_by_po
+                        .get(&mpo.id)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let total_rec = line_rec_sum.max(books_rec_total);
+
+                    let (part_id, unit_price, description) = if let Some(first) = lines.first() {
+                        let desc = if lines.len() == 1 {
+                            first.description.clone()
+                        } else {
+                            format!("Multi-line PO {} ({} lines)", mpo.id, lines.len())
+                        };
+                        (first.part_id.clone(), first.unit_cost, desc)
+                    } else {
+                        (
+                            PartId::new("PO-ITEM"),
+                            Decimal::ZERO,
+                            format!("Purchase Order {}", mpo.id),
+                        )
+                    };
+
+                    let status = map_master_status(mpo.status, total_qty, total_rec);
+                    map.insert(
+                        mpo.id.clone(),
+                        BooksPurchaseOrder {
+                            po_id: mpo.id,
+                            date: mpo.order_date,
+                            vendor_id: vid,
+                            vendor_name: vname,
+                            part_id,
+                            description,
+                            quantity: total_qty,
+                            unit_price,
+                            total_amount,
+                            received_qty: total_rec,
+                            status,
+                            lines,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     Ok(map.into_values().collect())
 }
 
@@ -1164,7 +1426,7 @@ pub fn receive_purchase_order(
         && let Ok(updated_pos) = list_purchase_orders(ws)
         && let Some(updated_po) = updated_pos.into_iter().find(|p| p.po_id == po.po_id)
     {
-        sync_po_to_master(ws, &updated_po);
+        sync_po_to_master(ws, &updated_po, None);
     }
     Ok(rec)
 }

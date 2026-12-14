@@ -3674,6 +3674,10 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                         unit_price,
                         requested_date: parse_sap_opt_date(col(r, "VDATU"))?,
                         wbs_id: wbs_id.as_ref().map(|w| WbsId::new(w)),
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
                     });
                 }
 
@@ -4135,6 +4139,10 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                     expense_account: None,
                     cost_center: None,
                     vendor_promise_date: None,
+                    work_order_id: None,
+                    wbs_id: None,
+                    required_date: None,
+                    vendor_confirmed_date: None,
                 });
 
                 lines.push(HanaPoLineView {
@@ -4197,6 +4205,12 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             status: po_status,
             lines: master_lines.clone(),
             landed_cost_charges: Vec::new(),
+            required_date: None,
+            vendor_confirmed_date: None,
+            vendor_ack_status: None,
+            carrier: None,
+            tracking_number: None,
+            expedite_notes: Vec::new(),
         };
         let mut po_ev = EventEnvelope::new(
             co.clone(),
@@ -6521,6 +6535,9 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         });
     }
 
@@ -6718,6 +6735,10 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             total_shelf_life_days: total_shelf,
             valuation_method: None,
             plant_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         });
     }
 

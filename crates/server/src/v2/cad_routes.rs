@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post, put};
 use bomcad_cad_bridge::sync_cad_project_to_tenant_db;
 use bomcad_compare::compare_scenes_with_fallback;
 use bomcad_ecm::blast_radius::{NcProgramRef, identify_subtractive_stop_work_and_stale_nc};
@@ -19,29 +19,40 @@ use bomcad_ecm::{
     ManufacturingProcessKind, RevisionBomLine, SceneRef, WorkOrderOpSplit, compute_blast_radius,
 };
 use bomcad_erp_core::{
-    CompanyCode, Currency, EventEnvelope, EventFilter, EventStore, PartId, Permission, PlantId,
-    Revision, Unit,
+    CompanyCode, Currency, CustomerId, EventEnvelope, EventFilter, EventStore, PartId, Permission,
+    PlantId, Qty, Revision, Role, StorageLocation, Unit, WbsId,
+};
+use bomcad_eto::{
+    BomLineMaturity, CreateEtoProjectInput, EtoProject, ProgressiveBom, ProgressiveBomLine,
+    WbsElement, WbsPhase, WbsStatus, empty_progressive_bom, freeze_progressive_bom,
 };
 use bomcad_fit::{Kind as FitKind, Meant as FitMeant, Options as FitOptions, State as FitState};
 use bomcad_io::LoadOptions;
 use bomcad_ledger::{RemnantLedger, RemnantStatus, StockBucket, StockLedger};
 use bomcad_master::{
-    BomLineRecord, BomRecord, CompanyRecord, EcoBomChangeRecord, EcoRecord, ItemRecord, ListQuery,
-    MasterEntity, MasterStore, PlantRecord, RoutingRecord, WorkOrderRecord,
-    WorkOrderStatus as MasterWorkOrderStatus,
+    BomLineRecord, BomRecord, CompanyRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord,
+    ItemRecord, ListQuery, MasterEntity, MasterStore, PlantRecord, PurchaseOrderRecord,
+    PurchaseOrderStatus as MasterPoStatus, RoutingOpRecord, RoutingRecord,
+    WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::{OpsEngine, WorkOrder, WorkOrderId};
-use bomcad_platform_db::{EcoRow, TenantDb};
+use bomcad_platform_db::{
+    CadFitRuleRow, CadFitRunRow, DrawingBalloonRow, EcoChecklistItemRow, EcoCommentRow, EcoRow,
+    EcoSignoffRow, EcoWorkflowRow, FilePdmFieldsUpdate, TenantDb, TenantFileRow,
+};
 use bomcad_print::{NcAnalysisOptions, PrintFile, parse_nc_str};
-use bomcad_procure::PurchaseOrder;
-use bomcad_query::{DisplayUnits, Prepared, StockAllowances, analyze_scene};
+use bomcad_procure::{PoLine, PoStatus, PurchaseOrder};
+use bomcad_query::{
+    DisplayUnits, Prepared, StockAllowances, analyze_scene, geometry as cad_geometry,
+};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
-use chrono::{NaiveDate, Utc};
+use chrono::{Duration, NaiveDate, Utc};
 use rusqlite::params;
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::v2::finance_routes::{enforce_tenant_read, enforce_tenant_write, resolve_company_code};
 use crate::v2::middleware::{
@@ -177,6 +188,160 @@ fn parse_opt_decimal(raw: Option<&str>, field: &str) -> Result<Option<Decimal>, 
             .map(Some)
             .map_err(|_| ApiV2Err::validation(format!("invalid decimal '{s}' for '{field}'"))),
     }
+}
+
+fn parse_opt_naive_date(raw: Option<&str>, field: &str) -> Result<Option<NaiveDate>, ApiV2Err> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => {
+            if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                return Ok(Some(d));
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                return Ok(Some(dt.date_naive()));
+            }
+            if s.len() >= 10
+                && let Ok(d) = NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d")
+            {
+                return Ok(Some(d));
+            }
+            Err(ApiV2Err::validation(format!(
+                "invalid date '{s}' for '{field}'; expected YYYY-MM-DD"
+            )))
+        }
+    }
+}
+
+fn bump_revision_label(current: Option<&str>) -> String {
+    let trimmed = current.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return "A".to_string();
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return (n + 1).to_string();
+    }
+    if trimmed.len() == 1
+        && let Some(ch) = trimmed.chars().next()
+        && ch.is_ascii_alphabetic()
+    {
+        let upper = ch.to_ascii_uppercase();
+        if upper == 'Z' {
+            return "AA".to_string();
+        }
+        return (((upper as u8) + 1) as char).to_string();
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let mut chars: Vec<u8> = trimmed.to_ascii_uppercase().into_bytes();
+        let mut carry = true;
+        for b in chars.iter_mut().rev() {
+            if carry {
+                if *b == b'Z' {
+                    *b = b'A';
+                } else {
+                    *b += 1;
+                    carry = false;
+                }
+            }
+        }
+        if carry {
+            chars.insert(0, b'A');
+        }
+        if let Ok(s) = String::from_utf8(chars) {
+            return s;
+        }
+    }
+    format!("{trimmed}.1")
+}
+
+fn map_master_po_status(status: MasterPoStatus) -> PoStatus {
+    match status {
+        MasterPoStatus::Draft => PoStatus::Draft,
+        MasterPoStatus::Issued => PoStatus::Approved,
+        MasterPoStatus::PartiallyReceived => PoStatus::PartiallyReceived,
+        MasterPoStatus::Received => PoStatus::Received,
+        MasterPoStatus::Closed => PoStatus::Closed,
+        MasterPoStatus::Cancelled => PoStatus::Cancelled,
+    }
+}
+
+fn hydrate_open_purchase_orders(
+    db: &TenantDb,
+    company: &CompanyCode,
+    functional_currency: Currency,
+    extra: Vec<PurchaseOrder>,
+) -> Result<Vec<PurchaseOrder>, ApiV2Err> {
+    let mut purchase_orders = extra;
+    let mut seen_po_ids: BTreeSet<String> = purchase_orders.iter().map(|p| p.id.clone()).collect();
+
+    let po_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("po".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    for ev in &po_events {
+        if seen_po_ids.insert(ev.aggregate_id.clone())
+            && let Ok(po) =
+                PurchaseOrder::replay_from_store_for_company(db, company, &ev.aggregate_id)
+        {
+            purchase_orders.push(po);
+        }
+    }
+
+    let master_pos = list_all_master_cad::<PurchaseOrderRecord>(db, company)?;
+    for mpo in master_pos {
+        if matches!(
+            mpo.status,
+            MasterPoStatus::Received | MasterPoStatus::Closed | MasterPoStatus::Cancelled
+        ) {
+            continue;
+        }
+        if !seen_po_ids.insert(mpo.id.clone()) {
+            continue;
+        }
+        let lines: Vec<PoLine> = mpo
+            .lines
+            .into_iter()
+            .map(|l| PoLine {
+                line_no: l.line_no,
+                part_id: l.item_id,
+                description: l.description,
+                ordered_qty: l.qty_ordered,
+                received_qty: l.qty_received,
+                invoiced_qty: Decimal::ZERO,
+                unit: l.unit,
+                unit_price: l.unit_cost,
+                weight_kg_per_unit: None,
+                wbs_id: l.wbs_id,
+                expected_delivery: l
+                    .vendor_confirmed_date
+                    .or(l.vendor_promise_date)
+                    .or(l.required_date)
+                    .or(mpo.expected_date),
+            })
+            .collect();
+        purchase_orders.push(PurchaseOrder {
+            id: mpo.id,
+            company: mpo.company,
+            plant: mpo.plant_id,
+            vendor_id: mpo.vendor_id,
+            currency: mpo.currency,
+            functional_currency,
+            fx_rate_to_functional: Decimal::ONE,
+            status: map_master_po_status(mpo.status),
+            rfq_id: None,
+            created_by: "master".to_string(),
+            approved_by: None,
+            created_at: Utc::now(),
+            approved_at: None,
+            lines,
+            receipts: Vec::new(),
+            cancel_reason: None,
+        });
+    }
+
+    Ok(purchase_orders)
 }
 
 // ============================================================================
@@ -535,26 +700,18 @@ pub async fn post_cad_compare_eco(
     let comparison = compare_scenes_with_fallback(&before_scene, &after_scene)
         .map_err(|e| ApiV2Err::validation(format!("3D scene comparison failed: {e}")))?;
 
-    // Hydrate live StockLedger, PurchaseOrders, and WorkOrders from TenantDb.
+    // Hydrate live StockLedger, PurchaseOrders (EventStore + MasterStore), and WorkOrders from TenantDb.
     let stock_ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
-
-    let mut purchase_orders = req.extra_purchase_orders;
-    let po_events = db
-        .query(&EventFilter {
-            company: Some(company.clone()),
-            aggregate_type: Some("po".to_string()),
-            ..Default::default()
+    let currency = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                .map(|c| c.data.base_currency))
         })
-        .map_err(map_erp_err_v2)?;
-    let mut po_ids: BTreeSet<String> = purchase_orders.iter().map(|p| p.id.clone()).collect();
-    for ev in &po_events {
-        if po_ids.insert(ev.aggregate_id.clone())
-            && let Ok(po) =
-                PurchaseOrder::replay_from_store_for_company(db.as_ref(), &company, &ev.aggregate_id)
-        {
-            purchase_orders.push(po);
-        }
-    }
+        .map_err(map_erp_err_v2)?
+        .unwrap_or(Currency::USD);
+
+    let purchase_orders =
+        hydrate_open_purchase_orders(&db, &company, currency, req.extra_purchase_orders)?;
 
     let mut work_orders = req.extra_work_orders;
     let mut seen_wo_ids: BTreeSet<WorkOrderId> = work_orders.iter().map(|w| w.id.clone()).collect();
@@ -566,14 +723,6 @@ pub async fn post_cad_compare_eco(
             }
         }
     }
-
-    let currency = db
-        .with_reader(|conn| {
-            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
-                .map(|c| c.data.base_currency))
-        })
-        .map_err(map_erp_err_v2)?
-        .unwrap_or(Currency::USD);
 
     let part_id = PartId::new(
         req.part_id
@@ -688,39 +837,43 @@ pub async fn post_cad_compare_eco(
 }
 
 // ============================================================================
-// 5. SHA-256 Content-Addressed Tenant File Vault (`/files`, `/files/{file_id}`)
+// 5. SHA-256 Content-Addressed Tenant File Vault + SolidWorks PDM Lifecycle + 2D Balloons
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct StoredTenantFileRow {
-    file_id: String,
-    company: String,
-    filename: String,
-    mime_type: String,
-    sha256: String,
-    size_bytes: i64,
-    storage_rel_path: String,
-    linked_entity_kind: Option<String>,
-    linked_entity_id: Option<String>,
-    uploaded_by: Option<String>,
-    created_at: String,
+fn tenant_file_to_meta_json(row: &TenantFileRow, tenant: &str) -> Value {
+    json!({
+        "file_id": row.file_id,
+        "company": row.company.as_str(),
+        "sha256": row.sha256,
+        "filename": row.filename,
+        "mime_type": row.mime_type,
+        "size_bytes": row.size_bytes,
+        "url": format!("/api/v2/tenants/{tenant}/files/{}", row.file_id),
+        "linked_entity_kind": row.linked_entity_kind,
+        "linked_entity_id": row.linked_entity_id,
+        "uploaded_by": row.uploaded_by,
+        "uploaded_at": row.created_at,
+        "doc_number": row.doc_number,
+        "revision": row.revision,
+        "pdm_state": row.pdm_state,
+        "checked_out_by": row.checked_out_by,
+        "checked_out_at": row.checked_out_at,
+        "supersedes_file_id": row.supersedes_file_id,
+        "eco_id": row.eco_id,
+    })
 }
 
-impl StoredTenantFileRow {
-    fn to_meta_json(&self, tenant: &str) -> Value {
-        json!({
-            "file_id": self.file_id,
-            "company": self.company,
-            "sha256": self.sha256,
-            "filename": self.filename,
-            "mime_type": self.mime_type,
-            "size_bytes": self.size_bytes,
-            "url": format!("/api/v2/tenants/{tenant}/files/{}", self.file_id),
-            "linked_entity_kind": self.linked_entity_kind,
-            "linked_entity_id": self.linked_entity_id,
-            "uploaded_by": self.uploaded_by,
-            "uploaded_at": self.created_at,
-        })
+fn normalize_pdm_state(raw: &str) -> Result<String, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "in_work" | "in-work" | "work" | "draft" => Ok("in_work".to_string()),
+        "pending_approval" | "pending-approval" | "in_review" | "review" => {
+            Ok("pending_approval".to_string())
+        }
+        "released" | "approved" => Ok("released".to_string()),
+        "obsolete" | "archived" => Ok("obsolete".to_string()),
+        other => Err(ApiV2Err::validation(format!(
+            "invalid PDM lifecycle state '{other}'; expected in_work, pending_approval, released, or obsolete"
+        ))),
     }
 }
 
@@ -820,36 +973,11 @@ fn load_tenant_file_row(
     db: &TenantDb,
     company: &CompanyCode,
     file_id: &str,
-) -> Result<StoredTenantFileRow, ApiV2Err> {
+) -> Result<TenantFileRow, ApiV2Err> {
     let row_opt = db
-        .with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT file_id, company, filename, mime_type, sha256, size_bytes,
-                        storage_rel_path, linked_entity_kind, linked_entity_id,
-                        uploaded_by, created_at
-                 FROM tenant_files
-                 WHERE file_id = ?1 AND company = ?2",
-            )?;
-            let mut rows = stmt.query(params![file_id, company.as_str()])?;
-            if let Some(r) = rows.next()? {
-                Ok(Some(StoredTenantFileRow {
-                    file_id: r.get(0)?,
-                    company: r.get(1)?,
-                    filename: r.get(2)?,
-                    mime_type: r.get(3)?,
-                    sha256: r.get(4)?,
-                    size_bytes: r.get(5)?,
-                    storage_rel_path: r.get(6)?,
-                    linked_entity_kind: r.get(7)?,
-                    linked_entity_id: r.get(8)?,
-                    uploaded_by: r.get(9)?,
-                    created_at: r.get(10)?,
-                }))
-            } else {
-                Ok(None)
-            }
-        })
-        .map_err(map_erp_err_v2)?;
+        .get_tenant_file(file_id)
+        .map_err(map_erp_err_v2)?
+        .filter(|r| r.company == *company);
     row_opt.ok_or_else(|| ApiV2Err::not_found(format!("file '{file_id}' not found")))
 }
 
@@ -859,7 +987,7 @@ fn read_tenant_file_bytes(
     db: &TenantDb,
     company: &CompanyCode,
     file_id: &str,
-) -> Result<(StoredTenantFileRow, Vec<u8>), ApiV2Err> {
+) -> Result<(TenantFileRow, Vec<u8>), ApiV2Err> {
     let row = load_tenant_file_row(db, company, file_id)?;
     let files_root = ensure_tenant_files_dir(state, tenant)?;
     if row.storage_rel_path.contains("..") || row.storage_rel_path.starts_with('/') || row.storage_rel_path.starts_with('\\') {
@@ -938,6 +1066,16 @@ struct UploadTenantFileBody {
     linked_entity_kind: Option<String>,
     #[serde(default)]
     linked_entity_id: Option<String>,
+    #[serde(default)]
+    doc_number: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    pdm_state: Option<String>,
+    #[serde(default)]
+    supersedes_file_id: Option<String>,
+    #[serde(default)]
+    eco_id: Option<String>,
 }
 
 fn default_octet_stream() -> String {
@@ -952,6 +1090,10 @@ struct ListTenantFilesQuery {
     linked_entity_kind: Option<String>,
     #[serde(default)]
     linked_entity_id: Option<String>,
+    #[serde(default)]
+    pdm_state: Option<String>,
+    #[serde(default)]
+    doc_number: Option<String>,
 }
 
 async fn post_tenant_file(
@@ -967,6 +1109,17 @@ async fn post_tenant_file(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let pdm_state = match req.pdm_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let st = normalize_pdm_state(raw)?;
+            if st == "released" {
+                enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+            }
+            st
+        }
+        None => "in_work".to_string(),
+    };
 
     let filename = sanitize_filename(&req.filename)?;
     let bytes = decode_base64_flex(&req.content_base64)?;
@@ -994,47 +1147,24 @@ async fn post_tenant_file(
     } else {
         req.mime_type.trim().to_string()
     };
-    let size_bytes = bytes.len() as i64;
+    let size_bytes = bytes.len() as u64;
     let now = Utc::now().to_rfc3339();
-    let linked_kind = req
-        .linked_entity_kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let linked_id = req
-        .linked_entity_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let trim_opt = |opt: Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let linked_kind = trim_opt(req.linked_entity_kind);
+    let linked_id = trim_opt(req.linked_entity_id);
+    let doc_number = trim_opt(req.doc_number);
+    let revision = trim_opt(req.revision);
+    let supersedes_file_id = trim_opt(req.supersedes_file_id);
+    let eco_id = trim_opt(req.eco_id);
 
-    db.with_writer_tx(|tx| {
-        tx.execute(
-            "INSERT INTO tenant_files (file_id, company, filename, mime_type, sha256, size_bytes,
-                storage_rel_path, linked_entity_kind, linked_entity_id, uploaded_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                file_id,
-                company.as_str(),
-                filename,
-                mime_type,
-                sha256,
-                size_bytes,
-                storage_rel_path,
-                linked_kind,
-                linked_id,
-                principal.actor.id,
-                now,
-            ],
-        )?;
-        Ok(())
-    })
-    .map_err(map_erp_err_v2)?;
-
-    let row = StoredTenantFileRow {
+    let row = TenantFileRow {
         file_id: file_id.clone(),
-        company: company.as_str().to_string(),
+        company: company.clone(),
         filename,
         mime_type,
         sha256: sha256.clone(),
@@ -1042,9 +1172,18 @@ async fn post_tenant_file(
         storage_rel_path,
         linked_entity_kind: linked_kind,
         linked_entity_id: linked_id,
-        uploaded_by: Some(principal.actor.id.clone()),
+        uploaded_by: principal.actor.id.clone(),
         created_at: now,
+        doc_number,
+        revision,
+        pdm_state,
+        checked_out_by: None,
+        checked_out_at: None,
+        supersedes_file_id,
+        eco_id,
     };
+
+    db.insert_tenant_file(&row).map_err(map_erp_err_v2)?;
 
     state.publish_tenant_event(
         &tenant,
@@ -1057,7 +1196,7 @@ async fn post_tenant_file(
         }),
     );
 
-    created_v2(row.to_meta_json(&tenant))
+    created_v2(tenant_file_to_meta_json(&row, &tenant))
 }
 
 async fn get_tenant_files(
@@ -1083,45 +1222,27 @@ async fn get_tenant_files(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let state_filter = query
+        .pdm_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let doc_filter = query
+        .doc_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let rows: Vec<StoredTenantFileRow> = db
-        .with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT file_id, company, filename, mime_type, sha256, size_bytes,
-                        storage_rel_path, linked_entity_kind, linked_entity_id,
-                        uploaded_by, created_at
-                 FROM tenant_files
-                 WHERE company = ?1
-                 ORDER BY created_at DESC, file_id DESC",
-            )?;
-            let mapped = stmt.query_map(params![company.as_str()], |r| {
-                Ok(StoredTenantFileRow {
-                    file_id: r.get(0)?,
-                    company: r.get(1)?,
-                    filename: r.get(2)?,
-                    mime_type: r.get(3)?,
-                    sha256: r.get(4)?,
-                    size_bytes: r.get(5)?,
-                    storage_rel_path: r.get(6)?,
-                    linked_entity_kind: r.get(7)?,
-                    linked_entity_id: r.get(8)?,
-                    uploaded_by: r.get(9)?,
-                    created_at: r.get(10)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for item in mapped {
-                out.push(item?);
-            }
-            Ok(out)
-        })
+    let rows = db
+        .list_tenant_files(&company, id_filter)
         .map_err(map_erp_err_v2)?;
 
     let files: Vec<Value> = rows
         .into_iter()
         .filter(|r| kind_filter.is_none_or(|k| r.linked_entity_kind.as_deref() == Some(k)))
-        .filter(|r| id_filter.is_none_or(|i| r.linked_entity_id.as_deref() == Some(i)))
-        .map(|r| r.to_meta_json(&tenant))
+        .filter(|r| state_filter.is_none_or(|s| r.pdm_state.eq_ignore_ascii_case(s)))
+        .filter(|r| doc_filter.is_none_or(|d| r.doc_number.as_deref() == Some(d)))
+        .map(|r| tenant_file_to_meta_json(&r, &tenant))
         .collect();
 
     ok_v2(json!({
@@ -1134,6 +1255,560 @@ async fn get_tenant_files(
 struct CompanyOnlyQuery {
     #[serde(default)]
     company: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileCheckoutBody {
+    #[serde(default)]
+    company: Option<String>,
+}
+
+async fn post_file_checkout(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: FileCheckoutBody = if body.is_empty() {
+        FileCheckoutBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let row = load_tenant_file_row(&db, &company, &file_id)?;
+    if let Some(ref holder) = row.checked_out_by
+        && holder != &principal.user_id
+    {
+        return Err(ApiV2Err::conflict(format!(
+            "File '{}' is already checked out by '{}'",
+            file_id, holder
+        )));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let updated = db
+        .update_file_pdm_fields(
+            &file_id,
+            &FilePdmFieldsUpdate {
+                checked_out_by: Some(Some(principal.user_id.clone())),
+                checked_out_at: Some(Some(now)),
+                ..Default::default()
+            },
+        )
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("file '{file_id}' not found")))?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "files.checked_out",
+            "company": company.as_str(),
+            "file_id": file_id,
+            "checked_out_by": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "file": tenant_file_to_meta_json(&updated, &tenant),
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileCheckinBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    increment_revision: Option<bool>,
+    #[serde(default)]
+    doc_number: Option<String>,
+    #[serde(default)]
+    supersedes_file_id: Option<String>,
+    #[serde(default)]
+    eco_id: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    content_base64: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn post_file_checkin(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: FileCheckinBody = if body.is_empty() {
+        FileCheckinBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let row = load_tenant_file_row(&db, &company, &file_id)?;
+    if let Some(ref holder) = row.checked_out_by
+        && holder != &principal.user_id
+        && !principal.actor.roles.contains(&Role::Admin)
+    {
+        return Err(ApiV2Err::conflict(format!(
+            "File '{}' is checked out by '{}'; only the lock holder or an Admin can check it in",
+            file_id, holder
+        )));
+    }
+
+    let next_rev = match req.revision.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(r.to_string()),
+        None if req.increment_revision.unwrap_or(false) => {
+            Some(bump_revision_label(row.revision.as_deref()))
+        }
+        None => row.revision.clone(),
+    };
+    let next_doc_number = req
+        .doc_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| row.doc_number.clone());
+    let next_eco_id = req
+        .eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| row.eco_id.clone());
+
+    // If new content bytes are supplied during check-in, create a superseding revision file row
+    // linked via `supersedes_file_id` and release the lock on the prior revision.
+    if let Some(raw_b64) = req
+        .content_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bytes = decode_base64_flex(raw_b64)?;
+        if bytes.len() > MAX_TENANT_FILE_BYTES {
+            return Err(ApiV2Err::validation(format!(
+                "file exceeds maximum allowed size of {} bytes",
+                MAX_TENANT_FILE_BYTES
+            )));
+        }
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let files_dir = ensure_tenant_files_dir(&state, &tenant)?;
+        let blob_path = files_dir.join(&sha256);
+        if !blob_path.exists() {
+            std::fs::write(&blob_path, &bytes)
+                .map_err(|e| ApiV2Err::internal(format!("persisting checked-in file blob: {e}")))?;
+        }
+        let filename = match req.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => sanitize_filename(name)?,
+            None => row.filename.clone(),
+        };
+        let mime_type = req
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| row.mime_type.clone());
+        let seq = db
+            .next_sequence(&format!("FILE-{}", company.as_str()))
+            .map_err(map_erp_err_v2)?;
+        let new_file_id = format!("FILE-{seq:06}");
+        let now = Utc::now().to_rfc3339();
+        let storage_rel_path = format!("files/{sha256}");
+        let new_row = TenantFileRow {
+            file_id: new_file_id.clone(),
+            company: company.clone(),
+            filename,
+            mime_type,
+            sha256,
+            size_bytes: bytes.len() as u64,
+            storage_rel_path,
+            linked_entity_kind: row.linked_entity_kind.clone(),
+            linked_entity_id: row.linked_entity_id.clone(),
+            uploaded_by: principal.actor.id.clone(),
+            created_at: now,
+            doc_number: next_doc_number,
+            revision: next_rev.or_else(|| Some(bump_revision_label(row.revision.as_deref()))),
+            pdm_state: "in_work".to_string(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: Some(file_id.clone()),
+            eco_id: next_eco_id,
+        };
+        db.insert_tenant_file(&new_row).map_err(map_erp_err_v2)?;
+        let _ = db
+            .update_file_pdm_fields(
+                &file_id,
+                &FilePdmFieldsUpdate {
+                    checked_out_by: Some(None),
+                    checked_out_at: Some(None),
+                    ..Default::default()
+                },
+            )
+            .map_err(map_erp_err_v2)?;
+
+        state.publish_tenant_event(
+            &tenant,
+            json!({
+                "kind": "files.checked_in",
+                "company": company.as_str(),
+                "file_id": new_file_id,
+                "supersedes_file_id": file_id,
+                "note": req.note,
+                "actor": principal.user_id,
+            }),
+        );
+
+        return ok_v2(json!({
+            "file": tenant_file_to_meta_json(&new_row, &tenant),
+            "superseded_file_id": file_id,
+        }));
+    }
+
+    let next_supersedes = req
+        .supersedes_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Some(s.to_string()));
+
+    let updated = db
+        .update_file_pdm_fields(
+            &file_id,
+            &FilePdmFieldsUpdate {
+                doc_number: next_doc_number.map(Some),
+                revision: Some(next_rev),
+                checked_out_by: Some(None),
+                checked_out_at: Some(None),
+                supersedes_file_id: next_supersedes,
+                eco_id: next_eco_id.map(Some),
+                ..Default::default()
+            },
+        )
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("file '{file_id}' not found")))?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "files.checked_in",
+            "company": company.as_str(),
+            "file_id": file_id,
+            "revision": updated.revision,
+            "note": req.note,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "file": tenant_file_to_meta_json(&updated, &tenant),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct FileTransitionBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(alias = "state", alias = "pdm_state")]
+    to_state: String,
+    #[serde(default)]
+    eco_id: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn post_file_transition(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: FileTransitionBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let target_state = normalize_pdm_state(&req.to_state)?;
+    if target_state == "released" {
+        enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+    } else {
+        enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+    }
+
+    let row = load_tenant_file_row(&db, &company, &file_id)?;
+    let prev_state = row.pdm_state.clone();
+
+    if let Some(ref holder) = row.checked_out_by
+        && holder != &principal.user_id
+        && matches!(target_state.as_str(), "pending_approval" | "released")
+    {
+        return Err(ApiV2Err::conflict(format!(
+            "File '{}' is checked out by '{}'; check it in before transitioning to '{}'",
+            file_id, holder, target_state
+        )));
+    }
+
+    let clear_lock = target_state == "released" || target_state == "obsolete";
+    let eco_patch = req
+        .eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Some(s.to_string()));
+
+    let updated = db
+        .update_file_pdm_fields(
+            &file_id,
+            &FilePdmFieldsUpdate {
+                pdm_state: Some(target_state.clone()),
+                checked_out_by: if clear_lock { Some(None) } else { None },
+                checked_out_at: if clear_lock { Some(None) } else { None },
+                eco_id: eco_patch,
+                ..Default::default()
+            },
+        )
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| ApiV2Err::not_found(format!("file '{file_id}' not found")))?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "file",
+        &file_id,
+        "files.transitioned",
+        json!({
+            "file_id": file_id,
+            "previous_state": prev_state,
+            "pdm_state": target_state,
+            "eco_id": updated.eco_id,
+            "note": req.note,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "files.transitioned",
+            "company": company.as_str(),
+            "file_id": file_id,
+            "previous_state": prev_state,
+            "pdm_state": target_state,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "file": tenant_file_to_meta_json(&updated, &tenant),
+        "previous_state": prev_state,
+        "pdm_state": updated.pdm_state,
+    }))
+}
+
+async fn get_file_history(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let _ = load_tenant_file_row(&db, &company, &file_id)?;
+    let rows = db
+        .list_file_history(&company, &file_id)
+        .map_err(map_erp_err_v2)?;
+    let history: Vec<Value> = rows
+        .iter()
+        .map(|r| tenant_file_to_meta_json(r, &tenant))
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "file_id": file_id,
+        "history": history,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertDrawingBalloonBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    plan_id: Option<String>,
+    #[serde(default)]
+    characteristic_id: Option<String>,
+    #[serde(default)]
+    balloon_no: Option<u32>,
+    #[serde(default = "default_page_one")]
+    page: u32,
+    x_pct: f64,
+    y_pct: f64,
+    label: String,
+}
+
+fn default_page_one() -> u32 {
+    1
+}
+
+async fn get_file_balloons(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let _ = load_tenant_file_row(&db, &company, &file_id)?;
+    let balloons = db
+        .list_drawing_balloons(&company, &file_id)
+        .map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "file_id": file_id,
+        "balloons": balloons,
+    }))
+}
+
+async fn post_file_balloon(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: UpsertDrawingBalloonBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let _ = load_tenant_file_row(&db, &company, &file_id)?;
+    let label = req.label.trim();
+    if label.is_empty() {
+        return Err(ApiV2Err::validation("balloon label must not be empty"));
+    }
+    if !req.x_pct.is_finite()
+        || !req.y_pct.is_finite()
+        || !(0.0..=100.0).contains(&req.x_pct)
+        || !(0.0..=100.0).contains(&req.y_pct)
+    {
+        return Err(ApiV2Err::validation(
+            "x_pct and y_pct must be finite percentages between 0 and 100",
+        ));
+    }
+
+    let existing = db
+        .list_drawing_balloons(&company, &file_id)
+        .map_err(map_erp_err_v2)?;
+    let balloon_no = req
+        .balloon_no
+        .unwrap_or_else(|| existing.iter().map(|b| b.balloon_no).max().unwrap_or(0) + 1);
+    let balloon_id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("BLN-{}", Uuid::now_v7()));
+
+    let row = DrawingBalloonRow {
+        id: balloon_id,
+        file_id: file_id.clone(),
+        company: company.clone(),
+        plan_id: req
+            .plan_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        characteristic_id: req
+            .characteristic_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        balloon_no,
+        page: req.page.max(1),
+        x_pct: req.x_pct,
+        y_pct: req.y_pct,
+        label: label.to_string(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+
+    db.upsert_drawing_balloon(&row).map_err(map_erp_err_v2)?;
+
+    created_v2(json!({
+        "balloon": row,
+    }))
+}
+
+async fn delete_file_balloon(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id, balloon_id)): AxumPath<(String, String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let _ = load_tenant_file_row(&db, &company, &file_id)?;
+    let existing = db
+        .list_drawing_balloons(&company, &file_id)
+        .map_err(map_erp_err_v2)?;
+    if !existing.iter().any(|b| b.id == balloon_id) {
+        return Err(ApiV2Err::not_found(format!(
+            "drawing balloon '{balloon_id}' not found on file '{file_id}'"
+        )));
+    }
+    let deleted = db
+        .delete_drawing_balloon(&balloon_id)
+        .map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "deleted": deleted,
+        "file_id": file_id,
+        "balloon_id": balloon_id,
+    }))
 }
 
 async fn get_tenant_file_download(
@@ -1356,6 +2031,669 @@ async fn post_cad_fit(
         "summary": summary,
         "reasons": reasons,
         "report": report,
+    }))
+}
+
+// ============================================================================
+// 7B. All-Pairs `overlap * *` Clash Scan & Persisted CAD Fit Rules / Runs
+// ============================================================================
+
+fn aabb_distance_mm(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> f64 {
+    (0..3)
+        .map(|k| (b[0][k] - a[1][k]).max(a[0][k] - b[1][k]).max(0.0).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+#[derive(Debug, Deserialize)]
+struct CadClashScanBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    file_id: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(default)]
+    scene: Option<SceneOrPath>,
+    #[serde(default, alias = "path")]
+    cad_path: Option<String>,
+    #[serde(default)]
+    clearance_threshold_mm: Option<f64>,
+}
+
+async fn post_cad_clash_scan(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CadClashScanBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let file_id_str = req
+        .file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let file_linked_part = file_id_str
+        .as_deref()
+        .and_then(|fid| load_tenant_file_row(&db, &company, fid).ok())
+        .and_then(|f| f.linked_entity_id);
+
+    let (inline_scene, scene_path) = match req.scene {
+        Some(SceneOrPath::Inline(s)) => (Some(s), req.cad_path),
+        Some(SceneOrPath::Path(p)) => (None, Some(p)),
+        None => (None, req.cad_path),
+    };
+    let scene = resolve_scene_with_file_id(
+        &state,
+        &tenant,
+        &db,
+        &company,
+        file_id_str.as_deref(),
+        inline_scene,
+        scene_path.as_deref(),
+        "scene",
+    )?;
+
+    let prepared = Prepared::new(Arc::new(scene));
+    let names = prepared.names();
+    let solid_count = names.len();
+    let threshold_mm = req
+        .clearance_threshold_mm
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+
+    let mut pairs_checked: usize = 0;
+    let mut clash_count: usize = 0;
+    let mut tight_count: usize = 0;
+    let mut min_clearance_mm: Option<f64> = None;
+    let mut pairs_out: Vec<Value> = Vec::new();
+
+    for i in 0..solid_count {
+        for j in (i + 1)..solid_count {
+            pairs_checked += 1;
+            let box_dist = match (prepared.bounds(i), prepared.bounds(j)) {
+                (Some(ba), Some(bb)) => aabb_distance_mm(ba, bb),
+                _ => 0.0,
+            };
+
+            let measure_exact = box_dist <= threshold_mm.max(0.001) || solid_count <= 25;
+            if !measure_exact {
+                min_clearance_mm = Some(match min_clearance_mm {
+                    Some(cur) => cur.min(box_dist),
+                    None => box_dist,
+                });
+                continue;
+            }
+
+            let (mesh_a, mesh_b) = match (prepared.mesh(i), prepared.mesh(j)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => {
+                    pairs_out.push(json!({
+                        "solid_a": names[i],
+                        "solid_b": names[j],
+                        "status": "unknown",
+                        "clash": false,
+                        "clearance_mm": null,
+                        "intersection_volume_mm3": null,
+                        "error": format!("{e:#}"),
+                    }));
+                    continue;
+                }
+            };
+
+            match cad_geometry::gap(&mesh_a, &mesh_b, [0.0; 3]) {
+                Ok(gap) => {
+                    let overlap_vol = gap.intersection_volume_mm3.unwrap_or(0.0);
+                    let is_clash = overlap_vol > cad_geometry::CONTACT_RESIDUE_MM3;
+                    let clearance = gap.clearance_mm.unwrap_or(gap.surface_distance_mm);
+                    let is_tight = !is_clash && threshold_mm > 0.0 && clearance < threshold_mm;
+
+                    if is_clash {
+                        clash_count += 1;
+                    } else if is_tight {
+                        tight_count += 1;
+                    }
+                    min_clearance_mm = Some(match min_clearance_mm {
+                        Some(cur) => cur.min(clearance),
+                        None => clearance,
+                    });
+
+                    let status = if is_clash {
+                        "clash"
+                    } else if is_tight {
+                        "tight"
+                    } else {
+                        "clear"
+                    };
+
+                    pairs_out.push(json!({
+                        "solid_a": names[i],
+                        "solid_b": names[j],
+                        "status": status,
+                        "clash": is_clash,
+                        "clearance_mm": (clearance * 10000.0).round() / 10000.0,
+                        "surface_distance_mm": (gap.surface_distance_mm * 10000.0).round() / 10000.0,
+                        "intersection_volume_mm3": (overlap_vol * 10000.0).round() / 10000.0,
+                        "point_a": gap.point_a,
+                        "point_b": gap.point_b,
+                        "volume_error": gap.volume_error,
+                    }));
+                }
+                Err(e) => {
+                    pairs_out.push(json!({
+                        "solid_a": names[i],
+                        "solid_b": names[j],
+                        "status": "unknown",
+                        "clash": false,
+                        "clearance_mm": null,
+                        "intersection_volume_mm3": null,
+                        "error": format!("{e:#}"),
+                    }));
+                }
+            }
+        }
+    }
+
+    pairs_out.sort_by(|a, b| {
+        let a_clash = a["clash"].as_bool().unwrap_or(false);
+        let b_clash = b["clash"].as_bool().unwrap_or(false);
+        b_clash
+            .cmp(&a_clash)
+            .then_with(|| {
+                let av = a["intersection_volume_mm3"].as_f64().unwrap_or(0.0);
+                let bv = b["intersection_volume_mm3"].as_f64().unwrap_or(0.0);
+                bv.total_cmp(&av)
+            })
+            .then_with(|| {
+                let ac = a["clearance_mm"].as_f64().unwrap_or(f64::INFINITY);
+                let bc = b["clearance_mm"].as_f64().unwrap_or(f64::INFINITY);
+                ac.total_cmp(&bc)
+            })
+    });
+
+    let verdict = if clash_count > 0 {
+        "fail"
+    } else if tight_count > 0 {
+        "warn"
+    } else {
+        "pass"
+    };
+    let passed = clash_count == 0 && tight_count == 0;
+    let rounded_min = min_clearance_mm.map(|v| (v * 10000.0).round() / 10000.0);
+
+    let part_id = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(file_linked_part)
+        .or_else(|| names.first().cloned())
+        .unwrap_or_else(|| "ASSEMBLY".to_string());
+
+    let seq = db
+        .next_sequence(&format!("FITRUN-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let run_id = format!("FITRUN-{seq:06}");
+    let results_payload = json!({
+        "kind": "clash_scan",
+        "solid_count": solid_count,
+        "pairs_checked": pairs_checked,
+        "clash_count": clash_count,
+        "tight_count": tight_count,
+        "clearance_threshold_mm": threshold_mm,
+        "min_clearance_mm": rounded_min,
+        "pairs": pairs_out,
+    });
+    let run_row = CadFitRunRow {
+        run_id: run_id.clone(),
+        company: company.clone(),
+        file_id: file_id_str.clone().unwrap_or_else(|| "inline".to_string()),
+        part_id: part_id.clone(),
+        verdict: verdict.to_string(),
+        results_json: serde_json::to_string(&results_payload)
+            .map_err(|e| ApiV2Err::internal(format!("serializing clash scan run: {e}")))?,
+        created_at: Utc::now().to_rfc3339(),
+        actor_id: principal.user_id.clone(),
+    };
+    db.insert_cad_fit_run(&run_row).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "cad.clash_scan_completed",
+            "company": company.as_str(),
+            "run_id": run_id,
+            "file_id": run_row.file_id,
+            "part_id": part_id,
+            "clash_count": clash_count,
+            "verdict": verdict,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "run_id": run_id,
+        "company": company.as_str(),
+        "file_id": run_row.file_id,
+        "part_id": part_id,
+        "solid_count": solid_count,
+        "pairs_checked": pairs_checked,
+        "clash_count": clash_count,
+        "tight_count": tight_count,
+        "clearance_threshold_mm": threshold_mm,
+        "min_clearance_mm": rounded_min,
+        "verdict": verdict,
+        "passed": passed,
+        "pairs": pairs_out,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListFitRulesQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertFitRuleBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    rule_id: Option<String>,
+    part_id: String,
+    name: String,
+    solid_a: String,
+    solid_b: String,
+    min_clearance_mm: f64,
+    #[serde(default)]
+    max_clearance_mm: Option<f64>,
+    #[serde(default)]
+    gate_eco: bool,
+}
+
+async fn get_cad_fit_rules(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListFitRulesQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let rules = db
+        .list_cad_fit_rules(&company, query.part_id.as_deref())
+        .map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "rules": rules,
+    }))
+}
+
+async fn post_cad_fit_rule(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: UpsertFitRuleBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let part_id = req.part_id.trim();
+    let name = req.name.trim();
+    let solid_a = req.solid_a.trim();
+    let solid_b = req.solid_b.trim();
+    if part_id.is_empty() || name.is_empty() || solid_a.is_empty() || solid_b.is_empty() {
+        return Err(ApiV2Err::validation(
+            "part_id, name, solid_a, and solid_b must not be empty",
+        ));
+    }
+    if !req.min_clearance_mm.is_finite() {
+        return Err(ApiV2Err::validation("min_clearance_mm must be finite"));
+    }
+    if let Some(max_c) = req.max_clearance_mm {
+        if !max_c.is_finite() || max_c < req.min_clearance_mm {
+            return Err(ApiV2Err::validation(
+                "max_clearance_mm must be finite and >= min_clearance_mm",
+            ));
+        }
+    }
+
+    let rule_id = match req
+        .rule_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("FITRULE-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("FITRULE-{seq:05}")
+        }
+    };
+
+    let row = CadFitRuleRow {
+        rule_id,
+        company: company.clone(),
+        part_id: part_id.to_string(),
+        name: name.to_string(),
+        solid_a: solid_a.to_string(),
+        solid_b: solid_b.to_string(),
+        min_clearance_mm: req.min_clearance_mm,
+        max_clearance_mm: req.max_clearance_mm,
+        gate_eco: req.gate_eco,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    db.upsert_cad_fit_rule(&row).map_err(map_erp_err_v2)?;
+
+    created_v2(json!({
+        "rule": row,
+    }))
+}
+
+async fn delete_cad_fit_rule(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, rule_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let rules = db
+        .list_cad_fit_rules(&company, None)
+        .map_err(map_erp_err_v2)?;
+    if !rules.iter().any(|r| r.rule_id == rule_id) {
+        return Err(ApiV2Err::not_found(format!(
+            "CAD fit rule '{rule_id}' not found"
+        )));
+    }
+    let deleted = db.delete_cad_fit_rule(&rule_id).map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "deleted": deleted,
+        "rule_id": rule_id,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunFitRulesBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    file_id: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(default)]
+    rule_ids: Vec<String>,
+    #[serde(default)]
+    scene: Option<SceneOrPath>,
+    #[serde(default, alias = "path")]
+    cad_path: Option<String>,
+}
+
+async fn post_cad_fit_rules_run(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: RunFitRulesBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let file_id_str = req
+        .file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let part_filter = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut rules = db
+        .list_cad_fit_rules(&company, part_filter)
+        .map_err(map_erp_err_v2)?;
+    if !req.rule_ids.is_empty() {
+        let wanted: BTreeSet<&str> = req.rule_ids.iter().map(String::as_str).collect();
+        rules.retain(|r| wanted.contains(r.rule_id.as_str()));
+    }
+    if rules.is_empty() {
+        return Err(ApiV2Err::validation(
+            "no CAD fit rules found matching the requested part_id / rule_ids",
+        ));
+    }
+
+    let (inline_scene, scene_path) = match req.scene {
+        Some(SceneOrPath::Inline(s)) => (Some(s), req.cad_path),
+        Some(SceneOrPath::Path(p)) => (None, Some(p)),
+        None => (None, req.cad_path),
+    };
+    let scene = resolve_scene_with_file_id(
+        &state,
+        &tenant,
+        &db,
+        &company,
+        file_id_str.as_deref(),
+        inline_scene,
+        scene_path.as_deref(),
+        "scene",
+    )?;
+    let prepared = Prepared::new(Arc::new(scene));
+
+    let mut results = Vec::with_capacity(rules.len());
+    let mut passed_count: usize = 0;
+    let mut failed_count: usize = 0;
+
+    for rule in &rules {
+        let a_ids = match_solids_flex(&prepared, &rule.solid_a);
+        let b_ids = match_solids_flex(&prepared, &rule.solid_b);
+        if a_ids.is_empty() || b_ids.is_empty() {
+            failed_count += 1;
+            results.push(json!({
+                "rule_id": rule.rule_id,
+                "name": rule.name,
+                "solid_a": rule.solid_a,
+                "solid_b": rule.solid_b,
+                "min_clearance_mm": rule.min_clearance_mm,
+                "max_clearance_mm": rule.max_clearance_mm,
+                "gate_eco": rule.gate_eco,
+                "state": "unmeasured",
+                "passed": false,
+                "least_clearance_mm": null,
+                "interference_mm3": null,
+                "error": format!(
+                    "solid selector matched {} solids for '{}' and {} solids for '{}'",
+                    a_ids.len(), rule.solid_a, b_ids.len(), rule.solid_b
+                ),
+            }));
+            continue;
+        }
+
+        let hi = rule.max_clearance_mm.unwrap_or(f64::INFINITY);
+        let meant = FitMeant {
+            kind: FitKind::Clear,
+            gap: Some([rule.min_clearance_mm, hi]),
+            pull: None,
+            travel: None,
+        };
+        let around: Vec<usize> = (0..prepared.names().len())
+            .filter(|i| !a_ids.contains(i) && !b_ids.contains(i))
+            .collect();
+
+        match bomcad_fit::measure(
+            &prepared,
+            &a_ids,
+            &b_ids,
+            &around,
+            &meant,
+            &FitOptions::default(),
+        ) {
+            Ok(report) => {
+                let passed = report.state == FitState::Fits;
+                if passed {
+                    passed_count += 1;
+                } else {
+                    failed_count += 1;
+                }
+                results.push(json!({
+                    "rule_id": rule.rule_id,
+                    "name": rule.name,
+                    "solid_a": rule.solid_a,
+                    "solid_b": rule.solid_b,
+                    "min_clearance_mm": rule.min_clearance_mm,
+                    "max_clearance_mm": rule.max_clearance_mm,
+                    "gate_eco": rule.gate_eco,
+                    "state": report.state,
+                    "passed": passed,
+                    "least_clearance_mm": report.least.as_ref().map(|l| l.mm),
+                    "interference_mm3": report.interference_mm3,
+                    "summary": report.summary_of(&rule.solid_a, &rule.solid_b),
+                    "reasons": report.reasons_of(&rule.solid_a, &rule.solid_b),
+                }));
+            }
+            Err(e) => {
+                failed_count += 1;
+                results.push(json!({
+                    "rule_id": rule.rule_id,
+                    "name": rule.name,
+                    "solid_a": rule.solid_a,
+                    "solid_b": rule.solid_b,
+                    "min_clearance_mm": rule.min_clearance_mm,
+                    "max_clearance_mm": rule.max_clearance_mm,
+                    "gate_eco": rule.gate_eco,
+                    "state": "unmeasured",
+                    "passed": false,
+                    "error": format!("{e:#}"),
+                }));
+            }
+        }
+    }
+
+    let passed = failed_count == 0;
+    let verdict = if passed { "pass" } else { "fail" };
+    let resolved_part_id = part_filter
+        .map(ToOwned::to_owned)
+        .or_else(|| rules.first().map(|r| r.part_id.clone()))
+        .unwrap_or_else(|| "ASSEMBLY".to_string());
+
+    let seq = db
+        .next_sequence(&format!("FITRUN-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let run_id = format!("FITRUN-{seq:06}");
+    let run_payload = json!({
+        "kind": "fit_rules_run",
+        "rules_evaluated": rules.len(),
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "results": results,
+    });
+    let run_row = CadFitRunRow {
+        run_id: run_id.clone(),
+        company: company.clone(),
+        file_id: file_id_str.unwrap_or_else(|| "inline".to_string()),
+        part_id: resolved_part_id.clone(),
+        verdict: verdict.to_string(),
+        results_json: serde_json::to_string(&run_payload)
+            .map_err(|e| ApiV2Err::internal(format!("serializing fit rules run: {e}")))?,
+        created_at: Utc::now().to_rfc3339(),
+        actor_id: principal.user_id.clone(),
+    };
+    db.insert_cad_fit_run(&run_row).map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "run_id": run_id,
+        "company": company.as_str(),
+        "file_id": run_row.file_id,
+        "part_id": resolved_part_id,
+        "verdict": verdict,
+        "passed": passed,
+        "rules_evaluated": rules.len(),
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "results": results,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListFitRunsQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(default)]
+    file_id: Option<String>,
+}
+
+async fn get_cad_fit_runs(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListFitRunsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let rows = db
+        .list_cad_fit_runs(&company, query.part_id.as_deref(), query.file_id.as_deref())
+        .map_err(map_erp_err_v2)?;
+    let runs: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let parsed: Value = serde_json::from_str(&r.results_json).unwrap_or(Value::Null);
+            json!({
+                "run_id": r.run_id,
+                "company": r.company.as_str(),
+                "file_id": r.file_id,
+                "part_id": r.part_id,
+                "verdict": r.verdict,
+                "results": parsed,
+                "created_at": r.created_at,
+                "actor_id": r.actor_id,
+            })
+        })
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "runs": runs,
     }))
 }
 
@@ -2014,8 +3352,512 @@ async fn get_cad_materials_stock_overlay(
 }
 
 // ============================================================================
-// 10. Persisted ECM ECO Lifecycle (`/ecm/ecos`, `/approve`, `/implement`)
+// 10. Persisted ECM ECO Governance, Workflows, CCB Sign-offs, Checklists & Comments
 // ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EcoWorkflowStage {
+    stage_id: String,
+    name: String,
+    #[serde(default = "default_stage_order")]
+    order: u32,
+    #[serde(default = "default_stage_mode")]
+    mode: String,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default = "default_min_approvals")]
+    min_approvals: u32,
+}
+
+fn default_stage_order() -> u32 {
+    1
+}
+
+fn default_stage_mode() -> String {
+    "parallel".to_string()
+}
+
+fn default_min_approvals() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EcoWorkflowChecklistTemplate {
+    label: String,
+    #[serde(default = "default_true_bool")]
+    required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_rule_id: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn parse_workflow_stages(row: &EcoWorkflowRow) -> Vec<EcoWorkflowStage> {
+    serde_json::from_str::<Vec<EcoWorkflowStage>>(&row.stages_json).unwrap_or_default()
+}
+
+fn parse_workflow_checklist_templates(row: &EcoWorkflowRow) -> Vec<EcoWorkflowChecklistTemplate> {
+    if let Ok(typed) = serde_json::from_str::<Vec<EcoWorkflowChecklistTemplate>>(&row.required_checklist_json) {
+        return typed;
+    }
+    if let Ok(labels) = serde_json::from_str::<Vec<String>>(&row.required_checklist_json) {
+        return labels
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|label| EcoWorkflowChecklistTemplate {
+                label,
+                required: true,
+                linked_rule_id: None,
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn parse_workflow_artifacts(row: &EcoWorkflowRow) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(&row.required_artifacts_json).unwrap_or_default()
+}
+
+fn serialize_eco_workflow(row: &EcoWorkflowRow) -> Value {
+    json!({
+        "workflow_id": row.workflow_id,
+        "company": row.company.as_str(),
+        "name": row.name,
+        "lane": row.lane,
+        "stages": parse_workflow_stages(row),
+        "required_checklist": parse_workflow_checklist_templates(row),
+        "required_artifacts": parse_workflow_artifacts(row),
+        "block_self_approval": row.block_self_approval,
+        "is_default": row.is_default,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    })
+}
+
+fn serialize_eco_comment(row: &EcoCommentRow) -> Value {
+    let mentions: Vec<String> = serde_json::from_str(&row.mentions_json).unwrap_or_default();
+    json!({
+        "id": row.id,
+        "eco_id": row.eco_id,
+        "company": row.company.as_str(),
+        "author_id": row.author_id,
+        "author_name": row.author_name,
+        "body": row.body,
+        "mentions": mentions,
+        "created_at": row.created_at,
+    })
+}
+
+fn extract_at_mentions(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for token in text.split_whitespace() {
+        let Some(rest) = token.strip_prefix('@') else {
+            continue;
+        };
+        let handle: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .collect();
+        let trimmed = handle.trim_end_matches('.');
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn ensure_default_eco_workflows(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<Vec<EcoWorkflowRow>, ApiV2Err> {
+    let existing = db
+        .list_eco_workflows(company, None)
+        .map_err(map_erp_err_v2)?;
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let resolve_id = |base: &str| -> Result<String, ApiV2Err> {
+        match db.get_eco_workflow(base).map_err(map_erp_err_v2)? {
+            Some(found) if found.company != *company => {
+                Ok(format!("{base}-{}", company.as_str()))
+            }
+            _ => Ok(base.to_string()),
+        }
+    };
+
+    let standard_stages = vec![
+        EcoWorkflowStage {
+            stage_id: "stage-eng-review".to_string(),
+            name: "Engineering Review".to_string(),
+            order: 1,
+            mode: "parallel".to_string(),
+            roles: vec!["engineer".to_string(), "admin".to_string()],
+            min_approvals: 1,
+        },
+        EcoWorkflowStage {
+            stage_id: "stage-qa-review".to_string(),
+            name: "Quality Review".to_string(),
+            order: 1,
+            mode: "parallel".to_string(),
+            roles: vec![
+                "quality".to_string(),
+                "quality_inspector".to_string(),
+                "admin".to_string(),
+            ],
+            min_approvals: 1,
+        },
+        EcoWorkflowStage {
+            stage_id: "stage-mfg-release".to_string(),
+            name: "Manufacturing Release".to_string(),
+            order: 2,
+            mode: "sequential".to_string(),
+            roles: vec![
+                "manufacturing".to_string(),
+                "planner".to_string(),
+                "shop_floor_operator".to_string(),
+                "admin".to_string(),
+            ],
+            min_approvals: 1,
+        },
+    ];
+    let standard_checklist = vec![
+        EcoWorkflowChecklistTemplate {
+            label: "3D CAD model and drawing revision updated".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+        EcoWorkflowChecklistTemplate {
+            label: "BOM redlines and effectivity date (DATUV) verified".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+        EcoWorkflowChecklistTemplate {
+            label: "Open work order and purchase order blast radius reviewed".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+        EcoWorkflowChecklistTemplate {
+            label: "Inspection plan / FAI impact assessed".to_string(),
+            required: false,
+            linked_rule_id: None,
+        },
+    ];
+
+    let fast_track_stages = vec![EcoWorkflowStage {
+        stage_id: "stage-eng-lead".to_string(),
+        name: "Engineering Lead Approval".to_string(),
+        order: 1,
+        mode: "sequential".to_string(),
+        roles: vec!["engineer".to_string(), "admin".to_string()],
+        min_approvals: 1,
+    }];
+    let fast_track_checklist = vec![
+        EcoWorkflowChecklistTemplate {
+            label: "Customer special-order requirement confirmed".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+        EcoWorkflowChecklistTemplate {
+            label: "BOM and routing redlines verified".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+    ];
+
+    let capa_fix_stages = vec![
+        EcoWorkflowStage {
+            stage_id: "stage-qa-capa".to_string(),
+            name: "Quality Verification".to_string(),
+            order: 1,
+            mode: "parallel".to_string(),
+            roles: vec![
+                "quality".to_string(),
+                "quality_inspector".to_string(),
+                "admin".to_string(),
+            ],
+            min_approvals: 1,
+        },
+        EcoWorkflowStage {
+            stage_id: "stage-eng-capa".to_string(),
+            name: "Engineering Root-Cause Fix".to_string(),
+            order: 1,
+            mode: "parallel".to_string(),
+            roles: vec!["engineer".to_string(), "admin".to_string()],
+            min_approvals: 1,
+        },
+    ];
+    let capa_fix_checklist = vec![
+        EcoWorkflowChecklistTemplate {
+            label: "Root cause and containment linked to NCR / CAPA".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+        EcoWorkflowChecklistTemplate {
+            label: "BOM, routing, or NC corrective change verified".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+        EcoWorkflowChecklistTemplate {
+            label: "Verification inspection plan updated".to_string(),
+            required: true,
+            linked_rule_id: None,
+        },
+    ];
+
+    let defaults = vec![
+        EcoWorkflowRow {
+            workflow_id: resolve_id("WF-STANDARD-CCB")?,
+            company: company.clone(),
+            name: "Standard Change Control Board (CCB)".to_string(),
+            lane: "standard_ccb".to_string(),
+            stages_json: serde_json::to_string(&standard_stages).unwrap_or_else(|_| "[]".into()),
+            required_checklist_json: serde_json::to_string(&standard_checklist)
+                .unwrap_or_else(|_| "[]".into()),
+            required_artifacts_json: serde_json::to_string(&["cad_model", "drawing_pdf"])
+                .unwrap_or_else(|_| "[]".into()),
+            block_self_approval: true,
+            is_default: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        EcoWorkflowRow {
+            workflow_id: resolve_id("WF-FAST-TRACK")?,
+            company: company.clone(),
+            name: "Special-Order Fast-Track".to_string(),
+            lane: "special_order_fast_track".to_string(),
+            stages_json: serde_json::to_string(&fast_track_stages).unwrap_or_else(|_| "[]".into()),
+            required_checklist_json: serde_json::to_string(&fast_track_checklist)
+                .unwrap_or_else(|_| "[]".into()),
+            required_artifacts_json: "[]".to_string(),
+            block_self_approval: false,
+            is_default: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        EcoWorkflowRow {
+            workflow_id: resolve_id("WF-CAPA-FIX")?,
+            company: company.clone(),
+            name: "Quality CAPA Process / BOM Fix".to_string(),
+            lane: "quality_capa_fix".to_string(),
+            stages_json: serde_json::to_string(&capa_fix_stages).unwrap_or_else(|_| "[]".into()),
+            required_checklist_json: serde_json::to_string(&capa_fix_checklist)
+                .unwrap_or_else(|_| "[]".into()),
+            required_artifacts_json: serde_json::to_string(&["capa_record"])
+                .unwrap_or_else(|_| "[]".into()),
+            block_self_approval: true,
+            is_default: false,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ];
+
+    for wf in &defaults {
+        db.upsert_eco_workflow(wf).map_err(map_erp_err_v2)?;
+    }
+
+    db.list_eco_workflows(company, None).map_err(map_erp_err_v2)
+}
+
+fn resolve_active_workflow_for_eco(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+    fallback_to_default: bool,
+) -> Result<Option<EcoWorkflowRow>, ApiV2Err> {
+    if let Some(wf_id) = eco
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(wf) = db.get_eco_workflow(wf_id).map_err(map_erp_err_v2)?
+            && wf.company == *company
+        {
+            return Ok(Some(wf));
+        }
+        // Seed defaults on demand if a caller referenced a built-in template before calling GET /workflows.
+        let seeded = ensure_default_eco_workflows(db, company)?;
+        if let Some(wf) = seeded.into_iter().find(|w| w.workflow_id == wf_id) {
+            return Ok(Some(wf));
+        }
+    }
+    if !fallback_to_default {
+        return Ok(None);
+    }
+    let workflows = ensure_default_eco_workflows(db, company)?;
+    if let Some(lane) = eco.lane.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(by_lane) = workflows
+            .iter()
+            .find(|w| w.lane.eq_ignore_ascii_case(lane))
+            .cloned()
+    {
+        return Ok(Some(by_lane));
+    }
+    Ok(workflows
+        .iter()
+        .find(|w| w.is_default)
+        .cloned()
+        .or_else(|| workflows.into_iter().next()))
+}
+
+fn actor_matches_stage_roles(actor_roles: &[Role], stage_roles: &[String]) -> bool {
+    if actor_roles.contains(&Role::Admin) {
+        return true;
+    }
+    if stage_roles.is_empty() {
+        return true;
+    }
+    for raw in stage_roles {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "admin" => {
+                if actor_roles.contains(&Role::Admin) {
+                    return true;
+                }
+            }
+            "engineer" | "engineering" => {
+                if actor_roles.contains(&Role::Engineer) {
+                    return true;
+                }
+            }
+            "quality" | "quality_inspector" | "qa" => {
+                if actor_roles.contains(&Role::QualityInspector) {
+                    return true;
+                }
+            }
+            "manufacturing" | "mfg" | "planner" => {
+                if actor_roles.contains(&Role::Planner)
+                    || actor_roles.contains(&Role::ShopFloorOperator)
+                {
+                    return true;
+                }
+            }
+            "operator" | "shop_floor_operator" => {
+                if actor_roles.contains(&Role::ShopFloorOperator) {
+                    return true;
+                }
+            }
+            "buyer" | "procurement" => {
+                if actor_roles.contains(&Role::Buyer) {
+                    return true;
+                }
+            }
+            "accountant" | "finance" => {
+                if actor_roles.contains(&Role::Accountant) {
+                    return true;
+                }
+            }
+            "sales" | "sales_rep" => {
+                if actor_roles.contains(&Role::SalesRep) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn enforce_eco_separation_of_duties(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+    workflow: Option<&EcoWorkflowRow>,
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+    single_owner_override: bool,
+) -> Result<bool, ApiV2Err> {
+    let Some(wf) = workflow else {
+        return Ok(false);
+    };
+    if !wf.block_self_approval {
+        return Ok(false);
+    }
+    if eco.drafted_by.as_deref() != Some(principal.user_id.as_str()) {
+        return Ok(false);
+    }
+    if single_owner_override && principal.actor.roles.contains(&Role::Admin) {
+        let audit_comment = EcoCommentRow {
+            id: format!("CMT-OVERRIDE-{}", Uuid::now_v7()),
+            eco_id: eco.eco_id.clone(),
+            company: company.clone(),
+            author_id: principal.user_id.clone(),
+            author_name: principal.display_name.clone(),
+            body: format!(
+                "Single-owner administrator override applied by {} ({}) for self-approval under workflow '{}'.",
+                principal.display_name, principal.user_id, wf.name
+            ),
+            mentions_json: "[]".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        db.insert_eco_comment(&audit_comment)
+            .map_err(map_erp_err_v2)?;
+        return Ok(true);
+    }
+    Err(ApiV2Err::forbidden(
+        "Separation of duties: the ECO author cannot self-approve",
+    ))
+}
+
+struct WorkflowApprovalProgress {
+    ready_to_approve: bool,
+    remaining_stages: Vec<String>,
+    incomplete_required_checklist_count: usize,
+}
+
+fn evaluate_workflow_approval_progress(
+    workflow: Option<&EcoWorkflowRow>,
+    signoffs: &[EcoSignoffRow],
+    checklist: &[EcoChecklistItemRow],
+) -> WorkflowApprovalProgress {
+    let incomplete_required_checklist_count =
+        checklist.iter().filter(|c| c.required && !c.completed).count();
+
+    let stages = workflow.map(parse_workflow_stages).unwrap_or_default();
+    if stages.is_empty() {
+        let has_any_approval = signoffs
+            .iter()
+            .any(|s| s.decision.eq_ignore_ascii_case("approved"));
+        return WorkflowApprovalProgress {
+            ready_to_approve: incomplete_required_checklist_count == 0 && has_any_approval,
+            remaining_stages: if has_any_approval {
+                Vec::new()
+            } else {
+                vec!["approval".to_string()]
+            },
+            incomplete_required_checklist_count,
+        };
+    }
+
+    // Track each actor's latest decision per stage_id (signoffs are ordered oldest -> newest).
+    let mut latest_by_stage_actor: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for s in signoffs {
+        latest_by_stage_actor.insert((s.stage_id.as_str(), s.actor_id.as_str()), s.decision.as_str());
+    }
+
+    let mut remaining_stages = Vec::new();
+    for st in &stages {
+        let required_approvals = st.min_approvals.max(1) as usize;
+        let approved_count = latest_by_stage_actor
+            .iter()
+            .filter(|((sid, _), dec)| {
+                *sid == st.stage_id.as_str() && dec.eq_ignore_ascii_case("approved")
+            })
+            .count();
+        if approved_count < required_approvals {
+            remaining_stages.push(st.stage_id.clone());
+        }
+    }
+
+    WorkflowApprovalProgress {
+        ready_to_approve: incomplete_required_checklist_count == 0 && remaining_stages.is_empty(),
+        remaining_stages,
+        incomplete_required_checklist_count,
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct ListEcosQuery {
@@ -2023,6 +3865,8 @@ struct ListEcosQuery {
     company: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2047,6 +3891,88 @@ struct CreateEcoBody {
     affected_op_seq: Option<u32>,
     #[serde(default)]
     pub bom_changes: Vec<EcoBomChangeRecord>,
+    #[serde(default)]
+    pub routing_changes: Vec<EcoRoutingChangeRecord>,
+    #[serde(default)]
+    pub effective_date: Option<String>,
+    #[serde(default)]
+    pub sales_order_id: Option<String>,
+    #[serde(default)]
+    pub customer_id: Option<String>,
+    #[serde(default)]
+    pub wbs_id: Option<String>,
+    #[serde(default)]
+    pub source_ncr_id: Option<String>,
+    #[serde(default)]
+    pub source_capa_id: Option<String>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub external_issue_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PatchEcoBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    from_rev: Option<String>,
+    #[serde(default)]
+    to_rev: Option<String>,
+    #[serde(default)]
+    process_kind: Option<String>,
+    #[serde(default)]
+    before_file_id: Option<String>,
+    #[serde(default)]
+    after_file_id: Option<String>,
+    #[serde(default)]
+    affected_op_seq: Option<u32>,
+    #[serde(default)]
+    bom_changes: Option<Vec<EcoBomChangeRecord>>,
+    #[serde(default)]
+    routing_changes: Option<Vec<EcoRoutingChangeRecord>>,
+    #[serde(default)]
+    effective_date: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    assignee: Option<String>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default)]
+    external_issue_key: Option<String>,
+    #[serde(default)]
+    sales_order_id: Option<String>,
+    #[serde(default)]
+    customer_id: Option<String>,
+    #[serde(default)]
+    wbs_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SubmitEcoBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2055,6 +3981,22 @@ struct ApproveEcoBody {
     company: Option<String>,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    single_owner_override: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RejectEcoBody {
+    #[serde(default)]
+    company: Option<String>,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RequestChangesEcoBody {
+    #[serde(default)]
+    company: Option<String>,
+    note: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2067,6 +4009,15 @@ struct ImplementEcoBody {
     bump_item_rev: Option<bool>,
     #[serde(default)]
     pub bom_changes: Vec<EcoBomChangeRecord>,
+    #[serde(default)]
+    pub routing_changes: Vec<EcoRoutingChangeRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushWorkOrdersEcoBody {
+    #[serde(default)]
+    company: Option<String>,
+    work_order_ids: Vec<String>,
 }
 
 fn parse_tolerant_bom_changes(val: &Value) -> Vec<EcoBomChangeRecord> {
@@ -2194,6 +4145,22 @@ fn eco_row_to_record(row: EcoRow) -> EcoRecord {
         held_work_orders,
         stale_nc_programs,
         bom_changes,
+        effective_date: None,
+        routing_changes: Vec::new(),
+        sales_order_id: None,
+        customer_id: None,
+        wbs_id: None,
+        source_ncr_id: None,
+        source_capa_id: None,
+        workflow_id: None,
+        lane: None,
+        priority: None,
+        assignee: None,
+        due_date: None,
+        external_issue_key: None,
+        drafted_by: None,
+        rejected_reason: None,
+        changes_requested_note: None,
     }
 }
 
@@ -2202,6 +4169,17 @@ fn load_company_ecos(db: &TenantDb, company: &CompanyCode) -> Result<Vec<EcoReco
         .list_ecos(company, None, None)
         .map_err(map_erp_err_v2)?;
     Ok(rows.into_iter().map(eco_row_to_record).collect())
+}
+
+fn find_company_eco(
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco_id: &str,
+) -> Result<EcoRecord, ApiV2Err> {
+    load_company_ecos(db, company)?
+        .into_iter()
+        .find(|e| e.eco_id == eco_id)
+        .ok_or_else(|| ApiV2Err::not_found(format!("ECO '{eco_id}' not found")))
 }
 
 fn validate_eco_bom_changes(changes: &[EcoBomChangeRecord]) -> Result<(), ApiV2Err> {
@@ -2264,11 +4242,49 @@ fn validate_eco_bom_changes(changes: &[EcoBomChangeRecord]) -> Result<(), ApiV2E
     Ok(())
 }
 
+fn validate_eco_routing_changes(changes: &[EcoRoutingChangeRecord]) -> Result<(), ApiV2Err> {
+    for (idx, ch) in changes.iter().enumerate() {
+        if ch.seq == 0 {
+            return Err(ApiV2Err::validation(format!(
+                "Routing change {} must specify a positive operation sequence (seq >= 1)",
+                idx + 1
+            )));
+        }
+        if let Some(setup) = ch.setup_min
+            && setup < Decimal::ZERO
+        {
+            return Err(ApiV2Err::validation(format!(
+                "Routing change {} setup_min cannot be negative",
+                idx + 1
+            )));
+        }
+        if let Some(run) = ch.run_min_per_unit
+            && run < Decimal::ZERO
+        {
+            return Err(ApiV2Err::validation(format!(
+                "Routing change {} run_min_per_unit cannot be negative",
+                idx + 1
+            )));
+        }
+        match ch.action.trim().to_ascii_lowercase().as_str() {
+            "add" | "update" | "modify" | "remove" | "delete" => {}
+            other => {
+                return Err(ApiV2Err::validation(format!(
+                    "unsupported routing change action '{other}'; expected add, update, or remove"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_eco_bom_changes_to_lines(
     lines: &mut Vec<BomLineRecord>,
     changes: &[EcoBomChangeRecord],
     effective_date: NaiveDate,
+    preserve_effectivity_history: bool,
 ) {
+    let prev_day = effective_date.pred_opt().unwrap_or(effective_date);
     for ch in changes {
         let target_part = ch.part_id.as_str().trim();
         if target_part.is_empty() {
@@ -2277,10 +4293,10 @@ fn apply_eco_bom_changes_to_lines(
         match ch.action.trim().to_ascii_lowercase().as_str() {
             "add" => {
                 let qty = ch.qty_per.unwrap_or(Decimal::ONE);
-                if let Some(existing) = lines
-                    .iter_mut()
-                    .find(|l| l.component_item_id.as_str() == target_part)
-                {
+                if let Some(existing) = lines.iter_mut().find(|l| {
+                    l.component_item_id.as_str() == target_part
+                        && l.effective_to.is_none_or(|d| d >= effective_date)
+                }) {
                     existing.qty_per = qty;
                     if let Some(u) = ch.unit {
                         existing.unit = u;
@@ -2305,15 +4321,30 @@ fn apply_eco_bom_changes_to_lines(
                 }
             }
             "remove" => {
-                lines.retain(|l| l.component_item_id.as_str() != target_part);
+                if preserve_effectivity_history {
+                    for l in lines.iter_mut() {
+                        if l.component_item_id.as_str() == target_part
+                            && l.effective_to.is_none_or(|d| d >= effective_date)
+                        {
+                            l.effective_to = Some(prev_day);
+                        }
+                    }
+                } else {
+                    lines.retain(|l| l.component_item_id.as_str() != target_part);
+                }
             }
             "change_qty" | "update_qty" => {
                 if let Some(q) = ch.qty_per {
                     for l in lines.iter_mut() {
-                        if l.component_item_id.as_str() == target_part {
+                        if l.component_item_id.as_str() == target_part
+                            && l.effective_to.is_none_or(|d| d >= effective_date)
+                        {
                             l.qty_per = q;
                             if let Some(u) = ch.unit {
                                 l.unit = u;
+                            }
+                            if preserve_effectivity_history {
+                                l.effective_from = Some(effective_date);
                             }
                         }
                     }
@@ -2326,16 +4357,39 @@ fn apply_eco_bom_changes_to_lines(
                     .map(|p| p.as_str().trim())
                     .filter(|s| !s.is_empty())
                 {
-                    for l in lines.iter_mut() {
-                        if l.component_item_id.as_str() == target_part {
-                            l.component_item_id = PartId::new(repl);
-                            if let Some(q) = ch.qty_per {
-                                l.qty_per = q;
+                    if preserve_effectivity_history {
+                        let mut additions = Vec::new();
+                        for l in lines.iter_mut() {
+                            if l.component_item_id.as_str() == target_part
+                                && l.effective_to.is_none_or(|d| d >= effective_date)
+                            {
+                                l.effective_to = Some(prev_day);
+                                let mut new_line = l.clone();
+                                new_line.component_item_id = PartId::new(repl);
+                                if let Some(q) = ch.qty_per {
+                                    new_line.qty_per = q;
+                                }
+                                if let Some(u) = ch.unit {
+                                    new_line.unit = u;
+                                }
+                                new_line.effective_from = Some(effective_date);
+                                new_line.effective_to = None;
+                                additions.push(new_line);
                             }
-                            if let Some(u) = ch.unit {
-                                l.unit = u;
+                        }
+                        lines.extend(additions);
+                    } else {
+                        for l in lines.iter_mut() {
+                            if l.component_item_id.as_str() == target_part {
+                                l.component_item_id = PartId::new(repl);
+                                if let Some(q) = ch.qty_per {
+                                    l.qty_per = q;
+                                }
+                                if let Some(u) = ch.unit {
+                                    l.unit = u;
+                                }
+                                l.effective_from = Some(effective_date);
                             }
-                            l.effective_from = Some(effective_date);
                         }
                     }
                 }
@@ -2344,6 +4398,309 @@ fn apply_eco_bom_changes_to_lines(
         }
     }
 }
+
+fn apply_eco_routing_changes_to_ops(
+    ops: &mut Vec<RoutingOpRecord>,
+    changes: &[EcoRoutingChangeRecord],
+) {
+    for ch in changes {
+        match ch.action.trim().to_ascii_lowercase().as_str() {
+            "add" => {
+                if let Some(existing) = ops.iter_mut().find(|o| o.op_seq == ch.seq) {
+                    if let Some(ref name) = ch.op_name {
+                        existing.name = name.trim().to_string();
+                    }
+                    if let Some(ref wc) = ch.work_center {
+                        existing.work_center_id = wc.trim().to_string();
+                    }
+                    if let Some(setup) = ch.setup_min {
+                        existing.setup_minutes = setup;
+                    }
+                    if let Some(run) = ch.run_min_per_unit {
+                        existing.run_minutes_per_unit = run;
+                    }
+                } else {
+                    ops.push(RoutingOpRecord {
+                        op_seq: ch.seq,
+                        name: ch
+                            .op_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("Operation {}", ch.seq)),
+                        work_center_id: ch
+                            .work_center
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| "WC-DEFAULT".to_string()),
+                        setup_minutes: ch.setup_min.unwrap_or(Decimal::ZERO),
+                        run_minutes_per_unit: ch.run_min_per_unit.unwrap_or(Decimal::ZERO),
+                        is_outside_process: false,
+                        subcontract_vendor_id: None,
+                        outside_min_lot_charge: None,
+                        outside_per_unit_charge: None,
+                        inspection_plan_id: None,
+                    });
+                }
+            }
+            "update" | "modify" => {
+                if let Some(existing) = ops.iter_mut().find(|o| o.op_seq == ch.seq) {
+                    if let Some(ref name) = ch.op_name
+                        && !name.trim().is_empty()
+                    {
+                        existing.name = name.trim().to_string();
+                    }
+                    if let Some(ref wc) = ch.work_center
+                        && !wc.trim().is_empty()
+                    {
+                        existing.work_center_id = wc.trim().to_string();
+                    }
+                    if let Some(setup) = ch.setup_min {
+                        existing.setup_minutes = setup;
+                    }
+                    if let Some(run) = ch.run_min_per_unit {
+                        existing.run_minutes_per_unit = run;
+                    }
+                }
+            }
+            "remove" | "delete" => {
+                ops.retain(|o| o.op_seq != ch.seq);
+            }
+            _ => {}
+        }
+    }
+    ops.sort_by_key(|o| o.op_seq);
+}
+
+fn build_revision_bom_lines(
+    lines: &[BomLineRecord],
+    as_of: NaiveDate,
+    cost_by_part: &BTreeMap<String, Decimal>,
+) -> Vec<RevisionBomLine> {
+    lines
+        .iter()
+        .filter(|l| {
+            l.effective_from.is_none_or(|d| d <= as_of)
+                && l.effective_to.is_none_or(|d| d >= as_of)
+        })
+        .enumerate()
+        .map(|(idx, l)| {
+            let unit_cost = cost_by_part
+                .get(l.component_item_id.as_str())
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            RevisionBomLine::new(
+                (idx as u32) + 1,
+                l.component_item_id.clone(),
+                Qty::new(l.qty_per, l.unit),
+                unit_cost,
+            )
+        })
+        .collect()
+}
+
+// ---- ECO Workflows CRUD ----
+
+#[derive(Debug, Default, Deserialize)]
+struct ListWorkflowsQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertEcoWorkflowBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    name: String,
+    #[serde(default = "default_workflow_lane")]
+    lane: String,
+    #[serde(default)]
+    stages: Vec<EcoWorkflowStage>,
+    #[serde(default)]
+    required_checklist: Vec<EcoWorkflowChecklistTemplate>,
+    #[serde(default)]
+    required_artifacts: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    block_self_approval: bool,
+    #[serde(default)]
+    is_default: bool,
+}
+
+fn default_workflow_lane() -> String {
+    "standard_ccb".to_string()
+}
+
+async fn get_ecm_workflows(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<ListWorkflowsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let _ = ensure_default_eco_workflows(&db, &company)?;
+    let rows = db
+        .list_eco_workflows(&company, query.lane.as_deref())
+        .map_err(map_erp_err_v2)?;
+    let workflows: Vec<Value> = rows.iter().map(serialize_eco_workflow).collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "workflows": workflows,
+    }))
+}
+
+async fn post_ecm_workflow(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: UpsertEcoWorkflowBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiV2Err::validation("workflow name must not be empty"));
+    }
+    let workflow_id = match req
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("WF-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("WF-CUSTOM-{seq:04}")
+        }
+    };
+    let now = Utc::now().to_rfc3339();
+    let row = EcoWorkflowRow {
+        workflow_id,
+        company: company.clone(),
+        name: name.to_string(),
+        lane: req.lane.trim().to_string(),
+        stages_json: serde_json::to_string(&req.stages)
+            .map_err(|e| ApiV2Err::internal(format!("serializing workflow stages: {e}")))?,
+        required_checklist_json: serde_json::to_string(&req.required_checklist)
+            .map_err(|e| ApiV2Err::internal(format!("serializing workflow checklist: {e}")))?,
+        required_artifacts_json: serde_json::to_string(&req.required_artifacts)
+            .map_err(|e| ApiV2Err::internal(format!("serializing workflow artifacts: {e}")))?,
+        block_self_approval: req.block_self_approval,
+        is_default: req.is_default,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    db.upsert_eco_workflow(&row).map_err(map_erp_err_v2)?;
+
+    created_v2(json!({
+        "workflow": serialize_eco_workflow(&row),
+    }))
+}
+
+async fn put_ecm_workflow(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, workflow_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: UpsertEcoWorkflowBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiV2Err::validation("workflow name must not be empty"));
+    }
+    let existing = db.get_eco_workflow(&workflow_id).map_err(map_erp_err_v2)?;
+    if let Some(ref ex) = existing
+        && ex.company != company
+    {
+        return Err(ApiV2Err::not_found(format!(
+            "ECO workflow '{workflow_id}' not found"
+        )));
+    }
+    let now = Utc::now().to_rfc3339();
+    let row = EcoWorkflowRow {
+        workflow_id,
+        company: company.clone(),
+        name: name.to_string(),
+        lane: req.lane.trim().to_string(),
+        stages_json: serde_json::to_string(&req.stages)
+            .map_err(|e| ApiV2Err::internal(format!("serializing workflow stages: {e}")))?,
+        required_checklist_json: serde_json::to_string(&req.required_checklist)
+            .map_err(|e| ApiV2Err::internal(format!("serializing workflow checklist: {e}")))?,
+        required_artifacts_json: serde_json::to_string(&req.required_artifacts)
+            .map_err(|e| ApiV2Err::internal(format!("serializing workflow artifacts: {e}")))?,
+        block_self_approval: req.block_self_approval,
+        is_default: req.is_default,
+        created_at: existing.map(|e| e.created_at).unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+    db.upsert_eco_workflow(&row).map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "workflow": serialize_eco_workflow(&row),
+    }))
+}
+
+async fn delete_ecm_workflow(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, workflow_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+
+    let existing = db
+        .get_eco_workflow(&workflow_id)
+        .map_err(map_erp_err_v2)?
+        .filter(|w| w.company == company);
+    if existing.is_none() {
+        return Err(ApiV2Err::not_found(format!(
+            "ECO workflow '{workflow_id}' not found"
+        )));
+    }
+    let deleted = db
+        .delete_eco_workflow(&workflow_id)
+        .map_err(map_erp_err_v2)?;
+
+    ok_v2(json!({
+        "deleted": deleted,
+        "workflow_id": workflow_id,
+    }))
+}
+
+// ---- ECO List / Create / Detail / Patch / Lifecycle ----
 
 async fn get_ecm_ecos(
     State(state): State<Arc<V2State>>,
@@ -2363,10 +4720,18 @@ async fn get_ecm_ecos(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let lane_filter = query
+        .lane
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let ecos: Vec<EcoRecord> = load_company_ecos(&db, &company)?
         .into_iter()
         .filter(|e| status_filter.is_none_or(|st| e.status.eq_ignore_ascii_case(st)))
+        .filter(|e| {
+            lane_filter.is_none_or(|ln| e.lane.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(ln)))
+        })
         .collect();
 
     ok_v2(json!({
@@ -2396,9 +4761,12 @@ async fn post_ecm_eco(
     if req.title.trim().is_empty() {
         return Err(ApiV2Err::validation("title must not be empty"));
     }
-    // Validate `process_kind` alias if provided (`additive_fff` / `additive_print` / `subtractive_cnc` / `assembly`).
     let _ = parse_process_kind(req.process_kind.as_deref())?;
     validate_eco_bom_changes(&req.bom_changes)?;
+    validate_eco_routing_changes(&req.routing_changes)?;
+
+    let effective_date = parse_opt_naive_date(req.effective_date.as_deref(), "effective_date")?;
+    let due_date = parse_opt_naive_date(req.due_date.as_deref(), "due_date")?;
 
     let eco_id = match req
         .eco_id
@@ -2415,6 +4783,13 @@ async fn post_ecm_eco(
         }
     };
 
+    let trim_opt = |opt: Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
     let eco = EcoRecord {
         eco_id: eco_id.clone(),
         company: company.clone(),
@@ -2422,21 +4797,31 @@ async fn post_ecm_eco(
         from_rev: Revision::new(req.from_rev.trim()),
         to_rev: Revision::new(req.to_rev.trim()),
         title: req.title.trim().to_string(),
-        reason: req.reason.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        reason: trim_opt(req.reason),
         status: "draft".to_string(),
-        process_kind: req
-            .process_kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| Some("subtractive_cnc".to_string())),
-        before_file_id: req.before_file_id,
-        after_file_id: req.after_file_id,
+        process_kind: trim_opt(req.process_kind).or_else(|| Some("subtractive_cnc".to_string())),
+        before_file_id: trim_opt(req.before_file_id),
+        after_file_id: trim_opt(req.after_file_id),
         affected_op_seq: req.affected_op_seq,
         held_work_orders: Vec::new(),
         stale_nc_programs: Vec::new(),
         bom_changes: req.bom_changes,
+        effective_date,
+        routing_changes: req.routing_changes,
+        sales_order_id: trim_opt(req.sales_order_id),
+        customer_id: trim_opt(req.customer_id),
+        wbs_id: trim_opt(req.wbs_id).map(WbsId::new),
+        source_ncr_id: trim_opt(req.source_ncr_id),
+        source_capa_id: trim_opt(req.source_capa_id),
+        workflow_id: trim_opt(req.workflow_id),
+        lane: trim_opt(req.lane),
+        priority: trim_opt(req.priority),
+        assignee: trim_opt(req.assignee),
+        due_date,
+        external_issue_key: trim_opt(req.external_issue_key),
+        drafted_by: Some(principal.user_id.clone()),
+        rejected_reason: None,
+        changes_requested_note: None,
     };
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
@@ -2469,6 +4854,314 @@ async fn post_ecm_eco(
     created_v2(json!({ "eco": eco }))
 }
 
+async fn get_ecm_eco_detail(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let eco = find_company_eco(&db, &company, &eco_id)?;
+    let workflow = resolve_active_workflow_for_eco(&db, &company, &eco, true)?;
+    let signoffs = db
+        .list_eco_signoffs(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    let checklist = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    let comments_raw = db
+        .list_eco_comments(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    let comments: Vec<Value> = comments_raw.iter().map(serialize_eco_comment).collect();
+
+    let boms = list_all_master_cad::<BomRecord>(&db, &company)?;
+    let current_bom_lines: Vec<BomLineRecord> = boms
+        .into_iter()
+        .filter(|b| b.parent_item_id == eco.part_id)
+        .flat_map(|b| b.lines)
+        .collect();
+
+    let open_work_orders: Vec<WorkOrderRecord> =
+        list_all_master_cad::<WorkOrderRecord>(&db, &company)?
+            .into_iter()
+            .filter(|wo| {
+                !matches!(
+                    wo.status,
+                    MasterWorkOrderStatus::Completed
+                        | MasterWorkOrderStatus::Closed
+                        | MasterWorkOrderStatus::Cancelled
+                ) && (wo.item_id == eco.part_id
+                    || wo
+                        .components
+                        .iter()
+                        .any(|c| c.part_id == eco.part_id))
+            })
+            .collect();
+
+    let progress = evaluate_workflow_approval_progress(workflow.as_ref(), &signoffs, &checklist);
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "eco": eco,
+        "workflow": workflow.as_ref().map(serialize_eco_workflow),
+        "signoffs": signoffs,
+        "checklist": checklist,
+        "comments": comments,
+        "current_bom_lines": current_bom_lines,
+        "open_work_orders": open_work_orders,
+        "approval_progress": {
+            "ready_to_approve": progress.ready_to_approve,
+            "remaining_stages": progress.remaining_stages,
+            "incomplete_required_checklist_count": progress.incomplete_required_checklist_count,
+        },
+    }))
+}
+
+async fn patch_ecm_eco(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: PatchEcoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
+    if eco.status.eq_ignore_ascii_case("implemented") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO '{eco_id}' is already implemented and cannot be modified"
+        )));
+    }
+
+    if let Some(ref title) = req.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(ApiV2Err::validation("title must not be empty"));
+        }
+        eco.title = trimmed.to_string();
+    }
+    if let Some(ref reason) = req.reason {
+        let trimmed = reason.trim();
+        eco.reason = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(ref from_rev) = req.from_rev
+        && !from_rev.trim().is_empty()
+    {
+        eco.from_rev = Revision::new(from_rev.trim());
+    }
+    if let Some(ref to_rev) = req.to_rev
+        && !to_rev.trim().is_empty()
+    {
+        eco.to_rev = Revision::new(to_rev.trim());
+    }
+    if let Some(ref pk) = req.process_kind {
+        let _ = parse_process_kind(Some(pk.as_str()))?;
+        eco.process_kind = Some(pk.trim().to_string());
+    }
+    if let Some(ref bf) = req.before_file_id {
+        eco.before_file_id = (!bf.trim().is_empty()).then(|| bf.trim().to_string());
+    }
+    if let Some(ref af) = req.after_file_id {
+        eco.after_file_id = (!af.trim().is_empty()).then(|| af.trim().to_string());
+    }
+    if let Some(op_seq) = req.affected_op_seq {
+        eco.affected_op_seq = Some(op_seq);
+    }
+    if let Some(bom_changes) = req.bom_changes {
+        validate_eco_bom_changes(&bom_changes)?;
+        eco.bom_changes = bom_changes;
+    }
+    if let Some(routing_changes) = req.routing_changes {
+        validate_eco_routing_changes(&routing_changes)?;
+        eco.routing_changes = routing_changes;
+    }
+    if let Some(ref eff) = req.effective_date {
+        eco.effective_date = parse_opt_naive_date(Some(eff.as_str()), "effective_date")?;
+    }
+    if let Some(ref wf) = req.workflow_id {
+        eco.workflow_id = (!wf.trim().is_empty()).then(|| wf.trim().to_string());
+    }
+    if let Some(ref lane) = req.lane {
+        eco.lane = (!lane.trim().is_empty()).then(|| lane.trim().to_string());
+    }
+    if let Some(ref prio) = req.priority {
+        eco.priority = (!prio.trim().is_empty()).then(|| prio.trim().to_string());
+    }
+    if let Some(ref assignee) = req.assignee {
+        eco.assignee = (!assignee.trim().is_empty()).then(|| assignee.trim().to_string());
+    }
+    if let Some(ref due) = req.due_date {
+        eco.due_date = parse_opt_naive_date(Some(due.as_str()), "due_date")?;
+    }
+    if let Some(ref key) = req.external_issue_key {
+        eco.external_issue_key = (!key.trim().is_empty()).then(|| key.trim().to_string());
+    }
+    if let Some(ref so) = req.sales_order_id {
+        eco.sales_order_id = (!so.trim().is_empty()).then(|| so.trim().to_string());
+    }
+    if let Some(ref cust) = req.customer_id {
+        eco.customer_id = (!cust.trim().is_empty()).then(|| cust.trim().to_string());
+    }
+    if let Some(ref wbs) = req.wbs_id {
+        eco.wbs_id = (!wbs.trim().is_empty()).then(|| WbsId::new(wbs.trim()));
+    }
+
+    db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+        .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.updated",
+        serde_json::to_value(&eco)
+            .map_err(|e| ApiV2Err::internal(format!("serializing eco.updated: {e}")))?,
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.updated",
+            "company": company.as_str(),
+            "eco_id": eco_id,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({ "eco": eco }))
+}
+
+async fn post_ecm_eco_submit(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: SubmitEcoBody = if body.is_empty() {
+        SubmitEcoBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
+    let current_lower = eco.status.to_ascii_lowercase();
+    if !matches!(current_lower.as_str(), "draft" | "changes_requested") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO '{eco_id}' cannot be submitted from status '{}'; only draft or changes_requested ECOs can be submitted",
+            eco.status
+        )));
+    }
+
+    if let Some(wf_override) = req
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        eco.workflow_id = Some(wf_override.to_string());
+    }
+
+    let workflow = resolve_active_workflow_for_eco(&db, &company, &eco, true)?;
+    if let Some(ref wf) = workflow {
+        eco.workflow_id = Some(wf.workflow_id.clone());
+        if eco.lane.is_none() {
+            eco.lane = Some(wf.lane.clone());
+        }
+    }
+
+    eco.status = "in_review".to_string();
+    eco.changes_requested_note = None;
+
+    db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+        .map_err(map_erp_err_v2)?;
+
+    // Initialize checklist items from workflow template if none exist yet.
+    let existing_checklist = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    if existing_checklist.is_empty()
+        && let Some(ref wf) = workflow
+    {
+        for (idx, tmpl) in parse_workflow_checklist_templates(wf).into_iter().enumerate() {
+            let item = EcoChecklistItemRow {
+                id: format!("CHK-{eco_id}-{:02}", idx + 1),
+                eco_id: eco_id.clone(),
+                company: company.clone(),
+                label: tmpl.label,
+                required: tmpl.required,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+                linked_rule_id: tmpl.linked_rule_id,
+            };
+            db.upsert_eco_checklist_item(&item)
+                .map_err(map_erp_err_v2)?;
+        }
+    }
+    let checklist = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.submitted",
+        json!({
+            "eco_id": eco_id,
+            "workflow_id": eco.workflow_id,
+            "submitted_by": principal.user_id,
+            "note": req.note,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.submitted",
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "workflow_id": eco.workflow_id,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "eco": eco,
+        "workflow": workflow.as_ref().map(serialize_eco_workflow),
+        "checklist": checklist,
+    }))
+}
+
 async fn post_ecm_eco_approve(
     State(state): State<Arc<V2State>>,
     AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
@@ -2485,19 +5178,36 @@ async fn post_ecm_eco_approve(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
-    enforce_tenant_write(&principal, &company, None, Permission::ApprovePo)?;
+    enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
 
-    let ecos = load_company_ecos(&db, &company)?;
-    let mut eco = ecos
-        .into_iter()
-        .find(|e| e.eco_id == eco_id)
-        .ok_or_else(|| ApiV2Err::not_found(format!("ECO '{eco_id}' not found")))?;
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
 
     if eco.status.eq_ignore_ascii_case("implemented") {
         return Err(ApiV2Err::conflict(format!(
             "ECO '{eco_id}' is already implemented"
         )));
     }
+    if eco.status.eq_ignore_ascii_case("rejected") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO '{eco_id}' was rejected and cannot be approved"
+        )));
+    }
+
+    let active_wf = resolve_active_workflow_for_eco(
+        &db,
+        &company,
+        &eco,
+        eco.status.eq_ignore_ascii_case("in_review"),
+    )?;
+    let override_used = enforce_eco_separation_of_duties(
+        &db,
+        &company,
+        &eco,
+        active_wf.as_ref(),
+        &principal,
+        req.single_owner_override,
+    )?;
+
     eco.status = "approved".to_string();
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
@@ -2513,8 +5223,9 @@ async fn post_ecm_eco_approve(
         "eco.approved",
         json!({
             "eco_id": eco_id,
-            "approved_by": principal.actor.id,
+            "approved_by": principal.user_id,
             "note": req.note,
+            "single_owner_override": override_used,
         }),
     );
     db.append(&[ev]).map_err(map_erp_err_v2)?;
@@ -2525,11 +5236,712 @@ async fn post_ecm_eco_approve(
             "kind": "eco.approved",
             "company": company.as_str(),
             "eco_id": eco.eco_id,
-            "actor": principal.actor.id,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "eco": eco,
+        "single_owner_override": override_used,
+    }))
+}
+
+async fn post_ecm_eco_reject(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: RejectEcoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+
+    let reason = req.reason.trim();
+    if reason.is_empty() {
+        return Err(ApiV2Err::validation(
+            "rejection reason must not be empty",
+        ));
+    }
+
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
+    if eco.status.eq_ignore_ascii_case("implemented") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO '{eco_id}' is already implemented and cannot be rejected"
+        )));
+    }
+    eco.status = "rejected".to_string();
+    eco.rejected_reason = Some(reason.to_string());
+
+    db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+        .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.rejected",
+        json!({
+            "eco_id": eco_id,
+            "rejected_by": principal.user_id,
+            "reason": reason,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.rejected",
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "reason": reason,
+            "actor": principal.user_id,
         }),
     );
 
     ok_v2(json!({ "eco": eco }))
+}
+
+async fn post_ecm_eco_request_changes(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: RequestChangesEcoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::ApproveEco)?;
+
+    let note = req.note.trim();
+    if note.is_empty() {
+        return Err(ApiV2Err::validation(
+            "changes_requested note must not be empty",
+        ));
+    }
+
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
+    if eco.status.eq_ignore_ascii_case("implemented") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO '{eco_id}' is already implemented and cannot be returned for changes"
+        )));
+    }
+    eco.status = "changes_requested".to_string();
+    eco.changes_requested_note = Some(note.to_string());
+
+    db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+        .map_err(map_erp_err_v2)?;
+
+    let mentions = extract_at_mentions(note);
+    let comment = EcoCommentRow {
+        id: format!("CMT-CHG-{}", Uuid::now_v7()),
+        eco_id: eco_id.clone(),
+        company: company.clone(),
+        author_id: principal.user_id.clone(),
+        author_name: principal.display_name.clone(),
+        body: format!("Changes requested: {note}"),
+        mentions_json: serde_json::to_string(&mentions).unwrap_or_else(|_| "[]".into()),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    db.insert_eco_comment(&comment).map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.changes_requested",
+        json!({
+            "eco_id": eco_id,
+            "requested_by": principal.user_id,
+            "note": note,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.changes_requested",
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "note": note,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({ "eco": eco }))
+}
+
+// ---- CCB Stage Sign-offs, Checklist & Threaded Comments ----
+
+#[derive(Debug, Deserialize)]
+struct EcoSignoffBody {
+    #[serde(default)]
+    company: Option<String>,
+    stage_id: String,
+    #[serde(default)]
+    stage_name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    decision: String, // "approved" | "rejected" | "changes_requested"
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    single_owner_override: bool,
+}
+
+async fn post_ecm_eco_signoff(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: EcoSignoffBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let decision = match req.decision.trim().to_ascii_lowercase().as_str() {
+        "approved" | "approve" => "approved".to_string(),
+        "rejected" | "reject" => "rejected".to_string(),
+        "changes_requested" | "request_changes" => "changes_requested".to_string(),
+        other => {
+            return Err(ApiV2Err::validation(format!(
+                "invalid sign-off decision '{other}'; expected approved, rejected, or changes_requested"
+            )));
+        }
+    };
+    let stage_id = req.stage_id.trim();
+    if stage_id.is_empty() {
+        return Err(ApiV2Err::validation("stage_id must not be empty"));
+    }
+
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
+    if eco.status.eq_ignore_ascii_case("implemented") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO '{eco_id}' is already implemented"
+        )));
+    }
+
+    let workflow = resolve_active_workflow_for_eco(&db, &company, &eco, true)?;
+    let stage_def = workflow
+        .as_ref()
+        .and_then(|wf| parse_workflow_stages(wf).into_iter().find(|s| s.stage_id == stage_id));
+
+    // Check caller role against stage roles or ApproveEco permission.
+    let role_authorized = principal.actor.has_permission(Permission::ApproveEco)
+        || stage_def
+            .as_ref()
+            .is_some_and(|st| actor_matches_stage_roles(&principal.actor.roles, &st.roles));
+    if !role_authorized {
+        return Err(ApiV2Err::forbidden(format!(
+            "Your role is not authorized to sign off CCB stage '{stage_id}'"
+        )));
+    }
+
+    let override_used = if decision == "approved" {
+        enforce_eco_separation_of_duties(
+            &db,
+            &company,
+            &eco,
+            workflow.as_ref(),
+            &principal,
+            req.single_owner_override,
+        )?
+    } else {
+        false
+    };
+
+    let stage_name = req
+        .stage_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| stage_def.as_ref().map(|s| s.name.clone()))
+        .unwrap_or_else(|| stage_id.to_string());
+    let role_label = req
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            stage_def
+                .as_ref()
+                .and_then(|s| s.roles.first().cloned())
+        })
+        .unwrap_or_else(|| {
+            principal
+                .actor
+                .roles
+                .first()
+                .map(|r| serde_json::to_string(r).unwrap_or_default().trim_matches('"').to_string())
+                .unwrap_or_else(|| "reviewer".to_string())
+        });
+    let comment_opt = req
+        .comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let signoff = EcoSignoffRow {
+        id: format!("SGN-{}", Uuid::now_v7()),
+        eco_id: eco_id.clone(),
+        company: company.clone(),
+        stage_id: stage_id.to_string(),
+        stage_name,
+        role: role_label,
+        actor_id: principal.user_id.clone(),
+        actor_name: principal.display_name.clone(),
+        decision: decision.clone(),
+        comment: comment_opt.clone(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    db.insert_eco_signoff(&signoff).map_err(map_erp_err_v2)?;
+
+    let mut auto_approved = false;
+    let signoffs = db
+        .list_eco_signoffs(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    let checklist = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    let progress = evaluate_workflow_approval_progress(workflow.as_ref(), &signoffs, &checklist);
+
+    if decision == "rejected" {
+        eco.status = "rejected".to_string();
+        eco.rejected_reason = comment_opt.or_else(|| Some(format!("Rejected at stage '{stage_id}'")));
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+            .map_err(map_erp_err_v2)?;
+    } else if decision == "changes_requested" {
+        eco.status = "changes_requested".to_string();
+        eco.changes_requested_note =
+            comment_opt.or_else(|| Some(format!("Changes requested at stage '{stage_id}'")));
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+            .map_err(map_erp_err_v2)?;
+    } else if progress.ready_to_approve && !eco.status.eq_ignore_ascii_case("approved") {
+        eco.status = "approved".to_string();
+        auto_approved = true;
+        db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+            .map_err(map_erp_err_v2)?;
+    }
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.signoff_recorded",
+        json!({
+            "eco_id": eco_id,
+            "signoff_id": signoff.id,
+            "stage_id": signoff.stage_id,
+            "decision": signoff.decision,
+            "auto_approved": auto_approved,
+            "single_owner_override": override_used,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.signoff_recorded",
+            "company": company.as_str(),
+            "eco_id": eco_id,
+            "stage_id": signoff.stage_id,
+            "decision": signoff.decision,
+            "auto_approved": auto_approved,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "signoff": signoff,
+        "eco": eco,
+        "auto_approved": auto_approved,
+        "single_owner_override": override_used,
+        "remaining_stages": progress.remaining_stages,
+        "incomplete_required_checklist_count": progress.incomplete_required_checklist_count,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchEcoChecklistItemBody {
+    #[serde(default)]
+    company: Option<String>,
+    completed: bool,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    required: Option<bool>,
+}
+
+async fn patch_ecm_eco_checklist_item(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id, item_id)): AxumPath<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: PatchEcoChecklistItemBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
+    let existing_items = db
+        .list_eco_checklist_items(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    let mut item = existing_items
+        .into_iter()
+        .find(|c| c.id == item_id)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "checklist item '{item_id}' not found on ECO '{eco_id}'"
+            ))
+        })?;
+
+    item.completed = req.completed;
+    if req.completed {
+        item.completed_by = Some(principal.user_id.clone());
+        item.completed_at = Some(Utc::now().to_rfc3339());
+    } else {
+        item.completed_by = None;
+        item.completed_at = None;
+    }
+    if let Some(ref lbl) = req.label
+        && !lbl.trim().is_empty()
+    {
+        item.label = lbl.trim().to_string();
+    }
+    if let Some(required) = req.required {
+        item.required = required;
+    }
+
+    db.upsert_eco_checklist_item(&item)
+        .map_err(map_erp_err_v2)?;
+
+    let mut auto_approved = false;
+    if eco.status.eq_ignore_ascii_case("in_review") {
+        let workflow = resolve_active_workflow_for_eco(&db, &company, &eco, true)?;
+        let signoffs = db
+            .list_eco_signoffs(&company, &eco_id)
+            .map_err(map_erp_err_v2)?;
+        let checklist = db
+            .list_eco_checklist_items(&company, &eco_id)
+            .map_err(map_erp_err_v2)?;
+        let progress = evaluate_workflow_approval_progress(workflow.as_ref(), &signoffs, &checklist);
+        if progress.ready_to_approve {
+            eco.status = "approved".to_string();
+            auto_approved = true;
+            db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
+                .map_err(map_erp_err_v2)?;
+        }
+    }
+
+    ok_v2(json!({
+        "item": item,
+        "eco": eco,
+        "auto_approved": auto_approved,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PostEcoCommentBody {
+    #[serde(default)]
+    company: Option<String>,
+    body: String,
+}
+
+async fn get_ecm_eco_comments(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let _ = find_company_eco(&db, &company, &eco_id)?;
+    let rows = db
+        .list_eco_comments(&company, &eco_id)
+        .map_err(map_erp_err_v2)?;
+    let comments: Vec<Value> = rows.iter().map(serialize_eco_comment).collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "eco_id": eco_id,
+        "comments": comments,
+    }))
+}
+
+async fn post_ecm_eco_comment(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: PostEcoCommentBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let _ = find_company_eco(&db, &company, &eco_id)?;
+    let comment_body = req.body.trim();
+    if comment_body.is_empty() {
+        return Err(ApiV2Err::validation("comment body must not be empty"));
+    }
+
+    let mentions = extract_at_mentions(comment_body);
+    let row = EcoCommentRow {
+        id: format!("CMT-{}", Uuid::now_v7()),
+        eco_id: eco_id.clone(),
+        company: company.clone(),
+        author_id: principal.user_id.clone(),
+        author_name: principal.display_name.clone(),
+        body: comment_body.to_string(),
+        mentions_json: serde_json::to_string(&mentions).unwrap_or_else(|_| "[]".into()),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    db.insert_eco_comment(&row).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.comment_added",
+            "company": company.as_str(),
+            "eco_id": eco_id,
+            "comment_id": row.id,
+            "author_id": row.author_id,
+            "author_name": row.author_name,
+            "body": row.body,
+            "mentions": mentions,
+        }),
+    );
+
+    created_v2(json!({
+        "comment": serialize_eco_comment(&row),
+    }))
+}
+
+async fn post_ecm_eco_push_work_orders(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: PushWorkOrdersEcoBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+    if principal.authorize(&company, Permission::ApproveEco).is_err()
+        && principal
+            .authorize(&company, Permission::ReleaseProduction)
+            .is_err()
+    {
+        return Err(ApiV2Err::forbidden(
+            "pushing ECO BOM changes to work orders requires ApproveEco or ReleaseProduction permission",
+        ));
+    }
+
+    if req.work_order_ids.is_empty() {
+        return Err(ApiV2Err::validation(
+            "work_order_ids must specify at least one open work order",
+        ));
+    }
+
+    let eco = find_company_eco(&db, &company, &eco_id)?;
+    let items = list_all_master_cad::<ItemRecord>(&db, &company)?;
+    let item_name_by_id: BTreeMap<String, String> = items
+        .into_iter()
+        .map(|i| (i.id.as_str().to_string(), i.name))
+        .collect();
+
+    let mut updated_ids = Vec::new();
+    let mut skipped_ids = Vec::new();
+
+    db.with_writer_tx(|tx| {
+        for raw_wo_id in &req.work_order_ids {
+            let wo_id = raw_wo_id.trim();
+            if wo_id.is_empty() {
+                continue;
+            }
+            let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id)? else {
+                skipped_ids.push(wo_id.to_string());
+                continue;
+            };
+            if stored.data.company != company
+                || matches!(
+                    stored.data.status,
+                    MasterWorkOrderStatus::Completed
+                        | MasterWorkOrderStatus::Closed
+                        | MasterWorkOrderStatus::Cancelled
+                )
+            {
+                skipped_ids.push(wo_id.to_string());
+                continue;
+            }
+
+            let order_qty = stored.data.qty_ordered.max(Decimal::ONE);
+            for ch in &eco.bom_changes {
+                let target_part = ch.part_id.as_str().trim();
+                if target_part.is_empty() {
+                    continue;
+                }
+                match ch.action.trim().to_ascii_lowercase().as_str() {
+                    "add" => {
+                        let req_qty = ch.qty_per.unwrap_or(Decimal::ONE) * order_qty;
+                        if let Some(existing) = stored
+                            .data
+                            .components
+                            .iter_mut()
+                            .find(|c| c.part_id.as_str() == target_part)
+                        {
+                            existing.qty_required = req_qty;
+                            if let Some(u) = ch.unit {
+                                existing.unit = u;
+                            }
+                        } else {
+                            let desc = item_name_by_id
+                                .get(target_part)
+                                .cloned()
+                                .unwrap_or_else(|| target_part.to_string());
+                            stored.data.components.push(WorkOrderComponentRecord {
+                                part_id: PartId::new(target_part),
+                                description: desc,
+                                qty_required: req_qty,
+                                qty_issued: Decimal::ZERO,
+                                unit: ch.unit.unwrap_or(Unit::Ea),
+                            });
+                        }
+                    }
+                    "remove" => {
+                        stored
+                            .data
+                            .components
+                            .retain(|c| c.part_id.as_str() != target_part);
+                    }
+                    "change_qty" | "update_qty" => {
+                        if let Some(q) = ch.qty_per {
+                            let req_qty = q * order_qty;
+                            for c in &mut stored.data.components {
+                                if c.part_id.as_str() == target_part {
+                                    c.qty_required = req_qty;
+                                    if let Some(u) = ch.unit {
+                                        c.unit = u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "replace_part" | "replace" => {
+                        if let Some(repl) = ch
+                            .replacement_part_id
+                            .as_ref()
+                            .map(|p| p.as_str().trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let repl_desc = item_name_by_id
+                                .get(repl)
+                                .cloned()
+                                .unwrap_or_else(|| repl.to_string());
+                            for c in &mut stored.data.components {
+                                if c.part_id.as_str() == target_part {
+                                    c.part_id = PartId::new(repl);
+                                    c.description = repl_desc.clone();
+                                    if let Some(q) = ch.qty_per {
+                                        c.qty_required = q * order_qty;
+                                    }
+                                    if let Some(u) = ch.unit {
+                                        c.unit = u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if stored.data.item_id == eco.part_id {
+                stored.data.revision = eco.to_rev.clone();
+            }
+            let _ = MasterStore::update(tx, &stored.data, stored.version)?;
+            updated_ids.push(wo_id.to_string());
+        }
+        Ok(())
+    })
+    .map_err(map_erp_err_v2)?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "eco",
+        &eco_id,
+        "eco.work_orders_pushed",
+        json!({
+            "eco_id": eco_id,
+            "updated_work_order_ids": updated_ids,
+            "skipped_work_order_ids": skipped_ids,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.work_orders_pushed",
+            "company": company.as_str(),
+            "eco_id": eco_id,
+            "updated_count": updated_ids.len(),
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "eco_id": eco_id,
+        "updated_count": updated_ids.len(),
+        "updated_work_order_ids": updated_ids,
+        "skipped_work_order_ids": skipped_ids,
+    }))
 }
 
 async fn post_ecm_eco_implement(
@@ -2549,18 +5961,9 @@ async fn post_ecm_eco_implement(
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     let plant = resolve_default_plant(&db, &company, None)?;
-    enforce_tenant_write(
-        &principal,
-        &company,
-        Some(&plant),
-        Permission::ReleaseProduction,
-    )?;
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::ApproveEco)?;
 
-    let ecos = load_company_ecos(&db, &company)?;
-    let mut eco = ecos
-        .into_iter()
-        .find(|e| e.eco_id == eco_id)
-        .ok_or_else(|| ApiV2Err::not_found(format!("ECO '{eco_id}' not found")))?;
+    let mut eco = find_company_eco(&db, &company, &eco_id)?;
 
     if eco.status.eq_ignore_ascii_case("implemented") {
         return Err(ApiV2Err::conflict(format!(
@@ -2574,17 +5977,27 @@ async fn post_ecm_eco_implement(
         )));
     }
     validate_eco_bom_changes(&req.bom_changes)?;
+    validate_eco_routing_changes(&req.routing_changes)?;
+
     let effective_bom_changes: Vec<EcoBomChangeRecord> = if !req.bom_changes.is_empty() {
         req.bom_changes.clone()
     } else {
         eco.bom_changes.clone()
     };
+    let effective_routing_changes: Vec<EcoRoutingChangeRecord> = if !req.routing_changes.is_empty() {
+        req.routing_changes.clone()
+    } else {
+        eco.routing_changes.clone()
+    };
     validate_eco_bom_changes(&effective_bom_changes)?;
+    validate_eco_routing_changes(&effective_routing_changes)?;
 
     let place_mes_hold = req.place_mes_hold.unwrap_or(true);
     let bump_item_rev = req.bump_item_rev.unwrap_or(true);
     let process_kind = parse_process_kind(eco.process_kind.as_deref())?;
     let today = Utc::now().date_naive();
+    let has_explicit_datuv = eco.effective_date.is_some();
+    let effective_date = eco.effective_date.unwrap_or(today);
 
     // Hydrate OpsEngine work orders + MasterStore work orders for blast-radius & stop-work holds.
     let mut ops = OpsEngine::new("v2-ecm-implement");
@@ -2602,6 +6015,10 @@ async fn post_ecm_eco_implement(
         .map_err(map_erp_err_v2)?
         .unwrap_or(Currency::USD);
 
+    // Hydrate ALL open PurchaseOrders (EventStore + MasterStore) for real PO exposure!
+    let purchase_orders =
+        hydrate_open_purchase_orders(&db, &company, currency, Vec::new())?;
+
     for mwo in &master_wos {
         let wid = WorkOrderId::new(&mwo.id);
         if seen_wo_ids.insert(wid.clone())
@@ -2618,7 +6035,7 @@ async fn post_ecm_eco_implement(
                 plant: mwo.plant_id.clone(),
                 part_id: mwo.item_id.clone(),
                 revision: mwo.revision.clone(),
-                planned_qty: bomcad_erp_core::Qty::new(mwo.qty_ordered, bomcad_erp_core::Unit::Ea),
+                planned_qty: Qty::new(mwo.qty_ordered, Unit::Ea),
                 completed_qty: mwo.qty_completed,
                 scrapped_qty: mwo.qty_scrapped,
                 status: bomcad_ops::WorkOrderStatus::Released,
@@ -2660,7 +6077,11 @@ async fn post_ecm_eco_implement(
                 "SELECT file_id, filename, linked_entity_id FROM tenant_files WHERE company = ?1",
             )?;
             let mapped = stmt.query_map(params![company.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
             })?;
             let mut out = Vec::new();
             for row in mapped.flatten() {
@@ -2674,7 +6095,9 @@ async fn post_ecm_eco_implement(
         let is_nc = lower.ends_with(".nc") || lower.ends_with(".tap") || lower.ends_with(".gcode");
         if is_nc
             && (linked_id.as_deref() == Some(eco.part_id.as_str())
-                || fname.to_ascii_lowercase().contains(&eco.part_id.as_str().to_ascii_lowercase()))
+                || fname
+                    .to_ascii_lowercase()
+                    .contains(&eco.part_id.as_str().to_ascii_lowercase()))
         {
             nc_programs.push(NcProgramRef {
                 program_id: fid,
@@ -2704,6 +6127,36 @@ async fn post_ecm_eco_implement(
         }
     }
 
+    // Hydrate real before_bom & after_bom snapshots from MasterStore BOMs + Item costs for blast-radius PO/stock analysis.
+    let all_items = list_all_master_cad::<ItemRecord>(&db, &company)?;
+    let cost_by_part: BTreeMap<String, Decimal> = all_items
+        .iter()
+        .map(|i| (i.id.as_str().to_string(), i.standard_unit_cost_6dp))
+        .collect();
+    let boms = list_all_master_cad::<BomRecord>(&db, &company)?;
+    let existing_part_bom_lines: Vec<BomLineRecord> = boms
+        .iter()
+        .filter(|b| b.parent_item_id == eco.part_id)
+        .flat_map(|b| b.lines.clone())
+        .collect();
+    let before_bom = build_revision_bom_lines(&existing_part_bom_lines, effective_date, &cost_by_part);
+    let mut simulated_after_lines = existing_part_bom_lines.clone();
+    if !effective_bom_changes.is_empty() {
+        apply_eco_bom_changes_to_lines(
+            &mut simulated_after_lines,
+            &effective_bom_changes,
+            effective_date,
+            has_explicit_datuv,
+        );
+    }
+    let after_bom = build_revision_bom_lines(&simulated_after_lines, effective_date, &cost_by_part);
+    let before_unit_cost: Decimal = before_bom
+        .iter()
+        .fold(Decimal::ZERO, |acc, l| acc + l.extended_cost());
+    let after_unit_cost: Decimal = after_bom
+        .iter()
+        .fold(Decimal::ZERO, |acc, l| acc + l.extended_cost());
+
     let stock_ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
     let domain_eco = Eco {
         id: EcoId::new(&eco.eco_id),
@@ -2717,20 +6170,23 @@ async fn post_ecm_eco_implement(
         reason: EcoReason::DesignImprovement,
         interchangeability: Interchangeability::NonInterchangeable,
         status: EcoStatus::Approved,
-        wbs_id: None,
-        effective_date: today,
+        wbs_id: eco.wbs_id.clone(),
+        effective_date,
         serial_from: None,
         git_commit: None,
         currency,
-        before_bom: Vec::new(),
-        after_bom: Vec::new(),
-        before_unit_cost: Decimal::ZERO,
-        after_unit_cost: Decimal::ZERO,
+        before_bom,
+        after_bom,
+        before_unit_cost,
+        after_unit_cost,
         before_scene: None,
         after_scene: None,
         rework_cost_per_unit: None,
         blast_radius: None,
-        drafted_by: principal.actor.id.clone(),
+        drafted_by: eco
+            .drafted_by
+            .clone()
+            .unwrap_or_else(|| principal.actor.id.clone()),
         drafted_at: Utc::now(),
         analyzed_by: None,
         analyzed_at: None,
@@ -2760,7 +6216,7 @@ async fn post_ecm_eco_implement(
         before_scene: before_scene_opt.as_ref(),
         after_scene: after_scene_opt.as_ref(),
         stock_ledger: &stock_ledger,
-        purchase_orders: &[],
+        purchase_orders: &purchase_orders,
         work_orders: &work_orders,
         options: BlastRadiusOptions {
             process_kind,
@@ -2825,11 +6281,12 @@ async fn post_ecm_eco_implement(
         .map(|p| p.program_id.clone())
         .collect();
 
-    // Apply real BOM redline changes and bump BOM, Routing, and Item CAD digest revision metadata in MasterStore.
+    // Apply real BOM redline changes (honoring DATUV), routing changes, and ItemRecord.revision cleanly in MasterStore.
     let mut updated_item_rev: Option<String> = None;
     let mut bom_lines_before: usize = 0;
     let mut bom_lines_after: usize = 0;
     let mut boms_updated: usize = 0;
+    let mut routings_updated: usize = 0;
 
     let after_sha = if bump_item_rev {
         eco.after_file_id
@@ -2840,7 +6297,6 @@ async fn post_ecm_eco_implement(
         None
     };
 
-    let boms = list_all_master_cad::<BomRecord>(&db, &company)?;
     db.with_writer_tx(|tx| {
         if bump_item_rev
             && let Some(mut item_stored) =
@@ -2849,15 +6305,9 @@ async fn post_ecm_eco_implement(
             if let Some(ref sha) = after_sha {
                 item_stored.data.cad_digest = Some(sha.clone());
             }
-            let rev_tag = format!("[Rev {}]", eco.to_rev.as_str());
-            if !item_stored.data.description.contains(&rev_tag) {
-                item_stored.data.description = if item_stored.data.description.trim().is_empty() {
-                    rev_tag
-                } else {
-                    format!("{} {}", item_stored.data.description.trim(), rev_tag)
-                };
-            }
+            item_stored.data.revision = Some(eco.to_rev.clone());
             let _ = MasterStore::update(tx, &item_stored.data, item_stored.version);
+            updated_item_rev = Some(eco.to_rev.as_str().to_string());
         }
 
         let mut matched_any_bom = false;
@@ -2876,7 +6326,8 @@ async fn post_ecm_eco_implement(
                     apply_eco_bom_changes_to_lines(
                         &mut stored.data.lines,
                         &effective_bom_changes,
-                        today,
+                        effective_date,
+                        has_explicit_datuv,
                     );
                     modified = true;
                 }
@@ -2889,7 +6340,12 @@ async fn post_ecm_eco_implement(
         }
         if !matched_any_bom && !effective_bom_changes.is_empty() {
             let mut lines = Vec::new();
-            apply_eco_bom_changes_to_lines(&mut lines, &effective_bom_changes, today);
+            apply_eco_bom_changes_to_lines(
+                &mut lines,
+                &effective_bom_changes,
+                effective_date,
+                has_explicit_datuv,
+            );
             if !lines.is_empty() {
                 bom_lines_after = lines.len();
                 let new_bom = BomRecord {
@@ -2899,7 +6355,7 @@ async fn post_ecm_eco_implement(
                     parent_item_id: eco.part_id.clone(),
                     revision: eco.to_rev.clone(),
                     alt_bom: "01".to_string(),
-                    valid_from: Some(today),
+                    valid_from: Some(effective_date),
                     valid_to: None,
                     base_qty: Decimal::ONE,
                     lines,
@@ -2909,28 +6365,55 @@ async fn post_ecm_eco_implement(
             }
         }
 
-        if bump_item_rev {
-            for rt in &routings {
-                if rt.item_id == eco.part_id
-                    && let Some(mut stored) = MasterStore::get::<RoutingRecord>(tx, &rt.id)?
-                {
+        let mut matched_any_routing = false;
+        for rt in &routings {
+            if rt.item_id == eco.part_id
+                && let Some(mut stored) = MasterStore::get::<RoutingRecord>(tx, &rt.id)?
+            {
+                matched_any_routing = true;
+                let mut modified = false;
+                if bump_item_rev {
                     stored.data.revision = eco.to_rev.clone();
-                    let _ = MasterStore::update(tx, &stored.data, stored.version);
+                    modified = true;
                 }
+                if !effective_routing_changes.is_empty() {
+                    apply_eco_routing_changes_to_ops(
+                        &mut stored.data.ops,
+                        &effective_routing_changes,
+                    );
+                    modified = true;
+                }
+                if modified {
+                    let _ = MasterStore::update(tx, &stored.data, stored.version);
+                    routings_updated += 1;
+                }
+            }
+        }
+        if !matched_any_routing && !effective_routing_changes.is_empty() {
+            let mut ops = Vec::new();
+            apply_eco_routing_changes_to_ops(&mut ops, &effective_routing_changes);
+            if !ops.is_empty() {
+                let new_rt = RoutingRecord {
+                    id: format!("RT-{}-{}", eco.part_id.as_str(), eco.to_rev.as_str()),
+                    company: company.clone(),
+                    plant_id: plant.clone(),
+                    item_id: eco.part_id.clone(),
+                    revision: eco.to_rev.clone(),
+                    ops,
+                };
+                let _ = MasterStore::create(tx, &new_rt);
+                routings_updated += 1;
             }
         }
         Ok(())
     })
     .map_err(map_erp_err_v2)?;
 
-    if bump_item_rev {
-        updated_item_rev = Some(eco.to_rev.as_str().to_string());
-    }
-
     eco.status = "implemented".to_string();
     eco.held_work_orders = held_work_orders.clone();
     eco.stale_nc_programs = stale_nc_programs.clone();
     eco.bom_changes = effective_bom_changes;
+    eco.routing_changes = effective_routing_changes;
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
         .map_err(map_erp_err_v2)?;
@@ -2948,12 +6431,14 @@ async fn post_ecm_eco_implement(
             "part_id": eco.part_id.as_str(),
             "from_rev": eco.from_rev.as_str(),
             "to_rev": eco.to_rev.as_str(),
+            "effective_date": effective_date.to_string(),
             "held_work_orders": held_work_orders,
             "stale_nc_programs": stale_nc_programs,
             "updated_item_rev": updated_item_rev,
             "bom_lines_before": bom_lines_before,
             "bom_lines_after": bom_lines_after,
             "boms_updated": boms_updated,
+            "routings_updated": routings_updated,
         }),
     );
     db.append(&[ev]).map_err(map_erp_err_v2)?;
@@ -2968,6 +6453,7 @@ async fn post_ecm_eco_implement(
             "stale_nc_programs": stale_nc_programs,
             "bom_lines_before": bom_lines_before,
             "bom_lines_after": bom_lines_after,
+            "routings_updated": routings_updated,
             "actor": principal.actor.id,
         }),
     );
@@ -2980,13 +6466,673 @@ async fn post_ecm_eco_implement(
         "bom_lines_before": bom_lines_before,
         "bom_lines_after": bom_lines_after,
         "boms_updated": boms_updated,
+        "routings_updated": routings_updated,
+        "effective_date": effective_date.to_string(),
         "blast_radius": blast_report,
     }))
 }
 
-/// Extension router hook populated by Wave 2 (`BE-W2-C`) for `/files`, `/cad/*`, and `/ecm/ecos` routes.
+// ============================================================================
+// 11. Engineer-to-Order (ETO) Projects & Progressive BOM Maturity Gates (`/eto/projects`)
+// ============================================================================
+
+fn parse_wbs_phase(raw: &str) -> Result<WbsPhase, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "engineering" | "eng" => Ok(WbsPhase::Engineering),
+        "long_lead_procurement" | "procurement" | "long_lead" => Ok(WbsPhase::LongLeadProcurement),
+        "fabrication" | "manufacturing" | "fab" => Ok(WbsPhase::Fabrication),
+        "factory_acceptance_test" | "fat" | "testing" => Ok(WbsPhase::FactoryAcceptanceTest),
+        "commissioning" | "install" | "delivery" => Ok(WbsPhase::Commissioning),
+        other => Err(ApiV2Err::validation(format!(
+            "invalid ETO WBS phase '{other}'; expected engineering, long_lead_procurement, fabrication, factory_acceptance_test, or commissioning"
+        ))),
+    }
+}
+
+fn parse_wbs_status(raw: &str) -> Result<WbsStatus, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "planned" => Ok(WbsStatus::Planned),
+        "released" => Ok(WbsStatus::Released),
+        "in_progress" | "active" => Ok(WbsStatus::InProgress),
+        "completed" | "complete" | "done" => Ok(WbsStatus::Completed),
+        "closed" => Ok(WbsStatus::Closed),
+        other => Err(ApiV2Err::validation(format!(
+            "invalid WBS status '{other}'; expected planned, released, in_progress, completed, or closed"
+        ))),
+    }
+}
+
+fn parse_bom_line_maturity(raw: Option<&str>) -> Result<BomLineMaturity, ApiV2Err> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(BomLineMaturity::DraftEngineering),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "draft_engineering" | "draft" => Ok(BomLineMaturity::DraftEngineering),
+            "provisional_long_lead" | "provisional" | "long_lead" => {
+                Ok(BomLineMaturity::ProvisionalLongLead)
+            }
+            "engineered_frozen" | "frozen" => Ok(BomLineMaturity::EngineeredFrozen),
+            "superseded" => Ok(BomLineMaturity::Superseded),
+            other => Err(ApiV2Err::validation(format!(
+                "invalid progressive BOM line maturity '{other}'"
+            ))),
+        },
+    }
+}
+
+fn serialize_eto_project(project: &EtoProject, as_of: NaiveDate) -> Value {
+    let ev = project.earned_value(as_of);
+    let elements: Vec<&WbsElement> = project.elements.values().collect();
+    let frozen_lines = project
+        .progressive_bom
+        .lines
+        .iter()
+        .filter(|l| l.maturity == BomLineMaturity::EngineeredFrozen)
+        .count();
+    let provisional_lines = project
+        .progressive_bom
+        .lines
+        .iter()
+        .filter(|l| l.maturity == BomLineMaturity::ProvisionalLongLead)
+        .count();
+    let draft_lines = project
+        .progressive_bom
+        .lines
+        .iter()
+        .filter(|l| l.maturity == BomLineMaturity::DraftEngineering)
+        .count();
+    json!({
+        "id": project.id,
+        "project_id": project.id,
+        "root_wbs": project.root_wbs,
+        "name": project.name,
+        "company": project.company.as_str(),
+        "plant": project.plant.as_str(),
+        "customer_id": project.customer_id,
+        "currency": project.currency,
+        "contract_value": project.contract_value.to_string(),
+        "status": project.status,
+        "planned_start": project.planned_start.to_string(),
+        "planned_finish": project.planned_finish.to_string(),
+        "git_commit": project.git_commit,
+        "elements": elements,
+        "milestones": project.milestones,
+        "progressive_bom": project.progressive_bom,
+        "bom_maturity_summary": {
+            "total_lines": project.progressive_bom.lines.len(),
+            "draft_engineering": draft_lines,
+            "provisional_long_lead": provisional_lines,
+            "engineered_frozen": frozen_lines,
+            "is_fully_frozen": project.progressive_bom.is_fully_frozen(),
+        },
+        "earned_value": ev,
+    })
+}
+
+fn load_company_eto_projects(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<Vec<EtoProject>, ApiV2Err> {
+    let created_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("wbs".to_string()),
+            event_type: Some("wbs.created".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    let mut seen = BTreeSet::new();
+    let mut projects = Vec::new();
+    for ev in created_events {
+        if seen.insert(ev.aggregate_id.clone())
+            && let Ok(proj) = EtoProject::replay_from_store_for_company(
+                db,
+                company,
+                &WbsId::new(&ev.aggregate_id),
+            )
+        {
+            projects.push(proj);
+        }
+    }
+    Ok(projects)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateEtoWbsInput {
+    id: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    name: String,
+    #[serde(default = "default_eng_phase_str")]
+    phase: String,
+    #[serde(default)]
+    planned_start: Option<String>,
+    #[serde(default)]
+    planned_finish: Option<String>,
+    #[serde(default)]
+    planned_budget: Option<String>,
+}
+
+fn default_eng_phase_str() -> String {
+    "engineering".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateEtoBomLineInput {
+    #[serde(default)]
+    line_no: Option<u32>,
+    part_id: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    wbs_id: Option<String>,
+    #[serde(default)]
+    qty: Option<String>,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    unit_estimated_cost: Option<String>,
+    #[serde(default)]
+    lead_days: Option<u32>,
+    #[serde(default)]
+    maturity: Option<String>,
+    #[serde(default)]
+    storage_location: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateEtoProjectBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+    #[serde(default, alias = "id")]
+    project_id: Option<String>,
+    #[serde(default)]
+    root_wbs: Option<String>,
+    name: String,
+    #[serde(default)]
+    customer_id: Option<String>,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    contract_value: Option<String>,
+    #[serde(default)]
+    planned_start: Option<String>,
+    #[serde(default)]
+    planned_finish: Option<String>,
+    #[serde(default)]
+    elements: Vec<CreateEtoWbsInput>,
+    #[serde(default)]
+    progressive_bom_lines: Vec<CreateEtoBomLineInput>,
+    #[serde(default)]
+    git_commit: Option<String>,
+}
+
+async fn get_eto_projects(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let today = Utc::now().date_naive();
+    let projects: Vec<Value> = load_company_eto_projects(&db, &company)?
+        .into_iter()
+        .map(|p| serialize_eto_project(&p, today))
+        .collect();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "projects": projects,
+    }))
+}
+
+async fn post_eto_project(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: CreateEtoProjectBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant = resolve_default_plant(&db, &company, req.plant.as_deref())?;
+    enforce_tenant_write(&principal, &company, Some(&plant), Permission::WriteDraft)?;
+
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiV2Err::validation("ETO project name must not be empty"));
+    }
+
+    let project_id = match req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db
+                .next_sequence(&format!("ETO-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("ETO-{}-{seq:04}", Utc::now().format("%Y"))
+        }
+    };
+    let root_wbs_id = WbsId::new(
+        req.root_wbs
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("WBS-{project_id}")),
+    );
+    let customer_id = CustomerId::new(
+        req.customer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("CUST-ETO"),
+    );
+    let base_currency = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?
+                .map(|c| c.data.base_currency))
+        })
+        .map_err(map_erp_err_v2)?
+        .unwrap_or(Currency::USD);
+    let currency = match req.currency.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => Currency::new(c).map_err(map_erp_err_v2)?,
+        None => base_currency,
+    };
+    let contract_value =
+        parse_opt_decimal(req.contract_value.as_deref(), "contract_value")?.unwrap_or(Decimal::ZERO);
+    let today = Utc::now().date_naive();
+    let planned_start =
+        parse_opt_naive_date(req.planned_start.as_deref(), "planned_start")?.unwrap_or(today);
+    let planned_finish = parse_opt_naive_date(req.planned_finish.as_deref(), "planned_finish")?
+        .unwrap_or_else(|| planned_start + Duration::days(90));
+
+    let elements: Vec<WbsElement> = if req.elements.is_empty() {
+        let phase_budget = if contract_value > Decimal::ZERO {
+            (contract_value / Decimal::from(5)).round_dp(2)
+        } else {
+            Decimal::ZERO
+        };
+        vec![
+            WbsElement::new(
+                root_wbs_id.clone(),
+                None,
+                "1.0",
+                name.to_string(),
+                WbsPhase::Engineering,
+                planned_start,
+                planned_finish,
+                Decimal::ZERO,
+            ),
+            WbsElement::new(
+                WbsId::new(format!("{}-ENG", root_wbs_id.as_str())),
+                Some(root_wbs_id.clone()),
+                "1.1",
+                "Engineering & CAD Design",
+                WbsPhase::Engineering,
+                planned_start,
+                planned_finish,
+                phase_budget,
+            ),
+            WbsElement::new(
+                WbsId::new(format!("{}-PROC", root_wbs_id.as_str())),
+                Some(root_wbs_id.clone()),
+                "1.2",
+                "Long-Lead Procurement",
+                WbsPhase::LongLeadProcurement,
+                planned_start,
+                planned_finish,
+                phase_budget,
+            ),
+            WbsElement::new(
+                WbsId::new(format!("{}-FAB", root_wbs_id.as_str())),
+                Some(root_wbs_id.clone()),
+                "1.3",
+                "Fabrication & Assembly",
+                WbsPhase::Fabrication,
+                planned_start,
+                planned_finish,
+                phase_budget,
+            ),
+            WbsElement::new(
+                WbsId::new(format!("{}-FAT", root_wbs_id.as_str())),
+                Some(root_wbs_id.clone()),
+                "1.4",
+                "Factory Acceptance Test (FAT)",
+                WbsPhase::FactoryAcceptanceTest,
+                planned_start,
+                planned_finish,
+                phase_budget,
+            ),
+            WbsElement::new(
+                WbsId::new(format!("{}-COMM", root_wbs_id.as_str())),
+                Some(root_wbs_id.clone()),
+                "1.5",
+                "Commissioning & Handover",
+                WbsPhase::Commissioning,
+                planned_start,
+                planned_finish,
+                phase_budget,
+            ),
+        ]
+    } else {
+        let mut parsed = Vec::with_capacity(req.elements.len());
+        for (idx, el) in req.elements.into_iter().enumerate() {
+            let phase = parse_wbs_phase(&el.phase)?;
+            let ps = parse_opt_naive_date(el.planned_start.as_deref(), "element.planned_start")?
+                .unwrap_or(planned_start);
+            let pf = parse_opt_naive_date(el.planned_finish.as_deref(), "element.planned_finish")?
+                .unwrap_or(planned_finish);
+            let budget = parse_opt_decimal(el.planned_budget.as_deref(), "element.planned_budget")?
+                .unwrap_or(Decimal::ZERO);
+            parsed.push(WbsElement::new(
+                WbsId::new(el.id.trim()),
+                el.parent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(WbsId::new),
+                el.code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("1.{}", idx + 1)),
+                el.name.trim().to_string(),
+                phase,
+                ps,
+                pf,
+                budget,
+            ));
+        }
+        parsed
+    };
+
+    let mut progressive_bom = if req.progressive_bom_lines.is_empty() {
+        empty_progressive_bom(&project_id)
+    } else {
+        ProgressiveBom::new(&project_id, Revision::new("01"))
+    };
+    let default_bom_wbs = elements
+        .iter()
+        .find(|e| e.phase == WbsPhase::LongLeadProcurement)
+        .or_else(|| elements.first())
+        .map(|e| e.id.clone())
+        .unwrap_or_else(|| root_wbs_id.clone());
+
+    for (idx, bl) in req.progressive_bom_lines.into_iter().enumerate() {
+        let line_no = bl.line_no.unwrap_or((idx as u32) + 1);
+        let qty_val = parse_opt_decimal(bl.qty.as_deref(), "progressive_bom_lines.qty")?
+            .unwrap_or(Decimal::ONE);
+        let unit = match bl.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => Unit::parse(u).map_err(map_erp_err_v2)?,
+            None => Unit::Ea,
+        };
+        let unit_cost = parse_opt_decimal(
+            bl.unit_estimated_cost.as_deref(),
+            "progressive_bom_lines.unit_estimated_cost",
+        )?
+        .unwrap_or(Decimal::ZERO);
+        let maturity = parse_bom_line_maturity(bl.maturity.as_deref())?;
+        let line_wbs = bl
+            .wbs_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(WbsId::new)
+            .unwrap_or_else(|| default_bom_wbs.clone());
+        let mut line = ProgressiveBomLine::new(
+            line_no,
+            PartId::new(bl.part_id.trim()),
+            bl.description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(bl.part_id.trim()),
+            line_wbs,
+            Qty::new(qty_val, unit),
+            unit_cost,
+            bl.lead_days.unwrap_or(14),
+            maturity,
+        );
+        if let Some(sloc) = bl
+            .storage_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            line = line.with_storage_location(StorageLocation::new(sloc));
+        }
+        progressive_bom.add_line(line).map_err(map_erp_err_v2)?;
+    }
+
+    let project = EtoProject::create(
+        CreateEtoProjectInput {
+            id: project_id.clone(),
+            root_wbs: root_wbs_id,
+            name: name.to_string(),
+            company: company.clone(),
+            plant,
+            customer_id,
+            currency,
+            functional_currency: base_currency,
+            fx_rate_to_functional: Decimal::ONE,
+            contract_value,
+            planned_start,
+            planned_finish,
+            elements,
+            milestones: Vec::new(),
+            progressive_bom,
+            git_commit: req.git_commit,
+        },
+        &principal.actor,
+        db.as_ref(),
+        CAD_WRITER_ID,
+    )
+    .map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eto.project_created",
+            "company": company.as_str(),
+            "project_id": project.id,
+            "root_wbs": project.root_wbs,
+            "actor": principal.user_id,
+        }),
+    );
+
+    created_v2(json!({
+        "project": serialize_eto_project(&project, today),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct EtoPhaseTransitionBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    wbs_id: Option<String>,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    percent_complete: Option<String>,
+    #[serde(default)]
+    as_of: Option<String>,
+    #[serde(default)]
+    bom_action: Option<String>,
+    #[serde(default)]
+    git_commit: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    line_nos: Vec<u32>,
+}
+
+async fn post_eto_project_phase(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, project_or_wbs_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let req: EtoPhaseTransitionBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write(&principal, &company, None, Permission::WriteDraft)?;
+
+    let mut project = load_company_eto_projects(&db, &company)?
+        .into_iter()
+        .find(|p| p.id == project_or_wbs_id || p.root_wbs.as_str() == project_or_wbs_id)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!("ETO project '{project_or_wbs_id}' not found"))
+        })?;
+
+    let today = Utc::now().date_naive();
+    let as_of = parse_opt_naive_date(req.as_of.as_deref(), "as_of")?.unwrap_or(today);
+
+    let mut bom_frozen = false;
+    if req
+        .bom_action
+        .as_deref()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("freeze_bom"))
+    {
+        let commit = req
+            .git_commit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("freeze-manual");
+        let rev = req
+            .revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Revision::new)
+            .unwrap_or_else(|| Revision::new(bump_revision_label(Some(project.progressive_bom.revision.as_str()))));
+        let line_slice = if req.line_nos.is_empty() {
+            None
+        } else {
+            Some(req.line_nos.as_slice())
+        };
+        let _ = freeze_progressive_bom(
+            &mut project,
+            rev,
+            commit,
+            line_slice,
+            &[],
+            &principal.actor,
+            db.as_ref(),
+            CAD_WRITER_ID,
+        )
+        .map_err(map_erp_err_v2)?;
+        bom_frozen = true;
+    }
+
+    let mut updated_wbs_id: Option<String> = None;
+    let target_wbs = if let Some(wid) = req
+        .wbs_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(WbsId::new(wid))
+    } else if let Some(phase_str) = req
+        .phase
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let phase = parse_wbs_phase(phase_str)?;
+        project
+            .elements
+            .values()
+            .find(|e| e.phase == phase && e.parent_id.is_some())
+            .or_else(|| project.elements.values().find(|e| e.phase == phase))
+            .map(|e| e.id.clone())
+    } else {
+        None
+    };
+
+    if let Some(wbs_id) = target_wbs {
+        let existing_el = project
+            .elements
+            .get(&wbs_id)
+            .ok_or_else(|| ApiV2Err::not_found(format!("WBS element '{wbs_id}' not found")))?;
+        let new_status = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => parse_wbs_status(s)?,
+            None => WbsStatus::InProgress,
+        };
+        let pct = match parse_opt_decimal(req.percent_complete.as_deref(), "percent_complete")? {
+            Some(p) => p,
+            None => match new_status {
+                WbsStatus::Completed | WbsStatus::Closed => Decimal::from(100),
+                WbsStatus::Planned => Decimal::ZERO,
+                _ => existing_el.percent_complete,
+            },
+        };
+        let _ = project
+            .update_wbs_progress(
+                &wbs_id,
+                pct,
+                new_status,
+                as_of,
+                &principal.actor,
+                db.as_ref(),
+                CAD_WRITER_ID,
+            )
+            .map_err(map_erp_err_v2)?;
+        updated_wbs_id = Some(wbs_id.as_str().to_string());
+    } else if !bom_frozen {
+        return Err(ApiV2Err::validation(
+            "supply 'wbs_id' or 'phase' (or 'bom_action': 'freeze_bom') to update an ETO project phase",
+        ));
+    }
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eto.phase_updated",
+            "company": company.as_str(),
+            "project_id": project.id,
+            "updated_wbs_id": updated_wbs_id,
+            "bom_frozen": bom_frozen,
+            "actor": principal.user_id,
+        }),
+    );
+
+    ok_v2(json!({
+        "project": serialize_eto_project(&project, as_of),
+        "updated_wbs_id": updated_wbs_id,
+        "bom_frozen": bom_frozen,
+    }))
+}
+
+/// Extension router hook populated by Wave 2 (`BE-W2-C`) & Round 2 (`R2-1D`) for `/files/*`,
+/// `/cad/*`, `/ecm/*`, and `/eto/projects` routes.
 pub fn extra_router() -> axum::Router<Arc<V2State>> {
     axum::Router::new()
+        // File vault + SolidWorks PDM lifecycle + 2D Drawing Balloons
         .route(
             "/tenants/{tenant}/files",
             get(get_tenant_files).post(post_tenant_file),
@@ -2996,26 +7142,116 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
             get(get_tenant_file_download),
         )
         .route(
+            "/tenants/{tenant}/files/{file_id}/checkout",
+            post(post_file_checkout),
+        )
+        .route(
+            "/tenants/{tenant}/files/{file_id}/checkin",
+            post(post_file_checkin),
+        )
+        .route(
+            "/tenants/{tenant}/files/{file_id}/transition",
+            post(post_file_transition),
+        )
+        .route(
+            "/tenants/{tenant}/files/{file_id}/history",
+            get(get_file_history),
+        )
+        .route(
+            "/tenants/{tenant}/files/{file_id}/balloons",
+            get(get_file_balloons).post(post_file_balloon),
+        )
+        .route(
+            "/tenants/{tenant}/files/{file_id}/balloons/{balloon_id}",
+            delete(delete_file_balloon),
+        )
+        // 3D Models, Fit, Clash Scan, Persisted Fit Rules/Runs, Print & Stock Overlay
+        .route(
             "/tenants/{tenant}/cad/models/{file_id}",
             get(get_cad_model_mesh),
         )
         .route("/tenants/{tenant}/cad/fit", post(post_cad_fit))
+        .route("/tenants/{tenant}/cad/clash-scan", post(post_cad_clash_scan))
+        .route(
+            "/tenants/{tenant}/cad/fit-rules",
+            get(get_cad_fit_rules).post(post_cad_fit_rule),
+        )
+        .route(
+            "/tenants/{tenant}/cad/fit-rules/run",
+            post(post_cad_fit_rules_run),
+        )
+        .route(
+            "/tenants/{tenant}/cad/fit-rules/{rule_id}",
+            delete(delete_cad_fit_rule),
+        )
+        .route("/tenants/{tenant}/cad/fit-runs", get(get_cad_fit_runs))
         .route("/tenants/{tenant}/cad/print", post(post_cad_print))
         .route(
             "/tenants/{tenant}/cad/materials-stock-overlay",
             get(get_cad_materials_stock_overlay),
         )
+        // ECM ECO Workflows, Lifecycle, CCB Sign-offs, Checklists, Comments & Push to WOs
+        .route(
+            "/tenants/{tenant}/ecm/workflows",
+            get(get_ecm_workflows).post(post_ecm_workflow),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/workflows/{workflow_id}",
+            put(put_ecm_workflow).delete(delete_ecm_workflow),
+        )
         .route(
             "/tenants/{tenant}/ecm/ecos",
             get(get_ecm_ecos).post(post_ecm_eco),
+        )
+        .route("/tenants/{tenant}/ecm/ecos/{id}", patch(patch_ecm_eco))
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/detail",
+            get(get_ecm_eco_detail),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/submit",
+            post(post_ecm_eco_submit),
         )
         .route(
             "/tenants/{tenant}/ecm/ecos/{id}/approve",
             post(post_ecm_eco_approve),
         )
         .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/reject",
+            post(post_ecm_eco_reject),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/request-changes",
+            post(post_ecm_eco_request_changes),
+        )
+        .route(
             "/tenants/{tenant}/ecm/ecos/{id}/implement",
             post(post_ecm_eco_implement),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/signoff",
+            post(post_ecm_eco_signoff),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/checklist/{item_id}",
+            patch(patch_ecm_eco_checklist_item),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/comments",
+            get(get_ecm_eco_comments).post(post_ecm_eco_comment),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/push-work-orders",
+            post(post_ecm_eco_push_work_orders),
+        )
+        // ETO Projects & Progressive BOM Maturity Gates
+        .route(
+            "/tenants/{tenant}/eto/projects",
+            get(get_eto_projects).post(post_eto_project),
+        )
+        .route(
+            "/tenants/{tenant}/eto/projects/{id}/phase",
+            post(post_eto_project_phase),
         )
 }
 

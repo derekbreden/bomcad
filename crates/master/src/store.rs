@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_erp_core::{AccountCode, CompanyCode, ErpError, ErpResult};
-use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+use bomcad_erp_core::{
+    AccountCode, CompanyCode, ErpError, ErpResult, PartId, Revision, Unit, WbsId,
+};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 use crate::coa_templates::{
     MasterAccount, UpsertAccountInput, account_type_from_str, account_type_to_str,
@@ -14,8 +17,9 @@ use crate::coa_templates::{
 };
 use crate::schema::ensure_master_schema;
 use crate::types::{
-    BusinessProfile, EcoRecord, EntityKind, ForecastPirRecord, MasterEntity,
-    QuotaArrangementRecord, SourceListRecord, StockTransferOrderRecord,
+    BusinessProfile, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, EntityKind,
+    ForecastPirRecord, MasterEntity, QuotaArrangementRecord, SourceListRecord,
+    StockTransferOrderRecord,
 };
 
 const DEFAULT_PAGE_LIMIT: usize = 50;
@@ -1222,12 +1226,59 @@ impl MasterStore {
     pub fn list_ecos(conn: &Connection, company: &str) -> ErpResult<Vec<EcoRecord>> {
         Self::ensure_companion_schema(conn)?;
         let mut stmt = conn.prepare(
-            "SELECT payload_json FROM proj_ecos WHERE company = ?1 ORDER BY updated_at DESC, eco_id ASC",
+            "SELECT eco_id, company, part_id, from_rev, to_rev, title, status,
+                    process_kind, before_file_id, after_file_id, payload_json
+             FROM proj_ecos
+             WHERE company = ?1
+             ORDER BY updated_at DESC, eco_id ASC",
         )?;
-        let rows = stmt.query_map(params![company], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![company], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(serde_json::from_str(&r?)?);
+            let (
+                eco_id,
+                row_company,
+                part_id,
+                from_rev,
+                to_rev,
+                title,
+                status,
+                process_kind,
+                before_file_id,
+                after_file_id,
+                payload_json,
+            ) = r?;
+            if let Ok(eco) = serde_json::from_str::<EcoRecord>(&payload_json) {
+                out.push(eco);
+            } else {
+                out.push(synthesize_eco_record_from_row(
+                    eco_id,
+                    row_company,
+                    part_id,
+                    from_rev,
+                    to_rev,
+                    title,
+                    status,
+                    process_kind,
+                    before_file_id,
+                    after_file_id,
+                    &payload_json,
+                ));
+            }
         }
         Ok(out)
     }
@@ -1611,6 +1662,9 @@ mod tests {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         };
         let mut cust2 = cust1.clone();
         cust2.payment_terms_days = 15;
@@ -1681,6 +1735,9 @@ mod tests {
                         lead_time_days: Some(3),
                     },
                 ],
+                purchasing_group: None,
+                procurement_type: None,
+                material_status: None,
             },
         );
         let item1 = ItemRecord {
@@ -1713,6 +1770,10 @@ mod tests {
             total_shelf_life_days: None,
             valuation_method: Some("fifo".into()),
             plant_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         };
         let mut item2 = item1.clone();
         item2.standard_unit_cost_6dp = d("1.500000");
@@ -1856,6 +1917,10 @@ mod tests {
                 unit_price: d("84.00"),
                 requested_date: Some(date(2026, 3, 24)),
                 wbs_id: None,
+                configuration_json: None,
+                configured_sku: None,
+                configured_file_id: None,
+                is_configured_mto: false,
             }],
             delivery_block: None,
             billing_block: None,
@@ -1971,6 +2036,10 @@ mod tests {
                 expense_account: None,
                 cost_center: None,
                 vendor_promise_date: None,
+                work_order_id: None,
+                wbs_id: None,
+                required_date: None,
+                vendor_confirmed_date: None,
             }],
             landed_cost_charges: vec![LandedCostLine {
                 charge_type: "freight".into(),
@@ -1980,6 +2049,12 @@ mod tests {
                 allocation_method: LandedCostAllocationMethod::ByWeight,
                 vendor_id: None,
             }],
+            required_date: None,
+            vendor_confirmed_date: None,
+            vendor_ack_status: None,
+            carrier: None,
+            tracking_number: None,
+            expedite_notes: Vec::new(),
         };
         let mut po2 = po1.clone();
         po2.status = PurchaseOrderStatus::Received;
@@ -1999,6 +2074,11 @@ mod tests {
             buyer: Some("derek".into()),
             status: PurchaseRequisitionStatus::Open,
             converted_po_id: None,
+            item_category: "stock".to_string(),
+            description: None,
+            expense_account: None,
+            cost_center: None,
+            work_order_id: None,
         };
         let mut pr2 = pr1.clone();
         pr2.status = PurchaseRequisitionStatus::Converted;
@@ -2205,6 +2285,9 @@ mod tests {
                 credit_hold: false,
                 delivery_block: None,
                 billing_block: None,
+                contacts: Vec::new(),
+                customer_tier: None,
+                price_list_id: None,
             };
             MasterStore::create(&conn, &c).expect("create customer");
         }
@@ -2469,5 +2552,212 @@ mod tests {
         let reactivated =
             MasterStore::reactivate_account(&conn, "FARM1", "1200").expect("reactivate 1200");
         assert!(reactivated.is_active);
+    }
+
+    #[test]
+    fn list_ecos_tolerates_legacy_agent_payload_rows() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        MasterStore::ensure_companion_schema(&conn).expect("schema");
+        // Simulate an older/agent-written proj_ecos row whose payload_json is a raw ProposalPayload
+        // (missing EcoRecord required fields like `company`, `from_rev`, `to_rev`, `title`).
+        conn.execute(
+            "INSERT INTO proj_ecos (eco_id, company, part_id, from_rev, to_rev, title, status,
+                process_kind, before_file_id, after_file_id, payload_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            rusqlite::params![
+                "ECO-LEGACY-1",
+                "US01",
+                "BRACKET-01",
+                "A",
+                "B",
+                "Widen mounting slot",
+                "implemented",
+                Some("subtractive"),
+                Some("FILE-1"),
+                Some("FILE-2"),
+                r#"{"change_summary":"Widen slot 0.5mm for clearance","effective_date":"2026-06-15","bom_changes":[{"action":"update_qty","component_part_id":"BOLT-M6","new_qty":"4","unit":"EA"}],"held_work_orders":["WO-1001"]}"#,
+                "2026-06-01T00:00:00Z",
+            ],
+        )
+        .expect("insert legacy eco");
+
+        let ecos = MasterStore::list_ecos(&conn, "US01").expect("tolerant list_ecos");
+        assert_eq!(ecos.len(), 1);
+        let eco = &ecos[0];
+        assert_eq!(eco.eco_id, "ECO-LEGACY-1");
+        assert_eq!(eco.company.as_str(), "US01");
+        assert_eq!(eco.part_id.as_str(), "BRACKET-01");
+        assert_eq!(eco.from_rev.as_str(), "A");
+        assert_eq!(eco.to_rev.as_str(), "B");
+        assert_eq!(eco.title, "Widen mounting slot");
+        assert_eq!(eco.status, "implemented");
+        assert_eq!(eco.reason.as_deref(), Some("Widen slot 0.5mm for clearance"));
+        assert_eq!(
+            eco.effective_date,
+            NaiveDate::from_ymd_opt(2026, 6, 15)
+        );
+        assert_eq!(eco.held_work_orders, vec!["WO-1001".to_string()]);
+        assert_eq!(eco.bom_changes.len(), 1);
+        assert_eq!(eco.bom_changes[0].part_id.as_str(), "BOLT-M6");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_eco_record_from_row(
+    eco_id: String,
+    company: String,
+    part_id: String,
+    from_rev: String,
+    to_rev: String,
+    title: String,
+    status: String,
+    process_kind: Option<String>,
+    before_file_id: Option<String>,
+    after_file_id: Option<String>,
+    payload_json: &str,
+) -> EcoRecord {
+    let raw = serde_json::from_str::<JsonValue>(payload_json).unwrap_or(JsonValue::Null);
+    let opt_str = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = raw.get(*k).and_then(JsonValue::as_str).map(str::trim)
+                && !s.is_empty()
+            {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+    let opt_date = |key: &str| -> Option<NaiveDate> {
+        raw.get(key)
+            .and_then(JsonValue::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+    };
+    let str_vec = |key: &str| -> Vec<String> {
+        raw.get(key)
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let bom_changes: Vec<EcoBomChangeRecord> = raw
+        .get("bom_changes")
+        .or_else(|| raw.get("changes"))
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    if let Ok(rec) = serde_json::from_value::<EcoBomChangeRecord>(item.clone()) {
+                        return Some(rec);
+                    }
+                    let pid = item
+                        .get("part_id")
+                        .or_else(|| item.get("component_part_id"))
+                        .or_else(|| item.get("component_item_id"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let action = item
+                        .get("action")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("change_qty")
+                        .to_string();
+                    let replacement_part_id = item
+                        .get("replacement_part_id")
+                        .or_else(|| item.get("new_part_id"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PartId::new);
+                    let qty_per = item
+                        .get("qty_per")
+                        .or_else(|| item.get("new_qty"))
+                        .or_else(|| item.get("quantity"))
+                        .and_then(|v| match v {
+                            JsonValue::String(s) => s.trim().parse::<Decimal>().ok(),
+                            JsonValue::Number(n) => n.to_string().parse::<Decimal>().ok(),
+                            _ => None,
+                        });
+                    let unit = item
+                        .get("unit")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|s| Unit::parse(s).ok());
+                    let note = item
+                        .get("note")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    Some(EcoBomChangeRecord {
+                        action,
+                        part_id: PartId::new(pid),
+                        replacement_part_id,
+                        qty_per,
+                        unit,
+                        note,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let routing_changes: Vec<EcoRoutingChangeRecord> = raw
+        .get("routing_changes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    EcoRecord {
+        eco_id,
+        company: CompanyCode::new(company),
+        part_id: PartId::new(part_id),
+        from_rev: Revision::new(from_rev),
+        to_rev: Revision::new(to_rev),
+        title: if title.trim().is_empty() {
+            opt_str(&["title"]).unwrap_or_else(|| "Engineering Change Order".to_string())
+        } else {
+            title
+        },
+        reason: opt_str(&["reason", "description", "change_summary"]),
+        status: if status.trim().is_empty() {
+            "draft".to_string()
+        } else {
+            status
+        },
+        process_kind: process_kind.or_else(|| opt_str(&["process_kind"])),
+        before_file_id: before_file_id.or_else(|| opt_str(&["before_file_id"])),
+        after_file_id: after_file_id.or_else(|| opt_str(&["after_file_id"])),
+        affected_op_seq: raw
+            .get("affected_op_seq")
+            .and_then(JsonValue::as_u64)
+            .map(|v| v as u32),
+        held_work_orders: str_vec("held_work_orders"),
+        stale_nc_programs: str_vec("stale_nc_programs"),
+        bom_changes,
+        effective_date: opt_date("effective_date"),
+        routing_changes,
+        sales_order_id: opt_str(&["sales_order_id"]),
+        customer_id: opt_str(&["customer_id"]),
+        wbs_id: opt_str(&["wbs_id"]).map(WbsId::new),
+        source_ncr_id: opt_str(&["source_ncr_id"]),
+        source_capa_id: opt_str(&["source_capa_id"]),
+        workflow_id: opt_str(&["workflow_id"]),
+        lane: opt_str(&["lane"]),
+        priority: opt_str(&["priority"]),
+        assignee: opt_str(&["assignee"]),
+        due_date: opt_date("due_date"),
+        external_issue_key: opt_str(&["external_issue_key"]),
+        drafted_by: opt_str(&["drafted_by"]),
+        rejected_reason: opt_str(&["rejected_reason"]),
+        changes_requested_note: opt_str(&["changes_requested_note"]),
     }
 }

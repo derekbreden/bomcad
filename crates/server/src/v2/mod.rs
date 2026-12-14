@@ -97,6 +97,10 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
             "/tenants/{tenant}/master/sequences/next",
             post(master_routes::next_sequence_number),
         )
+        .route(
+            "/tenants/{tenant}/master/items/{id}/where-used",
+            get(master_routes::get_item_where_used),
+        )
         // Unified 21-entity transactional CRUD
         .route(
             "/tenants/{tenant}/master/{kind}",
@@ -290,6 +294,7 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         .merge(hana_routes::router())
         // Wave 0 pre-mounted extension hooks for conflict-free Wave 2 route development (R11)
         .merge(quality_routes::router())
+        .merge(auth_routes::members_router())
         .merge(sales_workbench_routes::sales_workbench_router())
         .merge(finance_routes::extra_router())
         .merge(mrp_routes::extra_router())

@@ -340,6 +340,10 @@ impl LiveODataProvider for TenantDbODataProvider {
                 unit_price: it.unit_price,
                 requested_date: Some(requested_delivery_date),
                 wbs_id: None,
+                configuration_json: None,
+                configured_sku: None,
+                configured_file_id: None,
+                is_configured_mto: false,
             });
 
             odata_items.push(SalesOrderItemEntity {
@@ -1522,6 +1526,10 @@ mod tests {
             total_shelf_life_days: None,
             valuation_method: None,
             plant_mrp,
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
         };
         let bom = BomRecord {
             id: "BOM-VT-600".into(),

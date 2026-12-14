@@ -57,9 +57,10 @@ use bomcad_ledger::{
     StockLedger, ValuationMethod,
 };
 use bomcad_master::{
-    BomLineRecord, BomRecord, CompanyRecord, ItemRecord, LandedCostAllocationMethod,
-    LandedCostLine, ListQuery, MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord,
-    PurchaseOrderStatus, RoutingRecord, WorkOrderRecord,
+    BomLineRecord, BomRecord, CompanyRecord, CustomerRecord, EcoBomChangeRecord, EcoRecord,
+    ItemRecord, LandedCostAllocationMethod, LandedCostLine, ListQuery, MasterStore, PlantRecord,
+    PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord, SalesOrderNoteRecord,
+    SalesOrderRecord, WorkOrderRecord,
 };
 use bomcad_ops::{OpsEngine, WorkOrderId};
 use bomcad_platform_db::{EcoRow, StoRow, TenantDb};
@@ -104,6 +105,8 @@ pub enum ProposalKind {
     ReschedulePo,
     CancelPo,
     RescheduleWo,
+    CreditRelease,
+    BlockRelease,
     // Engineering
     EcoProposal,
 }
@@ -135,6 +138,8 @@ impl ProposalKind {
             "reschedule_po" | "po_reschedule" => Some(Self::ReschedulePo),
             "cancel_po" | "po_cancel" => Some(Self::CancelPo),
             "reschedule_wo" | "wo_reschedule" => Some(Self::RescheduleWo),
+            "credit_release" | "so_credit_release" | "release_credit" => Some(Self::CreditRelease),
+            "block_release" | "so_block_release" | "release_block" => Some(Self::BlockRelease),
             "eco_proposal" | "eco" => Some(Self::EcoProposal),
             _ => None,
         }
@@ -156,6 +161,8 @@ impl ProposalKind {
             Self::ReschedulePo => "reschedule_po",
             Self::CancelPo => "cancel_po",
             Self::RescheduleWo => "reschedule_wo",
+            Self::CreditRelease => "credit_release",
+            Self::BlockRelease => "block_release",
             Self::EcoProposal => "eco_proposal",
         }
     }
@@ -167,7 +174,8 @@ impl ProposalKind {
             | Self::Quote
             | Self::BatchInvoices
             | Self::Journal
-            | Self::Build => WorkspaceArea::Books,
+            | Self::Build
+            | Self::CreditRelease => WorkspaceArea::Books,
             Self::PurchaseOrder
             | Self::StockTransfer
             | Self::BomSubstitute
@@ -175,16 +183,19 @@ impl ProposalKind {
             | Self::SapRepair
             | Self::ReschedulePo
             | Self::CancelPo
-            | Self::RescheduleWo => WorkspaceArea::Operations,
+            | Self::RescheduleWo
+            | Self::BlockRelease => WorkspaceArea::Operations,
             Self::EcoProposal => WorkspaceArea::Engineering,
         }
     }
 
     /// Returns `true` when `area` is an accepted workspace area for `self`.
-    /// `Build` spans both Books (FIFO/WIP/COGS accounting) and Operations (`operations.bom_build`).
+    /// `Build`, `CreditRelease`, and `BlockRelease` span both Books (Finance/AR) and Operations (Sales/Manufacturing).
     pub const fn accepts_area(self, area: WorkspaceArea) -> bool {
         match self {
-            Self::Build => matches!(area, WorkspaceArea::Books | WorkspaceArea::Operations),
+            Self::Build | Self::CreditRelease | Self::BlockRelease => {
+                matches!(area, WorkspaceArea::Books | WorkspaceArea::Operations)
+            }
             _ => matches!(
                 (self.area(), area),
                 (WorkspaceArea::Books, WorkspaceArea::Books)
@@ -200,13 +211,17 @@ impl ProposalKind {
             Self::BankCategorizations
             | Self::VendorBill
             | Self::BatchInvoices
-            | Self::Journal => vec![Role::Accountant, Role::Admin],
+            | Self::Journal
+            | Self::CreditRelease => vec![Role::Accountant, Role::Admin],
             Self::Quote => vec![Role::SalesRep, Role::Accountant, Role::Admin],
             Self::Build => vec![Role::Planner, Role::Accountant, Role::Admin],
             Self::PurchaseOrder | Self::ReschedulePo | Self::CancelPo => {
                 vec![Role::Buyer, Role::Planner, Role::Admin]
             }
             Self::RescheduleWo => vec![Role::Planner, Role::ShopFloorOperator, Role::Admin],
+            Self::BlockRelease => {
+                vec![Role::Accountant, Role::SalesRep, Role::Planner, Role::Admin]
+            }
             Self::StockTransfer => {
                 vec![Role::Planner, Role::WarehouseOperator, Role::Buyer, Role::Admin]
             }
@@ -1415,6 +1430,48 @@ pub struct RescheduleWoPayload {
     pub reason: Option<String>,
 }
 
+/// Canonical payload for [`ProposalKind::CreditRelease`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreditReleasePayload {
+    #[serde(alias = "so_id", alias = "order_id")]
+    pub sales_order_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_dec_flex",
+        serialize_with = "ser_opt_dec",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approved_credit_override: Option<Decimal>,
+    #[serde(default)]
+    pub clear_customer_credit_hold: bool,
+}
+
+/// Canonical payload for [`ProposalKind::BlockRelease`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockReleasePayload {
+    #[serde(alias = "so_id", alias = "order_id")]
+    pub sales_order_id: String,
+    /// `"delivery"`, `"billing"`, or `"both"` (optional when explicit booleans are set).
+    #[serde(default, alias = "block_type", skip_serializing_if = "Option::is_none")]
+    pub block_kind: Option<String>,
+    #[serde(default)]
+    pub clear_delivery_block: bool,
+    #[serde(default)]
+    pub clear_billing_block: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+}
+
 /// Canonical strongly-typed payload union shared across `ProposalBus`, `/api/v2/proposals/*`,
 /// and MCP `propose_*` tools.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1435,6 +1492,8 @@ pub enum ProposalPayload {
     ReschedulePo(ReschedulePoPayload),
     CancelPo(CancelPoPayload),
     RescheduleWo(RescheduleWoPayload),
+    CreditRelease(CreditReleasePayload),
+    BlockRelease(BlockReleasePayload),
 }
 
 impl ProposalPayload {
@@ -1455,6 +1514,8 @@ impl ProposalPayload {
             Self::ReschedulePo(_) => ProposalKind::ReschedulePo,
             Self::CancelPo(_) => ProposalKind::CancelPo,
             Self::RescheduleWo(_) => ProposalKind::RescheduleWo,
+            Self::CreditRelease(_) => ProposalKind::CreditRelease,
+            Self::BlockRelease(_) => ProposalKind::BlockRelease,
         }
     }
 
@@ -1477,6 +1538,8 @@ impl ProposalPayload {
             Self::ReschedulePo(p) => serde_json::to_value(p)?,
             Self::CancelPo(p) => serde_json::to_value(p)?,
             Self::RescheduleWo(p) => serde_json::to_value(p)?,
+            Self::CreditRelease(p) => serde_json::to_value(p)?,
+            Self::BlockRelease(p) => serde_json::to_value(p)?,
         };
         Ok(v)
     }
@@ -1530,6 +1593,12 @@ impl ProposalPayload {
                 serde_json::from_value(value.clone()).map_err(map_err)?,
             )),
             ProposalKind::RescheduleWo => Ok(Self::RescheduleWo(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::CreditRelease => Ok(Self::CreditRelease(
+                serde_json::from_value(value.clone()).map_err(map_err)?,
+            )),
+            ProposalKind::BlockRelease => Ok(Self::BlockRelease(
                 serde_json::from_value(value.clone()).map_err(map_err)?,
             )),
         }
@@ -1929,6 +1998,8 @@ fn verify_kind_payload(
         ProposalKind::ReschedulePo => verify_reschedule_po_payload(req, checks, evidence),
         ProposalKind::CancelPo => verify_cancel_po_payload(req, checks, evidence),
         ProposalKind::RescheduleWo => verify_reschedule_wo_payload(req, checks, evidence),
+        ProposalKind::CreditRelease => verify_credit_release_payload(req, checks, evidence),
+        ProposalKind::BlockRelease => verify_block_release_payload(req, checks, evidence),
     }
 }
 
@@ -3028,6 +3099,146 @@ fn verify_reschedule_wo_payload(
                 .with_code("WO-RESCH-002"),
             );
         }
+    }
+}
+
+fn resolve_block_release_targets(
+    block_kind: Option<&str>,
+    clear_delivery_flag: bool,
+    clear_billing_flag: bool,
+) -> (bool, bool) {
+    let mut clear_delivery = clear_delivery_flag;
+    let mut clear_billing = clear_billing_flag;
+    if let Some(kind) = block_kind.map(str::trim).filter(|s| !s.is_empty()) {
+        match kind.to_ascii_lowercase().as_str() {
+            "delivery" | "delivery_block" => clear_delivery = true,
+            "billing" | "billing_block" => clear_billing = true,
+            "both" | "all" => {
+                clear_delivery = true;
+                clear_billing = true;
+            }
+            _ => {}
+        }
+    }
+    (clear_delivery, clear_billing)
+}
+
+fn verify_credit_release_payload(
+    req: &StageProposalRequest,
+    checks: &mut Vec<VerificationCheck>,
+    evidence: &mut serde_json::Map<String, Value>,
+) {
+    let p = &req.payload;
+    match get_opt_str(p, &["sales_order_id", "so_id", "order_id"]) {
+        Some(so_id) => {
+            evidence.insert("sales_order_id".to_string(), Value::String(so_id.to_string()));
+            if let Some(cid) = get_opt_str(p, &["customer_id"]) {
+                evidence.insert("customer_id".to_string(), Value::String(cid.to_string()));
+            }
+            checks.push(
+                VerificationCheck::pass(
+                    "credit_release_so_present",
+                    format!("Sales order '{so_id}' targeted for credit release"),
+                )
+                .with_code("SD-CRD-001"),
+            );
+        }
+        None => {
+            checks.push(
+                VerificationCheck::fail(
+                    "credit_release_so_present",
+                    "Credit release requires sales_order_id",
+                )
+                .with_code("SD-CRD-001"),
+            );
+        }
+    }
+
+    let has_reason = get_opt_str(p, &["reason"]).is_some() || !req.summary.trim().is_empty();
+    if has_reason {
+        checks.push(
+            VerificationCheck::pass(
+                "credit_release_reason_present",
+                "Credit release justification recorded",
+            )
+            .with_code("SD-CRD-002"),
+        );
+    } else {
+        checks.push(
+            VerificationCheck::fail(
+                "credit_release_reason_present",
+                "Credit release requires a reason or summary",
+            )
+            .with_code("SD-CRD-002"),
+        );
+    }
+}
+
+fn verify_block_release_payload(
+    req: &StageProposalRequest,
+    checks: &mut Vec<VerificationCheck>,
+    evidence: &mut serde_json::Map<String, Value>,
+) {
+    let p = &req.payload;
+    match get_opt_str(p, &["sales_order_id", "so_id", "order_id"]) {
+        Some(so_id) => {
+            evidence.insert("sales_order_id".to_string(), Value::String(so_id.to_string()));
+            checks.push(
+                VerificationCheck::pass(
+                    "block_release_so_present",
+                    format!("Sales order '{so_id}' targeted for block release"),
+                )
+                .with_code("SD-BLK-001"),
+            );
+        }
+        None => {
+            checks.push(
+                VerificationCheck::fail(
+                    "block_release_so_present",
+                    "Block release requires sales_order_id",
+                )
+                .with_code("SD-BLK-001"),
+            );
+        }
+    }
+
+    let block_kind = get_opt_str(p, &["block_kind", "block_type"]);
+    let clear_delivery_flag = p
+        .get("clear_delivery_block")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let clear_billing_flag = p
+        .get("clear_billing_block")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (clear_delivery, clear_billing) =
+        resolve_block_release_targets(block_kind, clear_delivery_flag, clear_billing_flag);
+    evidence.insert("clear_delivery_block".to_string(), json!(clear_delivery));
+    evidence.insert("clear_billing_block".to_string(), json!(clear_billing));
+
+    if clear_delivery || clear_billing {
+        let mut targets = Vec::new();
+        if clear_delivery {
+            targets.push("delivery_block");
+        }
+        if clear_billing {
+            targets.push("billing_block");
+        }
+        checks.push(
+            VerificationCheck::pass(
+                "block_release_target_present",
+                format!("Scheduled to clear {}", targets.join(" and ")),
+            )
+            .with_code("SD-BLK-002"),
+        );
+    } else {
+        checks.push(
+            VerificationCheck::fail(
+                "block_release_target_present",
+                "Block release must specify block_kind ('delivery', 'billing', or 'both') or clear_delivery_block / clear_billing_block",
+            )
+            .with_code("SD-BLK-002"),
+        );
     }
 }
 
@@ -6926,6 +7137,10 @@ fn execute_bus_proposal_internal(
                         expense_account: None,
                         cost_center: None,
                         vendor_promise_date: None,
+                        work_order_id: None,
+                        wbs_id: None,
+                        required_date: None,
+                        vendor_confirmed_date: None,
                     })
                     .collect();
                 let master_po = PurchaseOrderRecord {
@@ -6945,6 +7160,12 @@ fn execute_bus_proposal_internal(
                         parsed.landed_cost_estimate.as_ref(),
                         ccy,
                     ),
+                    required_date: None,
+                    vendor_confirmed_date: None,
+                    vendor_ack_status: None,
+                    carrier: None,
+                    tracking_number: None,
+                    expedite_notes: Vec::new(),
                 };
                 db.with_writer_tx(|tx| {
                     MasterStore::init_schema(tx)?;
@@ -7518,21 +7739,90 @@ fn execute_bus_proposal_internal(
             if let Some(db) = db_opt {
                 let now_rfc = Utc::now().to_rfc3339();
                 let to_rev_eff = to_rev.clone().unwrap_or_else(|| from_rev.clone());
-                let eco_row = EcoRow {
+                let eco_title = parsed
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| proposal.title.clone());
+                let canonical_bom_changes: Vec<EcoBomChangeRecord> = parsed
+                    .bom_changes
+                    .iter()
+                    .filter_map(|ch| {
+                        let comp = ch.component_part_id.trim();
+                        if comp.is_empty() {
+                            return None;
+                        }
+                        let norm_action = match ch.action.trim().to_ascii_lowercase().as_str() {
+                            "add" => "add",
+                            "remove" | "delete" => "remove",
+                            "replace" | "replace_part" => "replace_part",
+                            _ => "change_qty",
+                        };
+                        Some(EcoBomChangeRecord {
+                            action: norm_action.to_string(),
+                            part_id: PartId::new(comp),
+                            replacement_part_id: ch
+                                .replacement_part_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(PartId::new),
+                            qty_per: ch.new_qty,
+                            unit: ch
+                                .unit
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| Unit::parse(s).ok()),
+                            note: None,
+                        })
+                    })
+                    .collect();
+
+                let mut canonical_eco = EcoRecord {
+                    eco_id: eco_id.clone(),
+                    company: proposal.company.clone(),
+                    part_id: PartId::new(&part_id),
+                    from_rev: Revision::new(&from_rev),
+                    to_rev: Revision::new(&to_rev_eff),
+                    title: eco_title.clone(),
+                    reason: Some(reason.clone()),
+                    status: "implemented".to_string(),
+                    process_kind: parsed.process_kind.clone(),
+                    before_file_id: parsed.before_file_id.clone(),
+                    after_file_id: parsed.after_file_id.clone(),
+                    affected_op_seq: None,
+                    held_work_orders: Vec::new(),
+                    stale_nc_programs: Vec::new(),
+                    bom_changes: canonical_bom_changes,
+                    effective_date,
+                    routing_changes: Vec::new(),
+                    sales_order_id: None,
+                    customer_id: None,
+                    wbs_id: None,
+                    source_ncr_id: None,
+                    source_capa_id: None,
+                    workflow_id: None,
+                    lane: None,
+                    priority: None,
+                    assignee: None,
+                    due_date: None,
+                    external_issue_key: None,
+                    drafted_by: Some(proposal.proposed_by.clone()),
+                    rejected_reason: None,
+                    changes_requested_note: None,
+                };
+                let mut eco_row = EcoRow {
                     eco_id: eco_id.clone(),
                     company: proposal.company.clone(),
                     part_id: part_id.clone(),
                     from_rev: from_rev.clone(),
                     to_rev: to_rev_eff.clone(),
-                    title: parsed
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| proposal.title.clone()),
+                    title: eco_title,
                     status: "implemented".to_string(),
                     process_kind: parsed.process_kind.clone(),
                     before_file_id: parsed.before_file_id.clone(),
                     after_file_id: parsed.after_file_id.clone(),
-                    payload_json: serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string()),
+                    payload_json: serde_json::to_string(&canonical_eco)?,
                     created_at: now_rfc.clone(),
                     updated_at: now_rfc,
                 };
@@ -7637,6 +7927,7 @@ fn execute_bus_proposal_internal(
                             item.cad_digest = Some(digest.clone());
                         }
                         if let Some(ref next_rev) = to_rev {
+                            item.revision = Some(Revision::new(next_rev));
                             let tag = format!("[Rev {next_rev} via {eco_id}]");
                             if !item.description.contains(&tag) {
                                 if item.description.trim().is_empty() {
@@ -7676,6 +7967,12 @@ fn execute_bus_proposal_internal(
                             }
                         }
                     }
+                }
+                if !held_work_orders.is_empty() {
+                    canonical_eco.held_work_orders = held_work_orders.clone();
+                    eco_row.payload_json = serde_json::to_string(&canonical_eco)?;
+                    eco_row.updated_at = Utc::now().to_rfc3339();
+                    let _ = db.upsert_eco(&eco_row);
                 }
             }
 
@@ -7842,6 +8139,373 @@ fn execute_bus_proposal_internal(
                 "new_planned_due": due.to_string(),
                 "reason": reason,
                 "domain_event_id": outcome.events.first().map(|e| e.id),
+            }))
+        }
+
+        ProposalKind::CreditRelease => {
+            Authorizer::check(
+                actor,
+                Permission::PostJournal,
+                &proposal.company,
+                proposal.plant.as_ref(),
+            )?;
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::CreditRelease, p)? {
+                ProposalPayload::CreditRelease(c) => c,
+                _ => unreachable!(),
+            };
+            let so_id = parsed.sales_order_id.trim().to_string();
+            if so_id.is_empty() {
+                return Err(ErpError::Validation(
+                    "credit_release proposal requires non-empty sales_order_id".into(),
+                ));
+            }
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.summary)
+                .to_string();
+            let audit_body = if reason.trim().is_empty() {
+                format!("Credit hold released via proposal {}", proposal.id)
+            } else {
+                format!(
+                    "Credit hold released via proposal {} — {}",
+                    proposal.id, reason
+                )
+            };
+            let actor_label = if actor.display_name.trim().is_empty() {
+                actor.id.clone()
+            } else {
+                actor.display_name.clone()
+            };
+
+            let mut updated_master = false;
+            let mut audit_note_id: Option<String> = None;
+            let mut customer_hold_cleared = false;
+            let mut so_plant = proposal.plant.clone();
+
+            if let Some(db) = db_opt {
+                let note_seq = db.next_sequence(&format!("NOTE-{}", proposal.company.as_str()))?;
+                let note_id = format!("NOTE-{note_seq:04}");
+                db.with_writer_tx(|tx| {
+                    MasterStore::init_schema(tx)?;
+                    let Some(stored) = MasterStore::get::<SalesOrderRecord>(tx, &so_id)? else {
+                        return Err(ErpError::NotFound(format!(
+                            "sales order '{so_id}' not found"
+                        )));
+                    };
+                    if stored.data.company != proposal.company {
+                        return Err(ErpError::Unauthorized {
+                            actor: actor.id.clone(),
+                            permission: "credit_release".to_string(),
+                            company: stored.data.company.as_str().to_string(),
+                        });
+                    }
+                    let mut rec = stored.data;
+                    so_plant = Some(rec.plant_id.clone());
+                    rec.credit_status = Some("released".to_string());
+                    if let Some(ref target_note_id) = parsed.note_id {
+                        for n in &mut rec.notes {
+                            if n.id == target_note_id.trim() {
+                                n.resolved = true;
+                                n.status = "resolved".to_string();
+                            }
+                        }
+                    }
+                    rec.notes.push(SalesOrderNoteRecord {
+                        id: note_id.clone(),
+                        created_at: Utc::now().to_rfc3339(),
+                        author: actor_label.clone(),
+                        department: Some("Finance".to_string()),
+                        kind: "note".to_string(),
+                        body: audit_body.clone(),
+                        resolved: true,
+                        status: "resolved".to_string(),
+                        assignee: None,
+                        priority: None,
+                        linked_blocker_code: Some("CREDIT_HOLD".to_string()),
+                        workaround_summary: None,
+                        proposal_id: Some(proposal.id.clone()),
+                    });
+                    let customer_id = rec.customer_id.clone();
+                    MasterStore::update(tx, &rec, stored.version)?;
+                    updated_master = true;
+                    audit_note_id = Some(note_id.clone());
+
+                    if parsed.clear_customer_credit_hold
+                        && let Some(cust_stored) =
+                            MasterStore::get::<CustomerRecord>(tx, customer_id.as_str())?
+                        && cust_stored.data.company == proposal.company
+                        && cust_stored.data.credit_hold
+                    {
+                        let mut cust = cust_stored.data;
+                        cust.credit_hold = false;
+                        MasterStore::update(tx, &cust, cust_stored.version)?;
+                        customer_hold_cleared = true;
+                    }
+                    Ok(())
+                })?;
+            }
+
+            let ev = EventEnvelope::new(
+                proposal.company.clone(),
+                so_plant,
+                &actor.id,
+                writer_id,
+                "so",
+                &so_id,
+                "so.blocks_updated",
+                json!({
+                    "sales_order_id": so_id,
+                    "credit_status": "released",
+                    "proposal_id": proposal.id,
+                    "summary": audit_body,
+                    "released_by": actor.id,
+                }),
+            );
+            store.append(&[ev.clone()])?;
+
+            Ok(json!({
+                "action": "credit_release",
+                "sales_order_id": so_id,
+                "credit_status": "released",
+                "updated_master": updated_master,
+                "customer_hold_cleared": customer_hold_cleared,
+                "audit_note_id": audit_note_id,
+                "proposal_id": proposal.id,
+                "released_by": actor.id,
+                "domain_event_id": ev.id,
+            }))
+        }
+
+        ProposalKind::BlockRelease => {
+            let parsed = match ProposalPayload::parse_for_kind(ProposalKind::BlockRelease, p)? {
+                ProposalPayload::BlockRelease(b) => b,
+                _ => unreachable!(),
+            };
+            let so_id = parsed.sales_order_id.trim().to_string();
+            if so_id.is_empty() {
+                return Err(ErpError::Validation(
+                    "block_release proposal requires non-empty sales_order_id".into(),
+                ));
+            }
+            let (clear_delivery, clear_billing) = resolve_block_release_targets(
+                parsed.block_kind.as_deref(),
+                parsed.clear_delivery_block,
+                parsed.clear_billing_block,
+            );
+            if !clear_delivery && !clear_billing {
+                return Err(ErpError::Validation(
+                    "block_release must clear delivery_block, billing_block, or both".into(),
+                ));
+            }
+            if !actor.can_access_scope(&proposal.company, proposal.plant.as_ref()) {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: "block_release".to_string(),
+                    company: proposal.company.as_str().to_string(),
+                });
+            }
+            if clear_billing
+                && !actor.has_permission(Permission::PostJournal)
+                && !actor.has_permission(Permission::PostInvoice)
+            {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: "clear_billing_block".to_string(),
+                    company: proposal.company.as_str().to_string(),
+                });
+            }
+            if clear_delivery
+                && !actor.has_permission(Permission::ReleaseProduction)
+                && !actor.has_permission(Permission::PostInvoice)
+                && !actor.has_permission(Permission::ManageMasterData)
+            {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: "clear_delivery_block".to_string(),
+                    company: proposal.company.as_str().to_string(),
+                });
+            }
+
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&proposal.summary)
+                .to_string();
+            let actor_label = if actor.display_name.trim().is_empty() {
+                actor.id.clone()
+            } else {
+                actor.display_name.clone()
+            };
+            let department = parsed
+                .department
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if clear_billing && !clear_delivery {
+                        "Finance".to_string()
+                    } else {
+                        "Operations".to_string()
+                    }
+                });
+
+            let mut updated_master = false;
+            let mut audit_note_id: Option<String> = None;
+            let mut prev_delivery: Option<String> = None;
+            let mut prev_billing: Option<String> = None;
+            let mut final_delivery: Option<String> = None;
+            let mut final_billing: Option<String> = None;
+            let mut so_plant = proposal.plant.clone();
+            let mut audit_body = String::new();
+
+            if let Some(db) = db_opt {
+                let note_seq = db.next_sequence(&format!("NOTE-{}", proposal.company.as_str()))?;
+                let note_id = format!("NOTE-{note_seq:04}");
+                db.with_writer_tx(|tx| {
+                    MasterStore::init_schema(tx)?;
+                    let Some(stored) = MasterStore::get::<SalesOrderRecord>(tx, &so_id)? else {
+                        return Err(ErpError::NotFound(format!(
+                            "sales order '{so_id}' not found"
+                        )));
+                    };
+                    if stored.data.company != proposal.company {
+                        return Err(ErpError::Unauthorized {
+                            actor: actor.id.clone(),
+                            permission: "block_release".to_string(),
+                            company: stored.data.company.as_str().to_string(),
+                        });
+                    }
+                    let mut rec = stored.data;
+                    so_plant = Some(rec.plant_id.clone());
+                    prev_delivery = rec.delivery_block.clone();
+                    prev_billing = rec.billing_block.clone();
+
+                    let mut parts = Vec::new();
+                    if clear_delivery {
+                        if let Some(ref prev) = prev_delivery {
+                            parts.push(format!("Delivery block cleared (was \"{prev}\")"));
+                        } else {
+                            parts.push("Delivery block cleared".to_string());
+                        }
+                        rec.delivery_block = None;
+                    }
+                    if clear_billing {
+                        if let Some(ref prev) = prev_billing {
+                            parts.push(format!("Billing block cleared (was \"{prev}\")"));
+                        } else {
+                            parts.push("Billing block cleared".to_string());
+                        }
+                        rec.billing_block = None;
+                    }
+                    final_delivery = rec.delivery_block.clone();
+                    final_billing = rec.billing_block.clone();
+
+                    audit_body = if reason.trim().is_empty() {
+                        format!("{} via proposal {}", parts.join("; "), proposal.id)
+                    } else {
+                        format!(
+                            "{} via proposal {} — {}",
+                            parts.join("; "),
+                            proposal.id,
+                            reason
+                        )
+                    };
+
+                    if let Some(ref target_note_id) = parsed.note_id {
+                        for n in &mut rec.notes {
+                            if n.id == target_note_id.trim() {
+                                n.resolved = true;
+                                n.status = "resolved".to_string();
+                            }
+                        }
+                    }
+                    let blocker_code = match (clear_delivery, clear_billing) {
+                        (true, true) => "DELIVERY_AND_BILLING_BLOCK",
+                        (true, false) => "DELIVERY_BLOCK",
+                        (false, true) => "BILLING_BLOCK",
+                        (false, false) => "BLOCK",
+                    };
+                    rec.notes.push(SalesOrderNoteRecord {
+                        id: note_id.clone(),
+                        created_at: Utc::now().to_rfc3339(),
+                        author: actor_label.clone(),
+                        department: Some(department.clone()),
+                        kind: "note".to_string(),
+                        body: audit_body.clone(),
+                        resolved: true,
+                        status: "resolved".to_string(),
+                        assignee: None,
+                        priority: None,
+                        linked_blocker_code: Some(blocker_code.to_string()),
+                        workaround_summary: None,
+                        proposal_id: Some(proposal.id.clone()),
+                    });
+                    MasterStore::update(tx, &rec, stored.version)?;
+                    updated_master = true;
+                    audit_note_id = Some(note_id.clone());
+                    Ok(())
+                })?;
+            } else {
+                let mut parts = Vec::new();
+                if clear_delivery {
+                    parts.push("Delivery block cleared");
+                }
+                if clear_billing {
+                    parts.push("Billing block cleared");
+                }
+                audit_body = if reason.trim().is_empty() {
+                    format!("{} via proposal {}", parts.join("; "), proposal.id)
+                } else {
+                    format!(
+                        "{} via proposal {} — {}",
+                        parts.join("; "),
+                        proposal.id,
+                        reason
+                    )
+                };
+            }
+
+            let ev = EventEnvelope::new(
+                proposal.company.clone(),
+                so_plant,
+                &actor.id,
+                writer_id,
+                "so",
+                &so_id,
+                "so.blocks_updated",
+                json!({
+                    "sales_order_id": so_id,
+                    "cleared_delivery_block": clear_delivery,
+                    "cleared_billing_block": clear_billing,
+                    "delivery_block": final_delivery,
+                    "billing_block": final_billing,
+                    "proposal_id": proposal.id,
+                    "summary": audit_body,
+                    "released_by": actor.id,
+                }),
+            );
+            store.append(&[ev.clone()])?;
+
+            Ok(json!({
+                "action": "block_release",
+                "sales_order_id": so_id,
+                "cleared_delivery_block": clear_delivery,
+                "cleared_billing_block": clear_billing,
+                "previous_delivery_block": prev_delivery,
+                "previous_billing_block": prev_billing,
+                "delivery_block": final_delivery,
+                "billing_block": final_billing,
+                "updated_master": updated_master,
+                "audit_note_id": audit_note_id,
+                "proposal_id": proposal.id,
+                "released_by": actor.id,
+                "domain_event_id": ev.id,
             }))
         }
     }
@@ -8602,6 +9266,10 @@ mod tests {
                     total_shelf_life_days: None,
                     valuation_method: Some("fifo".into()),
                     plant_mrp: BTreeMap::new(),
+                    revision: Some(Revision::new("A")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: None,
                 },
             )?;
             MasterStore::create(
@@ -9546,5 +10214,206 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "area_kind_alignment" && !c.passed && c.code.as_deref() == Some("PROP-AREA-001"))
         );
+    }
+
+    #[test]
+    fn eco_proposal_persists_canonical_eco_record_and_credit_block_releases_mutate_so() {
+        use bomcad_erp_core::CustomerId;
+        use bomcad_master::{SalesOrderLineRecord, SalesOrderStatus};
+
+        let db = TenantDb::open_in_memory().expect("open TenantDb");
+        let co = CompanyCode::new("US01");
+        let plant = PlantId::new("US-01");
+        let agent = agent_actor("US01");
+        let acct = human_actor("acct-1", vec![Role::Accountant], vec!["US01"]);
+        let eng = human_actor("eng-1", vec![Role::Engineer], vec!["US01"]);
+        let ctx = VerificationContext {
+            store: Some(&db),
+            ..Default::default()
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-REL-100".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    customer_id: CustomerId::new("CUST-1"),
+                    customer_po: Some("CPO-100".into()),
+                    order_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+                    requested_date: NaiveDate::from_ymd_opt(2026, 6, 20),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: SalesOrderStatus::Confirmed,
+                    lines: vec![SalesOrderLineRecord {
+                        line_no: 1,
+                        item_id: PartId::new("DRIFT-V1"),
+                        description: "DriftSense".into(),
+                        qty_ordered: Decimal::from(5),
+                        qty_shipped: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: Decimal::from(150),
+                        requested_date: None,
+                        wbs_id: None,
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
+                    }],
+                    delivery_block: Some("Z2".into()),
+                    billing_block: Some("02".into()),
+                    credit_status: Some("blocked".into()),
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed SO");
+
+        let mut bus = ProposalBus::new();
+
+        // 1. EcoProposal writes canonical EcoRecord JSON readable by MasterStore::list_ecos.
+        let eco_prop = bus
+            .propose(
+                &db,
+                &agent,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Engineering,
+                    kind: "eco_proposal".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Rev B flange update".into(),
+                    summary: "Increase wall thickness by 0.5 mm".into(),
+                    source: ProposalSource::ExternalAgent,
+                    required_roles: vec![],
+                    payload: json!({
+                        "eco_id": "ECO-CANON-01",
+                        "part_id": "DRIFT-V1",
+                        "from_revision": "A",
+                        "to_revision": "B",
+                        "reason": "Increase wall thickness by 0.5 mm",
+                        "effective_date": "2026-06-15",
+                        "bom_changes": [{
+                            "action": "add",
+                            "component_part_id": "GASKET-V2",
+                            "new_qty": "2",
+                            "unit": "ea"
+                        }]
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("stage eco");
+        bus.approve(&db, &eco_prop.id, &eng, Some("Approved".into()))
+            .expect("approve eco");
+        let exec_eco = bus
+            .execute_on_tenant(
+                &db,
+                None,
+                &eco_prop.id,
+                &eng,
+                ActionSignOff::owner_confirmed(&eng.id),
+            )
+            .expect("execute eco");
+        assert_eq!(exec_eco.status, ProposalStatus::Executed);
+
+        let ecos = db
+            .with_reader(|conn| MasterStore::list_ecos(conn, "US01"))
+            .expect("list_ecos");
+        assert_eq!(ecos.len(), 1);
+        assert_eq!(ecos[0].eco_id, "ECO-CANON-01");
+        assert_eq!(ecos[0].to_rev.as_str(), "B");
+        assert_eq!(ecos[0].bom_changes.len(), 1);
+        assert_eq!(ecos[0].bom_changes[0].part_id.as_str(), "GASKET-V2");
+
+        // 2. CreditRelease updates SalesOrderRecord.credit_status = Some("released") + appends audit note.
+        let cr_prop = bus
+            .propose(
+                &db,
+                &agent,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Books,
+                    kind: "credit_release".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Release credit hold on SO-REL-100".into(),
+                    summary: "Customer wire receipt confirmed".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: json!({
+                        "sales_order_id": "SO-REL-100",
+                        "reason": "Wire receipt #9941 cleared"
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("stage credit_release");
+        bus.approve(&db, &cr_prop.id, &acct, None)
+            .expect("approve credit_release");
+        bus.execute_on_tenant(
+            &db,
+            None,
+            &cr_prop.id,
+            &acct,
+            ActionSignOff::owner_confirmed(&acct.id),
+        )
+        .expect("execute credit_release");
+
+        // 3. BlockRelease clears delivery_block & billing_block + appends audit note.
+        let br_prop = bus
+            .propose(
+                &db,
+                &agent,
+                StageProposalRequest {
+                    id: None,
+                    area: WorkspaceArea::Operations,
+                    kind: "block_release".into(),
+                    company: co.clone(),
+                    plant: Some(plant.clone()),
+                    title: "Clear delivery and billing blocks on SO-REL-100".into(),
+                    summary: "Spec and invoice schedule confirmed".into(),
+                    source: ProposalSource::Human,
+                    required_roles: vec![],
+                    payload: json!({
+                        "sales_order_id": "SO-REL-100",
+                        "block_kind": "both",
+                        "reason": "Customer confirmed drawing rev B"
+                    }),
+                    tenant_slug: None,
+                },
+                &ctx,
+            )
+            .expect("stage block_release");
+        bus.approve(&db, &br_prop.id, &acct, None)
+            .expect("approve block_release");
+        bus.execute_on_tenant(
+            &db,
+            None,
+            &br_prop.id,
+            &acct,
+            ActionSignOff::owner_confirmed(&acct.id),
+        )
+        .expect("execute block_release");
+
+        let so_after = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-REL-100"))
+            .expect("get SO")
+            .expect("SO exists")
+            .data;
+        assert_eq!(so_after.credit_status.as_deref(), Some("released"));
+        assert_eq!(so_after.delivery_block, None);
+        assert_eq!(so_after.billing_block, None);
+        assert_eq!(so_after.notes.len(), 2);
+        assert_eq!(so_after.notes[0].proposal_id.as_deref(), Some(cr_prop.id.as_str()));
+        assert_eq!(so_after.notes[1].proposal_id.as_deref(), Some(br_prop.id.as_str()));
     }
 }

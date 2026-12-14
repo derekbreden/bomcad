@@ -18,22 +18,30 @@ use bomcad_erp_core::{
 
 use crate::migrations::{apply_custom_migration, run_migrations};
 use crate::projections::{
-    BankLineRow, CompanyProjectionRow, DocumentRow, EcoRow, GlBalanceRow, GlEntryRow,
-    HanaBaselineSnapshotRow, MrpExceptionTriageRow, MrpPirRow, MrpQuotaArrangementRow,
-    MrpSourceListRow, PlannedOrderRow, PmOutageRow, ProposalRow, PurchaseOrderProjRow,
-    RequisitionProjRow, SalesOrderProjRow, StoRow, StockPositionRow, TenantFileRow,
-    TenantHealthStats, WebhookIdempotencyRow, WorkOrderProjRow,
-    capture_hana_baseline_master_snapshot, insert_tenant_file_row, insert_webhook_idempotency,
-    project_event_in_tx, read_bank_lines, read_company_projections, read_documents, read_eco_by_id,
-    read_ecos, read_gl_balances, read_gl_entries, read_hana_baseline_snapshot, read_health_stats,
-    read_known_companies, read_mrp_exception_triage, read_mrp_pirs, read_mrp_quotas,
-    read_mrp_source_lists, read_planned_orders, read_pm_outages, read_proposals,
-    read_purchase_orders, read_requisitions, read_sales_orders, read_sto_by_id,
-    read_stock_positions, read_stos, read_tenant_file_by_id, read_tenant_file_by_sha256,
-    read_tenant_files, read_webhook_idempotency, read_work_orders, rebuild_all_projections_in_tx,
-    restore_hana_baseline_master_snapshot, row_to_event, save_hana_baseline_snapshot_rows,
-    update_webhook_idempotency, upsert_eco_row, upsert_mrp_exception_triage_row,
-    upsert_mrp_pir_row, upsert_mrp_quota_row, upsert_mrp_source_list_row, upsert_sto_row,
+    BankLineRow, CadFitRuleRow, CadFitRunRow, CompanyProjectionRow, DocumentRow, DrawingBalloonRow,
+    EcoChecklistItemRow, EcoCommentRow, EcoRow, EcoSignoffRow, EcoWorkflowRow,
+    FilePdmFieldsUpdate, GlBalanceRow, GlEntryRow, HanaBaselineSnapshotRow, MrpExceptionTriageRow,
+    MrpPirRow, MrpQuotaArrangementRow, MrpSourceListRow, PlannedOrderRow, PmOutageRow, ProposalRow,
+    PurchaseOrderProjRow, RequisitionProjRow, SalesOrderProjRow, StoRow, StockPositionRow,
+    TenantFileRow, TenantHealthStats, WebhookIdempotencyRow, WorkOrderProjRow,
+    capture_hana_baseline_master_snapshot, delete_cad_fit_rule_row, delete_drawing_balloon_row,
+    delete_eco_checklist_item_row, delete_eco_workflow_row, insert_cad_fit_run_row,
+    insert_eco_comment_row, insert_eco_signoff_row, insert_tenant_file_row,
+    insert_webhook_idempotency, project_event_in_tx, read_bank_lines, read_cad_fit_rules,
+    read_cad_fit_runs, read_company_projections, read_documents, read_drawing_balloons,
+    read_eco_by_id, read_eco_checklist_items, read_eco_comments, read_eco_signoffs,
+    read_eco_workflow_by_id, read_eco_workflows, read_ecos, read_gl_balances, read_gl_entries,
+    read_hana_baseline_snapshot, read_health_stats, read_known_companies,
+    read_mrp_exception_triage, read_mrp_pirs, read_mrp_quotas, read_mrp_source_lists,
+    read_planned_orders, read_pm_outages, read_proposals, read_purchase_orders, read_requisitions,
+    read_sales_orders, read_sto_by_id, read_stock_positions, read_stos, read_tenant_file_by_id,
+    read_tenant_file_by_sha256, read_tenant_file_history, read_tenant_files,
+    read_tenant_files_for_entity, read_webhook_idempotency, read_work_orders,
+    rebuild_all_projections_in_tx, restore_hana_baseline_master_snapshot, row_to_event,
+    save_hana_baseline_snapshot_rows, update_tenant_file_pdm_fields, update_webhook_idempotency,
+    upsert_cad_fit_rule_row, upsert_drawing_balloon_row, upsert_eco_checklist_item_row,
+    upsert_eco_row, upsert_eco_workflow_row, upsert_mrp_exception_triage_row, upsert_mrp_pir_row,
+    upsert_mrp_quota_row, upsert_mrp_source_list_row, upsert_sto_row,
 };
 
 /// Default number of concurrent `SQLITE_OPEN_READ_ONLY` WAL reader connections per tenant database.
@@ -807,6 +815,10 @@ impl TenantDb {
         self.with_reader(|conn| read_tenant_file_by_id(conn, file_id))
     }
 
+    pub fn get_file(&self, file_id: &str) -> ErpResult<Option<TenantFileRow>> {
+        self.get_tenant_file(file_id)
+    }
+
     pub fn get_tenant_file_by_sha256(
         &self,
         company: &CompanyCode,
@@ -821,6 +833,148 @@ impl TenantDb {
         linked_entity_id: Option<&str>,
     ) -> ErpResult<Vec<TenantFileRow>> {
         self.with_reader(|conn| read_tenant_files(conn, company.as_str(), linked_entity_id))
+    }
+
+    pub fn list_files(
+        &self,
+        company: &CompanyCode,
+        linked_entity_id: Option<&str>,
+    ) -> ErpResult<Vec<TenantFileRow>> {
+        self.list_tenant_files(company, linked_entity_id)
+    }
+
+    pub fn update_file_pdm_fields(
+        &self,
+        file_id: &str,
+        update: &FilePdmFieldsUpdate,
+    ) -> ErpResult<Option<TenantFileRow>> {
+        self.with_writer_tx(|tx| update_tenant_file_pdm_fields(tx, file_id, update))
+    }
+
+    pub fn list_file_history(
+        &self,
+        company: &CompanyCode,
+        file_id: &str,
+    ) -> ErpResult<Vec<TenantFileRow>> {
+        self.with_reader(|conn| read_tenant_file_history(conn, company.as_str(), file_id))
+    }
+
+    pub fn list_files_for_entity(
+        &self,
+        company: &CompanyCode,
+        linked_entity_kind: Option<&str>,
+        linked_entity_id: &str,
+    ) -> ErpResult<Vec<TenantFileRow>> {
+        self.with_reader(|conn| {
+            read_tenant_files_for_entity(conn, company.as_str(), linked_entity_kind, linked_entity_id)
+        })
+    }
+
+    // ---- V3 Companion Tables (ECO Workflows, Signoffs, Checklists, Comments, CAD Fit & Balloons) ----
+
+    pub fn upsert_eco_workflow(&self, row: &EcoWorkflowRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_eco_workflow_row(tx, row))
+    }
+
+    pub fn get_eco_workflow(&self, workflow_id: &str) -> ErpResult<Option<EcoWorkflowRow>> {
+        self.with_reader(|conn| read_eco_workflow_by_id(conn, workflow_id))
+    }
+
+    pub fn list_eco_workflows(
+        &self,
+        company: &CompanyCode,
+        lane: Option<&str>,
+    ) -> ErpResult<Vec<EcoWorkflowRow>> {
+        self.with_reader(|conn| read_eco_workflows(conn, company.as_str(), lane))
+    }
+
+    pub fn delete_eco_workflow(&self, workflow_id: &str) -> ErpResult<bool> {
+        self.with_writer_tx(|tx| delete_eco_workflow_row(tx, workflow_id))
+    }
+
+    pub fn insert_eco_signoff(&self, row: &EcoSignoffRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| insert_eco_signoff_row(tx, row))
+    }
+
+    pub fn list_eco_signoffs(
+        &self,
+        company: &CompanyCode,
+        eco_id: &str,
+    ) -> ErpResult<Vec<EcoSignoffRow>> {
+        self.with_reader(|conn| read_eco_signoffs(conn, company.as_str(), eco_id))
+    }
+
+    pub fn upsert_eco_checklist_item(&self, row: &EcoChecklistItemRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_eco_checklist_item_row(tx, row))
+    }
+
+    pub fn list_eco_checklist_items(
+        &self,
+        company: &CompanyCode,
+        eco_id: &str,
+    ) -> ErpResult<Vec<EcoChecklistItemRow>> {
+        self.with_reader(|conn| read_eco_checklist_items(conn, company.as_str(), eco_id))
+    }
+
+    pub fn delete_eco_checklist_item(&self, id: &str) -> ErpResult<bool> {
+        self.with_writer_tx(|tx| delete_eco_checklist_item_row(tx, id))
+    }
+
+    pub fn insert_eco_comment(&self, row: &EcoCommentRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| insert_eco_comment_row(tx, row))
+    }
+
+    pub fn list_eco_comments(
+        &self,
+        company: &CompanyCode,
+        eco_id: &str,
+    ) -> ErpResult<Vec<EcoCommentRow>> {
+        self.with_reader(|conn| read_eco_comments(conn, company.as_str(), eco_id))
+    }
+
+    pub fn upsert_cad_fit_rule(&self, row: &CadFitRuleRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_cad_fit_rule_row(tx, row))
+    }
+
+    pub fn list_cad_fit_rules(
+        &self,
+        company: &CompanyCode,
+        part_id: Option<&str>,
+    ) -> ErpResult<Vec<CadFitRuleRow>> {
+        self.with_reader(|conn| read_cad_fit_rules(conn, company.as_str(), part_id))
+    }
+
+    pub fn delete_cad_fit_rule(&self, rule_id: &str) -> ErpResult<bool> {
+        self.with_writer_tx(|tx| delete_cad_fit_rule_row(tx, rule_id))
+    }
+
+    pub fn insert_cad_fit_run(&self, row: &CadFitRunRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| insert_cad_fit_run_row(tx, row))
+    }
+
+    pub fn list_cad_fit_runs(
+        &self,
+        company: &CompanyCode,
+        part_id: Option<&str>,
+        file_id: Option<&str>,
+    ) -> ErpResult<Vec<CadFitRunRow>> {
+        self.with_reader(|conn| read_cad_fit_runs(conn, company.as_str(), part_id, file_id))
+    }
+
+    pub fn upsert_drawing_balloon(&self, row: &DrawingBalloonRow) -> ErpResult<()> {
+        self.with_writer_tx(|tx| upsert_drawing_balloon_row(tx, row))
+    }
+
+    pub fn list_drawing_balloons(
+        &self,
+        company: &CompanyCode,
+        file_id: &str,
+    ) -> ErpResult<Vec<DrawingBalloonRow>> {
+        self.with_reader(|conn| read_drawing_balloons(conn, company.as_str(), file_id))
+    }
+
+    pub fn delete_drawing_balloon(&self, id: &str) -> ErpResult<bool> {
+        self.with_writer_tx(|tx| delete_drawing_balloon_row(tx, id))
     }
 
     pub fn save_hana_baseline_master_snapshot_in_tx(

@@ -1304,6 +1304,9 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                         credit_hold: false,
                         delivery_block: None,
                         billing_block: None,
+                        contacts: Vec::new(),
+                        customer_tier: None,
+                        price_list_id: None,
                     },
                 );
             }
@@ -1408,6 +1411,10 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                         total_shelf_life_days: None,
                         valuation_method: None,
                         plant_mrp: BTreeMap::new(),
+                        revision: None,
+                        material_status: None,
+                        purchasing_group: None,
+                        procurement_type: None,
                     },
                 );
             }
@@ -2922,6 +2929,9 @@ fn parse_customers_csv(
                 credit_hold: false,
                 delivery_block: None,
                 billing_block: None,
+                contacts: Vec::new(),
+                customer_tier: None,
+                price_list_id: None,
             },
         );
     }
@@ -3156,6 +3166,9 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                 credit_hold: false,
                 delivery_block: None,
                 billing_block: None,
+                contacts: Vec::new(),
+                customer_tier: None,
+                price_list_id: None,
             },
         );
     }
@@ -3290,6 +3303,10 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                 total_shelf_life_days: None,
                 valuation_method: None,
                 plant_mrp: BTreeMap::new(),
+                revision: None,
+                material_status: None,
+                purchasing_group: None,
+                procurement_type: None,
             },
         );
     }

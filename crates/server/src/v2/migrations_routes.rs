@@ -27,10 +27,10 @@ use bomcad_books::{
     list_service_customers, list_vendor_tax_profiles, load_accounts_catalog,
     upsert_service_customer, upsert_vendor_tax_profile,
 };
-use bomcad_erp_core::{Currency, Permission, PlantId};
+use bomcad_erp_core::{Currency, Permission, PlantId, accounts};
 use bomcad_integrations::migrate::{
-    ExpectedTrialBalance, QuickBooksFormat, QuickBooksImportOptions, QuickBooksImporter,
-    SapCutoverImporter, SapCutoverOptions,
+    ExpectedTrialBalance, PcMarsImportOptions, PcMarsImporter, QuickBooksFormat,
+    QuickBooksImportOptions, QuickBooksImporter, SapCutoverImporter, SapCutoverOptions,
 };
 use bomcad_master::{
     CompanyRecord, CustomerRecord, Form1099Type as MasterForm1099Type, ListQuery, MasterStore,
@@ -101,6 +101,41 @@ pub struct QuickBooksMigrationBody {
     pub expected_account_balances: BTreeMap<String, String>,
 }
 
+/// Request body for `POST /api/v2/tenants/{tenant}/migrations/pcmars`.
+#[derive(Debug, Deserialize)]
+pub struct PcMarsMigrationBody {
+    #[serde(default)]
+    pub company: Option<String>,
+    /// Raw PcMars farm CSV text. Also accepts `raw_content`, `content`, `csv_text`, or `csv`.
+    #[serde(
+        default,
+        alias = "raw_content",
+        alias = "content",
+        alias = "csv_text",
+        alias = "csv"
+    )]
+    pub payload: Option<String>,
+    /// Optional base64-encoded CSV payload.
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    /// When `false` (default), returns dry-run preview & `$0.00` tie-out with 0 DB mutations.
+    #[serde(default)]
+    pub commit: bool,
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Optional bank/checking account offsetting single-entry PcMars rows (defaults to `"1100"`).
+    #[serde(default)]
+    pub default_cash_account: Option<String>,
+    #[serde(default)]
+    pub expected_trial_balance_debits: Option<String>,
+    #[serde(default)]
+    pub expected_trial_balance_credits: Option<String>,
+    #[serde(default)]
+    pub expected_account_balances: BTreeMap<String, String>,
+}
+
 /// Request body for `POST /api/v2/tenants/{tenant}/migrations/sap`.
 #[derive(Debug, Deserialize)]
 pub struct SapMigrationBody {
@@ -132,6 +167,10 @@ pub fn router() -> Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/migrations/quickbooks",
             post(post_quickbooks_migration),
+        )
+        .route(
+            "/tenants/{tenant}/migrations/pcmars",
+            post(post_pcmars_migration),
         )
         .route(
             "/tenants/{tenant}/migrations/sap",
@@ -296,6 +335,99 @@ pub async fn post_quickbooks_migration(
                 "vendors_persisted": report.vendors_persisted,
                 "items_persisted": report.items_persisted,
                 "journals_persisted": report.journals_persisted,
+                "trial_balance_debits": report.trial_balance_debits.to_string(),
+                "trial_balance_credits": report.trial_balance_credits.to_string(),
+            }),
+        );
+    }
+
+    ok_v2(report)
+}
+
+/// `POST /api/v2/tenants/{tenant}/migrations/pcmars`
+pub async fn post_pcmars_migration(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens cannot execute tenant migrations; submit a proposal instead",
+        ));
+    }
+
+    let req: PcMarsMigrationBody = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    enforce_tenant_write(&principal, &company, None, Permission::ManageMasterData)?;
+    enforce_tenant_write(&principal, &company, None, Permission::PostJournal)?;
+
+    let csv_text = if let Some(ref raw) = req.payload
+        && !raw.trim().is_empty()
+    {
+        raw.clone()
+    } else if let Some(ref b64) = req.content_base64
+        && !b64.trim().is_empty()
+    {
+        let decoded = decode_base64_payload(b64)?;
+        bytes_to_text_lossy_latin1(&decoded)
+    } else {
+        return Err(ApiV2Err::validation(
+            "PcMars migration requires 'payload' (or 'csv_text' / 'raw_content') or 'content_base64'",
+        ));
+    };
+
+    let currency = resolve_currency(&db, company.as_str(), req.currency.as_deref())?;
+    let expected_tb = build_expected_tb(
+        req.expected_trial_balance_debits.as_deref(),
+        req.expected_trial_balance_credits.as_deref(),
+        &req.expected_account_balances,
+    )?;
+    let default_cash_account = req
+        .default_cash_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(accounts::CASH)
+        .to_string();
+
+    let opts = PcMarsImportOptions {
+        company: company.clone(),
+        currency,
+        commit: req.commit,
+        actor_id: principal.actor.id.clone(),
+        default_cash_account,
+        expected_tb,
+    };
+
+    let report = PcMarsImporter::import_csv(&csv_text, &db, &opts).map_err(map_erp_err_v2)?;
+
+    if req.commit && !report.committed {
+        return Err(ApiV2Err {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "VALIDATION_ERROR",
+            message: "PcMars CSV migration failed balance tie-out; 0 records committed".to_string(),
+            details: serde_json::to_value(&report).unwrap_or(Value::Null),
+        });
+    }
+
+    if report.committed {
+        state.publish_tenant_event(
+            &tenant,
+            json!({
+                "kind": "migration.pcmars.committed",
+                "event_type": "migration.pcmars.committed",
+                "company": company.as_str(),
+                "source_format": report.source_format,
+                "filename": req.filename,
+                "accounts_persisted": report.accounts_persisted,
+                "journals_persisted": report.journals_persisted,
+                "enterprises_discovered": report.enterprises_discovered,
                 "trial_balance_debits": report.trial_balance_debits.to_string(),
                 "trial_balance_credits": report.trial_balance_credits.to_string(),
             }),

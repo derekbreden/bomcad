@@ -994,18 +994,23 @@ pub struct RecordCustomerDepositRequest {
     pub deposit_id: String,
     pub date: NaiveDate,
     pub customer_id: String,
+    #[serde(default)]
     pub customer_name: String,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub amount: Decimal,
     #[serde(default = "default_checking", alias = "deposit_to_account")]
     pub deposit_account: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "liability_account",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub deferred_revenue_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_revenue_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_order_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "memo")]
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<DimensionTags>,
@@ -1017,6 +1022,7 @@ pub struct RecordCustomerDepositRequest {
 /// an open customer invoice (`Dr 2400 / Cr 1200 AR`). Enforces an over-application guard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecognizeCustomerDepositRequest {
+    #[serde(default)]
     pub recognition_id: String,
     pub deposit_id: String,
     pub date: NaiveDate,
@@ -1024,9 +1030,13 @@ pub struct RecognizeCustomerDepositRequest {
     pub amount: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revenue_account: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "invoice_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub apply_to_invoice_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "description")]
     pub memo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<DimensionTags>,
@@ -3825,7 +3835,16 @@ pub fn record_customer_deposit(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(c) => require_active_account(&catalog, c)?.code,
+        Some(c) => {
+            let ac = AccountCode::from(c);
+            if catalog.contains_key(&ac) {
+                require_active_account(&catalog, c)?.code
+            } else if c == small_biz_accounts::DEFERRED_REVENUE {
+                ac
+            } else {
+                require_active_account(&catalog, c)?.code
+            }
+        }
         None => resolve_account_by_role(
             ws,
             AccountRole::DeferredRevenue,
@@ -3857,8 +3876,13 @@ pub fn record_customer_deposit(
         None => None,
     };
 
+    let customer_name_clean = if req.customer_name.trim().is_empty() {
+        req.customer_id.trim().to_string()
+    } else {
+        req.customer_name.trim().to_string()
+    };
     let desc = if req.description.trim().is_empty() {
-        format!("Customer deposit {dep_id} — {}", req.customer_name.trim())
+        format!("Customer deposit {dep_id} — {customer_name_clean}")
     } else {
         req.description.trim().to_string()
     };
@@ -3888,7 +3912,7 @@ pub fn record_customer_deposit(
         deposit_id: dep_id.to_string(),
         date: req.date,
         customer_id: req.customer_id.trim().to_string(),
-        customer_name: req.customer_name.trim().to_string(),
+        customer_name: customer_name_clean,
         original_amount: amt,
         deposit_account: cash_acct.clone(),
         deferred_revenue_account: deferred_acct.clone(),
@@ -3947,13 +3971,22 @@ pub fn recognize_customer_deposit(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.deposits.recognize")?;
-    let rec_id = req.recognition_id.trim();
     let dep_id = req.deposit_id.trim();
-    if rec_id.is_empty() || dep_id.is_empty() {
+    if dep_id.is_empty() {
         return Err(ErpError::Validation(
-            "recognition_id and deposit_id must not be empty".into(),
+            "deposit_id must not be empty".into(),
         ));
     }
+    let generated_rec_id;
+    let rec_id = {
+        let trimmed = req.recognition_id.trim();
+        if trimmed.is_empty() {
+            generated_rec_id = format!("REC-{}", &uuid::Uuid::now_v7().to_string()[..8]);
+            generated_rec_id.as_str()
+        } else {
+            trimmed
+        }
+    };
     let ccy = ws.currency();
     let amt = round_ccy(req.amount, ccy);
     if amt <= Decimal::ZERO {

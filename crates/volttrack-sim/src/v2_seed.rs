@@ -1401,6 +1401,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-US-HEARTLAND-EX"),
@@ -1428,6 +1431,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-US-TACOMA-PORT"),
@@ -1455,6 +1461,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-DE-STUTTGART"),
@@ -1482,6 +1491,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-FR-LYON"),
@@ -1509,6 +1521,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-MX-MONTERREY"),
@@ -1536,6 +1551,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-MX-EXPORT-US"),
@@ -1563,6 +1581,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             credit_hold: false,
             delivery_block: None,
             billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
         },
     ]
 }
@@ -1611,6 +1632,10 @@ fn build_master_items() -> Vec<ItemRecord> {
         total_shelf_life_days: None,
         valuation_method: None,
         plant_mrp,
+        revision: None,
+        material_status: None,
+        purchasing_group: None,
+        procurement_type: None,
     };
 
     // 1. VT-MCR-600-ATEX (US-01 FG, Strategy 40, EX)
@@ -3131,6 +3156,10 @@ fn seed_open_purchase_orders(
                 expense_account: None,
                 cost_center: None,
                 vendor_promise_date: None,
+                work_order_id: None,
+                wbs_id: None,
+                required_date: None,
+                vendor_confirmed_date: None,
             })
             .collect();
 
@@ -3165,6 +3194,12 @@ fn seed_open_purchase_orders(
             status: PurchaseOrderStatus::Issued,
             lines: master_lines,
             landed_cost_charges: Vec::new(),
+            required_date: None,
+            vendor_confirmed_date: None,
+            vendor_ack_status: None,
+            carrier: None,
+            tracking_number: None,
+            expedite_notes: Vec::new(),
         };
         db.with_writer_tx(|tx| MasterStore::create(tx, &master_rec).map(|_| ()))
             .with_context(|| format!("persist MasterStore PurchaseOrderRecord {}", spec.id))?;
@@ -3329,6 +3364,10 @@ fn seed_open_sales_orders(
                 unit_price: l.net_unit_price,
                 requested_date: l.promised_date,
                 wbs_id: l.wbs_id.clone(),
+                configuration_json: None,
+                configured_sku: None,
+                configured_file_id: None,
+                is_configured_mto: false,
             })
             .collect();
 

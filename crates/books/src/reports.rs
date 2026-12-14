@@ -17,11 +17,13 @@ use bomcad_finance::{
     BalanceSheet, IncomeStatement, PostedJournal, TrialBalance,
     build_income_statement_from_accounts,
 };
+use bomcad_master::{CustomerRecord, ListQuery, MasterStore, VendorRecord};
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
     load_accounts_catalog, require_active_account, small_biz_accounts,
 };
+use crate::assets_loans::{LivestockClass, list_fixed_assets, list_vendor_tax_profiles};
 use crate::banking::{
     BankStatementLineView, ReconcileStatusRequest, ReconciliationReport, list_statement_lines,
     reconciliation_status,
@@ -30,6 +32,8 @@ use crate::builds_sales::{
     BooksBuildRecord, BooksInvoice, BooksShipment, BooksStockReport, CustomerInvoicesReport,
     list_builds, list_customer_invoices, list_shipments, list_stock,
 };
+use crate::checks::list_checks;
+use crate::crm_service::list_service_customers;
 use crate::purchasing::{
     BooksGoodsReceipt, BooksPurchaseOrder, VendorBillsReport, list_goods_receipts,
     list_purchase_orders, list_vendor_bills,
@@ -300,6 +304,78 @@ pub struct PostManualJournalRequest {
     pub sign_off: ActionSignOff,
 }
 
+/// Extended manual journal line supporting optional physical `quantity` and `unit` metadata
+/// (e.g., bushels `"bu"` or livestock `"head"`) for Enterprise / Dimension P&L unit economics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualJournalLineV2Input {
+    #[serde(alias = "account_code")]
+    pub account: String,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub debit: Option<Decimal>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub credit: Option<Decimal>,
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<DimensionTags>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub quantity: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+impl From<ManualJournalLineInput> for ManualJournalLineV2Input {
+    fn from(l: ManualJournalLineInput) -> Self {
+        Self {
+            account: l.account,
+            debit: l.debit,
+            credit: l.credit,
+            memo: l.memo,
+            dimensions: l.dimensions,
+            cost_center: l.cost_center,
+            wbs: l.wbs,
+            quantity: None,
+            unit: None,
+        }
+    }
+}
+
+/// Extended v2 manual journal request accepting optional physical `quantity` & `unit` per line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostManualJournalV2Request {
+    #[serde(alias = "journal_id")]
+    pub entry_id: String,
+    #[serde(alias = "posting_date")]
+    pub date: NaiveDate,
+    #[serde(default)]
+    pub reference: String,
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default)]
+    pub period_13_adjustment: bool,
+    pub lines: Vec<ManualJournalLineV2Input>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+impl From<PostManualJournalRequest> for PostManualJournalV2Request {
+    fn from(r: PostManualJournalRequest) -> Self {
+        Self {
+            entry_id: r.entry_id,
+            date: r.date,
+            reference: r.reference,
+            memo: r.memo,
+            period_13_adjustment: r.period_13_adjustment,
+            lines: r.lines.into_iter().map(Into::into).collect(),
+            sign_off: r.sign_off,
+        }
+    }
+}
+
 /// Request to post an immutable append-only balanced reversal (`reverses: Some(orig_id)`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReverseJournalRequest {
@@ -391,6 +467,10 @@ pub struct JournalEntryView {
     pub id: String,
     pub date: NaiveDate,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payee_name: Option<String>,
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_event_id: Option<String>,
@@ -464,6 +544,20 @@ pub struct DimensionPnlColumn {
     pub total_operating_expenses: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub net_income: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub physical_qty: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_unit: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub avg_price_per_unit: Option<Decimal>,
     pub account_balances: BTreeMap<AccountCode, Decimal>,
     pub income_statement: IncomeStatement,
 }
@@ -800,6 +894,54 @@ pub(crate) struct RecognizedPnlLine {
     pub(crate) dimensions: Option<DimensionTags>,
     pub(crate) cost_center: Option<CostCenter>,
     pub(crate) wbs: Option<WbsId>,
+    pub(crate) is_revenue: bool,
+    pub(crate) quantity: Option<Decimal>,
+    pub(crate) unit: Option<String>,
+}
+
+fn extract_line_physical_qty(
+    dims: Option<&DimensionTags>,
+    is_revenue: bool,
+) -> (Option<Decimal>, Option<String>) {
+    let Some(custom) = dims.map(|d| &d.custom) else {
+        return (None, None);
+    };
+    let explicit_unit = custom
+        .get("unit")
+        .or_else(|| custom.get("physical_unit"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let is_grain_dockage = !is_revenue && custom.contains_key("grain_ticket_id");
+    if !is_grain_dockage
+        && let Some(raw_q) = custom.get("quantity").or_else(|| custom.get("physical_qty"))
+        && let Ok(q) = raw_q.trim().parse::<Decimal>()
+        && !q.is_zero()
+    {
+        return (Some(q), explicit_unit);
+    }
+
+    if is_revenue
+        && let Some(raw_bu) = custom.get("net_bushels")
+        && let Ok(bu) = raw_bu.trim().parse::<Decimal>()
+        && !bu.is_zero()
+    {
+        return (Some(bu), explicit_unit.or_else(|| Some("bu".to_string())));
+    }
+
+    if is_revenue
+        && let Some(raw_hd) = custom
+            .get("head_count")
+            .or_else(|| custom.get("culled_head_count"))
+            .or_else(|| custom.get("head"))
+        && let Ok(hd) = raw_hd.trim().parse::<Decimal>()
+        && !hd.is_zero()
+    {
+        return (Some(hd), explicit_unit.or_else(|| Some("head".to_string())));
+    }
+
+    (None, None)
 }
 
 pub(crate) fn collect_cash_basis_pnl_lines(
@@ -978,12 +1120,29 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                 round_ccy(base * settled_amt / orig_grand, ccy)
             };
             if !scaled.is_zero() {
+                let is_rev = acct_type == AccountType::Revenue;
+                let (raw_qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
+                let scaled_qty = raw_qty.map(|q| {
+                    let directed = if is_rev && base < Decimal::ZERO {
+                        -q.abs()
+                    } else {
+                        q
+                    };
+                    if exact_full {
+                        sign * directed
+                    } else {
+                        (sign * directed * settled_amt / orig_grand).round_dp(3)
+                    }
+                });
                 out.push(RecognizedPnlLine {
                     account: l.account.clone(),
                     signed_amount: sign * scaled,
                     dimensions: l.dimensions.clone(),
                     cost_center: l.cost_center.clone(),
                     wbs: l.wbs.clone(),
+                    is_revenue: is_rev,
+                    quantity: scaled_qty,
+                    unit,
                 });
             }
         }
@@ -1027,12 +1186,17 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                         _ => Decimal::ZERO,
                     };
                     if !signed.is_zero() {
+                        let is_rev = acct_type == AccountType::Revenue;
+                        let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                         out.push(RecognizedPnlLine {
                             account: l.account.clone(),
                             signed_amount: signed,
                             dimensions: l.dimensions.clone(),
                             cost_center: l.cost_center.clone(),
                             wbs: l.wbs.clone(),
+                            is_revenue: is_rev,
+                            quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
+                            unit,
                         });
                     }
                 }
@@ -1090,12 +1254,17 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                         _ => Decimal::ZERO,
                     };
                     if !signed.is_zero() {
+                        let is_rev = acct_type == AccountType::Revenue;
+                        let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                         out.push(RecognizedPnlLine {
                             account: l.account.clone(),
                             signed_amount: signed,
                             dimensions: l.dimensions.clone(),
                             cost_center: l.cost_center.clone(),
                             wbs: l.wbs.clone(),
+                            is_revenue: is_rev,
+                            quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
+                            unit,
                         });
                     }
                 }
@@ -1134,12 +1303,17 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                 _ => Decimal::ZERO,
             };
             if !signed.is_zero() {
+                let is_rev = acct_type == AccountType::Revenue;
+                let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                 out.push(RecognizedPnlLine {
                     account: l.account.clone(),
                     signed_amount: signed,
                     dimensions: l.dimensions.clone(),
                     cost_center: l.cost_center.clone(),
                     wbs: l.wbs.clone(),
+                    is_revenue: is_rev,
+                    quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
+                    unit,
                 });
             }
         }
@@ -1191,12 +1365,17 @@ fn collect_accrual_pnl_lines(
                 _ => continue,
             };
             if !signed.is_zero() {
+                let is_rev = acct_type == AccountType::Revenue;
+                let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                 out.push(RecognizedPnlLine {
                     account: l.account,
                     signed_amount: signed,
                     dimensions: l.dimensions,
                     cost_center: l.cost_center,
                     wbs: l.wbs,
+                    is_revenue: is_rev,
+                    quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
+                    unit,
                 });
             }
         }
@@ -1261,18 +1440,101 @@ pub fn dimension_profit_and_loss(
         AccountingBasis::Cash => collect_cash_basis_pnl_lines(ws, from, to)?,
     };
 
+    #[derive(Default)]
+    struct DimPhysAcc {
+        rev_qty: Decimal,
+        rev_unit: Option<String>,
+        exp_qty: Decimal,
+        exp_unit: Option<String>,
+    }
+
     let mut by_dim: BTreeMap<String, BTreeMap<AccountCode, Decimal>> = BTreeMap::new();
+    let mut phys_by_dim: BTreeMap<String, DimPhysAcc> = BTreeMap::new();
     let mut total_balances: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
     for line in &lines {
         let dim_val = extract_dimension_value(line, clean_key);
         *by_dim
-            .entry(dim_val)
+            .entry(dim_val.clone())
             .or_default()
             .entry(line.account.clone())
             .or_insert(Decimal::ZERO) += line.signed_amount;
+        if let Some(q) = line.quantity {
+            let acc = phys_by_dim.entry(dim_val).or_default();
+            if line.is_revenue {
+                acc.rev_qty += q;
+                if acc.rev_unit.is_none() {
+                    acc.rev_unit = line.unit.clone();
+                }
+            } else {
+                acc.exp_qty += q;
+                if acc.exp_unit.is_none() {
+                    acc.exp_unit = line.unit.clone();
+                }
+            }
+        }
         *total_balances
             .entry(line.account.clone())
             .or_insert(Decimal::ZERO) += line.signed_amount;
+    }
+
+    // Harvest livestock head counts (disposed/culled head or active herd head) by enterprise tag.
+    let mut livestock_sold_by_dim: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut livestock_herd_by_dim: BTreeMap<String, Decimal> = BTreeMap::new();
+    if clean_key.eq_ignore_ascii_case("enterprise")
+        && let Ok(assets) = list_fixed_assets(ws)
+    {
+        let dim_keys_lower: BTreeMap<String, String> = by_dim
+            .keys()
+            .map(|k| (k.to_ascii_lowercase(), k.clone()))
+            .collect();
+        for asset in assets {
+            if asset.livestock_class == LivestockClass::None && asset.head_count.is_none() {
+                continue;
+            }
+            let Some(raw_ent) = asset
+                .enterprise_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let target_key = dim_keys_lower
+                .get(&raw_ent.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| raw_ent.to_string());
+            if !by_dim.contains_key(&target_key) {
+                continue;
+            }
+            let mut sold_head = 0u64;
+            for d in &asset.partial_disposals {
+                if d.disposal_date >= from
+                    && d.disposal_date <= to
+                    && let Some(hc) = d.culled_head_count
+                {
+                    sold_head += u64::from(hc);
+                }
+            }
+            if let Some(ref d) = asset.disposal
+                && d.disposal_date >= from
+                && d.disposal_date <= to
+                && let Some(hc) = d.culled_head_count.or(asset.head_count)
+            {
+                sold_head += u64::from(hc);
+            }
+            if sold_head > 0 {
+                *livestock_sold_by_dim
+                    .entry(target_key)
+                    .or_insert(Decimal::ZERO) += Decimal::from(sold_head);
+            } else if asset.in_service_date <= to
+                && let Some(hc) = asset.remaining_head_count.or(asset.head_count)
+                && hc > 0
+            {
+                *livestock_herd_by_dim
+                    .entry(target_key)
+                    .or_insert(Decimal::ZERO) += Decimal::from(hc);
+            }
+        }
     }
 
     let mut columns = Vec::with_capacity(by_dim.len());
@@ -1286,6 +1548,43 @@ pub fn dimension_profit_and_loss(
             engine.coa(),
             accts.clone(),
         );
+        let phys = phys_by_dim.get(&dim_val);
+        let sold_head = livestock_sold_by_dim
+            .get(&dim_val)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let herd_head = livestock_herd_by_dim
+            .get(&dim_val)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let (physical_qty, physical_unit) = if let Some(p) = phys
+            && p.rev_qty > Decimal::ZERO
+        {
+            (Some(p.rev_qty.normalize()), p.rev_unit.clone())
+        } else if sold_head > Decimal::ZERO {
+            (Some(sold_head.normalize()), Some("head".to_string()))
+        } else if let Some(p) = phys
+            && p.exp_qty > Decimal::ZERO
+        {
+            (Some(p.exp_qty.normalize()), p.exp_unit.clone())
+        } else if herd_head > Decimal::ZERO {
+            (Some(herd_head.normalize()), Some("head".to_string()))
+        } else {
+            (None, None)
+        };
+        let avg_price_per_unit = match physical_qty {
+            Some(q) if q > Decimal::ZERO && stmt.total_revenue > Decimal::ZERO => {
+                let raw = (stmt.total_revenue / q)
+                    .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven);
+                let clean = if (raw * Decimal::from(100)).fract().is_zero() {
+                    raw.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)
+                } else {
+                    raw
+                };
+                Some(clean)
+            }
+            _ => None,
+        };
         columns.push(DimensionPnlColumn {
             dimension_value: dim_val,
             total_revenue: stmt.total_revenue,
@@ -1293,6 +1592,9 @@ pub fn dimension_profit_and_loss(
             gross_margin: stmt.gross_margin,
             total_operating_expenses: stmt.total_opex + stmt.total_variances,
             net_income: stmt.net_income,
+            physical_qty,
+            physical_unit,
+            avg_price_per_unit,
             account_balances: accts,
             income_statement: stmt,
         });
@@ -1321,11 +1623,20 @@ pub fn dimension_profit_and_loss(
 }
 
 /// Posts a multi-debit / multi-credit balanced manual General Journal entry (`books.journal.post`)
-/// with optional per-line [`DimensionTags`]. Rejects direct postings to inventory control accounts
-/// (`1300..1390`) and respects fiscal period locks. Idempotent by `entry_id`.
+/// with optional per-line [`DimensionTags`] and optional physical `quantity`/`unit` metadata.
+/// Rejects direct postings to inventory control accounts (`1300..1390`) and respects fiscal period
+/// locks. Idempotent by `entry_id`.
 pub fn post_manual_journal(
     ws: &BooksWorkspace,
-    req: PostManualJournalRequest,
+    req: impl Into<PostManualJournalV2Request>,
+) -> ErpResult<PostedJournal> {
+    post_manual_journal_v2(ws, req.into())
+}
+
+/// Concrete v2 entry point for JSON/FFI dispatchers supporting per-line `quantity` & `unit`.
+pub fn post_manual_journal_v2(
+    ws: &BooksWorkspace,
+    req: PostManualJournalV2Request,
 ) -> ErpResult<PostedJournal> {
     let actor = req
         .sign_off
@@ -1398,10 +1709,27 @@ pub fn post_manual_journal(
         } else {
             JournalLine::credit(acct_code, cr, ccy, line_memo)
         };
-        if let Some(ref dims) = l.dimensions
-            && !dims.is_empty()
+        let mut eff_dims = l.dimensions.clone().unwrap_or_default();
+        if let Some(qty) = l.quantity {
+            if qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "journal '{entry_id}' line {} quantity must be positive",
+                    idx + 1
+                )));
+            }
+            eff_dims
+                .custom
+                .insert("quantity".to_string(), qty.normalize().to_string());
+        }
+        if let Some(ref u) = l.unit
+            && !u.trim().is_empty()
         {
-            jl = jl.with_dimensions(dims.clone());
+            eff_dims
+                .custom
+                .insert("unit".to_string(), u.trim().to_string());
+        }
+        if !eff_dims.is_empty() {
+            jl = jl.with_dimensions(eff_dims);
         }
         if let Some(ref cc) = l.cost_center
             && !cc.trim().is_empty()
@@ -1487,6 +1815,350 @@ fn derive_journal_description(entry: &JournalEntry) -> String {
     }
 }
 
+#[derive(Default)]
+struct JournalHumanizer {
+    vendor_names: BTreeMap<String, String>,
+    customer_names: BTreeMap<String, String>,
+    bill_info: BTreeMap<String, (String, String, String)>,
+    invoice_info: BTreeMap<String, String>,
+    payee_by_je: BTreeMap<String, String>,
+}
+
+impl JournalHumanizer {
+    fn load(ws: &BooksWorkspace) -> Self {
+        let mut h = Self::default();
+
+        if let Some(db) = ws.tenant_db() {
+            let query = ListQuery {
+                company: Some(ws.company().as_str().to_string()),
+                include_archived: true,
+                limit: Some(2_000),
+                ..Default::default()
+            };
+            let _ = db.with_reader(|conn| {
+                if let Ok(vendors) = MasterStore::list::<VendorRecord>(conn, &query) {
+                    for v in vendors.items {
+                        let name = v.data.name.trim().to_string();
+                        if !name.is_empty() {
+                            h.vendor_names
+                                .insert(v.data.id.as_str().trim().to_string(), name.clone());
+                            if !v.data.code.trim().is_empty() {
+                                h.vendor_names
+                                    .entry(v.data.code.trim().to_string())
+                                    .or_insert(name);
+                            }
+                        }
+                    }
+                }
+                if let Ok(customers) = MasterStore::list::<CustomerRecord>(conn, &query) {
+                    for c in customers.items {
+                        let name = c.data.name.trim().to_string();
+                        if !name.is_empty() {
+                            h.customer_names
+                                .insert(c.data.id.as_str().trim().to_string(), name.clone());
+                            if !c.data.code.trim().is_empty() {
+                                h.customer_names
+                                    .entry(c.data.code.trim().to_string())
+                                    .or_insert(name);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        if let Ok(profiles) = list_vendor_tax_profiles(ws) {
+            for p in profiles {
+                if !p.legal_name.trim().is_empty() {
+                    h.vendor_names
+                        .entry(p.vendor_id.trim().to_string())
+                        .or_insert_with(|| p.legal_name.trim().to_string());
+                }
+            }
+        }
+        if let Ok(scusts) = list_service_customers(ws) {
+            for c in scusts {
+                if !c.name.trim().is_empty() {
+                    h.customer_names
+                        .entry(c.customer_id.trim().to_string())
+                        .or_insert_with(|| c.name.trim().to_string());
+                }
+            }
+        }
+
+        if let Ok(bills) = list_vendor_bills(ws, NaiveDate::MAX) {
+            for b in bills.bills {
+                let vid = b.vendor_id.trim().to_string();
+                let vname = h
+                    .vendor_names
+                    .get(&vid)
+                    .cloned()
+                    .or_else(|| {
+                        let bn = b.vendor_name.trim();
+                        if !bn.is_empty() {
+                            Some(bn.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| vid.clone());
+                if !vname.is_empty() {
+                    h.vendor_names.entry(vid).or_insert_with(|| vname.clone());
+                    h.payee_by_je
+                        .entry(b.journal_entry_id.clone())
+                        .or_insert_with(|| vname.clone());
+                }
+                let info = (vname, b.bill_id.clone(), b.description.trim().to_string());
+                h.bill_info.insert(b.internal_bill_id.clone(), info.clone());
+                h.bill_info.entry(b.bill_id.clone()).or_insert(info);
+            }
+        }
+
+        if let Ok(invs) = list_customer_invoices(ws, NaiveDate::MAX) {
+            for inv in invs.invoices {
+                let cid = inv.customer_id.trim().to_string();
+                let cname = h
+                    .customer_names
+                    .get(&cid)
+                    .cloned()
+                    .or_else(|| {
+                        let cn = inv.customer_name.trim();
+                        if !cn.is_empty() {
+                            Some(cn.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| cid.clone());
+                if !cname.is_empty() {
+                    h.customer_names.entry(cid).or_insert_with(|| cname.clone());
+                    h.invoice_info.insert(inv.invoice_id.clone(), cname.clone());
+                    h.payee_by_je
+                        .entry(inv.journal_entry_id.clone())
+                        .or_insert(cname);
+                }
+            }
+        }
+
+        if let Ok(checks) = list_checks(ws) {
+            for chk in checks {
+                let p = chk.payee_name.trim().to_string();
+                if !p.is_empty() {
+                    h.payee_by_je.insert(chk.journal_entry_id, p.clone());
+                    if let Some(void_je) = chk.void_journal_entry_id {
+                        h.payee_by_je.insert(void_je, p);
+                    }
+                }
+            }
+        }
+
+        if let Ok(ap_evs) = ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("ap".to_string()),
+            ..Default::default()
+        }) {
+            for ev in ap_evs {
+                if let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str()) {
+                    let bill_ref = ev
+                        .payload
+                        .get("invoice_id")
+                        .or_else(|| ev.payload.get("bill_id"))
+                        .or_else(|| ev.payload.get("document_id"))
+                        .and_then(|v| v.as_str());
+                    if let Some(br) = bill_ref {
+                        let resolved = h
+                            .bill_info
+                            .get(br)
+                            .map(|(vn, _, _)| vn.clone())
+                            .or_else(|| {
+                                br.split_once("::")
+                                    .and_then(|(vid, _)| h.vendor_names.get(vid).cloned())
+                            });
+                        if let Some(vname) = resolved {
+                            h.payee_by_je.entry(je_id.to_string()).or_insert(vname);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(ar_evs) = ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("ar".to_string()),
+            ..Default::default()
+        }) {
+            for ev in ar_evs {
+                if let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str()) {
+                    let inv_ref = ev
+                        .payload
+                        .get("invoice_id")
+                        .or_else(|| ev.payload.get("document_id"))
+                        .and_then(|v| v.as_str());
+                    if let Some(ir) = inv_ref
+                        && let Some(cname) = h.invoice_info.get(ir).cloned()
+                    {
+                        h.payee_by_je.entry(je_id.to_string()).or_insert(cname);
+                    }
+                }
+            }
+        }
+
+        h
+    }
+
+    fn resolve_vendor(&self, raw_ref: &str) -> Option<String> {
+        let trimmed = raw_ref.trim();
+        if let Some((vn, _, _)) = self.bill_info.get(trimmed)
+            && !vn.is_empty()
+        {
+            return Some(vn.clone());
+        }
+        if let Some((vid, bid)) = trimmed.split_once("::") {
+            if let Some((vn, _, _)) = self.bill_info.get(bid)
+                && !vn.is_empty()
+            {
+                return Some(vn.clone());
+            }
+            if let Some(vn) = self.vendor_names.get(vid.trim()) {
+                return Some(vn.clone());
+            }
+        }
+        self.vendor_names.get(trimmed).cloned()
+    }
+
+    fn humanize(&self, entry: &JournalEntry) -> (String, String, Option<String>) {
+        let raw = derive_journal_description(entry);
+        let mut payee = entry
+            .lines
+            .iter()
+            .find_map(|l| {
+                l.dimensions
+                    .as_ref()
+                    .and_then(|d| d.custom.get("payee"))
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| self.payee_by_je.get(&entry.id).cloned());
+
+        // Pattern 1: "AP Payment PAY-... settling V-COOP::BILL-..."
+        if let Some(rest) = raw.strip_prefix("AP Payment ")
+            && let Some((_pay_id, target)) = rest.split_once(" settling ")
+        {
+            let target = target.trim();
+            let clean_bill = target
+                .split_once("::")
+                .map(|(_, b)| b.trim())
+                .unwrap_or(target);
+            let vname = self.resolve_vendor(target).or_else(|| payee.clone());
+            let clean = match vname {
+                Some(ref vn) if !vn.is_empty() => {
+                    payee = Some(vn.clone());
+                    format!("Payment to {vn} — Bill {clean_bill}")
+                }
+                _ => format!("Bill Payment — {clean_bill}"),
+            };
+            return (raw, clean, payee);
+        }
+
+        // Pattern 2: "AP Invoice V-COOP::BILL-... from V-COOP"
+        if let Some(rest) = raw.strip_prefix("AP Invoice ")
+            && let Some((bill_ref, vendor_ref)) = rest.split_once(" from ")
+        {
+            let bill_ref = bill_ref.trim();
+            let vendor_ref = vendor_ref.trim();
+            let clean_bill = bill_ref
+                .split_once("::")
+                .map(|(_, b)| b.trim())
+                .unwrap_or(bill_ref);
+            let meta = self
+                .bill_info
+                .get(bill_ref)
+                .or_else(|| self.bill_info.get(clean_bill));
+            let vname = meta
+                .map(|(vn, _, _)| vn.clone())
+                .or_else(|| self.resolve_vendor(bill_ref))
+                .or_else(|| self.resolve_vendor(vendor_ref))
+                .or_else(|| payee.clone())
+                .unwrap_or_else(|| vendor_ref.to_string());
+            if !vname.is_empty() {
+                payee = Some(vname.clone());
+            }
+            let desc_opt = meta
+                .map(|(_, _, d)| d.as_str())
+                .filter(|d| !d.is_empty() && !d.starts_with("AP Invoice "));
+            let clean = match desc_opt {
+                Some(d) => format!("{vname} — {d} (Bill {clean_bill})"),
+                None => format!("Vendor Bill {clean_bill} — {vname}"),
+            };
+            return (raw, clean, payee);
+        }
+
+        // Pattern 3: "Cash receipt PAY-... for INV-..." or "AR Receipt ... settling INV-..."
+        let ar_target = raw
+            .strip_prefix("Cash receipt ")
+            .and_then(|r| r.split_once(" for ").map(|(_, inv)| inv.trim()))
+            .or_else(|| {
+                raw.strip_prefix("AR Receipt ")
+                    .and_then(|r| r.split_once(" settling ").map(|(_, inv)| inv.trim()))
+            });
+        if let Some(inv_id) = ar_target {
+            let cname = self
+                .invoice_info
+                .get(inv_id)
+                .cloned()
+                .or_else(|| payee.clone());
+            let clean = match cname {
+                Some(ref cn) if !cn.is_empty() => {
+                    payee = Some(cn.clone());
+                    format!("Payment from {cn} — Invoice {inv_id}")
+                }
+                _ => format!("Customer Payment — Invoice {inv_id}"),
+            };
+            return (raw, clean, payee);
+        }
+
+        // Pattern 4: "AR Credit Refund ... settling CN-..."
+        if let Some(rest) = raw.strip_prefix("AR Credit Refund ")
+            && let Some((_ref_id, cn_id)) = rest.split_once(" settling ")
+        {
+            let cn_id = cn_id.trim();
+            let cname = self
+                .invoice_info
+                .get(cn_id)
+                .cloned()
+                .or_else(|| payee.clone());
+            let clean = match cname {
+                Some(ref cn) if !cn.is_empty() => {
+                    payee = Some(cn.clone());
+                    format!("Credit Refund to {cn} — {cn_id}")
+                }
+                _ => format!("Customer Credit Refund — {cn_id}"),
+            };
+            return (raw, clean, payee);
+        }
+
+        // Pattern 5: Any remaining scoped vendor key `V-XXX::BILL-YYY` in a description.
+        if raw.contains("::") {
+            let mut cleaned = raw.clone();
+            for (vid, vname) in &self.vendor_names {
+                let prefix = format!("{vid}::");
+                if cleaned.contains(&prefix) {
+                    cleaned = cleaned.replace(&prefix, &format!("{vname} — "));
+                    if payee.is_none() {
+                        payee = Some(vname.clone());
+                    }
+                }
+            }
+            return (raw, cleaned, payee);
+        }
+
+        (raw.clone(), raw, payee)
+    }
+}
+
 fn account_code_matches_filter(code: &AccountCode, filter_lower: &str) -> bool {
     let code_lower = code.as_str().trim().to_ascii_lowercase();
     code_lower == filter_lower || code_lower.starts_with(filter_lower)
@@ -1507,6 +2179,7 @@ pub fn list_journal_entries(
     }
 
     let engine = build_finance_engine(ws)?;
+    let humanizer = JournalHumanizer::load(ws);
     let ccy = ws.currency();
     let zero_ccy = Decimal::new(0, ccy.minor_units());
     let mut all_entries = engine.load_journal_entries(ws.store(), ws.company())?;
@@ -1598,7 +2271,7 @@ pub fn list_journal_entries(
             running_balance
         });
 
-        let description = derive_journal_description(entry);
+        let (raw_description, description, payee_name) = humanizer.humanize(entry);
         let mut total_debit = zero_ccy;
         let mut total_credit = zero_ccy;
         let mut line_views = Vec::with_capacity(entry.lines.len());
@@ -1619,7 +2292,11 @@ pub fn list_journal_entries(
         if let Some(ref needle) = q_lower {
             let matches_header = entry.id.to_ascii_lowercase().contains(needle)
                 || entry.reference.to_ascii_lowercase().contains(needle)
-                || description.to_ascii_lowercase().contains(needle);
+                || description.to_ascii_lowercase().contains(needle)
+                || raw_description.to_ascii_lowercase().contains(needle)
+                || payee_name
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(needle));
             let matches_line = line_views.iter().any(|l| {
                 l.account.to_ascii_lowercase().contains(needle)
                     || l.account_name.to_ascii_lowercase().contains(needle)
@@ -1633,7 +2310,9 @@ pub fn list_journal_entries(
         matched_views.push(JournalEntryView {
             id: entry.id.clone(),
             date: entry.posting_date,
+            display_description: Some(description.clone()),
             description,
+            payee_name,
             reference: entry.reference.clone(),
             source_event_id: entry.source_event_id.map(|id| id.to_string()),
             is_reversed,
